@@ -1,7 +1,7 @@
 //! Hosting volucer as a Windows service.
 //!
 //! This platform has no Service Control Manager, so there is nothing to host. The module still
-//! exists — and [`is_service_process`] still answers — because the signal path consults it on every
+//! exists â€” and [`is_service_process`] still answers â€” because the signal path consults it on every
 //! platform to decide whether a console handler belongs, and because `#[cfg]`-ing the *call sites*
 //! rather than this module would put the platform difference in a dozen places instead of two.
 //!
@@ -18,34 +18,45 @@ pub const DEFAULT_SERVICE_NAME: &str = "volucer";
 
 /// Whether this process was started by the Service Control Manager.
 ///
-/// Always `false` here — there is no SCM to be started by — which is what makes the signal path
+/// Always `false` here â€” there is no SCM to be started by â€” which is what makes the signal path
 /// install its console handler unconditionally on this platform.
 pub fn is_service_process() -> bool {
     false
 }
 
 /// `volucer service run`: not applicable.
-pub fn run(_name: &str, _config: Option<&Path>) -> Result<(), String> {
+///
+/// **Unprefixed on purpose.** A leading underscore on an argument whose type is `Option<&Path>` makes
+/// clap treat it as a *hidden* argument rather than a named one, so `service run -c file` failed with
+/// "unexpected argument" on this platform while working on Windows. The parameters are genuinely
+/// unused here, so the lint is silenced at the function instead of in the signature.
+#[allow(unused_variables)]
+pub fn run(name: &str, config: Option<&Path>) -> Result<(), String> {
     Err(platform_hint(Verb::Stop))
 }
 
 /// `volucer service install`: not applicable.
+#[allow(unused_variables)]
 pub fn install(
-    _name: &str,
-    _config: Option<&Path>,
-    _auto_start: bool,
-    _user: bool,
+    name: &str,
+    config: Option<&Path>,
+    auto_start: bool,
+    user: bool,
 ) -> Result<(), String> {
     Err(platform_hint(Verb::Stop))
 }
 
 /// `volucer service uninstall`: not applicable.
-pub fn uninstall(_name: &str) -> Result<(), String> {
+#[allow(unused_variables)]
+pub fn uninstall(name: &str) -> Result<(), String> {
     Err(platform_hint(Verb::Stop))
 }
 
 /// `volucer service control`: not applicable, and the advice differs per verb.
-pub fn control(_name: &str, verb: Verb) -> Result<(), String> {
+///
+/// `verb` decides which alternative is named, so it is used; `name` has nothing to name here.
+#[allow(unused_variables)]
+pub fn control(name: &str, verb: Verb) -> Result<(), String> {
     Err(platform_hint(verb))
 }
 

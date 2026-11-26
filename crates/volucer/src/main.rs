@@ -428,9 +428,18 @@ pub(crate) enum ServiceAction {
     /// The Windows answer to `kill -HUP` and `kill -USR2`. `roll` is the deploy: it replaces every
     /// worker that is not serving a request, and repeats are safe, so a deploy script can loop until
     /// it reports no busy slots.
+    ///
+    /// **The verb comes first in the usage line**, because `--name` is an option with a value: written
+    /// as `service control --name volucer roll`, clap takes `roll` as the name and then reports the
+    /// verb missing, which reads as "this verb does not exist". `service control roll --name volucer`
+    /// is unambiguous, and it is what the help shows.
     Control {
         /// The service name to control. Defaults to `volucer`.
-        #[arg(long, default_value = service::DEFAULT_SERVICE_NAME)]
+        ///
+        /// `require_equals` so `--name volucer roll` cannot be misread: with an equals sign the
+        /// option cannot swallow the positional, and the ambiguity is a parse error instead of a
+        /// confusing "unexpected argument".
+        #[arg(long, default_value = service::DEFAULT_SERVICE_NAME, require_equals = true)]
         name: String,
 
         /// Which verb: `stop`, `reload` or `roll`.
@@ -3494,7 +3503,6 @@ fn serve(
             access,
             sendfile: Arc::clone(&sendfile),
             reset_gate,
-            pools: dispatcher.pools(),
         },
         Roller {
             pools: dispatcher.pools(),
@@ -4012,7 +4020,9 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// hook that could run twice would report `RUNNING` twice — which the SCM treats as a protocol
 /// violation.
 ///
-/// On every platform other than a Windows service this is an empty closure.
+/// On every platform other than a Windows service this never fires: nothing installs a hook, so the
+/// `Once` runs an empty body.
+#[cfg_attr(not(windows), allow(dead_code))]
 static SERVICE_READY: std::sync::Once = std::sync::Once::new();
 
 /// What runs when the server first serves, if anything registered anything.
@@ -4027,6 +4037,7 @@ static SERVICE_READY_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(
 /// service simply reporting `RUNNING` itself: only `serve` knows when it is actually serving, and a
 /// service reported `RUNNING` while a backend is still booting would make `sc start` return success
 /// for a server that is about to exit.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn install_service_ready(hook: impl FnOnce() + Send + 'static) {
     *SERVICE_READY_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
 }
@@ -4037,15 +4048,18 @@ pub(crate) fn install_service_ready(hook: impl FnOnce() + Send + 'static) {
 /// before `serve` has published [`CONTROLS`]. Then no verb exists to call, so the flag is the only
 /// thing that can be set — and it is exactly what the stop closure sets, so the two paths converge
 /// instead of racing.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
 }
 
 /// Whether a stop has been requested.
 ///
-/// Read by the service module's tests, which is why it exists: the flag is the only observable effect
-/// of a `STOP` that arrives before the verbs are installed, so a test of that path has to read it.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Read by the Windows service module's tests, which is why it exists: the flag is the only
+/// observable effect of a `STOP` that arrives before the verbs are installed, so a test of that path
+/// has to read it — and only on Windows, so the lint would otherwise fire on Linux where nothing
+/// reads it.
+#[cfg_attr(not(all(windows, test)), allow(dead_code))]
 pub(crate) fn shutdown_requested() -> bool {
     SHUTDOWN.load(Ordering::Relaxed)
 }
@@ -4057,6 +4071,7 @@ pub(crate) fn shutdown_requested() -> bool {
 /// configuration error rather than an implied default. That is the difference from `serve`, where
 /// "no file" is a legitimate fileless deployment — a service with no file cannot know what to serve,
 /// and defaulting would look like a working service answering 404s.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn serve_from_service_start(config: Option<&Path>) -> Result<(), ServerError> {
     let Some(config) = config else {
         return Err(ServerError::Listener {
@@ -4162,14 +4177,6 @@ struct Reloader {
     /// wildcard `[status] address` beside the flag, so the *open* direction is as safe through a
     /// reload as it was at startup.
     reset_gate: Arc<volucer_http::WorkerResetGate>,
-    /// The pools a roll sweeps, or `None` when the deployment has none.
-    ///
-    /// **Kept on [`Roller`] rather than here**, because a reload has no business reaching the pools
-    /// and the two verbs were already confused once. `None` is the honest value for a deployment
-    /// with no `worker` or `attach` backend, which is exactly the deployment a static or
-    /// `upstream`-only server is.
-    #[cfg_attr(windows, allow(dead_code))]
-    pools: Option<Arc<volucer_server::PoolDirectory>>,
 }
 
 /// The three things a running server can be asked to do, as **one** implementation each.
@@ -4234,6 +4241,7 @@ static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
 /// `try_lock` — never `lock` — because a caller may be the SCM's own control thread, which must
 /// return promptly rather than wait for a `serve` thread that holds the lock while building the
 /// pools.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn try_verb(verb: Verb) -> bool {
     let Ok(guard) = CONTROLS.try_lock() else {
         return false;
