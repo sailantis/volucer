@@ -48,6 +48,18 @@
 # through. `vm-handover.sh` does that against `volucer-competition`: it flips a symlink and sweeps
 # while `wrk` is running, then asserts from `wrk`'s own summary that not one request failed.
 #
+# # `scripts/signal-check.sh` is the third answer, and it covers a path nothing else does
+#
+# Both of the above reach the sweep through `workers restart` — an HTTP POST on the status listener.
+# `SIGUSR2` arrives on the signal thread and is dispatched by a different function, and no test in
+# the tree asserts it: every signal test here is about `SIGHUP`. `signal-check.sh` drives the signal
+# itself, for both `worker` and `attach`, and asserts the two directions that matter — `SIGUSR2`
+# replaces the PHP processes, `SIGHUP` replaces none.
+#
+# It needs no load generator and no application, so it runs anywhere `php` does:
+#
+#     scripts/signal-check.sh target/debug/volucer ../volucer-php-sdk
+#
 # # Why the target directory is not the checkout's
 #
 # The checkout lives on a Windows drive mounted through 9p, where every file the compiler touches is
