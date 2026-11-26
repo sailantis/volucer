@@ -302,6 +302,26 @@ Windows does not provide `pcntl`, so `Supervisor::serve()` raises an error there
 than silently running a single process. On Windows, use `kind = "worker"` or
 `kind = "upstream"`.
 
+### Deploying a supervisor
+
+Workers inherit the master's code, so deploying requires a master hand-over. `Supervisor::serve()`
+publishes the successor's relay with an atomic rename; existing connections remain open, and the
+predecessor drains when it detects the relay has changed. It removes the relay on exit only if it
+still owns the path.
+
+`Supervisor::bootId()` returns the Unix-millisecond timestamp shared by the master's children as
+`boot_id`, allowing sweeps to identify which slots have migrated:
+
+```toml
+[backends.app]
+kind    = "attach"
+command = "php supervisor.php"
+workers = 16
+```
+
+With `command` set, `volucer workers restart` starts a successor, re-dials the pool, and stops the
+predecessor. See [Deploying](./14-DEPLOYING.md).
+
 ## Writing a supervisor yourself
 
 `Supervisor::serve()` is optional. A custom supervisor can support the `attach` backend as long as it serves a connection that it opened, using `Worker::create()`:

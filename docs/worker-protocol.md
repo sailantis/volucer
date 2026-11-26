@@ -120,7 +120,7 @@ The numbering is part of the protocol. These values must never be reordered or r
 | # | Name | Direction | Correlated | Carries |
 | --- | --- | --- | --- | --- |
 | 1 | `HELLO` | server → worker | no | Protocol version, for the handshake |
-| 2 | `HELLO_ACK` | worker → server | no | `protocol_version`, `php_version`, `sapi`, `pid`, `runtime`, `no_checksum`, `stream_request_body`, `answers_ping` (see below) |
+| 2 | `HELLO_ACK` | worker → server | no | `protocol_version`, `php_version`, `sapi`, `pid`, `runtime`, `no_checksum`, `stream_request_body`, `answers_ping`, `boot_id` (see below) |
 | 3 | `REQUEST` | server → worker | yes | Request metadata (JSON). The body follows in `BODY` frames. `body_len` is absent when the frame carries `STREAMED`, which is only sent to a worker that set `stream_request_body` in its `HELLO_ACK` |
 | 4 | `RESPONSE` | worker → server | yes | Response head: `status`, `headers`, `body_len`. `body_len` is authoritative unless the frame carries `STREAMED`, which declares no length |
 | 5 | `BODY` | either direction | yes | Raw bytes of the request or response body |
@@ -482,6 +482,33 @@ This is the one capability where a probe is not merely wasteful but destructive:
 type is a protocol error, not something a worker may skip, so a server that sent a `PING` to find out
 would kill the worker it asked. An SDK that predates the field decodes it as `false` and is simply
 never pinged, which is exactly what it did before the field existed.
+
+### `boot_id`, and how a deploy becomes observable
+
+A worker reports which **master boot** it inherited, as unix milliseconds, in `boot_id`. `0` means
+unknown — an SDK that predates the field.
+
+The field exists because of what a deploy actually changes. An attached or forked worker is a copy
+of its master: it inherits the loaded classes and the OPcache segment, so a replacement child runs
+**the same code** as the one it replaced. Restarting children therefore deploys nothing, and `pid`
+cannot tell you whether anything happened — a pid turns over on every recycle, including recycles
+that loaded no new code at all.
+
+`boot_id` is *ordered* rather than opaque, and that is what makes a half-finished hand-over
+describable instead of guessable:
+
+- a slot whose value **changed** since the last sweep is running a new master;
+- a slot whose value is **lower than the highest in its own pool** has not migrated yet, and the
+  pool is mid-hand-over;
+- a slot reporting `0` cannot be judged, and is reported as unknown rather than as the oldest.
+
+All three answers come from one comparable number, which is why this is a timestamp and not a uuid:
+a uuid would say "different" but never "older".
+
+**Absent means unknown, and unknown is not zero.** Treating `0` as a boot time would make every
+worker on an older SDK look like the oldest in the pool, so a deployment that had never been
+restarted would read as one that had. The direction is the same one `stream_request_body` and
+`answers_ping` follow: the party that has to cope is the party that advertises.
 
 ### Serving a request
 

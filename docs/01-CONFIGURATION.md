@@ -1059,15 +1059,21 @@ so do not copy a socket address from an `external` backend. Volucer rejects `soc
 
 ### `kind = "attach"`
 
-This backend uses the same protocol as `worker`, but connects to an existing relay
-instead of starting worker processes.
+This backend uses the same protocol as `worker`, but connects to a relay that a supervisor
+in your own process listens on, instead of starting worker processes.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `workers` | integer | **required** | How many connections to hold open. |
 | `relay` | string | absent | The relay address. Falls back to `VOLUCER_RELAY_SOCKET`. |
 | `max_requests` | integer | absent | Recycle a slot after this many requests. |
-| `request_timeout_ms` | integer | `30000` | How long one request may take before the slot's process is treated as gone. `0` is refused. |
+| `request_timeout_ms` | integer | `30000` | How long one request may take before the slot's connection is abandoned and re-dialled. `0` is refused. |
+| `command` | string | absent | The command that starts the master. Absent means the master is somebody else's process. |
+| `working_dir` | path | absent | Working directory for the started master. Refused without `command`. |
+| `env` | table | empty | Environment for the started master. Refused without `command`. |
+| `ready_timeout_ms` | integer | `15000` | How long a started master has to answer a handshake. Refused without `command`. `0` is refused. |
+| `restart_limit` | integer | absent | Consecutive failed starts tolerated before the master is given up on. Refused without `command`. |
+| `restart_backoff_ms` | integer | absent | Delay before restarting the master after a failed start. Refused without `command`. |
 | `idle_ping_ms` | integer | absent | How often to `PING` an idle slot, or `0`/absent for never. The same key and the same gate as a `worker` backend's: nothing is sent to a worker that did not advertise `answers_ping`. An attached pool is the case that needs it most, because its children hold the connection for the life of a slot. See [a worker whose read has a deadline](02-BACKENDS.md#a-worker-whose-read-has-a-deadline). |
 | `checksum` | string | `"required"` | `"required"` or `"optional"`. |
 | `services` | array of strings | empty | What this backend's workers may call: a namespace (`"kv.cache"`, `"workers"`), a method (`"workers.list"`, `"kv.cache.get"`) or a verb across storages (`"kv.get"`). See [Services](08-SERVICES.md). |
@@ -1075,6 +1081,19 @@ instead of starting worker processes.
 | `grpc_serve_any` | boolean | `false` | Serve any gRPC service instead of naming them. Refused beside a non-empty `grpc_services`. |
 | `grpc_proto` | array of paths | empty | Read the gRPC services from `.proto` files or directories. Refused beside both `grpc_services` and `grpc_serve_any`; re-read on reload. |
 | `measure_wait` | boolean | `false` | The same key and the same default as a `worker` backend's `measure_wait`: report slot waiting at shutdown, or pay nothing per request. |
+
+**`command` is what makes this backend deployable.** Otherwise an `attach` deployment cannot
+roll its own code: a child is a `fork()` of its master, so it inherits the loaded classes and
+the OPcache segment, and replacing children replaces the process without changing the code. A
+new version therefore needs a *new master*. When `command` is set, Volucer starts the master,
+and a sweep starts a **successor** master that publishes the same relay path, re-dials the
+pool onto it, and then stops the predecessor. See
+[Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
+
+Without `command` the master is somebody else's process and a sweep reports the pool as
+`unmanaged` — volucer dials and owns nothing about the far side. That is the ordinary shape
+for a supervisor under `systemd` or a container entrypoint, and it is not a misconfiguration:
+it only means the deploy is that supervisor's to perform.
 
 ### `kind = "external"`
 

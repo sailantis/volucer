@@ -273,6 +273,13 @@ pub fn inspect_with_front_controller(
     // report is a warning rather than a refusal: the deployment may be upstream-only today and gain
     // a worker backend tomorrow, and `serve` already answers `404` for every worker index in that
     // state. What it must not do is look configured.
+    //
+    // **`attach` counts.** An attached backend is built as a `Backend::Worker` (`backend.rs`), so its
+    // slots are in the same `PoolDirectory` the three routes read: `workers.list` reports them and
+    // `workers.restart` performs the hand-over. Testing only `BackendConfig::Worker` therefore
+    // warned every `attach` deployment — the deployment that most needs the route, because a sweep
+    // is the only way to roll an attached pool — that its status table was an address answering
+    // nothing.
     if config
         .status
         .as_ref()
@@ -280,13 +287,14 @@ pub fn inspect_with_front_controller(
         && !config
             .backends
             .values()
-            .any(|backend| matches!(backend, BackendConfig::Worker(_)))
+            .any(|backend| matches!(backend, BackendConfig::Worker(_) | BackendConfig::Attach(_)))
     {
         warnings.push(Warning::with_hint(
             "[status.workers] is configured, but no backend is a worker pool: the routes exist and \
              every index is a 404",
-            "either add a `kind = \"worker\"` backend, or remove [status.workers] — a route with \
-             nothing behind it is an address an attacker can probe for free",
+            "either add a `kind = \"worker\"` or `kind = \"attach\"` backend, or remove \
+             [status.workers] — a route with nothing behind it is an address an attacker can probe \
+             for free",
         ));
     }
 
@@ -1765,6 +1773,66 @@ include_subdomains = true
                 .iter()
                 .any(|w| w.message.contains("includeSubDomains")),
             "{warnings:?}"
+        );
+    }
+
+    /// **`attach` is a worker pool for the purpose of `[status.workers]`.**
+    ///
+    /// The two are built as the same `Backend::Worker` and enumerated by the same `PoolDirectory`,
+    /// so `workers.list` reports an attached pool's slots and `workers.restart` performs the
+    /// hand-over. A preflight that tested only `BackendConfig::Worker` therefore warned every
+    /// `attach` deployment that its status table was an address answering nothing — and `attach` is
+    /// the backend that most needs the route, because a sweep is the only way to roll it.
+    ///
+    /// Asserted in both directions: widening the test to "any backend at all" would silence the
+    /// warning for an `external` deployment, where every worker index really is a 404.
+    #[test]
+    fn an_attached_backend_has_workers_for_the_status_routes_to_read() {
+        let root = Fixture::new("attach-workers");
+        root.write("index.php");
+
+        let attached = r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "app"
+
+[status]
+listen = "127.0.0.1:2114"
+
+[status.workers]
+allow = ["workers.list", "workers.restart"]
+
+[backends.app]
+kind = "attach"
+relay = "unix:/run/app/workers.sock"
+workers = 4
+"#;
+        let config = Config::from_toml(attached).expect("parses");
+        config.validate().expect("valid");
+        let warnings = inspect(&config, root.path());
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.message.contains("no backend is a worker pool")),
+            "an attached pool is exactly what the routes read: {warnings:#?}"
+        );
+
+        // The other direction: an `external` backend is not a pool this server holds, so the
+        // warning is still the right answer there.
+        let external = attached
+            .replace("kind = \"attach\"", "kind = \"external\"")
+            .replace(
+                "relay = \"unix:/run/app/workers.sock\"",
+                "socket = \"unix:/run/app/workers.sock\"",
+            )
+            .replace("workers = 4", "");
+        let config = Config::from_toml(&external).expect("parses");
+        let warnings = inspect(&config, root.path());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("no backend is a worker pool")),
+            "an external pool is not one of ours: {warnings:#?}"
         );
     }
 }

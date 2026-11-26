@@ -204,7 +204,8 @@ fastcgi = "127.0.0.1:9080"
 # repeated per table and an exception is still expressible on the one table that
 # needs it.
 #
-# `attach` does not receive it: volucer starts those processes not at all.
+# `attach` receives it only when it has a `command`: without one, volucer starts nothing
+# for it, so there is no process to inherit the table.
 #
 # Names are passed exactly as written. RoadRunner uppercases `server.env` keys;
 # a server that silently renamed one would leave an application reading

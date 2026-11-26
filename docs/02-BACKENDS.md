@@ -263,6 +263,29 @@ backend "app" could not connect to its relay "unix:/run/app/workers.sock": …
 The handshake, per-slot exchange, and recycling behavior are otherwise the same as for
 `worker`.
 
+### Deploying with a master hand-over
+
+Workers inherit the master's loaded classes and OPcache state, so restarting a worker does
+not load new code. Deploy by starting a successor master, moving the pool to it, and draining
+the predecessor. Configure `command` to let volucer manage this process:
+
+```toml
+[backends.app]
+kind    = "attach"
+command = "php /srv/app/supervisor.php"
+workers = 16
+```
+
+Workers report their master's `boot_id` in the handshake. Sweeps report `replaced` for
+slots connected to the successor and `stale` for slots still on the previous master; restart
+the master and sweep again for stale slots. Without `command`, the master remains externally
+managed and sweeps report the pool as unmanaged. See
+[Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
+
+`Volucer\Supervisor` publishes the relay with an atomic rename, preserving existing
+connections while new ones reach the successor. A master removes the relay on exit only if
+it still owns the path, and drains when it detects that a successor has replaced it.
+
 ### A PHP that loads `grpc` must be started with `GRPC_ENABLE_FORK_SUPPORT=1`
 
 This requirement applies to the supervisor process. If it is missed, the pool can stall

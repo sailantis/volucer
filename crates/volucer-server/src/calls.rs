@@ -3007,8 +3007,18 @@ pub struct WorkerStatus {
     pub served: u64,
     /// The peak resident set the worker last reported, in bytes.
     pub memory_bytes: u64,
-    /// The PHP version and SAPI it reported at handshake, as one string.
+    /// The runtime: the PHP version and SAPI it reported at handshake, as one string.
     pub runtime: String,
+    /// Which **master** boot this worker inherited, from [`HelloAck::boot_id`], or `0` for unknown.
+    ///
+    /// The one figure in this struct that does not change when a worker is recycled, because a
+    /// replacement child is forked from the same master and runs the same code. An operator asking
+    /// "did the deploy land" reads this: a pool whose slots all report the same non-zero value is a
+    /// pool on one master, and a pool with two values is one mid-hand-over. `0` means the SDK
+    /// predates the field, which is reported as unknown rather than as "the oldest boot".
+    ///
+    /// [`HelloAck::boot_id`]: volucer_worker::HelloAck::boot_id
+    pub boot_id: u64,
 }
 
 impl WorkersNamespace {

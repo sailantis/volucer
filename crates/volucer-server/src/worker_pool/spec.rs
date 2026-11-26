@@ -6,7 +6,7 @@
 use crate::error::{Result, ServerError};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use volucer_core::config::{
     AttachConfig, ChecksumMode, JobsPoolConfig, WorkerConfig, WorkerTransport,
@@ -21,7 +21,10 @@ use volucer_worker::Checksum;
 /// first and last step differ: who creates the far end, and what "kill it" means. An attached
 /// slot has no process to kill: closing its connection is the whole of the teardown, and the
 /// supervisor that forked it decides what happens next.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`, for the reason [`Spec`] is not: the `Attach` arm owns the master it started, and a
+/// copy would be a second owner of one process.
+#[derive(Debug)]
 pub(super) enum Launch {
     /// volucer starts the process itself.
     Spawn {
@@ -48,18 +51,56 @@ pub(super) enum Launch {
     Attach(AttachSpec),
 }
 
-/// The relay an `attach` backend connects to.
-#[derive(Debug, Clone)]
+/// The relay an `attach` backend connects to, and the master behind it when volucer starts one.
+#[derive(Debug)]
 pub(super) struct AttachSpec {
     /// `unix:/path` or `host:port`, already validated by the configuration model.
     pub(super) relay: String,
     /// How many connections to hold, which is how many requests run at once.
     pub(super) workers: u32,
+    /// The master volucer started and supervises, or `None` when `command` was not set.
+    ///
+    /// **Held by the spec, not by the pool**, because a sweep needs it and a sweep reaches the
+    /// spec: a successor is started and the predecessor stopped as part of one operation, and the
+    /// spec is what every re-dial already clones. It is `Arc<Mutex<_>>` because starting a
+    /// successor replaces the value the pool consults — a `&mut` reachable from `&self` would need
+    /// the pool to hand out exclusive access on a request-free path, which it cannot.
+    ///
+    /// `None` is the ordinary `attach` deployment: somebody else's supervisor started the master,
+    /// so a sweep can re-dial but can never deploy, and it says so instead of pretending.
+    pub(super) supervisor: Option<Arc<Mutex<MasterHandle>>>,
+}
+
+/// The master behind an attached pool, when volucer started it.
+///
+/// Two values rather than one because a hand-over has two masters alive at once, and which one
+/// goes is a decision the *sweep* makes after it has seen what the re-dials reached — not something
+/// that can be expressed by replacing a single `Supervisor`.
+#[derive(Debug)]
+pub struct MasterHandle {
+    /// The master the relay currently leads to.
+    pub current: crate::attach_supervisor::Supervisor,
+    /// The master the pool was on before, kept alive until the hand-over is confirmed.
+    pub previous: Option<crate::attach_supervisor::Supervisor>,
+    /// The `boot_id` of the master a hand-over is migrating *away from*, while one is in progress.
+    ///
+    /// The sweep's classification threshold, and it has to survive between passes: a hand-over under
+    /// load takes several (a busy slot is not re-dialled), so a threshold recomputed from the pool at
+    /// the start of each pass would be the *successor's* boot by the second one — and every slot that
+    /// had already migrated would then be measured as "not newer" and reported `stale` for a deploy
+    /// that had in fact shipped.
+    ///
+    /// `None` when no hand-over is running, which is also what a fresh start means.
+    pub migrating_from: Option<u64>,
 }
 
 /// What a worker pool reaches: how to launch or attach, and the handshake-time policy every
 /// slot must share.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: an attached pool's spec owns the master it started, and a clone would be a second
+/// owner of one process — dropping either would stop a master the other still needs. Every site
+/// that used to clone a spec takes a reference instead.
+#[derive(Debug)]
 pub(super) struct Spec {
     pub(super) launch: Launch,
     /// The checksum policy to offer at handshake.
@@ -207,10 +248,15 @@ impl Spec {
 
     /// Read an `attach` backend's table.
     ///
-    /// Only the two things volucer owns are checked, and [`AttachConfig::validate`] has already
-    /// refused the rest at configuration load. There is no program to resolve and no working
-    /// directory to stat, because volucer does not start anything: a supervisor that forked its
-    /// children decided all of it, and re-checking it here would be a second, weaker answer.
+    /// [`AttachConfig::validate`] has already refused a table whose values cannot mean what they
+    /// look like, so this resolves rather than re-checks: the relay, the deadline, and — since
+    /// `command` exists — the master, which is started here so that a command that cannot start is
+    /// a startup failure rather than a sweep that discovers it later.
+    ///
+    /// **The `fork()` is still not volucer's.** [`crate::attach_supervisor`] starts the *supervisor*;
+    /// the workers are forked by it, from an application it booted once. What volucer gains from
+    /// starting the supervisor is the ability to start a **second** one and roll the pool onto it,
+    /// which is the only way this backend can deploy at all.
     pub(super) fn from_attach_config(name: &str, config: &AttachConfig) -> Result<Self> {
         config
             .validate(name)
@@ -226,16 +272,36 @@ impl Spec {
                 reason,
             })?;
 
+        // The master first, when this deployment has one: a supervisor that cannot start must be
+        // reported before a pool of slots is built around a relay it was supposed to publish.
+        let supervisor = if config.supervises_master() {
+            Some(Arc::new(Mutex::new(MasterHandle {
+                current: crate::attach_supervisor::Supervisor::start(name, config, &relay)?,
+                previous: None,
+                migrating_from: None,
+            })))
+        } else {
+            None
+        };
+
         Ok(Spec {
             launch: Launch::Attach(AttachSpec {
                 relay: relay.into_owned(),
                 workers: config.workers,
+                supervisor,
             }),
             checksum: checksum_of(config.checksum),
-            // An attached pool's deadline is the pool's own: there is no process to kill, so a
-            // replacement is a reconnect, and the supervisor on the far side has its own timeouts.
-            // Configurable on the backend it belongs to (`[backends.<n>]`), not on `attach`.
-            request_timeout: crate::worker_pool::REQUEST_TIMEOUT,
+            // **This backend's own deadline.** It was hard-coded to the shared constant with a
+            // comment claiming the value was configurable on "the backend it belongs to" — but an
+            // `attach` backend *is* its own table, so there was no key to write and
+            // `deny_unknown_fields` turned an attempt into a load error. A deployment whose
+            // attached application legitimately takes longer than thirty seconds had no knob.
+            request_timeout: config.request_timeout(name).map_err(|reason| {
+                ServerError::Misconfigured {
+                    backend: name.to_string(),
+                    reason,
+                }
+            })?,
             // **Started here, on the spec, so every replacement inherits it.** An attached
             // worker's transport is a socket, which the front-end's runtime drives instead of a
             // thread. The count is the pool's concurrency, which is what the runtime is sized from.
@@ -407,6 +473,13 @@ mod tests {
             grpc_proto: Vec::new(),
             grpc_proto_services: Vec::new(),
             measure_wait: false,
+            request_timeout_ms: None,
+            command: None,
+            working_dir: None,
+            env: Default::default(),
+            ready_timeout_ms: None,
+            restart_limit: None,
+            restart_backoff_ms: None,
         }
     }
 

@@ -70,7 +70,8 @@ pub(super) struct Ready {
 /// An attached slot deliberately has **no waiting**: there is no `waitpid` for a process we did
 /// not fork, so [`Link::wait`] closes nothing and returns. That is the honest answer rather than
 /// a simulated one — the process's own exit is the supervisor's to observe, and it is the
-/// supervisor that will replace it.
+/// supervisor that will replace it. [`Link::is_waitable`] states the same fact to the shutdown
+/// path, which otherwise has only the optimistic [`Link::is_alive`] to go on.
 #[derive(Debug)]
 pub(super) enum Link {
     /// volucer started this process and is responsible for reaping it.
@@ -125,12 +126,33 @@ impl Link {
         }
     }
 
+    /// Whether this process may *wait* for the worker to exit.
+    ///
+    /// `false` for an attached worker, and asking it here rather than inferring it at the one call
+    /// site is what keeps the two halves of the shutdown honest. [`Slot::stop`] waits for a worker
+    /// to exit before falling back to a kill, and the loop that does it asks [`Self::is_alive`] —
+    /// which for an attached slot is deliberately optimistic (`true` until a request fails). A
+    /// shutdown that entered that loop therefore could not observe the exit it was waiting for and
+    /// spent the whole `EXIT_TIMEOUT` on every attached slot, **in series**: sixteen slots cost
+    /// thirty-two seconds, which is longer than the default `shutdown_timeout_ms`, so the drain was
+    /// `SIGKILL`ed mid-request on exactly the deployments this backend exists for.
+    ///
+    /// There is nothing to wait for in either case: `waitpid` only works on a process this one
+    /// forked, and the supervisor on the far side reaps the child. Closing the connection is the
+    /// whole of the teardown, and it has already happened by the time this is asked.
+    ///
+    /// [`Slot::stop`]: crate::worker_pool::Slot::stop
+    pub(super) fn is_waitable(&self) -> bool {
+        matches!(self, Link::Process(_))
+    }
+
     /// Wait for the worker to be gone.
     ///
     /// A process is reaped. An attached one is not waited for at all: `waitpid` only works on
     /// children, and the supervisor that owns this worker notices its exit before we could.
     /// Returning immediately rather than sleeping is deliberate — a pool that blocked here would
-    /// make shutdown slower for a process it does not own.
+    /// make shutdown slower for a process it does not own. [`Self::is_waitable`] is what lets a
+    /// caller skip the wait entirely rather than spin on [`Self::is_alive`] until a deadline.
     pub(super) fn wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self {
             Link::Process(child) => child.wait().map(Some),
@@ -1543,5 +1565,54 @@ mod tests {
             !retained.is_empty(),
             "the cap must not be so eager that it keeps nothing"
         );
+    }
+
+    /// **An attached worker is never waited for, and this is the question the shutdown asks.**
+    ///
+    /// `Slot::stop` waits for a worker to exit and polls `Link::is_alive`, which for an attached
+    /// slot answers `true` optimistically — correctly, because there is no `try_wait` for a peer
+    /// and a healthy worker is deliberately silent between requests. A shutdown that entered that
+    /// loop therefore could not observe the event it was waiting for and spent the whole
+    /// `EXIT_TIMEOUT` per slot, **in series**: sixteen attached slots cost thirty-two seconds,
+    /// longer than the default `shutdown_timeout_ms`, so the drain expired and abandoned the
+    /// in-flight requests it exists to protect.
+    ///
+    /// The invariant is small enough to state directly, and it is stated here rather than only in
+    /// the integration suite because `tests/attach.rs` is `#![cfg(unix)]` — a Windows or
+    /// macOS-hosted CI run would otherwise never execute the assertion at all.
+    #[test]
+    fn only_a_spawned_worker_is_waitable() {
+        let child = Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                vec!["/C", "exit 0"]
+            } else {
+                vec![]
+            })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let attached = Link::Attached { pid: 4321 };
+        assert!(
+            !attached.is_waitable(),
+            "an attached worker has no exit status this process can observe"
+        );
+        // And the reason the loop could not terminate: the liveness answer stays `true`.
+        let mut attached = attached;
+        assert!(
+            attached.is_alive(),
+            "which is why `is_waitable` has to be asked instead"
+        );
+
+        let mut spawned = Link::Process(child);
+        assert!(
+            spawned.is_waitable(),
+            "a process volucer started must still be waited for and reaped"
+        );
+
+        let _ = spawned.kill();
+        let _ = spawned.wait();
     }
 }

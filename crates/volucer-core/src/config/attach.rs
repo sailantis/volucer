@@ -10,6 +10,16 @@ use super::*;
 /// acquire a different one.
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
+/// How long a supervised `attach` master has to answer its first handshake, by default.
+///
+/// Longer than a `worker`'s readiness poll and longer than [`HANDSHAKE_TIMEOUT`]-shaped constants
+/// elsewhere, because the gate is waiting for a whole application boot in a process this server
+/// has just started — and because the same number is the bound on how long a command that cannot
+/// start is allowed to look like one that is starting.
+///
+/// [`HANDSHAKE_TIMEOUT`]: https://docs.rs/volucer-server
+pub const DEFAULT_ATTACH_READY_MS: u64 = 15_000;
+
 /// An already-running FastCGI server — php-fpm, or a preforking `php-cgi`.
 ///
 /// **There is no pool size to discover and none to enforce**, which is what this type's shape
@@ -129,7 +139,7 @@ impl ExternalConfig {
     }
 }
 
-/// A worker pool volucer connects to rather than starts.
+/// A worker pool volucer connects to rather than starts — or, optionally, starts and supervises.
 ///
 /// See [`BackendConfig::Attach`] for why this exists. The short version: it is the only shape
 /// that lets a PHP process `fork()` its workers — and therefore share one OPcache and one booted
@@ -137,10 +147,19 @@ impl ExternalConfig {
 /// FastCGI per request.
 ///
 /// **The workers' own configuration is not here.** A supervisor that forked its children has
-/// already decided their count, their command line and their environment; repeating any of it
-/// would be a number volucer prints that nothing enforces. What is here is only what volucer
-/// genuinely owns: where to connect, how many connections to hold, when to recycle one, and what
-/// the attached workers may call.
+/// already decided their count and their handler; repeating either would be a number volucer
+/// prints that nothing enforces. What is here is what volucer genuinely owns: where to connect,
+/// how many connections to hold, when to recycle one, what the attached workers may call — and,
+/// since [`Self::command`] exists, the **master's** lifecycle, which is the one process outside
+/// that division.
+///
+/// # Why a master is a different proposition from a worker
+///
+/// A worker inherits nothing; an attached child inherits everything, including the classes and the
+/// OPcache segment of the master that forked it. So the code a deployment changes is the
+/// **master's**, and replacing children deploys nothing. That is what [`Self::command`] is for: a
+/// deployment that lets volucer start the master also lets volucer start a *successor* master and
+/// roll the pool onto it — the one operation an `attach` backend otherwise cannot do for itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachConfig {
@@ -179,6 +198,89 @@ pub struct AttachConfig {
     /// which makes it the natural place to bound an application leak the supervisor cannot see.
     #[serde(default)]
     pub max_requests: Option<u64>,
+
+    /// How long one request may take before its slot is treated as lost, in milliseconds.
+    ///
+    /// Thirty seconds by default, the same constant the other pools use. `0` is refused rather
+    /// than read as "no limit", for the reason [`ExternalConfig::request_timeout`] spells out: on
+    /// this backend nothing else can end a request the far side accepted and never answered, so
+    /// the deadline is the only thing that returns the slot.
+    ///
+    /// **The key was missing until now**, and that was a real gap rather than a deliberate
+    /// omission: the pool builder hard-coded the constant while its comment claimed the value was
+    /// configurable per backend — but an `attach` backend *is* its own table, so there was nowhere
+    /// to write it, and `deny_unknown_fields` turned an attempt into a load error. A deployment
+    /// whose attached application legitimately takes longer than thirty seconds had no knob at
+    /// all.
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+
+    /// The command that starts the master these workers are forked from.
+    ///
+    /// **Absent means the master is somebody else's process**, which is what every `attach`
+    /// deployment was before this key existed: systemd, a container entrypoint, a shell. volucer
+    /// dials the relay and owns nothing about the far side, and a sweep reports the pool as
+    /// unmanaged rather than pretending to roll it.
+    ///
+    /// **Present means volucer starts the master**, waits until a child completes a handshake, and
+    /// — this is the point — starts a *successor* when a sweep asks for one. That is the only way
+    /// `attach` can deploy: the code lives in the master's heap, so a new version needs a new
+    /// master, and a hand-over is two masters overlapping rather than one being restarted.
+    ///
+    /// The shape is deliberately [`UpstreamConfig::command`]'s, down to the tokenizer: one command
+    /// line, split without a shell, so a deployment that needs shell syntax writes a script and
+    /// names it. The `fork()` stays in the application — a PHP process cannot hand a socket to
+    /// another one — so this key starts a supervisor, never the workers.
+    ///
+    /// [`UpstreamConfig::command`]: UpstreamConfig::command
+    #[serde(default)]
+    pub command: Option<String>,
+
+    /// Working directory for the started master, when [`Self::command`] is set.
+    ///
+    /// Refused without it, because a working directory for a process nobody starts is a
+    /// statement about nothing. Defaults to the server's own, as a worker's does.
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+
+    /// Extra environment variables for the started master, when [`Self::command`] is set.
+    ///
+    /// Refused without it, for the same reason. Note that `[server.env]` does **not** reach here:
+    /// an attached master was not started by volucer before this key existed, and silently
+    /// changing the environment of a process that used to be somebody else's would be a surprising
+    /// way to adopt one.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+
+    /// How long the started master has to answer its first handshake, in milliseconds.
+    ///
+    /// Refused without [`Self::command`]. The gate exists because a master that has just been
+    /// started is booting an application: it has not bound the relay yet, and a sweep that assumed
+    /// it had would report every slot as a hard failure. Fifteen seconds, which is longer than a
+    /// framework boot and short enough that a command which cannot start is reported while an
+    /// operator is still watching.
+    #[serde(default)]
+    pub ready_timeout_ms: Option<u64>,
+
+    /// How many consecutive failed starts of the master are tolerated before it is given up on.
+    ///
+    /// Refused without [`Self::command`]. The same hazard [`UpstreamConfig::restart_limit`]
+    /// bounds: a command that exits in milliseconds — a typo in a path, a missing virtualenv —
+    /// plus an unbounded restarter is a core burned and a log filled while the backend answers
+    /// nothing.
+    ///
+    /// [`UpstreamConfig::restart_limit`]: UpstreamConfig::restart_limit
+    #[serde(default)]
+    pub restart_limit: Option<u32>,
+
+    /// The delay before restarting the master after a failed start, in milliseconds.
+    ///
+    /// Refused without [`Self::command`]. Doubles per consecutive attempt up to a cap, as
+    /// [`UpstreamConfig::restart_backoff_ms`] does.
+    ///
+    /// [`UpstreamConfig::restart_backoff_ms`]: UpstreamConfig::restart_backoff_ms
+    #[serde(default)]
+    pub restart_backoff_ms: Option<u64>,
 
     /// Whether the per-frame `crc32c` is verified. Defaults to required, as for a `worker`.
     #[serde(default)]
@@ -282,6 +384,40 @@ impl AttachConfig {
         }
     }
 
+    /// How long one request to this backend may take, resolved or refused.
+    ///
+    /// The rule and the default are [`ExternalConfig::request_timeout`]'s, so a deployment moving
+    /// between the two backends does not acquire a different deadline silently.
+    pub fn request_timeout(
+        &self,
+        backend: &str,
+    ) -> std::result::Result<std::time::Duration, String> {
+        match self.request_timeout_ms {
+            None => Ok(std::time::Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)),
+            Some(0) => Err(format!(
+                "backends.{backend}.request_timeout_ms = 0 would give a request no deadline at \
+                 all, so one hung request could hold a slot for ever; write the number of \
+                 milliseconds you mean instead"
+            )),
+            Some(millis) => Ok(std::time::Duration::from_millis(millis)),
+        }
+    }
+
+    /// How long a started master has to complete its first handshake.
+    ///
+    /// Only meaningful beside [`Self::command`], which [`Self::validate`] enforces. Fifteen seconds
+    /// because the gate is waiting for a whole application boot — a framework, a container, a
+    /// warm-up — and because it is also the bound on how long a command that cannot start is
+    /// allowed to look like one that is starting.
+    pub fn ready_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.ready_timeout_ms.unwrap_or(DEFAULT_ATTACH_READY_MS))
+    }
+
+    /// Whether volucer starts the master, and may therefore hand over to a successor.
+    pub fn supervises_master(&self) -> bool {
+        self.command.is_some()
+    }
+
     /// Refuse a table whose values cannot mean what they look like.
     ///
     /// Checked at configuration load so that a bad relay is a startup error naming the key,
@@ -294,6 +430,36 @@ impl AttachConfig {
                  would leave every one of them unreachable"
             ));
         }
+        // `0` is refused rather than read as "no limit": a request with no deadline holds its
+        // connection and its slot for ever, and on this backend nothing else can take them back.
+        // The same rule and the same wording as `ExternalConfig::request_timeout`, because an
+        // operator moving a deployment between the two should not have to learn a second answer.
+        if self.request_timeout_ms == Some(0) {
+            return Err(format!(
+                "backends.{backend}.request_timeout_ms = 0 would give a request no deadline at \
+                 all, so one hung request could hold a slot for ever; write the number of \
+                 milliseconds you mean instead"
+            ));
+        }
+        if let Some(0) = self.ready_timeout_ms {
+            return Err(format!(
+                "backends.{backend}.ready_timeout_ms = 0 would give a starting master no time to \
+                 bind its relay, so every sweep would report a failure it could not have waited \
+                 out; write the number of milliseconds you mean"
+            ));
+        }
+        // Absent means "nothing to split", so an empty command is not silently the same as no
+        // command: it is a key that was meant to start something and names nothing.
+        if let Some(command) = &self.command {
+            if command.trim().is_empty() {
+                return Err(format!(
+                    "backends.{backend}.command is empty; remove the key to keep the master \
+                     somebody else's process, or give the command that starts it"
+                ));
+            }
+        }
+        // The relay is resolved here as well as by the pool, so a table with neither a `relay` nor
+        // the environment variable is refused at load rather than when the pool is built.
         // The same parser the `external` and `spawn_cgi` sockets use, because it is the same
         // question: is this a `unix:` path or a `host:port`, and is the path absolute?
         let relay = self
@@ -318,6 +484,24 @@ impl AttachConfig {
             if !seen.insert(service) {
                 return Err(format!(
                     "backends.{backend}.grpc_services names {service:?} twice"
+                ));
+            }
+        }
+        // The supervision keys describe a process this deployment starts, so a table with none of
+        // them named and one of them set is a statement about nothing. Refused by name rather than
+        // ignored, which is the rule `upstream` follows for the same keys.
+        for (key, present) in [
+            ("working_dir", self.working_dir.is_some()),
+            ("env", !self.env.is_empty()),
+            ("ready_timeout_ms", self.ready_timeout_ms.is_some()),
+            ("restart_limit", self.restart_limit.is_some()),
+            ("restart_backoff_ms", self.restart_backoff_ms.is_some()),
+        ] {
+            if present && self.command.is_none() {
+                return Err(format!(
+                    "backends.{backend}.{key} is set without a `command`; volucer starts no \
+                     process for this backend, so the key would describe one that does not \
+                     exist. Add `command`, or remove {key}"
                 ));
             }
         }

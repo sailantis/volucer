@@ -242,6 +242,43 @@ while (true) {
 }
 "#;
 
+/// A supervisor built on the **SDK's** `Supervisor::serve()`, for the hand-over test.
+///
+/// The fixture above is deliberately hand-written — it pins the protocol contract rather than the
+/// SDK's convenience wrapper, which is why eight tests can use it unchanged. This one is the
+/// opposite: the hand-over rules (bind a temporary name, rename onto the path, notice a successor,
+/// unlink only what you own) live *in* the SDK, so a test of the hand-over has to drive the SDK or
+/// it would be testing a copy of the rules rather than the rules.
+const HANDOVER_SUPERVISOR: &str = r#"<?php
+
+declare(strict_types=1);
+
+// The autoloader comes from the SDK directory the harness found, so this fixture does not have to
+// assume a checkout layout. A real supervisor requires its own `vendor/autoload.php` and nothing
+// else — the relay arrives in `VOLUCER_RELAY_SOCKET`, which volucer exports and the SDK reads, so
+// the command line carries no address to keep in step with the configuration.
+require getenv('VOLUCER_SDK_DIR') . '/autoload.php';
+
+use Volucer\Request;
+use Volucer\Response;
+use Volucer\Supervisor;
+
+// The boot marker: which master served. Written by the master, inherited by no child, so a log line
+// per master is the record of how many masters ran — which is what "a successor was started" means.
+fwrite(STDERR, 'master=' . getmypid() . "\n");
+
+Supervisor::serve(
+    static function (Request $request): Response {
+        $path = (string) parse_url($request->uri, PHP_URL_PATH);
+
+        return match ($path) {
+            '/health' => Response::json(['status' => 'ok', 'pid' => getmypid()]),
+            default => Response::text('attached ' . $request->uri),
+        };
+    },
+);
+"#;
+
 /// A running supervisor, killed on drop.
 struct Supervisor {
     child: Child,
@@ -249,6 +286,14 @@ struct Supervisor {
 
 impl Supervisor {
     /// Start one, and wait until it says it is listening.
+    ///
+    /// **Read from stdout, and that is a property of the fixture rather than of the SDK.** The
+    /// hand-written supervisor above writes its readiness line to stdout. The SDK's
+    /// `Supervisor::serve()` writes it to stderr instead, because it keeps stdout free for protocol
+    /// frames — which is why the hand-over test does not use this function: that fixture is started
+    /// by *volucer* (`command`), and volucer gates on a handshake rather than on a log line, so
+    /// nobody has to read a pipe. A version of this harness that read the wrong stream did not
+    /// fail; it blocked for ever on a pipe nobody wrote to, which reads exactly like a slow build.
     fn start(php: &Path, script: &Path, relay: &str) -> Self {
         let mut child = Command::new(php)
             .arg(script)
@@ -280,28 +325,65 @@ impl Supervisor {
             .spawn()
             .expect("start the supervisor");
 
-        // A line on stdout, so readiness is a fact rather than a timeout.
+        // Wait for the announcement, which is not necessarily the **first** line: the SDK fixture
+        // prints a boot marker before `serve()` announces anything, and a fixture may print more
+        // still. So the reader runs on a thread that forwards lines and then keeps draining, and
+        // this side waits for the one line it means — with a deadline, because a supervisor that
+        // never announces must be a failed test rather than a hung one.
         use std::io::{BufRead, BufReader, Read};
-        let stdout = child.stdout.take().expect("stdout was piped");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let _ = reader.read_line(&mut line);
-        if !line.contains("listening") {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
-            let _ = child.kill();
-            panic!("the supervisor did not come up: {line:?}\nstderr: {err}");
+        let announced: Box<dyn Read + Send> =
+            Box::new(child.stdout.take().expect("stdout was piped"));
+        // stderr still needs draining, or a chatty fixture fills its pipe and blocks — the failure
+        // mode that looks like a hint rather than a bug.
+        if let Some(mut spare) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let mut sink = [0u8; 4096];
+                while matches!(spare.read(&mut sink), Ok(n) if n > 0) {}
+            });
         }
 
-        // Keep draining stdout so a chatty supervisor cannot fill the pipe and block.
+        let (lines, received) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
-            let mut sink = String::new();
-            while matches!(reader.read_line(&mut sink), Ok(n) if n > 0) {
-                sink.clear();
+            let mut reader = BufReader::new(announced);
+            let mut line = String::new();
+            // Forwarding every line and *also* draining afterwards is deliberate: a pipe nobody
+            // reads fills and blocks the child, which is the classic way to turn a logging
+            // supervisor into a hung one.
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if lines.send(line.clone()).is_err() {
+                            // The waiting side gave up; keep draining so the child can exit.
+                            while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                                line.clear();
+                            }
+                            return;
+                        }
+                    }
+                }
             }
         });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut seen = String::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match received.recv_timeout(remaining) {
+                Ok(line) => {
+                    if line.contains("listening") {
+                        break;
+                    }
+                    seen.push_str(&line);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the supervisor did not announce a listener; saw {seen:?}");
+                }
+            }
+        }
 
         Supervisor { child }
     }
@@ -367,6 +449,16 @@ fn attach_config(relay: String, workers: u32, max_requests: Option<u64>) -> Atta
         grpc_serve_any: false,
         grpc_proto: Vec::new(),
         grpc_proto_services: Vec::new(),
+        // The supervision keys are absent on purpose: these tests drive a supervisor the *test*
+        // started, so volucer owns nothing about it, and a sweep on this pool is expected to report
+        // `unmanaged`. `supervisor_from` is what starts the far side.
+        request_timeout_ms: None,
+        command: None,
+        working_dir: None,
+        env: Default::default(),
+        ready_timeout_ms: None,
+        restart_limit: None,
+        restart_backoff_ms: None,
     }
 }
 
@@ -595,7 +687,261 @@ fn max_requests_reconnects_rather_than_killing() {
     );
 }
 
-/// A `unix:` relay that nothing listens on is a startup failure, not a lazy 502.
+/// Shutting an attached pool down does not wait out the per-slot exit grace period.
+///
+/// **The regression this exists for.** `Slot::stop` asks whether a worker has exited, and for an
+/// attached slot the honest answer is "the connection is still open", which stays `true` until a
+/// request fails. So the shutdown loop could never see the exit it was waiting for and spent the
+/// whole `EXIT_TIMEOUT` (two seconds) on **every** slot, in series: sixteen slots cost thirty-two
+/// seconds, longer than the default `shutdown_timeout_ms`, so the server's drain expired and
+/// abandoned the in-flight requests the drain exists to protect.
+///
+/// Sixteen slots against a five-second bound, because that is the deployment shape the backend is
+/// for. The assertions are on wall-clock time rather than on the internals on purpose: the bug was
+/// invisible to every assertion about correctness — every request still answered — and only showed
+/// up as a shutdown that took minutes.
+#[test]
+fn shutting_down_an_attached_pool_does_not_wait_out_a_process_grace_period() {
+    let _serial = serial();
+    require_php!();
+
+    let dir = TempDir::new("shutdown");
+    let (_supervisor, relay) = supervisor(&dir);
+    let mut pool = WorkerPool::start_attached("app", &attach_config(relay, 16, None), None)
+        .expect("attach to the supervisor's relay");
+    assert_eq!(16, pool.len(), "one slot per connection");
+
+    // Answered first, so this measures shutdown rather than a pool that never came up.
+    pool.request(&get("/health")).expect("the worker answered");
+
+    let started = std::time::Instant::now();
+    pool.shutdown();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "shutting down 16 attached slots took {elapsed:?}; it must not wait out a \
+         process-exit grace period for a process this server did not fork"
+    );
+}
+
+/// **A supervised hand-over serves requests on both sides, and the sweep reports new code.**
+///
+/// The end-to-end claim this whole mechanism exists for, and it has four parts that fail
+/// independently:
+///
+/// 1. Volucer starts the master from `command` and waits for a real handshake.
+/// 2. A successor can publish the same relay path while the predecessor is still serving — a
+///    `rename()`, not an unlink and a bind. A test that only checked "a new master answers" would
+///    pass against a gap.
+/// 3. Every slot re-dialled afterwards reports a **new** `boot_id`, so the sweep reports `replaced`
+///    and `is_complete()`. This is the half `boot_id` was added for: without it the sweep could not
+///    tell a new master from the one it already had.
+/// 4. The predecessor exiting does not delete the successor's socket — the `unlink()` that used to
+///    run unconditionally in the SDK's teardown, whose symptom was a pool that answered 502 to
+///    everything after a hand-over that looked complete.
+///
+/// Driven through the SDK's own supervisor (`HANDOVER_SUPERVISOR`) because the rules under test
+/// are the SDK's: driving the hand-written fixture would prove a copy of them.
+#[test]
+fn a_supervised_master_hands_over_and_the_sweep_reports_new_code() {
+    let _serial = serial();
+    require_php!();
+
+    let dir = TempDir::new("handover");
+    let php = find_php().expect("php was found by skip_reason");
+    let script = dir.join("supervisor.php");
+    let mut file = std::fs::File::create(&script).expect("write the supervisor");
+    file.write_all(HANDOVER_SUPERVISOR.as_bytes())
+        .expect("write the supervisor");
+    let relay = format!("unix:{}", dir.join("workers.sock").display());
+
+    // **The relay reaches the master through the environment**, which is why the command names no
+    // address: `VOLUCER_SDK_DIR` is the harness's own, and `VOLUCER_RELAY_SOCKET` is exported by
+    // volucer from the pool's `relay` — the same variable the SDK reads, so there is one copy of
+    // the path rather than two that can drift.
+    let mut config = attach_config(relay, 2, None);
+    config.command = Some(format!("{} {}", php.display(), script.display()));
+    config.ready_timeout_ms = Some(20_000);
+    config.env.insert(
+        "VOLUCER_SDK_DIR".to_string(),
+        sdk_dir().display().to_string(),
+    );
+
+    let mut pool = WorkerPool::start_attached("app", &config, None)
+        .expect("volucer starts the master and the pool attaches to it");
+
+    let before = pool
+        .request(&get("/health"))
+        .expect("the first master answers");
+    assert!(
+        body_of(&before).contains("\"status\":\"ok\""),
+        "the pool is serving before the hand-over: {:?}",
+        body_of(&before)
+    );
+    let first_boot: Vec<u64> = pool
+        .worker_status()
+        .iter()
+        .map(|worker| worker.boot_id)
+        .collect();
+    assert!(
+        first_boot.iter().all(|boot| *boot > 0),
+        "every slot reports the master it came from, so a roll is observable: {first_boot:?}"
+    );
+
+    // The sweep *is* the hand-over: it starts the successor, re-dials, compares `boot_id`, and
+    // retires the predecessor. Nothing else is started by hand, which is the difference between
+    // testing the feature and testing a reproduction of it.
+    let report = pool.respawn_idle();
+    assert!(
+        report.unmanaged.is_none(),
+        "a supervised master is volucer's to roll, so this must not read as unmanaged: {report:?}"
+    );
+    assert!(
+        report.stale.is_empty(),
+        "every slot reached the successor, so none is stale: {report:?}"
+    );
+    assert_eq!(
+        2,
+        report.replaced.len(),
+        "both slots were re-dialled onto the new master: {report:?}"
+    );
+    assert!(report.is_complete(), "the roll is finished: {report:?}");
+
+    let after_boot: Vec<u64> = pool
+        .worker_status()
+        .iter()
+        .map(|worker| worker.boot_id)
+        .collect();
+    assert!(
+        after_boot.iter().all(|boot| *boot > 0),
+        "and the replacements report a boot too: {after_boot:?}"
+    );
+    assert!(
+        after_boot
+            .iter()
+            .all(|boot| first_boot.iter().all(|old| boot != old)),
+        "every slot moved to a *different* master: before {first_boot:?}, after {after_boot:?}"
+    );
+
+    // **The predecessor is gone and the relay survived it.** The sweep stops the predecessor once
+    // nothing answers from it any more, and that is the step that used to delete the successor's
+    // path. A request now proves both halves at once: the successor is serving, and the path it
+    // published was not removed by the process that drained.
+    let after = pool
+        .request(&get("/health"))
+        .expect("the successor still answers after the predecessor is gone");
+    assert!(
+        body_of(&after).contains("\"status\":\"ok\""),
+        "the relay survived the predecessor's exit: {:?}",
+        body_of(&after)
+    );
+
+    // And a second sweep has nothing left to do — no stale slot, so it must report complete rather
+    // than starting a third master and calling that progress.
+    let again = pool.respawn_idle();
+    assert!(
+        again.stale.is_empty() && again.failed.is_empty(),
+        "a settled pool sweeps clean: {again:?}"
+    );
+
+    pool.shutdown();
+}
+
+/// **Every sweep is a deployment, and a sweep after a settled one deploys again rather than reusing
+/// the master that is already there.**
+///
+/// This is the semantics an operator depends on: `volucer workers restart` means "put the code that
+/// is on disk now in front of the same addresses", and code can change between two invocations. So a
+/// sweep on a pool that is already on the newest master must start a *third* master, not shrug and
+/// report nothing.
+///
+/// The exception is the one that matters for safety and is asserted in
+/// [`RespawnReport::hand_over_is_settled`]: while a hand-over is *unfinished* — a successor waiting,
+/// slots still on the predecessor — the next pass re-dials onto the waiting successor instead of
+/// starting another, because `MasterHandle::previous` holds one master and overwriting it drops it,
+/// which stops it.
+///
+/// Found under `wrk`: a real roll of a saturated pool answered `2 replaced; 6 busy`, and the second
+/// pass killed the master the six busy slots were still connected to.
+#[test]
+fn each_sweep_deploys_and_the_pool_survives_a_second_one() {
+    let _serial = serial();
+    require_php!();
+
+    let dir = TempDir::new("reuse");
+    let php = find_php().expect("php was found by skip_reason");
+    let script = dir.join("supervisor.php");
+    let mut file = std::fs::File::create(&script).expect("write the supervisor");
+    file.write_all(HANDOVER_SUPERVISOR.as_bytes())
+        .expect("write the supervisor");
+    let relay = format!("unix:{}", dir.join("workers.sock").display());
+
+    let mut config = attach_config(relay, 2, None);
+    config.command = Some(format!("{} {}", php.display(), script.display()));
+    config.ready_timeout_ms = Some(20_000);
+    config.env.insert(
+        "VOLUCER_SDK_DIR".to_string(),
+        sdk_dir().display().to_string(),
+    );
+
+    let mut pool = WorkerPool::start_attached("app", &config, None)
+        .expect("volucer starts the master and the pool attaches to it");
+    pool.request(&get("/health"))
+        .expect("the first master answers");
+
+    let boots = |pool: &WorkerPool| -> Vec<u64> {
+        pool.worker_status()
+            .iter()
+            .map(|worker| worker.boot_id)
+            .collect()
+    };
+    let original = boots(&pool);
+
+    // First deploy: a complete hand-over, so the predecessor is retired and the pool settles.
+    let first = pool.respawn_idle();
+    assert!(
+        first.hand_over_is_settled(),
+        "the first pass migrates both slots and finishes: {first:?}"
+    );
+    let after_first = boots(&pool);
+    assert!(
+        after_first
+            .iter()
+            .all(|boot| original.iter().all(|old| boot > old)),
+        "both slots are on the successor: before {original:?}, after {after_first:?}"
+    );
+
+    // Second deploy: a *new* master, because the whole point of a sweep is to pick up the code that is
+    // on disk now. Reporting "nothing to do" here would be a deploy that silently did not happen.
+    let second = pool.respawn_idle();
+    assert!(
+        second.hand_over_is_settled(),
+        "and a second sweep is a second deployment, not a no-op: {second:?}"
+    );
+    let after_second = boots(&pool);
+    assert!(
+        after_second
+            .iter()
+            .all(|boot| after_first.iter().all(|old| boot > old)),
+        "the second sweep moved everything onto a newer master again: \
+         after first {after_first:?}, after second {after_second:?}"
+    );
+
+    // **The pool is whole after two hand-overs**, which is what the overwrite broke: a successor that
+    // replaced a still-waiting one left the slots pointing at a process that had been dropped.
+    let served = pool
+        .request(&get("/health"))
+        .expect("the pool is whole after two sweeps");
+    assert!(
+        body_of(&served).contains("\"status\":\"ok\""),
+        "{:?}",
+        body_of(&served)
+    );
+
+    pool.shutdown();
+}
+
 #[test]
 fn a_relay_nobody_listens_on_fails_at_startup() {
     let _serial = serial();

@@ -79,14 +79,18 @@ What each backend kind does:
 | -------------------- | ----------------------------------------------------------------------------- |
 | `worker`             | replaces each idle slot's process, in place                                   |
 | `spawn_cgi`          | replaces each idle slot's process **on its own address**                      |
-| `attach`             | does nothing — the supervisor that started those processes owns them          |
+| `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
+| `attach` (no `command`) | does nothing — the master is somebody else's; reported as *unmanaged*      |
 | `external` (php-fpm) | does nothing — reload php-fpm instead (`SIGHUP`/`USR2` to its own master)     |
 | `upstream`           | restarts the origin **if** volucer supervises it; in-flight requests are lost |
 
-The `attach` and `external` rows are reported as _unmanaged_, with the reason, rather than
-counted as success. An `upstream` origin is the one kind that cannot be rolled without losing
-requests: it serves many at once and has no idle state, so the restart is announced and the
-origin's readiness gate is waited out before the sweep reports success.
+An **unsupervised** `attach` pool and `external` are reported as _unmanaged_, with the reason,
+rather than counted as success; a supervised `attach` pool is rolled, and reports each slot it
+re-dialled as `replaced` (a new master answered) or `stale` (the same master did). See
+[Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool). An `upstream` origin is
+the one kind that cannot be rolled without losing requests: it serves many at once and has no idle
+state, so the restart is announced and the origin's readiness gate is waited out before the sweep
+reports success.
 
 ### Stopping
 

@@ -2766,6 +2766,7 @@ mod tests {
                 no_checksum: false,
                 stream_request_body: false,
                 answers_ping: false,
+                boot_id: 0,
             },
         );
         let mut channel = script.channel();

@@ -169,6 +169,28 @@ const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// ordinary load.
 const MAX_SLOT_WAIT: Option<Duration> = Some(Duration::from_millis(500));
 
+/// How long a **sweep** waits for one busy slot before reporting it as skipped.
+///
+/// Deliberately far longer than [`MAX_SLOT_WAIT`], and the two are not the same question. That one
+/// bounds how long a *client* may be queued before it is refused, because a request that has waited
+/// is a request the operator is paying for in latency. This one bounds how long a *deployment* waits
+/// for a slot to become free, because a sweep that does not finish leaves two masters running and the
+/// code undeployed — the cost of waiting is a slower deploy, and the cost of not waiting is a deploy
+/// that cannot complete under load.
+///
+/// Thirty seconds, which is the same order as the request deadline: a slot that has not freed in that
+/// time holds a request that has already exceeded `request_timeout_ms`, so it is a slot the pool has
+/// given up on rather than one that is merely busy.
+const SWEEP_SLOT_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a sweep looks at a slot it is waiting for.
+///
+/// Polling rather than a [`std::sync::Condvar`]: `release` notifies one waiter, and the sweep is not a
+/// waiter the free list counts (it must not block clients while it holds a slot). A 5 ms poll is
+/// invisible next to the re-dial that follows it, and it cannot be lost the way a notification whose
+/// waiter was not yet parked can.
+const SWEEP_SLOT_POLL: Duration = Duration::from_millis(5);
+
 /// How many buckets a slot wait is counted into, for reading a percentile out of it.
 ///
 /// Twenty covers 1 microsecond to a second in powers of two, which is the whole range a
@@ -492,7 +514,11 @@ impl Drop for OwnedLease {
 #[derive(Debug)]
 pub struct WorkerPool {
     name: String,
-    spec: Spec,
+    /// What the pool reaches, behind an `Arc` for one reason: a streamed response outlives the
+    /// call that started it, and the ending it hands to the exchange thread needs the spec. A
+    /// borrowed spec would tie that ending to a caller's stack frame; a clone would be a second
+    /// owner of the attached pool's master. The `Arc` is neither.
+    spec: Arc<Spec>,
     /// The workers, each independently lockable.
     ///
     /// The lock is per slot rather than around the pool, so a pool of `n`
@@ -1015,7 +1041,7 @@ impl WorkerPool {
 
         let pool = WorkerPool {
             name: name.to_string(),
-            spec,
+            spec: Arc::new(spec),
             // Reversed so that taking from the head serves slot 0 first: a cold pool's
             // traffic then lands in index order, which makes a log or a diagnostic read
             // the way it was configured.
@@ -1748,6 +1774,7 @@ impl WorkerPool {
                     served: 0,
                     memory_bytes: 0,
                     runtime: String::new(),
+                    boot_id: 0,
                 };
                 match slot.try_lock() {
                     Ok(slot) => crate::calls::WorkerStatus {
@@ -1756,6 +1783,7 @@ impl WorkerPool {
                         served: slot.served,
                         memory_bytes: slot.peak_memory_bytes,
                         runtime: format!("{} ({})", slot.hello.php_version, slot.hello.sapi),
+                        boot_id: slot.hello.boot_id,
                         ..unobserved
                     },
                     Err(_) => unobserved,
@@ -2273,7 +2301,7 @@ impl WorkerPool {
         let started = Instant::now();
         let ending = PoolEnding {
             pool: Arc::clone(self),
-            spec: self.spec.clone(),
+            spec: Arc::clone(&self.spec),
             call_handler: self.call_handler.clone(),
             lease,
             started,
@@ -2459,7 +2487,7 @@ impl WorkerPool {
             let started = Instant::now();
             let ending = PoolEnding {
                 pool: Arc::clone(self),
-                spec: self.spec.clone(),
+                spec: Arc::clone(&self.spec),
                 call_handler: self.call_handler.clone(),
                 lease,
                 started,
@@ -2839,7 +2867,7 @@ impl WorkerPool {
         let started = Instant::now();
         let ending = PoolEnding {
             pool: Arc::clone(self),
-            spec: self.spec.clone(),
+            spec: Arc::clone(&self.spec),
             call_handler: self.call_handler.clone(),
             lease,
             started,
@@ -3226,16 +3254,45 @@ impl WorkerPool {
     /// retrying would make one sweep take as long as a broken application takes to fail, per slot,
     /// in series. The slot is left empty, and the next request through it repairs it.
     ///
-    /// # Attached pools are not swept
+    /// # Attached pools are swept by re-dialling, and report whether that changed anything
     ///
-    /// An `attach` pool dials a relay somebody else started, so volucer has no process to replace.
-    /// Reporting that as "replaced" would be a lie an operator acts on, and replacing it anyway
-    /// would close a connection the supervisor on the far side reads as "this worker died". So the
-    /// whole pool is reported as unmanaged, with the reason, and the roll is the supervisor's job.
+    /// An `attach` pool dials a relay somebody else opened, so there is no process of volucer's to
+    /// replace. But a slot *is* a connection to a child, and closing and re-dialling it is exactly
+    /// what `max_requests` recycling already does safely — the supervisor's child reads
+    /// end-of-file, exits, and a replacement is forked for the next dial.
+    ///
+    /// Whether that deploys anything depends on the **master** the dial reaches, which is the whole
+    /// difficulty: a child is a fork of a master that has already loaded the application, so
+    /// re-dialling onto the *same* master replaces the child and changes nothing. That is why the
+    /// two outcomes are distinguished by the `boot_id` the worker reports at handshake rather than
+    /// assumed from the fact that a reconnect happened:
+    ///
+    /// | the slot's new `boot_id` | reported as |
+    /// | --- | --- |
+    /// | higher than the pool's, i.e. a new master | [`RespawnReport::replaced`] |
+    /// | unchanged, i.e. the same master | [`RespawnReport::stale`] |
+    /// | `0`, i.e. an SDK that cannot say | [`RespawnReport::stale`], with the reason |
+    ///
+    /// A pool whose master volucer does not start is still reported as unmanaged: a re-dial would
+    /// reach the same master with certainty, so performing one and calling it a sweep would be
+    /// work that cannot succeed dressed as work that might.
     pub fn respawn_idle(&self) -> RespawnReport {
         let mut report = RespawnReport::new(self.name.clone());
-        if let Err(reason) = self.owns_processes() {
-            return RespawnReport::unmanaged_by(self.name.clone(), self.slots.len(), reason);
+
+        if let Launch::Attach(attach) = &self.spec.launch {
+            return match &attach.supervisor {
+                Some(_) => self.redial_attached(report),
+                None => RespawnReport::unmanaged_by(
+                    self.name.clone(),
+                    self.slots.len(),
+                    format!(
+                        "volucer did not start the master behind {} (this backend uses `attach` \
+                         with no `command`), so restarting it — and therefore deploying — is its \
+                         own supervisor's job",
+                        attach.relay
+                    ),
+                ),
+            };
         }
 
         for index in 0..self.slots.len() {
@@ -3288,11 +3345,250 @@ impl WorkerPool {
         report
     }
 
+    /// Re-dial every idle attached slot and classify each by the master it reached.
+    ///
+    /// The comparison is against the **highest** `boot_id` in the pool after the sweep, not against
+    /// the value a slot had before it: a supervisor that is restarted underneath a running pool
+    /// leaves the slots migrated so far on the new master and the rest on the old one, and a
+    /// per-slot comparison would report the *newly* deployed ones as stale on the next sweep.
+    /// The pool's own maximum is what "current" means while the operation is in progress.
+    fn redial_attached(&self, mut report: RespawnReport) -> RespawnReport {
+        let Launch::Attach(attach) = &self.spec.launch else {
+            return report;
+        };
+        let Some(supervisor) = &attach.supervisor else {
+            return report;
+        };
+
+        // **The successor is started before anything is re-dialled.** That ordering is what the whole
+        // mechanism rests on: the successor boots and renames onto the relay while the predecessor is
+        // still accepting, so the path is never unbound and no dial can fail with "no such file".
+        // Starting it afterwards would leave the re-dials pointing at the old master, which is the
+        // state this operation exists to leave.
+        //
+        // The gate's threshold is the predecessor's `boot_id`, because while the successor boots the
+        // relay *still answers* — from the predecessor. A gate that accepted any handshake would
+        // return immediately, the sweep would re-dial onto the old master, and every slot would
+        // report `stale` for a hand-over that had not begun.
+        //
+        // **A sweep that follows a sweep continues the hand-over it started.**
+        //
+        // Starting a fresh successor on every pass looks harmless and is not: `handle.previous` is a
+        // *single* slot, so a second sweep overwrites it with the master started by the first — and
+        // overwriting a `Supervisor` drops it, which stops it. Under load the first pass cannot
+        // migrate every slot (they are busy), so those slots still hold connections forked by the
+        // master the second pass just killed.
+        //
+        // So the rule is: only start a successor when there is none waiting. A pool with a successor
+        // and slots left on the predecessor needs the *re-dials* repeated, not another boot.
+        //
+        // `migrating_from` is the threshold, and it is taken from the handle rather than from the
+        // pool for the same reason it is stored there: on a continuing pass the pool's own maximum is
+        // already the successor's boot, so measuring against it would report the slots that had
+        // already migrated as `stale` — a deploy that shipped, reported as one that did not.
+        let (started, highest_before) = {
+            let mut handle = supervisor.lock().unwrap_or_else(|p| p.into_inner());
+            if handle.previous.is_some() {
+                let threshold = handle.migrating_from.unwrap_or(0);
+                tracing::debug!(
+                    backend = %self.name,
+                    boot_id = threshold,
+                    "a successor master is already waiting; this pass re-dials onto it rather than \
+                     starting another"
+                );
+                (true, threshold)
+            } else {
+                // The pool's current boot, taken before anything is started: a successor that
+                // published the relay before this read would otherwise be measured against its own
+                // value and judged "not newer".
+                let before = self
+                    .slots
+                    .iter()
+                    .map(|slot| slot.lock().map(|slot| slot.hello.boot_id).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                match handle.current.start_successor(before) {
+                    Ok(successor) => {
+                        // The predecessor is kept, not dropped: it is still serving the connections
+                        // it already holds, and stopping it before the slots have migrated would
+                        // truncate in-flight responses. It is retired once every slot has answered
+                        // from the successor.
+                        handle.previous = Some(std::mem::replace(&mut handle.current, successor));
+                        handle.migrating_from = Some(before);
+                        (true, before)
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            backend = %self.name,
+                            %err,
+                            "a rolling restart could not start a successor master; the pool is \
+                             unchanged and still serves the previous one"
+                        );
+                        report.reason = Some(format!(
+                            "could not start a successor master ({err}), so nothing was rolled; the \
+                             deployment is exactly as it was"
+                        ));
+                        (false, before)
+                    }
+                }
+            }
+        };
+
+        if !started {
+            // Nothing was touched: reporting every slot as busy would send an operator looking for
+            // load, which is not what went wrong.
+            return report;
+        }
+
+        let mut unjudged = false;
+        let mut dialled = Vec::new();
+
+        for index in 0..self.slots.len() {
+            if !self.take_for_sweep(index) {
+                report.skipped_busy.push(index);
+                continue;
+            }
+
+            let outcome = match self.slots[index].try_lock() {
+                Ok(mut slot) => {
+                    // The same `CONTROL drain` + close that `respawn` performs, and the same one a
+                    // `max_requests` recycle performs: the far side's child sees end-of-file, exits,
+                    // and its supervisor forks a replacement for this dial. Nothing here assumes
+                    // the replacement is new code — that is what the `boot_id` below decides.
+                    let outcome = respawn(
+                        &self.name,
+                        &self.spec,
+                        index as u32,
+                        &self.guard,
+                        self.call_handler.as_ref(),
+                        &mut slot,
+                    );
+                    // Recorded only on success: a failed re-dial has no slot to read a `boot_id`
+                    // from, and it is reported in `failed` where its own error is logged.
+                    if outcome.is_ok() {
+                        if slot.hello.boot_id == 0 {
+                            unjudged = true;
+                        }
+                        dialled.push((index, slot.hello.boot_id));
+                    }
+                    outcome
+                }
+                Err(_) => {
+                    self.release(index);
+                    report.skipped_busy.push(index);
+                    continue;
+                }
+            };
+
+            self.release(index);
+            self.refresh_stream_capability(None);
+            if let Err(err) = outcome {
+                tracing::error!(
+                    backend = %self.name,
+                    slot = index,
+                    %err,
+                    "an attached slot could not be re-dialled during a rolling restart; the next \
+                     request through this slot will retry"
+                );
+                report.failed.push(index);
+            }
+        }
+
+        // One pass to decide, once every re-dial has an answer. The threshold is the master this
+        // hand-over is migrating *away from* — `migrating_from`, which is the predecessor's boot and
+        // is the same number for every pass of one hand-over, however many passes it takes.
+        //
+        // Deliberately not `max(dialled)`: that would be the successor's own boot once the first slot
+        // reached it, so a slot that was slower would compare equal to a threshold derived from
+        // itself and be called `stale`. The only question being asked is "is this a different, newer
+        // master than the one I am replacing", and it has one answer per slot.
+        for (index, boot_id) in dialled {
+            if boot_id > highest_before {
+                report.replaced.push(index);
+            } else {
+                report.stale.push(index);
+            }
+        }
+
+        if unjudged {
+            report.reason = Some(
+                "the workers do not report a `boot_id`, so a re-dial cannot prove the master \
+                 changed; upgrade sailantis/volucer-php-sdk to make a roll visible"
+                    .to_string(),
+            );
+        } else if !report.stale.is_empty() {
+            report.reason = Some(
+                "the relay answered from the same master as before, so the children were replaced \
+                 but the code was not; restart the supervisor to start a new master, then sweep \
+                 again"
+                    .to_string(),
+            );
+        }
+
+        // **Retire the predecessor only once every slot has reached the successor.** Two things can
+        // leave a slot behind, and both are the same fact: that slot's connection is still served by
+        // a child the predecessor forked.
+        //
+        //  - `stale` or `failed`: the re-dial did not reach a new master;
+        //  - `skipped_busy`: the slot was never re-dialled, so it is *still on the predecessor*.
+        //
+        // The second is the one that is easy to omit, because a sweep under load is *mostly* busy
+        // slots. The rule lives in [`RespawnReport::hand_over_is_settled`] rather than here so that it
+        // can be asserted directly: whether a given slot happens to be busy at the instant the sweep
+        // looks is not something a test can control, but whether a *report* settles is.
+        let mut retired = false;
+        let settled = report.hand_over_is_settled();
+        {
+            let mut handle = supervisor.lock().unwrap_or_else(|p| p.into_inner());
+            if settled {
+                if let Some(mut previous) = handle.previous.take() {
+                    previous.stop();
+                    retired = true;
+                }
+            }
+            // **Cleared whenever the hand-over is over, not only when it finished well.** This is the
+            // counter that outlived its hand-over: a pass that migrated *everything it looked at* but
+            // left slots busy reports no `stale`, which is not settled only because of the busy slots —
+            // so a `settled`-only reset left the old threshold in place. The next deployment then
+            // compared the new master's `boot_id` against the *previous* hand-over's predecessor, found
+            // every slot `stale`, and retired nothing: a deploy that worked, reported as one that did
+            // not, with the second master left running.
+            //
+            // The threshold means "the master this hand-over is migrating away from". It stops meaning
+            // that the moment there is no predecessor, which is exactly when `previous` is empty —
+            // whether it was retired, or never started because nothing migrated.
+            if handle.previous.is_none() {
+                handle.migrating_from = None;
+            }
+        }
+
+        if retired {
+            tracing::info!(
+                backend = %self.name,
+                "the hand-over is complete: every slot answered from the successor master, so the \
+                 previous one has been drained and stopped"
+            );
+        } else if report.replaced.is_empty() {
+            // Nothing migrated at all, so the successor that was started has nobody to serve. It is
+            // kept rather than dropped: the next sweep re-dials onto it without paying a second
+            // boot, and a `stale` sweep is the state this feature exists to make visible rather
+            // than to paper over.
+            tracing::debug!(
+                backend = %self.name,
+                "no slot migrated, so both masters are left running for the next sweep"
+            );
+        }
+
+        report
+    }
+
     /// Whether volucer may replace this pool's processes, or why it may not.
     ///
-    /// The one question an `attach` pool answers differently from a spawned one, asked once here
-    /// rather than inferred at each sweep: [`Launch::Attach`] describes a relay, and the processes
-    /// behind it belong to whoever started them.
+    /// Kept as one question with one answer for the pools that have a definitive one, and used by
+    /// [`Self::shutdown`] to say why an attached pool's workers go with somebody else's process
+    /// rather than with this one. An attached pool is deliberately *not* answered here for the
+    /// sweep's purposes: "re-dial and see" is not a yes/no, and flattening it into one would lose
+    /// the distinction [`RespawnReport::stale`] exists to carry.
     fn owns_processes(&self) -> std::result::Result<(), String> {
         match &self.spec.launch {
             Launch::Spawn { .. } => Ok(()),
@@ -3315,6 +3611,18 @@ impl WorkerPool {
     /// thing that decides this — cannot push an index into a list whose slots no longer
     /// exist.
     pub fn shutdown(&mut self) {
+        // **Said before the slots go, because afterwards there is nothing to ask.** An attached
+        // pool's children are not this process's to kill: closing their connections makes each one
+        // see end-of-file and exit, and the supervisor that forked them reaps them. That is the
+        // honest teardown, and it is worth a line at shutdown rather than a reader inferring it from
+        // a stop that returns instantly.
+        if let Err(reason) = self.owns_processes() {
+            tracing::debug!(
+                backend = %self.name,
+                "shutting an attached pool down; {reason} — closing each connection ends its child"
+            );
+        }
+
         self.free
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3589,6 +3897,36 @@ impl WorkerPool {
         Some(index)
     }
 
+    /// Take `index` for a **sweep**, waiting for the request on it to finish rather than giving up.
+    ///
+    /// The difference from [`Self::take_specific`] is the whole reason a rolling restart can finish on
+    /// a saturated pool. A sweep behind real traffic finds every slot busy almost every time it looks,
+    /// so a sweep that gave up on the first miss would report `0 replaced; 8 busy` pass after pass and
+    /// never converge: measured on an eight-slot pool behind sixteen connections, it made *no*
+    /// progress in thirty of forty passes and stalled at `2 replaced; 6 busy`.
+    ///
+    /// That is not a throughput problem, it is a correctness one. The hand-over is a state machine —
+    /// the predecessor is retired only when every slot has migrated — so a sweep that cannot finish
+    /// leaves two masters running for ever, and every later sweep inherits the same unfinished state.
+    ///
+    /// Waiting is safe here in a way it is not on the request path: a sweep is started by an operator or
+    /// a deploy script, it runs off the request path, and the slot it is waiting for *is* being used
+    /// productively. The bound is what keeps a wedged worker from holding it: a request that never
+    /// finishes is a slot the pool has already given up on, and it is reported busy rather than waited
+    /// for past the deadline.
+    fn take_for_sweep(&self, index: usize) -> bool {
+        let deadline = Instant::now() + SWEEP_SLOT_WAIT;
+        loop {
+            if self.take_specific(index).is_some() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(SWEEP_SLOT_POLL);
+        }
+    }
+
     /// How long a request may wait for a slot, or `None` for "refuse at once".
     pub fn max_wait(&self) -> Option<Duration> {
         self.max_wait
@@ -3735,9 +4073,15 @@ impl Drop for WorkerPool {
 ///    [`WorkerResponse`](volucer_worker::codec::WorkerResponse), and inventing an empty one would
 ///    make [`WorkerPool::after_response`] read `keep_alive: false` from a default and recycle every
 ///    worker after every streamed response.
+///
+/// The spec is **its own shared handle**, cloned out of the pool rather than borrowed: a streamed
+/// response outlives the call that started it, and its ending runs on the exchange thread after the
+/// caller has returned. A borrow would tie that ending to a stack frame; a deep clone would be a
+/// second owner of the attached pool's master. `Arc::clone` is the only one of the three that lives
+/// as long as the response and still owns one process.
 struct PoolEnding {
     pool: Arc<WorkerPool>,
-    spec: Spec,
+    spec: Arc<Spec>,
     call_handler: Option<Arc<MethodRegistry>>,
     lease: OwnedLease,
     started: Instant,
@@ -4442,14 +4786,19 @@ impl Slot {
 
     /// Wait for the process to exit, killing it if it does not.
     ///
-    /// An attached worker has nothing to wait for: `Link::is_alive` is optimistically true, so
-    /// this waits out the full grace period and then "kills" by closing the connection. That is
-    /// deliberate rather than a bug — the close is what ends the worker's read loop, and the
-    /// supervisor on the far side reaps it — but it does mean an attached slot's shutdown costs
-    /// `EXIT_TIMEOUT` rather than the few microseconds a spawned worker takes. Shutdown happens
-    /// once per deployment, and the alternative would be a `waitpid` on a process this server did
-    /// not fork, which does not exist.
+    /// **An attached worker is not waited for at all**, and the skip is not an optimisation: there
+    /// is nothing this process could observe. `waitpid` only works on a child, and `Link::is_alive`
+    /// answers `true` for an attached slot by design, so entering the loop below could not
+    /// terminate on the event it waits for — it would spend the whole `EXIT_TIMEOUT` per slot, in
+    /// series. Sixteen attached slots therefore cost thirty-two seconds of shutdown, which is
+    /// longer than the default `shutdown_timeout_ms`; the server's own drain expiry then abandoned
+    /// in-flight requests and logged the count, which is precisely the truncation the drain exists
+    /// to prevent. `Link::is_waitable` is the question, asked once, and the connection close in
+    /// `stop` is already the whole of an attached slot's teardown.
     fn wait_or_kill(&mut self, timeout: Duration) {
+        if !self.link.is_waitable() {
+            return;
+        }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if !self.link.is_alive() {

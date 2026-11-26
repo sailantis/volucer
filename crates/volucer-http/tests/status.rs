@@ -417,6 +417,7 @@ impl FakeControl {
                     served: index as u64,
                     memory_bytes: 0,
                     runtime: "8.3.31 (cli)".to_string(),
+                    boot_id: 0,
                 })
                 .collect(),
             outcome: Mutex::new(outcome),

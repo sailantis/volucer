@@ -668,7 +668,7 @@ async fn worker_route(
         return Some(match *method {
             hyper::Method::GET => match serde_json::to_value(workers.workers()) {
                 Ok(list) => json(StatusCode::OK, &list),
-                // Unreachable from a `WorkerStatus`, which is six scalars and two strings. Reported
+                // Unreachable from a `WorkerStatus`, which is seven scalars and two strings. Reported
                 // rather than unwrapped because the encode is the *only* thing between the pool and
                 // a caller, and a panic here would take down a listener whose whole job is to say
                 // whether the process is healthy.

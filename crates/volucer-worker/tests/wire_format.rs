@@ -363,6 +363,9 @@ fn the_handshake_helper_writes_what_the_channel_expects() {
         no_checksum: false,
         stream_request_body: false,
         answers_ping: false,
+        // Non-zero on purpose: the round trip below is what proves the field travels, and a
+        // default `0` would pass whether it was written or silently dropped.
+        boot_id: 1_763_000_000_123,
     };
 
     let mut bytes = Vec::new();

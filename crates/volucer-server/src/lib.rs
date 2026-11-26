@@ -3,6 +3,7 @@
 //! One [`Backend`] per configured backend, one [`Dispatcher`] in front of them,
 //! so both front-ends have a single call to make.
 
+pub mod attach_supervisor;
 pub mod backend;
 pub mod build;
 pub mod calls;

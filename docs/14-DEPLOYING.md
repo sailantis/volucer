@@ -7,6 +7,9 @@ It is deliberately narrower than [Operations](./11-OPERATIONS.md), which covers 
 deployment touches — TLS, reverse proxying, `systemd`, containers, logs. This document is about
 one operation, done repeatedly, under load.
 
+One backend needs a different story, because its code does not live in a process volucer starts:
+[Deploying an attached pool](#deploying-an-attached-pool).
+
 ## The three verbs, again
 
 A deployment that conflates these three either does not deploy or drops requests. They are
@@ -17,6 +20,11 @@ different operations and they are triggered differently:
 | Reload configuration | `SIGHUP`             | Re-reads the file and applies the reloadable settings      | No               |
 | Roll application code| `SIGUSR2`            | Replaces the worker processes, keeping every address       | No               |
 | Stop                 | `SIGTERM` / `SIGINT` | Stops accepting, finishes in-flight requests, then exits    | No, up to the drain deadline |
+| Hand over (`attach`) | `SIGUSR2` to the *supervisor* | Stops accepting, drains the children it forked, exits | No |
+
+The last row is a different process and is not volucer's to send — it is what a predecessor master
+does once a successor has taken the relay, and the SDK's `Supervisor` does it on its own when it
+notices. See [Deploying an attached pool](#deploying-an-attached-pool).
 
 The distinction that matters most, and the one people get wrong:
 
@@ -184,19 +192,144 @@ than a longer loop.
 | -------------------- | ----------------------------------------------------------------------------- |
 | `worker`             | replaces each idle slot's process, in place                                    |
 | `spawn_cgi`          | replaces each idle slot's process **on its own address**                       |
-| `attach`             | does nothing — the supervisor that started those processes owns them           |
+| `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
+| `attach` (no `command`) | re-dials nothing — the master is somebody else's; reported as *unmanaged*   |
 | `external` (php-fpm) | does nothing — reload php-fpm instead (`SIGHUP`/`USR2` to its own master)      |
 | `upstream`           | restarts the origin **if** volucer supervises it; in-flight requests are lost  |
 
-`attach` and `external` are reported as *unmanaged*, with the reason, rather than counted as
-success. A `spawn_cgi` slot keeps its address across a replacement, which is why the sweep can
-run without closing a listener.
+`external` and an **unsupervised** `attach` are reported as *unmanaged*, with the reason, rather
+than counted as success. A `spawn_cgi` slot keeps its address across a replacement, which is why
+the sweep can run without closing a listener.
 
 An `upstream` origin is the one kind that cannot be rolled without losing requests: it serves
 many at once and has no idle state, so the restart is announced and the origin's readiness gate
 is waited out before the sweep reports success. An `upstream` backend with no `command` is
 proxy-only — volucer did not start that origin — so it is reported as unmanaged and its deploy
 is the origin's own.
+
+## Deploying an attached pool
+
+`attach` is the one backend whose code lives outside every process volucer owns: the workers are
+`fork()`ed by a supervisor, and a child inherits the master's heap — the loaded classes and the
+OPcache segment. That sharing is why the backend exists, and it decides the deployment:
+
+> **The master's heap is the code version.** Replacing children deploys nothing.
+
+So `attach` is deployed by **hand-over**: two masters, briefly, rather than one being restarted.
+With `command` set, volucer does it for you:
+
+```sh
+# 1. the new code on disk, atomically — a fresh directory and a symlink move
+# 2. roll: start the successor, re-dial the slots, stop the predecessor
+volucer workers restart --config /etc/volucer/volucer.toml
+```
+
+```console
+$ volucer workers restart --config /etc/volucer/volucer.toml
+app: 16 slot(s) replaced
+```
+
+What that command did, in order:
+
+1. **Started the successor master.** It boots the application and then publishes the relay by
+   `rename()`ing a temporary name onto the configured path. `rename(2)` over a socket path is
+   atomic, so there is no instant at which the path is missing, and the predecessor's listeners
+   stay reachable through the connections they already hold — **no request is dropped and no dial
+   fails.**
+2. **Re-dialled every idle slot.** Each re-dial reaches the successor, which forks a child from
+   its own heap: new code, same protocol.
+3. **Compared `boot_id`.** Every worker reports which master boot it inherited, so the sweep can
+   tell "a new master answered" from "the same one did". Only the first is `replaced`.
+4. **Stopped the predecessor**, once nothing answered from it any more. It stops accepting, drains
+   the children it forked, and exits without touching the relay — the path is the successor's now.
+
+The same thing by signal, for a supervisor that can send one:
+
+```sh
+kill -USR2 "$(pidof volucer)"     # identical to `workers restart`
+```
+
+### When it does not finish in one pass
+
+Two outcomes are reported rather than hidden, and they need different responses.
+
+**`stale` — the re-dials reached the master they were already on.** The slots were closed and
+re-dialled, so the sweep did work; the code did not change, because the master did not. That
+happens when the relay answered from the predecessor: its `boot_id` is unchanged for every slot.
+
+```console
+$ volucer workers restart --config /etc/volucer/volucer.toml
+app: 0 slot(s) replaced; 16 still on the previous master — the relay answered from the same master
+     as before, so the children were replaced but the code was not; restart the supervisor to start
+     a new master, then sweep again
+$ echo $?
+1
+```
+
+Nothing is broken. Volucer keeps the predecessor alive in this case, deliberately: stopping it
+while slots still answered from it would cut off the very connections that had not migrated. The
+next sweep finishes the hand-over.
+
+A `stale` result also appears whenever the workers report `boot_id = 0`, which is an SDK older
+than the field. The reason says so, because there is nothing else to conclude: a re-dial cannot
+prove a master changed if no worker will say which master it came from.
+
+**`busy` — a slot was serving a request.** A sweep waits for it rather than giving up, because a
+rolling restart under real traffic finds every slot busy almost every time it looks. Measured on an
+eight-slot pool behind sixteen connections, a sweep that gave up on the first miss made no progress in
+thirty of forty passes; waiting is what makes the roll converge. The bound is thirty seconds, which is
+the same order as `request_timeout_ms`: a slot that has not freed by then holds a request the pool has
+already given up on. One that is still busy after that is reported and swept again.
+
+The one behaviour worth knowing: **every sweep deploys, even on a settled pool.** `workers restart`
+means "put the code that is on disk now in front of the same addresses", and the code can change
+between two invocations, so a second sweep starts a third master rather than reporting that there is
+nothing to do. A sweep that finds everything already on the newest master and says so would be a deploy
+that silently did not happen.
+
+### Without `command`
+
+If your master is `systemd`'s — or a container entrypoint's — volucer cannot start a successor,
+so the sweep reports the pool as unmanaged and exits non-zero:
+
+```console
+$ volucer workers restart --config /etc/volucer/volucer.toml
+app: nothing replaced — volucer did not start the master behind unix:/run/app/workers.sock
+     (this backend uses `attach` with no `command`), so restarting it — and therefore deploying —
+     is its own supervisor's job
+```
+
+The deploy is then yours, and the order matters:
+
+1. New code on disk.
+2. Start the successor master (its SDK publishes the relay by `rename`, so it can run beside the
+   old one).
+3. `volucer workers restart` — it will report `stale` for every slot until the relay leads to the
+   new master, and `replaced` once it does.
+4. `SIGUSR2` the old master to drain.
+
+Doing 2 last is the one ordering that does not work: the sweep would re-dial onto the same master
+and correctly report that nothing shipped.
+
+### Why the relay must be a path, and must not move
+
+The hand-over depends on `rename()` over a **unix socket path**. `relay` is startup-only — it is in
+the restart-only list above — but that does not matter here, because the whole mechanism is
+same-path-at-all-times: the successor publishes *the* path, and volucer never has to be told a new
+address. A `host:port` relay can still be swept, but the two masters then have to agree on a port,
+which is only possible if the predecessor stops listening first — so a `unix:` relay is the form
+that supports a gap-free hand-over.
+
+### What to watch
+
+| Symptom | Cause |
+| --- | --- |
+| `stale` on every slot | the relay still leads to the predecessor; the master has not been restarted |
+| `stale` with a `boot_id` reason | the workers' SDK predates `boot_id`; upgrade `sailantis/volucer-php-sdk` |
+| The hand-over never retires the predecessor | slots are busy, so nothing was re-dialled; sweep again |
+| Two masters left after a sweep reported complete | A sweep that did not settle (a `stale` or busy slot) keeps both deliberately; the next sweep finishes it |
+| Every sweep starts another master | Expected: a sweep *is* a deployment, so it always brings new code. Use `workers.list` to see which master is serving |
+| A `502` right after a hand-over | the successor could not boot — check its own output, which volucer passes through |
 
 ## Under Kubernetes
 
@@ -285,6 +418,11 @@ When a release changes the application *and* the configuration, the order matter
 Doing 3 before 2 is usually wrong: new code that expects a new site or route is served by a
 server that has not read it yet.
 
+For an `attach` backend with `command`, step 3 *is* the hand-over — start a successor master,
+re-dial onto it, stop the predecessor — so there is nothing extra to do. Without `command` the
+sweep reports the pool as unmanaged and step 3 is your supervisor's to perform; see
+[Deploying an attached pool](#deploying-an-attached-pool).
+
 ## What to watch
 
 | Symptom                              | Cause                                                                         |
@@ -294,6 +432,7 @@ server that has not read it yet.
 | A `503` during a roll                | Every slot is busy and `max_wait` expired. Capacity, not a broken deploy.      |
 | A truncated response at deploy time  | The supervisor's grace period is shorter than the drain.                      |
 | New code not live after `SIGHUP`     | Expected — `SIGHUP` does not deploy code.                                     |
+| New code not live after a roll       | On `attach`, every slot reported `stale`: the master was not restarted.      |
 | The whole pool restarts after a quiet period | Every worker read a socket deadline as a close at once. See below. |
 
 

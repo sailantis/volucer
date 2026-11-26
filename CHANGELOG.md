@@ -5,6 +5,32 @@ All notable changes to volucer are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Supervised `attach` deployments.** `[backends.<n>].command` lets volucer start an attached
+  pool's master; a sweep can transfer idle slots to a successor and drain the predecessor.
+  `working_dir`, `env`, `ready_timeout_ms`, `restart_limit` and `restart_backoff_ms` configure
+  that process and require `command`. See
+  [Deploying an attached pool](docs/14-DEPLOYING.md#deploying-an-attached-pool).
+- **Worker boot IDs.** Workers report the master's Unix-millisecond `boot_id` in the handshake
+  and `GET /workers`, allowing sweeps to identify which master serves each slot. Older SDKs report
+  `0`, shown as unknown. See [the worker protocol](docs/worker-protocol.md#boot_id-and-how-a-deploy-becomes-observable).
+- **`request_timeout_ms` for `attach` backends** is now configurable.
+
+### Fixed
+
+- **Sweeps report `stale`** when a re-dialed slot still connects to the previous master.
+  `is_complete()` returns false and `volucer workers restart` exits with status 1.
+- **Attached-pool shutdown closes worker connections directly**, avoiding per-slot waits for a
+  liveness signal. See `Link::is_waitable`.
+- **Sweeps wait up to 30 seconds for busy slots** before reporting them, allowing more slots to
+  migrate during hand-over.
+- **Attached pools are recognized by `[status.workers]` preflight checks.**
+- **Hand-over state is reset when the predecessor retires.** Subsequent sweeps reuse an existing
+  successor instead of replacing it, preserving connections for slots that have not migrated yet.
+
 ## [0.7.0] - 2026-11-19
 
 Read _Changed_ before upgrading: error pages became a site-level table, and a page is now

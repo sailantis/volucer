@@ -89,6 +89,31 @@ pub struct HelloAck {
     /// this key exists for.
     #[serde(default)]
     pub answers_ping: bool,
+    /// Which **master** boot this worker inherited, as unix milliseconds, or `0` for unknown.
+    ///
+    /// The field exists to make a deployment's progress observable, because the thing a deploy
+    /// changes is not the child: an attached or forked worker inherits the master's heap, so a
+    /// replacement child maps *the same classes and the same OPcache segment* and runs the same
+    /// code. Restarting children therefore changes nothing, and "did the new code land" has no
+    /// answer from `pid` alone — a pid turns over on every recycle, including recycles that loaded
+    /// no new code at all.
+    ///
+    /// **Ordered, not opaque.** Unix milliseconds increase, so a pool mid-hand-over can be
+    /// described rather than guessed at: a slot whose value is **lower** than another slot's in the
+    /// same pool is a slot that has not migrated yet, while a slot whose value *changed* is one that
+    /// did. That is the difference between reporting "three of sixteen still run the previous
+    /// master, sweep again" and counting a no-op as a finished deploy, which is exactly the lie
+    /// [`RespawnReport::is_complete`] refuses to tell.
+    ///
+    /// **Absent means unknown, and unknown is reported as unknown.** An SDK that predates this
+    /// field decodes it as `0` and is simply never claimed to have been deployed; treating `0` as a
+    /// boot time would make every old worker look like the oldest one in the pool. The direction is
+    /// the same one [`Self::stream_request_body`] and [`Self::answers_ping`] follow: the party that
+    /// has to cope is the party that advertises.
+    ///
+    /// [`RespawnReport::is_complete`]: volucer_server::RespawnReport::is_complete
+    #[serde(default)]
+    pub boot_id: u64,
 }
 
 /// What the server tells a worker when asking it to serve a request.

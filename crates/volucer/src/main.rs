@@ -952,6 +952,7 @@ fn why_incomplete(body: &str) -> String {
 
     let failed = count("failed");
     let busy = count("skipped_busy");
+    let stale = count("stale");
     let unmanaged = value
         .get("backends")
         .and_then(|backends| backends.as_array())
@@ -967,22 +968,31 @@ fn why_incomplete(body: &str) -> String {
         })
         .unwrap_or(0);
 
-    match (failed, busy, unmanaged) {
+    match (failed, busy, stale, unmanaged) {
         // Failure first: it is the one cause a second sweep cannot fix, so it must not be reported
         // as "busy" and buried under advice to retry.
-        (failed, _, _) if failed > 0 => format!(
+        (failed, _, _, _) if failed > 0 => format!(
             "{failed} slot(s) could not be replaced, so the new code does not run there — check the \
              application's startup error in the server's log"
         ),
-        (_, busy, _) if busy > 0 => format!(
+        (_, busy, _, _) if busy > 0 => format!(
             "{busy} slot(s) were serving a request and still run the previous code"
         ),
-        (_, _, unmanaged) if unmanaged > 0 => format!(
+        // Before `unmanaged`, because the two are different answers to the same operator question and
+        // this is the one that names an action. An attached backend whose master volucer started *was*
+        // swept — every slot was re-dialled — and the re-dials all reached the master that was already
+        // there, which means the code did not change. Sweeping again cannot help; restarting the master
+        // can.
+        (_, _, stale, _) if stale > 0 => format!(
+            "{stale} slot(s) were re-dialled onto the master they were already on, so the code did not \
+             change — restart the supervisor to start a new master, then sweep again"
+        ),
+        (_, _, _, unmanaged) if unmanaged > 0 => format!(
             "{unmanaged} backend(s) are not volucer's to roll; their own supervisor deploys them"
         ),
         // A 202 with nothing to report is a shape this does not know. Said plainly rather than
         // guessed at, because a wrong cause is worse than none.
-        _ => "the report named no busy, failed or unmanaged slot".to_string(),
+        _ => "the report named no busy, failed, stale or unmanaged slot".to_string(),
     }
 }
 
@@ -1014,7 +1024,11 @@ fn describe_sweep(backend: &serde_json::Value) -> String {
     let replaced = list("replaced");
     let busy = list("skipped_busy");
     let failed = list("failed");
+    let stale = list("stale");
     let mut line = format!("{name}: {} slot(s) replaced", replaced.len());
+    if !stale.is_empty() {
+        line.push_str(&format!("; {} still on the previous master", stale.len()));
+    }
     if !busy.is_empty() {
         line.push_str(&format!(
             "; {} busy and left for the next sweep",
@@ -1023,6 +1037,9 @@ fn describe_sweep(backend: &serde_json::Value) -> String {
     }
     if !failed.is_empty() {
         line.push_str(&format!("; {} FAILED to restart", failed.len()));
+    }
+    if let Some(reason) = backend.get("reason").and_then(|value| value.as_str()) {
+        line.push_str(&format!(" — {reason}"));
     }
     line
 }
@@ -4134,6 +4151,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: listener addresses (the sockets are already bound)",
         "a reload does not deploy application code: a worker keeps the code it loaded when it booted, so send SIGUSR2 (or run `volucer workers restart`) to replace the processes — SIGHUP only re-reads this file",
         "a reload does not change: backends, their commands and worker counts (the processes are running)",
+        "a reload does not change: an attach backend's `command` (it started a master, and that master is still the one serving; a sweep is what starts a successor)",
         "a reload does not change: [server.env] and a backend's env (the processes are already running with the old values, so a reload would leave a replacement worker on the new ones and its siblings on the old)",
         "a reload does not change: [server.tls] min_version and alpn (the rustls ServerConfig is built once)",
         "a reload does not change: [server.http3] listen, idle_timeout_ms and max_field_section_size (the QUIC endpoint and the h3 settings are built once, so a new address, timeout or header cap is a new socket)",
@@ -6975,6 +6993,33 @@ fn an_incomplete_sweep_names_the_cause_the_report_gives() {
         reason.contains("not volucer's to roll"),
         "an unmanaged backend is not a busy one: {reason}"
     );
+
+    // **A `stale` sweep is its own cause, and it is the one an `attach` deployment produces.** The
+    // slots were re-dialled, so this is not "nothing happened"; the master did not change, so it is
+    // not "the new code is live" either. The two answers an operator needs from it are that the
+    // sweep ran and that the master is the thing still to restart — and it must not be reported as
+    // unmanaged, because volucer *did* sweep it.
+    let stale = serde_json::json!({
+        "backends": [{
+            "backend": "app", "replaced": [], "skipped_busy": [], "failed": [],
+            "stale": [0, 1, 2, 3],
+            "reason": "the relay answered from the same master as before",
+        }],
+        "complete": false,
+    });
+    let reason = why_incomplete(&stale.to_string());
+    assert!(
+        reason.contains("restart the supervisor"),
+        "a stale sweep names the operation that finishes the deploy: {reason}"
+    );
+    assert!(
+        !reason.contains("not volucer's to roll"),
+        "and is not confused with a backend volucer cannot touch: {reason}"
+    );
+    assert!(
+        !reason.contains("serving a request"),
+        "nor with a busy pool, which a second sweep would clear: {reason}"
+    );
 }
 
 /// A report this does not understand is said to be unknown rather than guessed at.
@@ -6983,7 +7028,7 @@ fn an_unreadable_sweep_report_does_not_invent_a_cause() {
     for body in ["", "not json", "{}", r#"{"backends":[]}"#] {
         let reason = why_incomplete(body);
         assert!(
-            reason.contains("named no busy, failed or unmanaged slot"),
+            reason.contains("named no busy, failed, stale or unmanaged slot"),
             "{body:?} produced {reason:?}"
         );
     }

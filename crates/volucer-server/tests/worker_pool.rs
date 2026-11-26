@@ -3688,6 +3688,13 @@ fn an_attached_pool_reports_that_it_cannot_be_swept() {
         grpc_proto: Vec::new(),
         measure_wait: false,
         grpc_proto_services: Vec::new(),
+        request_timeout_ms: None,
+        command: None,
+        working_dir: None,
+        env: Default::default(),
+        ready_timeout_ms: None,
+        restart_limit: None,
+        restart_backoff_ms: None,
     };
     let pool = match WorkerPool::start_attached("attached", &config, None) {
         Ok(pool) => pool,

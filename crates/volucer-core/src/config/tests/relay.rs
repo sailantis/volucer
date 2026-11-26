@@ -163,6 +163,13 @@ fn attach_with_relay(relay: Option<&str>) -> AttachConfig {
         grpc_serve_any: false,
         grpc_proto: Vec::new(),
         grpc_proto_services: Vec::new(),
+        request_timeout_ms: None,
+        command: None,
+        working_dir: None,
+        env: Default::default(),
+        ready_timeout_ms: None,
+        restart_limit: None,
+        restart_backoff_ms: None,
     }
 }
 
@@ -281,5 +288,181 @@ socket = "127.0.0.1:9000"
     assert!(
         message.contains("hold a connection for ever"),
         "and names what is actually held: {message}"
+    );
+}
+
+// ---------------------------------------------------- the attach master's lifecycle
+
+/// The `attach` supervision keys are refused without a `command`, by name.
+///
+/// Each of them describes a process volucer starts. Without `command` volucer starts nothing, so a
+/// table carrying one is a statement about a process that does not exist — and the failure mode if
+/// it were only ignored is an operator who believes the deployment is supervised when the master
+/// is still systemd's. Refused rather than ignored, which is the rule `upstream` follows for the
+/// same keys.
+///
+/// Asserted through the file rather than through a hand-built struct, because the interesting half
+/// is that the *key parses at all*: `deny_unknown_fields` means the refusals are unreachable if the
+/// field names are wrong, and a test on the struct would pass against a key nothing can write.
+#[test]
+fn an_attach_supervision_key_without_a_command_is_refused_by_name() {
+    let base = r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "attach"
+relay = "unix:/run/app/workers.sock"
+workers = 4
+"#;
+
+    for (key, value) in [
+        ("working_dir", "\"/srv/app\""),
+        ("ready_timeout_ms", "15000"),
+        ("restart_limit", "3"),
+        ("restart_backoff_ms", "500"),
+        ("env", "{ APP_ENV = \"production\" }"),
+    ] {
+        let text = format!("{base}\n{key} = {value}\n");
+        let err = Config::from_toml(&text)
+            .expect("the file parses; the combination is what is wrong")
+            .validate()
+            .expect_err(&format!("{key} without a command must not validate"));
+        let message = err.to_string();
+        assert!(
+            message.contains(key),
+            "the refusal names the key that cannot mean anything: {message}"
+        );
+        assert!(
+            message.contains("command"),
+            "and names the key that would give it meaning: {message}"
+        );
+    }
+
+    // And with a command the same keys are accepted, which is what makes the refusals above a rule
+    // about the combination rather than about the keys.
+    let supervised = format!(
+        "{base}\ncommand = \"php /srv/app/supervisor.php\"\nworking_dir = \"/srv/app\"\n\
+         ready_timeout_ms = 15000\nrestart_limit = 3\n"
+    );
+    let config = Config::from_toml(&supervised).expect("a supervised master parses");
+    config
+        .validate()
+        .expect("a supervised master with supervision keys validates");
+
+    let attach = match config.backends.get("app") {
+        Some(BackendConfig::Attach(attach)) => attach,
+        other => panic!("the backend is attach, got {other:?}"),
+    };
+    assert!(
+        attach.supervises_master(),
+        "a command means the master is ours"
+    );
+    assert_eq!(
+        std::time::Duration::from_millis(15000),
+        attach.ready_timeout(),
+        "and the gate is the configured one"
+    );
+}
+
+/// `attach` resolves its request deadline from the table, and refuses a zero.
+///
+/// The key was missing entirely until now: the pool builder hard-coded the shared constant while
+/// its comment claimed the value was configurable on the backend — but an `attach` backend *is* its
+/// own table, so there was no key to write. A deployment whose attached application legitimately
+/// took longer than thirty seconds had no knob, and `deny_unknown_fields` turned the attempt into a
+/// load error rather than a surprise at runtime.
+#[test]
+fn an_attach_backend_resolves_its_own_request_deadline() {
+    let base = r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "attach"
+relay = "unix:/run/app/workers.sock"
+workers = 2
+"#;
+
+    let absent = Config::from_toml(base).expect("the fixture parses");
+    absent.validate().expect("the default is valid");
+    let attach = match absent.backends.get("app") {
+        Some(BackendConfig::Attach(attach)) => attach,
+        other => panic!("the backend is attach, got {other:?}"),
+    };
+    assert_eq!(
+        Some(&None),
+        Some(&attach.request_timeout_ms),
+        "absent must stay absent, so a later default change is not silently overridden"
+    );
+    assert_eq!(
+        std::time::Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
+        attach.request_timeout("app").expect("the default resolves"),
+        "and it resolves to the shared thirty seconds"
+    );
+
+    let written = format!("{base}\nrequest_timeout_ms = 120000\n");
+    let config = Config::from_toml(&written).expect("a long deadline parses");
+    config.validate().expect("a long deadline is legal");
+    let attach = match config.backends.get("app") {
+        Some(BackendConfig::Attach(attach)) => attach,
+        other => panic!("the backend is attach, got {other:?}"),
+    };
+    assert_eq!(
+        std::time::Duration::from_millis(120_000),
+        attach
+            .request_timeout("app")
+            .expect("the written value resolves"),
+        "a slow attached endpoint gets the deadline it asked for"
+    );
+
+    let zero = format!("{base}\nrequest_timeout_ms = 0\n");
+    let err = Config::from_toml(&zero)
+        .expect("the file parses; the value is what is wrong")
+        .validate()
+        .expect_err("no deadline must not validate");
+    let message = err.to_string();
+    assert!(
+        message.contains("request_timeout_ms"),
+        "the refusal names the key: {message}"
+    );
+    assert!(
+        message.contains("hold a slot for ever"),
+        "and says what a missing deadline costs on this backend: {message}"
+    );
+}
+
+/// An empty `command` is refused rather than read as "no command".
+///
+/// The two are different statements: one says the master is somebody else's, the other was meant to
+/// start something and names nothing. Reading `command = ""` as absent would leave a deployment
+/// believing volucer supervises a master it never started.
+#[test]
+fn an_empty_attach_command_is_refused_rather_than_treated_as_absent() {
+    let text = r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "attach"
+relay = "unix:/run/app/workers.sock"
+workers = 2
+command = "   "
+"#;
+    let err = Config::from_toml(text)
+        .expect("the file parses; the value is what is wrong")
+        .validate()
+        .expect_err("an empty command must not validate");
+    let message = err.to_string();
+    assert!(
+        message.contains("command is empty"),
+        "the refusal says what is wrong: {message}"
+    );
+    assert!(
+        message.contains("somebody else's process"),
+        "and names the alternative it was confused with: {message}"
     );
 }
