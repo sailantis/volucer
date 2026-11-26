@@ -1065,7 +1065,7 @@ in your own process listens on, instead of starting worker processes.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `workers` | integer | **required** | How many connections to hold open. |
-| `relay` | string | absent | The relay address. Falls back to `VOLUCER_RELAY_SOCKET`. |
+| `relay` | string | absent | The relay address. Falls back to `VOLUCER_RELAY_SOCKET`. `unix:/path` where unix sockets exist, `host:port` everywhere — including Windows, where a `unix:` relay is refused at connect and a named pipe is not parsed at all. See [the relay](02-BACKENDS.md#the-relay). |
 | `max_requests` | integer | absent | Recycle a slot after this many requests. |
 | `request_timeout_ms` | integer | `30000` | How long one request may take before the slot's connection is abandoned and re-dialled. `0` is refused. |
 | `command` | string | absent | The command that starts the master. Absent means the master is somebody else's process. |
@@ -1082,13 +1082,19 @@ in your own process listens on, instead of starting worker processes.
 | `grpc_proto` | array of paths | empty | Read the gRPC services from `.proto` files or directories. Refused beside both `grpc_services` and `grpc_serve_any`; re-read on reload. |
 | `measure_wait` | boolean | `false` | The same key and the same default as a `worker` backend's `measure_wait`: report slot waiting at shutdown, or pay nothing per request. |
 
-**`command` is what makes this backend deployable.** Otherwise an `attach` deployment cannot
-roll its own code: a child is a `fork()` of its master, so it inherits the loaded classes and
-the OPcache segment, and replacing children replaces the process without changing the code. A
+**`command` is what makes this backend deployable — on Unix.** Otherwise an `attach` deployment
+cannot roll its own code: a child is a `fork()` of its master, so it inherits the loaded classes
+and the OPcache segment, and replacing children replaces the process without changing the code. A
 new version therefore needs a *new master*. When `command` is set, Volucer starts the master,
 and a sweep starts a **successor** master that publishes the same relay path, re-dials the
 pool onto it, and then stops the predecessor. See
 [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
+
+That hand-over needs a relay path to `rename()` onto, so it is Unix only. On Windows the two
+masters would have to share one `host:port`, and `SO_REUSEADDR` there lets the successor bind it
+while every new connection still reaches the predecessor — a successor nothing can dial does not
+make a hand-over. Leave `command` unset there and deploy by restarting the master; a sweep then
+reports the pool as `unmanaged`, which is the honest answer rather than a roll that cannot work.
 
 Without `command` the master is somebody else's process and a sweep reports the pool as
 `unmanaged` — volucer dials and owns nothing about the far side. That is the ordinary shape

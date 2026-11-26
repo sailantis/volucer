@@ -12,7 +12,7 @@ Set `kind` in `[backends.<name>]` to choose one of five backend types:
 | `kind` | What it is | State between requests | Platforms |
 |---|---|---|---|
 | `worker` | A persistent process volucer starts and supervises, speaking volucer's protocol | The application keeps it, and clears its own request scope | all |
-| `attach` | The same, but the processes were started by somebody else | The same | Unix, or a named pipe on Windows |
+| `attach` | The same, but the processes were started by somebody else | The same | all, over TCP on Windows — see [below](#the-relay) |
 | `external` | An already-running FastCGI server (`php-fpm`, or anything else) | Reset by the backend, per request | Linux, macOS |
 | `spawn_cgi` | FastCGI processes volucer starts — `php-cgi`, or any command | Reset by the backend, per request | all — **required on Windows** |
 | `upstream` | An HTTP origin: Node, Go, Python, Ruby | The origin's own business | all |
@@ -252,6 +252,31 @@ share the same setting without duplicating it in command-line arguments.
 
 `relay` is a single path, not a list of addresses. Volucer connects to it `workers` times
 and uses each connection as a pool slot.
+
+**Two forms, and the platform decides which are usable.** `unix:/path` is the one to use
+wherever unix sockets exist, and `host:port` is the one that works everywhere — including
+Windows, where a `unix:` relay is refused at connect time because there is no
+`AF_UNIX` to dial:
+
+```
+backend "app" could not connect to its relay "unix:/run/app/workers.sock": i/o error:
+unix sockets are not available on this platform …
+```
+
+A named pipe is **not** accepted here. `relay` is parsed as a listener address, so
+`\\.\pipe\name` — which `spawn_cgi` does accept, since `php-cgi -b` binds one — is a
+configuration error for `attach`, and the worker protocol could not run over one anyway
+(it needs the connection as a reader and a writer at once, and a pipe's `OVERLAPPED` state
+cannot be duplicated).
+
+Two consequences for a Windows deployment, and the second is the one that catches people:
+
+- the master must listen on `127.0.0.1:<port>` rather than on a socket path, and
+- `Volucer\Supervisor` cannot be the master there, because it needs `ext-pcntl`. A
+  supervisor on Windows has to be written without `fork` — one child at a time, or threads
+  — and its children inherit nothing from its boot, so the OPcache sharing that is the
+  reason `attach` exists is not available. Use `kind = "worker"` there unless the
+  application's own supervisor already exists for another reason.
 
 If the relay is unavailable, startup fails immediately instead of starting a backend
 that cannot accept requests:

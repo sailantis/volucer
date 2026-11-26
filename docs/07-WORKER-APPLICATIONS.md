@@ -298,9 +298,13 @@ Forking after application boot lets each child inherit the initialized runtime a
 
 ### Unix only
 
-Windows does not provide `pcntl`, so `Supervisor::serve()` raises an error there rather
-than silently running a single process. On Windows, use `kind = "worker"` or
-`kind = "upstream"`.
+Windows does not provide `pcntl`, so `Supervisor::serve()` raises an error there rather than
+silently running a single process. What Windows can still do is run an `attach` pool against a
+master of your own that does not fork — the relay has to be `host:port` there, because there is no
+`AF_UNIX` to bind and `relay` does not parse a named pipe. Children of a threaded or
+one-at-a-time master share no OPcache segment, so the boot sharing that makes `attach` worth its
+complexity is not available; `kind = "worker"` pays the same per-process boot with less machinery,
+and `kind = "upstream"` is the other option.
 
 ### Deploying a supervisor
 
@@ -308,6 +312,9 @@ Workers inherit the master's code, so deploying requires a master hand-over. `Su
 publishes the successor's relay with an atomic rename; existing connections remain open, and the
 predecessor drains when it detects the relay has changed. It removes the relay on exit only if it
 still owns the path.
+
+That mechanism is Unix only, for the same reason: `rename()` needs a path to rename onto, and a
+Windows relay has none. A master there is deployed by restarting it.
 
 `Supervisor::bootId()` returns the Unix-millisecond timestamp shared by the master's children as
 `boot_id`, allowing sweeps to identify which slots have migrated:

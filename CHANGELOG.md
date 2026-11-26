@@ -21,6 +21,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A sweep whose successor master could not start no longer reports success.** The successor is
+  started before any slot is touched, so a failure there reaches no slot: `replaced`, `stale`,
+  `skipped_busy` and `failed` were all empty, `is_complete()` was true, the route answered `200` and
+  `volucer workers restart` **exited 0** — a deploy that failed before it began while every signal
+  said it had landed. `is_complete()` now also reads `reason`, so this reports `1`, and the error's
+  advice no longer says "run it again" for a cause no retry can fix.
+- **`attach` is documented as Unix-only for the hand-over, and the relay forms are stated per
+  platform.** The backend table claimed "Unix, or a named pipe on Windows", and a named pipe is not
+  parsed for `relay` at all — it is a listener address, so `\\.\pipe\name` is a configuration error,
+  and a `unix:` relay is refused at connect on Windows. `host:port` is the form that works there.
 - **Sweeps report `stale`** when a re-dialed slot still connects to the previous master.
   `is_complete()` returns false and `volucer workers restart` exits with status 1.
 - **Attached-pool shutdown closes worker connections directly**, avoiding per-slot waits for a

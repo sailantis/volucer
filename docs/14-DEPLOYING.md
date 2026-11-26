@@ -281,6 +281,25 @@ thirty of forty passes; waiting is what makes the roll converge. The bound is th
 the same order as `request_timeout_ms`: a slot that has not freed by then holds a request the pool has
 already given up on. One that is still busy after that is reported and swept again.
 
+**A failure to start the successor — no slot is touched at all.** The third outcome, and the one to
+know about because it looks like success: if the successor master never becomes ready, the sweep never
+reaches a slot, so it has nothing to replace and nothing to skip. Every count in the report is zero.
+
+```console
+$ volucer workers restart --config /etc/volucer/volucer.toml
+app: 0 slot(s) replaced — could not start a successor master (the command exited at once), so
+     nothing was rolled; the deployment is exactly as it was
+$ echo $?
+1
+```
+
+Exit status `1`, and the pool is untouched and still serving the previous code — which is the safe
+outcome. The advice is deliberately *not* "sweep again": no number of retries makes a master that
+cannot boot into one that can, and a deploy script looping on the exit status would spin for ever. Fix
+whatever the master needs — the command, its environment, its boot time against `ready_timeout_ms`, or
+the relay it has to bind — and then sweep. `ready_timeout_ms` is the usual culprit on a slow first boot
+under a cold OPcache.
+
 The one behaviour worth knowing: **every sweep deploys, even on a settled pool.** `workers restart`
 means "put the code that is on disk now in front of the same addresses", and the code can change
 between two invocations, so a second sweep starts a third master rather than reporting that there is
@@ -298,6 +317,12 @@ app: nothing replaced — volucer did not start the master behind unix:/run/app/
      (this backend uses `attach` with no `command`), so restarting it — and therefore deploying —
      is its own supervisor's job
 ```
+
+**On Windows this is the only arm there is.** `command` does not make a hand-over possible there:
+the relay cannot be a path, so the two masters would have to share one `host:port`, and on Windows
+the successor binds that port successfully — `SO_REUSEADDR` permits it — while every new
+connection still goes to the predecessor. Volucer reports the failure and leaves the pool serving.
+Leave `command` unset on Windows and deploy by restarting the master yourself.
 
 The deploy is then yours, and the order matters:
 
@@ -319,6 +344,29 @@ same-path-at-all-times: the successor publishes *the* path, and volucer never ha
 address. A `host:port` relay can still be swept, but the two masters then have to agree on a port,
 which is only possible if the predecessor stops listening first — so a `unix:` relay is the form
 that supports a gap-free hand-over.
+
+That also makes the hand-over **Unix only**, and the reason on Windows is sharper than "no
+`AF_UNIX`". There is no `rename()` to publish an address with, so the two masters have to share one
+`host:port` — and on Windows `SO_REUSEADDR` lets the successor **bind** that port successfully while
+every new connection still goes to the predecessor. Measured: of twenty connections dialled after a
+second listener bound the same port, the first listener accepted all twenty and the second none. So
+the successor boots, holds a socket nothing reaches, and its `boot_id` never appears on the relay.
+
+Volucer does not paper over this. A sweep reports the failure rather than looping until
+`ready_timeout_ms` expires with a confusing message:
+
+```console
+$ volucer workers restart --config /etc/volucer/volucer.toml
+app: 0 slot(s) replaced — could not start a successor master (... did not start listening on
+     127.0.0.1:9000 within 15s), so nothing was rolled; the deployment is exactly as it was
+$ echo $?
+1
+```
+
+The pool is untouched and the deployment is exactly as it was, which is the safe outcome — but on
+Windows there is no setting that makes it succeed. Leave `command` unset there: a Windows `attach`
+pool deploys the way `worker` does, by replacing processes. See
+[the relay](02-BACKENDS.md#the-relay) for the address forms each platform accepts.
 
 ### What to watch
 

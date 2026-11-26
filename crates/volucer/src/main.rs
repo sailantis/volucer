@@ -758,8 +758,8 @@ enum HealthError {
     },
 
     #[error(
-        "the rolling restart was accepted but is not complete: {reason}. Run `volucer workers \
-         restart` again to finish the roll"
+        "the rolling restart was accepted but is not complete: {reason}{advice}",
+        advice = advice_for(.reason)
     )]
     Incomplete {
         /// What the report actually said, rather than an assumed cause.
@@ -924,12 +924,13 @@ fn workers_restart(
 
 /// Why a sweep answered `202` rather than `200`, in the report's own terms.
 ///
-/// Three causes, and telling them apart is the difference between a deploy script that loops and
+/// Four causes, and telling them apart is the difference between a deploy script that loops and
 /// one that pages somebody: a **busy** slot is an unfinished roll that the next sweep finishes, a
-/// **failed** replacement is an application that does not start and will not start on a retry, and
-/// an **unmanaged** backend is one volucer never owned. The report carries all three, so this reads
-/// them rather than assuming the common case — a fixed sentence here told an operator whose new code
-/// would not boot to "run it again", which is advice that cannot work.
+/// **failed** replacement is an application that does not start and will not start on a retry, a
+/// **stale** slot is an `attach` pool whose master never changed so no amount of sweeping will
+/// deploy, and an **unmanaged** backend is one volucer never owned. The report carries all four,
+/// so this reads them rather than assuming the common case — a fixed sentence here told an operator
+/// whose new code would not boot to "run it again", which is advice that cannot work.
 fn why_incomplete(body: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
     let count = |key: &str| -> usize {
@@ -949,6 +950,18 @@ fn why_incomplete(body: &str) -> String {
             })
             .unwrap_or(0)
     };
+    // The first backend that carried a `reason`, which is the sweep's own account of a failure that
+    // touched no slot. Quoted rather than paraphrased: it already names the cause and the action,
+    // and a summary written here would be a second, weaker version of it.
+    let stated = value
+        .get("backends")
+        .and_then(|backends| backends.as_array())
+        .and_then(|backends| {
+            backends
+                .iter()
+                .find_map(|backend| backend.get("reason").and_then(|r| r.as_str()))
+        })
+        .map(str::to_string);
 
     let failed = count("failed");
     let busy = count("skipped_busy");
@@ -969,8 +982,8 @@ fn why_incomplete(body: &str) -> String {
         .unwrap_or(0);
 
     match (failed, busy, stale, unmanaged) {
-        // Failure first: it is the one cause a second sweep cannot fix, so it must not be reported
-        // as "busy" and buried under advice to retry.
+        // Failure first: it is the one cause a second sweep cannot fix, so it must not be reported as
+        // "busy" and buried under advice to retry.
         (failed, _, _, _) if failed > 0 => format!(
             "{failed} slot(s) could not be replaced, so the new code does not run there — check the \
              application's startup error in the server's log"
@@ -990,9 +1003,17 @@ fn why_incomplete(body: &str) -> String {
         (_, _, _, unmanaged) if unmanaged > 0 => format!(
             "{unmanaged} backend(s) are not volucer's to roll; their own supervisor deploys them"
         ),
+        // **The report's own reason, last, where nothing above could speak.** `reason` covers two
+        // different situations and only one of them belongs here. When a list above is non-empty the
+        // reason is an *explanation* of it — a stale pool carries one, and the arm above already
+        // turned that into an instruction — so reading it first would replace good advice with a
+        // restatement. What is left at this point is the reason as a *report in itself*: a sweep that
+        // could not begin reaches no slot, so every count is zero and this is the only thing carrying
+        // the news. Quoted rather than paraphrased, because it already names the cause and the action.
+        (..) if stated.is_some() => stated.unwrap_or_default(),
         // A 202 with nothing to report is a shape this does not know. Said plainly rather than
         // guessed at, because a wrong cause is worse than none.
-        _ => "the report named no busy, failed, stale or unmanaged slot".to_string(),
+        _ => "the report named no busy, failed, stale or unmanaged slot, and no reason".to_string(),
     }
 }
 
@@ -1042,6 +1063,33 @@ fn describe_sweep(backend: &serde_json::Value) -> String {
         line.push_str(&format!(" — {reason}"));
     }
     line
+}
+
+/// What to do next, given the report's own explanation of why the sweep is incomplete.
+///
+/// **One advice cannot serve every cause**, and getting it wrong is the same defect as a fixed
+/// sentence here: "run it again" is useless advice for a sweep that never started, and actively
+/// misleading — a deploy script that loops on the exit status would loop for ever on a cause no
+/// retry can change.
+///
+/// The report's `reason` is set for exactly the failures that a second sweep cannot fix: a successor
+/// master that never became ready, and an SDK too old to prove which master answered. Both need a
+/// change *outside* the sweep, so both get advice that says so. An incomplete report with no reason
+/// left slots behind — busy, failed or stale — and that is the one shape where sweeping again is the
+/// right instruction.
+fn advice_for(reason: &str) -> &'static str {
+    // Matched on the phrase the report builds, because the reason is prose assembled at the point of
+    // failure rather than a code. Two arms only: the distinction that matters to a caller is "retry
+    // this" versus "retrying cannot help", not which particular thing went wrong — the reason itself
+    // already names that.
+    if reason.contains("could not start a successor master") {
+        ". Fix what the master needs to start (the command, its environment, its boot time, or the \
+         relay it has to bind), then sweep again — the pool is unchanged and still serving"
+    } else if reason.contains("do not report a `boot_id`") {
+        ". Upgrade sailantis/volucer-php-sdk on the master, then sweep again"
+    } else {
+        ". Run `volucer workers restart` again to finish the roll"
+    }
 }
 
 /// The address to probe a listener on, from the address it binds.///
@@ -7032,4 +7080,61 @@ fn an_unreadable_sweep_report_does_not_invent_a_cause() {
             "{body:?} produced {reason:?}"
         );
     }
+}
+
+/// **A sweep that failed before touching a slot says so, and says what to fix.**
+///
+/// This is the report shape that used to pass for success. A hand-over whose successor master never
+/// became ready never reaches a slot, so every list is empty and the only field carrying the news is
+/// `reason` — and the previous four-arm match had no arm for it, so it fell through to "the report
+/// named no busy, failed, stale or unmanaged slot". The CLI meanwhile exited `0`, because
+/// `is_complete()` saw an empty report. Found by running a supervised `attach` pool on Windows where
+/// the successor could not bind the relay: the deploy failed and every signal said it had worked.
+#[test]
+fn a_sweep_that_never_began_reports_its_own_reason() {
+    let body = serde_json::json!({
+        "backends": [{
+            "backend": "app", "replaced": [], "skipped_busy": [], "failed": [],
+            "reason": "could not start a successor master (the command exited at once), so nothing \
+                       was rolled; the deployment is exactly as it was",
+        }],
+        "complete": false,
+    });
+    let reason = why_incomplete(&body.to_string());
+
+    assert!(
+        reason.contains("could not start a successor master"),
+        "the sweep's own account is the answer, because no slot was reached to describe: {reason}"
+    );
+    assert!(
+        !reason.contains("named no"),
+        "a report that explained itself must not be described as unreadable: {reason}"
+    );
+
+    // And the advice a caller gets must not be "try again", because no retry can make a master that
+    // cannot boot into one that can. This is the pair of functions a deploy script reads: the exit
+    // status, and this line.
+    let advice = advice_for(&reason);
+    assert!(
+        !advice.contains("again to finish the roll"),
+        "retrying cannot fix a master that will not start: {advice}"
+    );
+    assert!(
+        advice.contains("Fix what the master needs"),
+        "the advice names what to change instead: {advice}"
+    );
+
+    // A `reason` that is merely explaining a `stale` report must not displace the better instruction:
+    // the stale arm already says to restart the supervisor, and that is the action that works.
+    let stale = serde_json::json!({
+        "backends": [{
+            "backend": "app", "replaced": [], "skipped_busy": [], "failed": [],
+            "stale": [0], "reason": "the relay answered from the same master as before",
+        }],
+        "complete": false,
+    });
+    assert!(
+        why_incomplete(&stale.to_string()).contains("restart the supervisor"),
+        "a stale sweep with an explanation still gets the instruction that finishes the deploy"
+    );
 }

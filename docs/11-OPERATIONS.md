@@ -14,6 +14,21 @@ different things and a deployment that conflates them either does not deploy or 
 | Roll application code | `SIGUSR2`            | Replaces the worker processes, keeping every address     | No               |
 | Stop                  | `SIGTERM` / `SIGINT` | Stops accepting, finishes in-flight requests, then exits | No               |
 
+**The signal column is Unix only.** Windows has no `SIGHUP`, `SIGUSR2` or `SIGTERM`, so two of the
+three verbs have no signal there and the third is Ctrl-C or the console-close event. Nothing is
+lost, because each verb has a non-signal trigger that runs the same code:
+
+| Verb                  | On Windows                                              |
+| --------------------- | ------------------------------------------------------- |
+| Reload configuration  | Not available. Restart the server — a reload re-reads a file, and there is nothing else that could ask for one. |
+| Roll application code | `volucer workers restart`, or `POST /workers/restart` (below). |
+| Stop                  | Ctrl-C, Ctrl-Break, or closing the console window.      |
+
+The roll's two other triggers are not a fallback for Windows: they are the documented way to roll
+from a script on any platform, and the reason the sweep is an HTTP route rather than a signal
+handler in the first place. What a Windows deployment cannot do is roll without a caller — there is
+no `kill` to send, so something has to run the command.
+
 `SIGUSR1` is deliberately ignored with a warning. It means "reopen the log" in nginx, so a
 `logrotate` script written for nginx sends it; volucer reopens its access log on `SIGHUP` instead.
 Ignoring it explicitly is not cosmetic — an unregistered signal keeps its default action, which for

@@ -67,11 +67,18 @@ pub struct RespawnReport {
     /// SDK that predates the field — cannot be judged, and is here with [`Self::reason`] set
     /// rather than being assumed either way.
     pub stale: Vec<usize>,
-    /// Why [`Self::stale`] is non-empty, when the cause is not simply "the master did not change".
+    /// Why this sweep did not do what was asked, when the four lists above do not say it.
     ///
     /// One string for the whole pool rather than one per slot, because the cause is a property of
     /// the deployment and not of a slot: an SDK too old to report `boot_id` produces sixteen
     /// identical explanations, and sixteen copies of a sentence is not sixteen facts.
+    ///
+    /// **Set for a sweep that could not begin at all**, and that is why [`Self::is_complete`] reads
+    /// it. A hand-over that could not start its successor master touches no slot — so every list
+    /// above is empty — and the honest answer to "did the deploy land" is no, not "nothing was left
+    /// behind". Without this field in that decision the report reads `app: 0 of 0 replaced`, the
+    /// route answers `200`, and the CLI exits `0`: a deploy that failed while reporting success,
+    /// which is the exact failure [`Self::is_complete`] exists to prevent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Set when volucer cannot replace any of this backend's slots at all.
@@ -117,12 +124,20 @@ impl RespawnReport {
     /// there, so the sweep is not a no-op, and the code did not change, so the deploy did not land.
     /// A pool whose slots were re-dialled onto the same master is a pool that has been asked and
     /// has answered no.
+    ///
+    /// `false` when [`Self::reason`] is set, and that arm is not redundant with the lists: a
+    /// hand-over whose successor master could not be started reports **no slot at all**, because it
+    /// never reached one. Every list is empty, so without this the report would be the shape of a
+    /// clean sweep — and the route would answer `200` and the CLI exit `0` for a deploy that failed
+    /// before it began. A reason is by definition something the operator has to act on, so a
+    /// report carrying one has not finished anything.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.unmanaged.is_none()
             && self.skipped_busy.is_empty()
             && self.failed.is_empty()
             && self.stale.is_empty()
+            && self.reason.is_none()
     }
 
     /// Whether a hand-over may now retire the master it is migrating away from.
@@ -150,9 +165,12 @@ impl RespawnReport {
     /// A re-dial counts: a `stale` slot was closed and reconnected, which is real work and is the
     /// thing an operator watching a hand-over wants to see. Only a sweep that touched nothing is a
     /// no-op.
+    ///
+    /// So does a [`Self::reason`]: it is the whole report of a sweep that could not begin, and
+    /// answering "nothing happened" to a failure is what would keep it out of the log.
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.replaced.is_empty() && self.stale.is_empty()
+        self.replaced.is_empty() && self.stale.is_empty() && self.reason.is_none()
     }
 
     /// One line describing the sweep, for the log and for a status answer's message.
@@ -238,6 +256,41 @@ mod tests {
         assert!(report.is_noop());
         assert_eq!(
             "jobs: no slot was replaced; php-fpm owns this pool",
+            report.summary()
+        );
+    }
+
+    /// **A sweep that could not start its successor reports failure, not "nothing to do".**
+    ///
+    /// The one shape where every list is empty and the deploy nevertheless did not happen: a
+    /// hand-over whose successor never became ready never reaches a slot, so `replaced`, `stale`,
+    /// `skipped_busy` and `failed` are all empty and only `reason` carries the news.
+    ///
+    /// Found by running a supervised `attach` pool on Windows, where the successor could not bind
+    /// the relay: the CLI printed
+    /// `app: 0 slot(s) replaced — could not start a successor master …` and **exited 0**, and the
+    /// route answered `200`. A pipeline reading the exit status — which is the documented way to
+    /// loop a sweep — would have concluded the deploy had landed. It had not.
+    #[test]
+    fn a_sweep_that_could_not_start_its_successor_is_incomplete() {
+        let report = RespawnReport {
+            backend: "app".to_string(),
+            reason: Some("could not start a successor master".to_string()),
+            ..RespawnReport::default()
+        };
+
+        assert!(
+            !report.is_complete(),
+            "a sweep that failed before reaching a slot must not read as a finished deploy"
+        );
+        // Not a no-op either: an operator owes this one an action, and `is_noop` is what decides
+        // whether the sweep is worth a log line.
+        assert!(
+            !report.is_noop(),
+            "a failure with no slots touched still has to be reported"
+        );
+        assert_eq!(
+            "app: 0 of 0 replaced — could not start a successor master",
             report.summary()
         );
     }
