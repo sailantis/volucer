@@ -6,8 +6,19 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+// Hosting as a Windows service. Declared unconditionally so `service::is_service_process` — which
+// the signal path consults to decide whether a console handler belongs — exists on every platform
+// and answers `false` where there is no SCM.
+//
+// The module is chosen by a `path` rather than two `#[cfg]` blocks on the same `use`, because the
+// two implementations are different *programs*, not one program with a flag: Windows registers a
+// handler with the SCM, this platform has nothing to register with.
+#[cfg_attr(windows, path = "service.rs")]
+#[cfg_attr(not(windows), path = "service_stub.rs")]
+mod service;
 
 use clap::{Parser, Subcommand};
 
@@ -327,8 +338,131 @@ enum Command {
         action: WorkersAction,
     },
 
+    /// Install, control and run volucer as a Windows service.
+    ///
+    /// Windows has no signals and no `systemd`, so a Windows deployment is hosted by the Service
+    /// Control Manager instead. This is the Windows answer to `systemctl` plus `kill -USR2`, and it
+    /// exists on Windows only — on other platforms the subcommand says so rather than pretending.
+    ///
+    /// `run` is what the SCM itself executes; `install` registers the binary; `control` sends one of
+    /// volucer's three verbs to a running service:
+    ///
+    /// ```text
+    /// volucer service install -c C:\volucer\volucer.toml
+    /// sc start volucer
+    /// volucer service control volucer roll      # deploy: replace every idle worker
+    /// volucer service control volucer reload    # re-read the file, reopen the access log
+    /// volucer service control volucer stop      # drain, then STOPPED
+    /// ```
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+
     /// Print the version, the PHP floor, and the protocols this build speaks.
     Version,
+}
+
+/// What `volucer service` can be asked to do.
+///
+/// One verb per thing the SCM makes possible, plus the entry point it calls. `run` is deliberately
+/// public rather than hidden: an operator debugging a service will want to see it fail in a console,
+/// and it prints the guidance for `sc start` when it is not being started by the SCM.
+#[derive(Subcommand, Debug)]
+pub(crate) enum ServiceAction {
+    /// Run as a service. This is what the SCM executes; a human wants `volucer serve`.
+    Run {
+        /// The service name, when it was installed under a name other than `volucer`.
+        ///
+        /// The SCM matches the registered handler to this name, so a mismatch means every control is
+        /// refused. `service install --name` writes it into `binPath=` for you.
+        #[arg(long, default_value = service::DEFAULT_SERVICE_NAME)]
+        name: String,
+
+        /// Path to the configuration file.
+        ///
+        /// Defaults to `volucer.toml` beside the working directory, which for a service is
+        /// `C:\Windows\System32` — so `service install` always writes this argument explicitly.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+
+    /// Register this binary with the SCM as a service.
+    Install {
+        /// The service name to register. Defaults to `volucer`.
+        #[arg(long, default_value = service::DEFAULT_SERVICE_NAME)]
+        name: String,
+
+        /// The configuration the service should serve.
+        ///
+        /// Made absolute before it is given to the SCM, because a service's working directory is
+        /// `C:\Windows\System32` — a relative path there names a file that does not exist.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Start the service when the machine boots. `--no-auto-start` leaves it to `sc start`.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        auto_start: bool,
+
+        /// Run the service as the account that installed it rather than as `LocalSystem`.
+        ///
+        /// `LocalSystem` has no `PATH` to the PHP binary, no per-user OPcache directory, and read
+        /// access to nothing outside the machine's default ACLs — so a deployment whose application
+        /// lives under a user profile needs this.
+        ///
+        /// **This does not avoid elevation.** Creating any service write to the SCM's database,
+        /// which requires an administrator's token whatever account the service will later run as.
+        #[arg(long)]
+        user: bool,
+    },
+
+    /// Stop the service and delete its registration.
+    Uninstall {
+        /// The service name to remove. Defaults to `volucer`.
+        #[arg(long, default_value = service::DEFAULT_SERVICE_NAME)]
+        name: String,
+    },
+
+    /// Send one of volucer's verbs to a running service.
+    ///
+    /// The Windows answer to `kill -HUP` and `kill -USR2`. `roll` is the deploy: it replaces every
+    /// worker that is not serving a request, and repeats are safe, so a deploy script can loop until
+    /// it reports no busy slots.
+    Control {
+        /// The service name to control. Defaults to `volucer`.
+        #[arg(long, default_value = service::DEFAULT_SERVICE_NAME)]
+        name: String,
+
+        /// Which verb: `stop`, `reload` or `roll`.
+        #[arg(value_enum)]
+        verb: ServiceVerb,
+    },
+}
+
+/// The words an operator types for the three verbs.
+///
+/// A separate `ValueEnum` rather than reusing [`Verb`]: the CLI vocabulary is `roll` and `reload`
+/// while the internal one is `Roll` and `Reload`, and the two are allowed to differ — the flag help
+/// is written for a person, the enum for the code.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceVerb {
+    /// Finish in-flight requests, then exit.
+    Stop,
+    /// Re-read the configuration file and reopen the access log — the `SIGHUP` equivalent.
+    Reload,
+    /// Replace every worker that is not serving a request — the `SIGUSR2` equivalent, and the
+    /// deploy step.
+    Roll,
+}
+
+impl From<ServiceVerb> for Verb {
+    fn from(verb: ServiceVerb) -> Self {
+        match verb {
+            ServiceVerb::Stop => Verb::Stop,
+            ServiceVerb::Reload => Verb::Reload,
+            ServiceVerb::Roll => Verb::Roll,
+        }
+    }
 }
 
 /// What `volucer workers` can be asked to do.
@@ -468,6 +602,8 @@ fn main() -> ExitCode {
                 },
             ),
         },
+        Command::Service { action } => service_command(action),
+
         Command::Version => {
             version();
             Ok(())
@@ -3275,6 +3411,21 @@ fn serve(
 
     println!("press Ctrl-C to stop");
 
+    // **The service reports `RUNNING` here, and nowhere earlier.** Everything above can fail: the
+    // ports, the pools, the call plane. Reporting `RUNNING` during the boot would tell the SCM the
+    // service is healthy while a backend it needs is still starting, and a `sc start` that returned
+    // success for a server about to fail is worse than one that waited. This is the first line at
+    // which the server is actually serving.
+    SERVICE_READY.call_once(|| {
+        let hook = SERVICE_READY_HOOK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+
     // Each engine is moved **into** a thread of its own, which is what keeps `Arc<Engine>` — and
     // therefore `AcmeState`'s lack of `Sync` — out of the signal handler entirely. The reloader needs
     // no handle to any of them: what it asks is the *resolver*, which is `Sync` because it has to be.
@@ -3327,7 +3478,10 @@ fn serve(
         None => None,
     };
 
-    install_shutdown_handler(
+    // The three verbs, built once and shared by whichever delivery mechanism this platform has: a
+    // Unix signal, a Windows console control, or an SCM control code. The stop closure is built
+    // inside, because it owns the FastCGI handle and the forced-exit rule.
+    let controls = install_shutdown_handler(
         fastcgi.as_ref().map(|l| l.shutdown_handle()),
         Reloader {
             source: source.clone(),
@@ -3342,7 +3496,16 @@ fn serve(
             reset_gate,
             pools: dispatcher.pools(),
         },
+        Roller {
+            pools: dispatcher.pools(),
+        },
     );
+    // Only when this process is not being run by the SCM. A service has no console, so control
+    // events are never delivered to it — installing `ctrlc` there would be a second stop path racing
+    // the SCM's for the same flag, and on Windows the two paths are mutually exclusive by design.
+    if !crate::service::is_service_process() {
+        dispatch_controls(controls);
+    }
 
     // The poller, on its own thread: the pool is synchronous by construction, and the shutdown flag this
     // checks between jobs is the same flag the signal handler sets, so Ctrl-C stops the reserving before
@@ -3838,9 +4001,84 @@ fn wait_for_shutdown() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
-/// Set once a Ctrl-C has been seen, so a listener that cannot be told directly
-/// can still be waited on.
+/// Set on the first Ctrl-C, SIGTERM, or service stop, so a listener that cannot be told directly can
+/// still be waited on.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Called once, at the moment the server is actually serving.
+///
+/// A hook rather than a direct call because only the service cares, and the service module owns the
+/// SCM handle. `Once` because the line it is called from is on the startup path exactly once, and a
+/// hook that could run twice would report `RUNNING` twice — which the SCM treats as a protocol
+/// violation.
+///
+/// On every platform other than a Windows service this is an empty closure.
+static SERVICE_READY: std::sync::Once = std::sync::Once::new();
+
+/// What runs when the server first serves, if anything registered anything.
+///
+/// Set by [`service::serve_as_service`] on Windows. `Once` in both directions: the hook is installed
+/// before `serve` is called and fired exactly at the startup line, so neither side can run twice.
+static SERVICE_READY_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// Install the callback a Windows service uses to report `RUNNING` at the right moment.
+///
+/// Called by the service module before it starts serving. The reason it exists rather than the
+/// service simply reporting `RUNNING` itself: only `serve` knows when it is actually serving, and a
+/// service reported `RUNNING` while a backend is still booting would make `sc start` return success
+/// for a server that is about to exit.
+pub(crate) fn install_service_ready(hook: impl FnOnce() + Send + 'static) {
+    *SERVICE_READY_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+}
+
+/// Ask the process to stop, the same way a signal does.
+///
+/// Exposed for the Windows service module, which reaches this in one case only: a `STOP` that arrives
+/// before `serve` has published [`CONTROLS`]. Then no verb exists to call, so the flag is the only
+/// thing that can be set — and it is exactly what the stop closure sets, so the two paths converge
+/// instead of racing.
+pub(crate) fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+/// Whether a stop has been requested.
+///
+/// Read by the service module's tests, which is why it exists: the flag is the only observable effect
+/// of a `STOP` that arrives before the verbs are installed, so a test of that path has to read it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn shutdown_requested() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed)
+}
+
+/// `serve` with the configuration a **service** was installed with.
+///
+/// A service has no command line to re-parse beyond `-c`: `service install` writes the full argument
+/// list into `binPath=`, so the only thing left is the config path, and a missing one is a
+/// configuration error rather than an implied default. That is the difference from `serve`, where
+/// "no file" is a legitimate fileless deployment — a service with no file cannot know what to serve,
+/// and defaulting would look like a working service answering 404s.
+pub(crate) fn serve_from_service_start(config: Option<&Path>) -> Result<(), ServerError> {
+    let Some(config) = config else {
+        return Err(ServerError::Listener {
+            reason: "the service was installed with no configuration file; reinstall it with \
+                     `volucer service install -c <file>` so it knows what to serve"
+                .to_string(),
+        });
+    };
+    serve(
+        &Source::resolve_with_backends(
+            Some(config.to_path_buf()),
+            None,
+            None,
+            Vec::new(),
+            Backends::None,
+            Sizing::default(),
+        ),
+        None,
+        None,
+        None,
+    )
+}
 
 /// Everything a reload needs to re-read the configuration and apply it.
 ///
@@ -3924,50 +4162,145 @@ struct Reloader {
     /// wildcard `[status] address` beside the flag, so the *open* direction is as safe through a
     /// reload as it was at startup.
     reset_gate: Arc<volucer_http::WorkerResetGate>,
-    /// The pools a `SIGUSR2` rolls, or `None` when the deployment has none.
+    /// The pools a roll sweeps, or `None` when the deployment has none.
     ///
-    /// **Taken from the dispatcher, and held only as the directory**, so the signal thread reaches
-    /// exactly the pools the call plane and the `[status]` route reach — one answer to "which pools
-    /// exist" rather than a second enumeration that could drift. It is safe to hold here for the
-    /// same reason `PoolDirectory` exists at all: the handles inside are `Weak`, so nothing in this
-    /// struct keeps a worker process alive.
-    ///
-    /// `None` is the honest value for a deployment with no `worker` or `attach` backend, which is
-    /// exactly the deployment a static or `upstream`-only server is. `SIGUSR2` then says so instead
-    /// of doing nothing.
-    ///
-    /// **`None` also on Windows**, where there is no signal to install; the field is still built
-    /// there so the two `Reloader` values differ in one place rather than in every call site, and
-    /// the CLI/`[status]` routes are the trigger a Windows deployment uses.
+    /// **Kept on [`Roller`] rather than here**, because a reload has no business reaching the pools
+    /// and the two verbs were already confused once. `None` is the honest value for a deployment
+    /// with no `worker` or `attach` backend, which is exactly the deployment a static or
+    /// `upstream`-only server is.
     #[cfg_attr(windows, allow(dead_code))]
     pools: Option<Arc<volucer_server::PoolDirectory>>,
 }
 
-impl Reloader {
+/// The three things a running server can be asked to do, as **one** implementation each.
+///
+/// Extracted so that a Unix signal, a Windows service control and a test all reach the same three
+/// methods. That is not tidiness: `SIGHUP` once stopped the server because two places disagreed
+/// about what it meant, and a second copy of "what a roll does" for the SCM would be the same bug
+/// with a different trigger. The verbs are the *meaning*; who delivers them is the platform's
+/// business and lives in `signals` and `service`.
+///
+/// Cheap to clone — every field is an `Arc` — because the signal thread, the service thread and the
+/// stop closure each need one. Installed into [`CONTROLS`] once so a mechanism that cannot hold a
+/// value (a C callback the SCM owns) can still reach it.
+#[derive(Clone)]
+struct Controls {
+    /// Finish in-flight work and exit. Idempotent; a second call forces the exit, which is what an
+    /// operator's second Ctrl-C means.
+    stop: Arc<dyn Fn() + Send + Sync>,
+    /// Re-read the configuration file and apply it, and reopen the access log.
+    reload: Arc<Reloader>,
+    /// Replace every worker that is not serving a request.
+    roll: Arc<Roller>,
+}
+
+impl Controls {
+    /// Run one verb, by name, so a delivery mechanism can be a table rather than a `match` that
+    /// repeats the call.
+    fn run(&self, verb: Verb) {
+        match verb {
+            Verb::Stop => (self.stop)(),
+            Verb::Reload => self.reload.reload(),
+            Verb::Roll => self.roll.roll(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Controls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the closures: they have no identity worth printing, and a `Debug` that dereferenced
+        // one would run it if it ever got that wrong.
+        f.debug_struct("Controls")
+            .field("pools", &self.roll.pools.is_some())
+            .finish()
+    }
+}
+
+/// The verbs, once `serve` has built them.
+///
+/// A process-global because the Windows service handler is a C callback the SCM owns: it can capture
+/// nothing that has to outlive a closure, and it is registered *before* `serve` has built a reloader
+/// or a roller (the SCM allows 30 s for the registration, which is less than an application boot).
+/// So the handler is registered first with nothing to call, and this is how it reaches the verbs
+/// afterwards.
+///
+/// **Set exactly once**, by `install_shutdown_handler`. A control that arrives before it is set
+/// cannot be delivered — the boot has not finished — and the service module records a stop for that
+/// case rather than dropping it. The same shape `SHUTDOWN` already has, and for the same reason.
+static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
+
+/// Run a verb if the verbs exist yet. `false` when the server is still starting.
+///
+/// `try_lock` — never `lock` — because a caller may be the SCM's own control thread, which must
+/// return promptly rather than wait for a `serve` thread that holds the lock while building the
+/// pools.
+fn try_verb(verb: Verb) -> bool {
+    let Ok(guard) = CONTROLS.try_lock() else {
+        return false;
+    };
+    match guard.as_ref() {
+        Some(controls) => {
+            controls.run(verb);
+            true
+        }
+        None => false,
+    }
+}
+
+/// What a caller can ask a running server to do.
+///
+/// One variant per documented verb, and no more: the platform layers map their own vocabulary onto
+/// these (a signal number, a service control code), so adding a fourth verb here is the only place a
+/// new *meaning* can be introduced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verb {
+    /// Finish in-flight requests, then exit.
+    Stop,
+    /// Re-read the configuration file, and reopen the access log.
+    Reload,
+    /// Replace the processes that run application code.
+    Roll,
+}
+
+/// The `SIGUSR2` / `workers.restart` action: replace every worker that is not serving a request.
+///
+/// A struct rather than a method on [`Reloader`] because it needs *only* the pools, while a reload
+/// needs eleven other things — so putting it here keeps the two verbs from looking like one object
+/// with two modes, which is how they came to be confused on `SIGHUP` in the first place.
+struct Roller {
+    /// The pools a roll sweeps, or `None` when the deployment has none.
+    ///
+    /// **Taken from the dispatcher, and held only as the directory**, so a roll reaches exactly the
+    /// pools the call plane and the `[status]` route reach — one answer to "which pools exist"
+    /// rather than a second enumeration that could drift. Safe to hold because the handles inside are
+    /// `Weak`, so nothing here keeps a worker process alive.
+    ///
+    /// The field is still built on Windows, and still read there when a service control asks for a
+    /// roll: that is the whole point of the SCM support.
+    pools: Option<Arc<volucer_server::PoolDirectory>>,
+}
+
+impl Roller {
     /// Roll application code: replace every worker that is not serving a request.
     ///
-    /// The `SIGUSR2` action, and the reason it is a method on this struct rather than in the signal
-    /// thread: it needs the pool directory, and everything else a signal does lives here too.
-    ///
-    /// **Reported, never silently dropped.** A deployment that sends `SIGUSR2` and reads nothing has
+    /// **Reported, never silently dropped.** A deployment that asks for a roll and reads nothing has
     /// no way to know whether new code is in front of traffic, so an empty sweep is a warning that
     /// names the reason rather than a quiet success.
-    #[cfg_attr(windows, allow(dead_code))]
-    fn restart_workers(&self) {
+    fn roll(&self) {
         let Some(pools) = &self.pools else {
             tracing::warn!(
-                "SIGUSR2: this deployment has no worker pool, so there is no application code to \
-                 roll; a `worker` or `attach` backend is what this signal restarts"
+                "roll: this deployment has no worker pool, so there is no application code to \
+                 roll; a `worker` or `attach` backend is what this restarts"
             );
             return;
         };
-        // Through the trait, so a signal, a `workers.restart` call and the `volucer workers
-        // restart` command are one implementation rather than three that could disagree about what
-        // an idle slot is.
+        // Through the trait, so a signal, a service control, a `workers.restart` call and the
+        // `volucer workers restart` command are one implementation rather than four that could
+        // disagree about what an idle slot is.
         let reports = volucer_server::PoolLookup::respawn_idle(&**pools);
         if reports.is_empty() {
             tracing::warn!(
-                "SIGUSR2: the pool directory is empty, so nothing was rolled — the pools are not up \
+                "roll: the pool directory is empty, so nothing was rolled — the pools are not up \
                  yet, or this process has no `worker` backend"
             );
             return;
@@ -3986,7 +4319,9 @@ impl Reloader {
             }
         }
     }
+}
 
+impl Reloader {
     /// Re-read the configuration file and apply it, whole or not at all.
     ///
     /// The two failure modes are reported and *nothing is changed*: a file that does not parse, and
@@ -4233,7 +4568,52 @@ pub fn restart_only() -> Vec<&'static str> {
 /// HTTP listener runs on another thread and is stopped by *dropping* its handle,
 /// which is what `serve` does after this — so the only thing this handler has to
 /// do for it is set the static flag that `wait_for_shutdown` polls.
-fn install_shutdown_handler(shutdown: Option<volucer_server::ShutdownHandle>, reloader: Reloader) {
+/// The stop closure plus the verbs, installed once for whichever mechanism this platform has.
+///
+/// `reloader` and `roll` are built by `serve`; `stop` is built here because it owns the FastCGI
+/// handle, the forced-exit rule and the `SHUTDOWN` flag. The result is published to [`CONTROLS`] so
+/// a mechanism that cannot hold a value — the SCM's C callback — can still reach it, and passed to
+/// [`signals::install`] because the Unix/console path can hold it directly.
+/// One of the `volucer service` verbs, mapped onto this platform's implementation.
+///
+/// **Every verb goes through here even on a platform with no SCM**, so the refusal comes from
+/// [`service`] rather than from `clap` reporting an unknown subcommand — and the refusal can name
+/// what to use instead, which is the only thing a person typing `volucer service control … reload`
+/// on Linux needs.
+fn service_command(action: ServiceAction) -> Result<(), ServerError> {
+    let outcome = match action {
+        ServiceAction::Run { name, config } => service::run(&name, config.as_deref()),
+        ServiceAction::Install {
+            name,
+            config,
+            auto_start,
+            user,
+        } => service::install(&name, config.as_deref(), auto_start, user),
+        ServiceAction::Uninstall { name } => service::uninstall(&name),
+        ServiceAction::Control { name, verb } => service::control(&name, Verb::from(verb)),
+    };
+
+    outcome.map_err(|reason| ServerError::Service { reason })
+}
+
+/// The stop closure plus the verbs, installed once for whichever mechanism this platform has.
+///
+/// `reloader` and `roll` are built by `serve`; `stop` is built here because it owns the FastCGI
+/// handle, the forced-exit rule and the `SHUTDOWN` flag. The result is published to [`CONTROLS`] so
+/// a mechanism that cannot hold a value — the SCM's C callback — can still reach it, and passed to
+/// [`signals::install`] because the Unix/console path can hold it directly.
+///
+/// # `SIGUSR2`, and why a console deployment has no equivalent
+///
+/// The roll is triggered by `SIGUSR2` on Unix and by a **custom SCM control code** in a Windows
+/// service. A Windows *console* deployment has neither — there is no console control event that
+/// means "replace your code" — so it rolls with `volucer workers restart`. That asymmetry is the
+/// platform's, and [`crate::service`] documents the mapping.
+fn install_shutdown_handler(
+    shutdown: Option<volucer_server::ShutdownHandle>,
+    reloader: Reloader,
+    roll: Roller,
+) -> Controls {
     let forced = Arc::new(AtomicBool::new(false));
     let stop = {
         let forced = Arc::clone(&forced);
@@ -4257,7 +4637,41 @@ fn install_shutdown_handler(shutdown: Option<volucer_server::ShutdownHandle>, re
         }
     };
 
-    if let Err(err) = signals::install(stop, reloader) {
+    let controls = Controls {
+        stop: Arc::new(stop),
+        reload: Arc::new(reloader),
+        roll: Arc::new(roll),
+    };
+    *CONTROLS.lock().unwrap_or_else(|p| p.into_inner()) = Some(controls.clone());
+    controls
+}
+
+/// Stop the listeners on the first Ctrl-C or SIGTERM, and **reload** on SIGHUP.
+///
+/// A second signal forces an exit, so a stuck shutdown cannot trap the operator.
+///
+/// **SIGTERM is what a supervisor actually sends**, and until this handled it the
+/// process died on the spot with no chance to run a destructor — so `systemctl stop`,
+/// `docker stop` and a plain `kill` all left the php-cgi children of a `spawn_cgi`
+/// pool running. They accumulated: a benchmark host reached 68 orphans, and each one
+/// held its port, its PHP state and its share of the CPU.
+///
+/// **SIGHUP reloads**, which is the conventional meaning on a Unix server and the reason the
+/// handler has to distinguish the signals at all. That is what the platform split below is about,
+/// and it is not merely a `#[cfg]` for tidiness: `ctrlc` registers `SIGHUP` under its `termination`
+/// feature and runs the *shutdown* callback for it, so before this change `kill -HUP volucer`
+/// stopped the server. Reproduced against the previous binary, not inferred: the process was gone
+/// and the log read "shutting down".
+///
+/// Forcing is safe now, and was not before: the lifecycle guard reaps the PHP
+/// processes when the process dies, *provided* the death is one it can observe.
+///
+/// The FastCGI listener takes a [`ShutdownHandle`], which is a shared flag. The
+/// HTTP listener runs on another thread and is stopped by *dropping* its handle,
+/// which is what `serve` does after this — so the only thing this handler has to
+/// do for it is set the static flag that `wait_for_shutdown` polls.
+fn dispatch_controls(controls: Controls) {
+    if let Err(err) = signals::install(controls) {
         // Not fatal, but it means a SIGTERM will leak the pools: say so at a level
         // an operator sees, because the symptom (surviving PHP processes) appears
         // long after the cause.
@@ -4273,10 +4687,9 @@ fn install_shutdown_handler(shutdown: Option<volucer_server::ShutdownHandle>, re
 /// stated here rather than left for an operator on Windows to discover.
 #[cfg(unix)]
 mod signals {
-    use super::Reloader;
+    use super::{Controls, Verb};
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
     use signal_hook::iterator::Signals;
-    use std::sync::Arc;
 
     /// Stop on SIGINT/SIGTERM, reload configuration on SIGHUP, roll application code on SIGUSR2.
     ///
@@ -4302,12 +4715,8 @@ mod signals {
     /// to terminate the process. Measured: `kill -USR1` on a running server exited with code 10 and
     /// left nothing in the log. Registering it is what turns that into the warning below, which names
     /// the signal an operator probably meant.
-    pub fn install(
-        stop: impl Fn() + Send + 'static,
-        reloader: Reloader,
-    ) -> Result<(), std::io::Error> {
+    pub fn install(controls: Controls) -> Result<(), std::io::Error> {
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2])?;
-        let reloader = Arc::new(reloader);
         std::thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
@@ -4315,13 +4724,13 @@ mod signals {
                     match signal {
                         SIGHUP => {
                             tracing::info!("SIGHUP: reloading configuration");
-                            reloader.reload();
+                            controls.run(Verb::Reload);
                         }
                         SIGUSR2 => {
                             tracing::info!("SIGUSR2: restarting application workers");
-                            reloader.restart_workers();
+                            controls.run(Verb::Roll);
                         }
-                        SIGINT | SIGTERM => stop(),
+                        SIGINT | SIGTERM => controls.run(Verb::Stop),
                         // Registered signals only, so nothing else can arrive; named rather than
                         // silently ignored so that adding one to the set above without deciding
                         // what it means is visible here. `SIGUSR1` is named on its own because an
@@ -4342,22 +4751,26 @@ mod signals {
 
 #[cfg(windows)]
 mod signals {
-    use super::Reloader;
-    use std::sync::Arc;
+    use super::{Controls, Verb};
 
-    /// Stop on Ctrl-C, Ctrl-Break and the console-close event.
+    /// Stop on Ctrl-C, Ctrl-Break, console close, logoff and system shutdown — **all five are the
+    /// same event here**, which is a correction to what the documentation said for a while.
     ///
-    /// **There is no reload here, because Windows has no `SIGHUP`.** That is a property of the
-    /// platform rather than a gap to work around, and it is why the reloader is dropped rather than
-    /// stored: a handler that pretended to reload would be a signal nobody can send. A Windows
-    /// deployment picks up a configuration change by restarting, exactly as it did before this
-    /// phase.
-    pub fn install(
-        stop: impl Fn() + Send + 'static,
-        _reloader: Reloader,
-    ) -> Result<(), std::io::Error> {
-        let _ = Arc::new(());
-        ctrlc::set_handler(stop).map_err(std::io::Error::other)
+    /// `ctrlc` calls one handler for every control event it registered and its public API does not
+    /// say which arrived (see `ctrlc-3.5.2/src/platform/windows/mod.rs`: the OS handler releases a
+    /// semaphore without inspecting the event type). So there is no Ctrl-C-versus-Ctrl-Break
+    /// vocabulary to expose, and pretending otherwise would be a `match` with one arm.
+    ///
+    /// **This is the console path only.** A process started by the SCM has no console, and control
+    /// events are never delivered to it — the SCM calls the handler the service registered instead,
+    /// which is [`crate::service`]. Installing both would mean two stop paths racing for the same
+    /// flag, so `main` chooses one by whether it was launched as a service.
+    ///
+    /// There is no reload and no roll here: Windows has neither `SIGHUP` nor `SIGUSR2`. A console
+    /// deployment rolls with `volucer workers restart` and reloads by restarting, exactly as the
+    /// docs say; a service deployment gets both as service controls.
+    pub fn install(controls: Controls) -> Result<(), std::io::Error> {
+        ctrlc::set_handler(move || controls.run(Verb::Stop)).map_err(std::io::Error::other)
     }
 }
 

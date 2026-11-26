@@ -14,20 +14,30 @@ different things and a deployment that conflates them either does not deploy or 
 | Roll application code | `SIGUSR2`            | Replaces the worker processes, keeping every address     | No               |
 | Stop                  | `SIGTERM` / `SIGINT` | Stops accepting, finishes in-flight requests, then exits | No               |
 
-**The signal column is Unix only.** Windows has no `SIGHUP`, `SIGUSR2` or `SIGTERM`, so two of the
-three verbs have no signal there and the third is Ctrl-C or the console-close event. Nothing is
-lost, because each verb has a non-signal trigger that runs the same code:
+**The signal column is Unix only.** Windows has no `SIGHUP`, `SIGUSR2` or `SIGTERM`, so nothing is
+delivered that way there. Every verb still exists, through a trigger that runs the same code — a
+console control event, an SCM control code, or the CLI:
 
-| Verb                  | On Windows                                              |
-| --------------------- | ------------------------------------------------------- |
-| Reload configuration  | Not available. Restart the server — a reload re-reads a file, and there is nothing else that could ask for one. |
-| Roll application code | `volucer workers restart`, or `POST /workers/restart` (below). |
-| Stop                  | Ctrl-C, Ctrl-Break, or closing the console window.      |
+| Verb                  | Windows console                 | Windows service                        |
+| --------------------- | ------------------------------- | -------------------------------------- |
+| Reload configuration  | Not available — restart         | `volucer service control … reload` (`PARAMCHANGE`) |
+| Roll application code | `volucer workers restart`, or `POST /workers/restart` | `volucer service control … roll` (control `128`) |
+| Stop                  | Ctrl-C / Ctrl-Break / console close | `sc stop`, `volucer service control … stop`, or machine shutdown |
 
-The roll's two other triggers are not a fallback for Windows: they are the documented way to roll
-from a script on any platform, and the reason the sweep is an HTTP route rather than a signal
-handler in the first place. What a Windows deployment cannot do is roll without a caller — there is
-no `kill` to send, so something has to run the command.
+Two things in that table are worth stating plainly, because they are easy to get wrong:
+
+- **Ctrl-C, Ctrl-Break and closing the console window are one trigger, not three.** `ctrlc` collapses
+  all five console control events into a single callback without inspecting the event type, so all
+  three do exactly the same thing. There is no distinct "Ctrl-Break" behaviour to document.
+- **A Windows *service* has no console**, so control events are never delivered to it. It is hosted
+  by the SCM instead, which delivers its own codes — see
+  [Running as a Windows service](#running-as-a-windows-service). That is why the two columns differ
+  rather than one being a subset of the other.
+
+The roll's CLI and HTTP triggers are not a fallback for Windows: they are the documented way to roll
+from a script on any platform, and the reason the sweep is an HTTP route rather than a signal handler
+in the first place. What Windows cannot do with a signal is roll *without a caller* — there is no
+`kill` to send, so something has to run the command or the control.
 
 `SIGUSR1` is deliberately ignored with a warning. It means "reopen the log" in nginx, so a
 `logrotate` script written for nginx sends it; volucer reopens its access log on `SIGHUP` instead.
@@ -369,6 +379,75 @@ service restarts.
 
 On `SIGTERM`, Volucer stops accepting connections immediately, then lets the requests that are
 already running finish before exiting. Worker processes are stopped with the server.
+
+## Running as a Windows service
+
+The Windows counterpart of the unit above. Windows has neither signals nor `systemd`: a background
+process is a **service**, which the Service Control Manager (SCM) starts and speaks to through
+control codes. Volucer hosts itself, so no wrapper such as WinSW or NSSM is needed — and one is not
+sufficient either, because a wrapper cannot ask volucer to roll its workers.
+
+```powershell
+# Once, from an elevated shell. Creating a service is a write to the SCM database and needs an
+# administrator's token whatever account it will later run as.
+volucer service install --config C:\volucer\volucer.toml
+sc start volucer
+```
+
+The deploy verbs are the same three as everywhere else, delivered as SCM control codes:
+
+```powershell
+volucer service control volucer roll     # SIGUSR2: replace every idle worker, keeping the port
+volucer service control volucer reload   # SIGHUP: re-read the file, reopen the access log
+volucer service control volucer stop     # SIGTERM: drain, then report STOPPED
+```
+
+| Verb   | SCM control                  | Shell spelling                      |
+| ------ | ---------------------------- | ----------------------------------- |
+| roll   | user-defined `128`           | `volucer service control … roll` or `sc control volucer 128` |
+| reload | `PARAMCHANGE` (6)            | `volucer service control … reload`  |
+| stop   | `STOP` (1)                   | `sc stop volucer`                   |
+
+A deploy is therefore: put the new code on disk, then `volucer service control volucer roll`. Repeat
+the roll if it reports busy slots — exactly as `SIGUSR2` behaves on Unix.
+
+### What the SCM delivers, and what it does not
+
+`PRESHUTDOWN` and machine shutdown also stop the service. `PRESHUTDOWN` is accepted in preference to
+`SHUTDOWN` (the two are mutually exclusive) because it arrives earlier, leaving more time to drain.
+
+**`PRESHUTDOWN` is not the roll, deliberately.** It is only ever sent while the machine is shutting
+down — the worst possible moment to replace the processes serving traffic — and never when an
+operator wants to deploy. That is why the roll is a custom code rather than an overloaded standard
+one.
+
+### The 5-second limit, and why it does not affect a drain
+
+`WaitToKillServiceTimeout` is the registry value the SCM uses as its patience for a stopping
+service, and it is 5000 ms by default — a sixth of volucer's own `shutdown_timeout_ms` of 30 000. A
+service that simply blocked in its stop handler would be killed at five seconds, truncating exactly
+the requests the drain budget exists to protect.
+
+Volucer reports `STOP_PENDING` with an advancing checkpoint and a wait hint for as long as the drain
+runs, which is the documented protocol: the SCM then waits up to **125 seconds**, and the drain
+finishes. Nothing needs tuning — but if you raise `shutdown_timeout_ms` past 125 s, a stop will be
+cut short, and the service's exit code says so.
+
+### Logs: a service has no console
+
+`stderr` from a service goes nowhere. Send the access log to a file as usual, and note that the
+diagnostics a console deployment prints are only visible in the Event Log or in a redirect configured
+on the service. `volucer check --config <file>` run from a console is the way to diagnose a service
+that will not start: it validates the same file with the same code the service uses.
+
+### Uninstalling
+
+```powershell
+volucer service uninstall
+```
+
+A running service is stopped first, so this is correct from either state. It needs elevation, like
+`install`.
 
 That grace period has a budget: [`server.shutdown_timeout_ms`](01-CONFIGURATION.md#server), thirty
 seconds by default. When it expires, whatever is still in flight is abandoned and the count is

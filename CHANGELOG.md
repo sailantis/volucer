@@ -9,7 +9,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **Supervised `attach` deployments.** `[backends.<n>].command` lets volucer start an attached
+- **Volucer hosts itself as a Windows service.** `volucer service run` is the SCM entry point;
+  `install`, `uninstall` and `control` manage the registration and send the three verbs. The service
+  maps `STOP`/`PRESHUTDOWN` → stop, `PARAMCHANGE` → reload and user-defined control `128` → roll, so
+  for the first time a Windows deployment can reload and roll without a console — the SCM control
+  vocabulary has no reload and no code-roll, and a console-less process receives no console events
+  at all. `volucer service control <name> roll` is the Windows `kill -USR2`.
+- **`STOP_PENDING` reporting while a service drains.** `WaitToKillServiceTimeout` defaults to 5000 ms
+  while `shutdown_timeout_ms` defaults to 30 000: a service that blocked in its stop handler was
+  killed at a sixth of its drain budget, truncating in-flight requests. It now reports
+  `STOP_PENDING` with an advancing checkpoint and a wait hint, which is what makes the SCM wait up
+  to 125 s instead. Found by reading the registry value on the target machine rather than assuming.
+- **`Supervised attach` deployments.** `[backends.<n>].command` lets volucer start an attached
   pool's master; a sweep can transfer idle slots to a successor and drain the predecessor.
   `working_dir`, `env`, `ready_timeout_ms`, `restart_limit` and `restart_backoff_ms` configure
   that process and require `command`. See

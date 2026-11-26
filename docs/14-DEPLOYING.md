@@ -22,6 +22,11 @@ different operations and they are triggered differently:
 | Stop                 | `SIGTERM` / `SIGINT` | Stops accepting, finishes in-flight requests, then exits    | No, up to the drain deadline |
 | Hand over (`attach`) | `SIGUSR2` to the *supervisor* | Stops accepting, drains the children it forked, exits | No |
 
+On Windows these arrive as SCM control codes instead — `roll` is user-defined code 128, `reload` is
+`PARAMCHANGE`, `stop` is `STOP`. The commands are the same three, spelled
+`volucer service control <name> roll|reload|stop`, and a Windows console deployment rolls with
+`volucer workers restart`. See [Running as a Windows service](11-OPERATIONS.md#running-as-a-windows-service).
+
 The last row is a different process and is not volucer's to send — it is what a predecessor master
 does once a successor has taken the relay, and the SDK's `Supervisor` does it on its own when it
 notices. See [Deploying an attached pool](#deploying-an-attached-pool).

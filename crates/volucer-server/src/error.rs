@@ -130,6 +130,15 @@ pub enum ServerError {
     #[error("a listener could not start: {reason}")]
     Listener { reason: String },
 
+    /// A `volucer service` verb failed — an install, an uninstall, or a control code.
+    ///
+    /// Its own variant rather than [`ServerError::Listener`] because "a listener could not start"
+    /// above an "access denied while creating a service" message is a misdirection: nothing is
+    /// listening, and the operator is being told to look at the wrong thing. The reason already
+    /// names the action and the fix, so this adds only the context that it was a service command.
+    #[error("service command failed: {reason}")]
+    Service { reason: String },
+
     /// A `volucer health` probe failed.
     ///
     /// Its own variant rather than [`ServerError::Listener`] because the failure is on the *client*

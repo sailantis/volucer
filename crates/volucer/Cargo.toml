@@ -87,8 +87,14 @@ tikv-jemallocator.workspace = true
 # Windows has no `SIGHUP`. `ctrlc` covers `CTRL_C_EVENT`, `CTRL_BREAK_EVENT` and the
 # `CTRL_CLOSE_EVENT` a console window sends on close, and its default feature set is enough:
 # the `termination` feature is what adds `SIGHUP`, which does not exist here.
+#
+# `windows-service` is the SCM half, and it is a different mechanism rather than a nicer wrapper:
+# a console process receives `CTRL_*_EVENT`s, while a service receives `SERVICE_CONTROL_*` codes
+# through a handler it registers. A service has no console, so the two are mutually exclusive
+# and `main` picks one by how it was started. See `src/service.rs`.
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3"
+windows-service = "0.8"
 
 [dev-dependencies]
 # The skip gate. Shared rather than copied: VOLUCER_E2E=1 has to mean the same thing in every
