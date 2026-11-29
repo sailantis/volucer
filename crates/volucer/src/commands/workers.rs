@@ -5,6 +5,7 @@
 //! they are separate from `check`: a listener that is not running still has a valid
 //! configuration, and a container image with no shell still needs to ask.
 
+use crate::config_path::resolve_config_path;
 use crate::*;
 
 /// `health` asks a running server whether it is healthy, so a container image with no shell and no

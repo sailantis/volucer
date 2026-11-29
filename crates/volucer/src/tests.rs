@@ -6,6 +6,7 @@
 //! resolves to the same names.
 
 use crate::commands::workers::{advice_for, describe_sweep, why_incomplete};
+use crate::config_path::{first_existing, key_segments, literal, named_by};
 use crate::*;
 use volucer_core::config::BackendConfig;
 
