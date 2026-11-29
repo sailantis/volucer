@@ -67,7 +67,8 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher, Result as ServiceResult};
 
-use crate::{try_verb, Verb};
+use crate::runtime::try_verb;
+use crate::Verb;
 
 /// The control code that means "replace the workers with the code on disk now".
 ///
@@ -315,7 +316,7 @@ fn serve_as_service(report: &Report, config: Option<&Path>) -> ServiceResult<()>
     // process that knows when it is serving say so.
     let ready = report.clone();
     let accepted_for_ready = accepted;
-    crate::install_service_ready(move || {
+    crate::runtime::install_service_ready(move || {
         ready.set_status(
             ServiceState::Running,
             accepted_for_ready,
@@ -324,7 +325,7 @@ fn serve_as_service(report: &Report, config: Option<&Path>) -> ServiceResult<()>
         );
     });
 
-    let outcome = crate::serve_from_service_start(config);
+    let outcome = crate::runtime::serve_from_service_start(config);
 
     match &outcome {
         Ok(()) => {
@@ -420,7 +421,7 @@ fn deliver(verb: Verb) {
         return;
     }
     if verb == Verb::Stop {
-        crate::request_shutdown();
+        crate::runtime::request_shutdown();
     }
     tracing::warn!(
         ?verb,
@@ -805,10 +806,10 @@ mod tests {
     fn a_stop_during_the_boot_is_not_dropped() {
         let report = report();
         // No verbs installed, which is the boot window.
-        assert!(!crate::shutdown_requested());
+        assert!(!crate::runtime::shutdown_requested());
         handle_control(&report, ServiceControl::Stop);
         assert!(
-            crate::shutdown_requested(),
+            crate::runtime::shutdown_requested(),
             "a stop during the boot must set the flag the listener polls, or the service cannot be \
              stopped while it starts"
         );
