@@ -170,6 +170,7 @@ fn attach_with_relay(relay: Option<&str>) -> AttachConfig {
         ready_timeout_ms: None,
         restart_limit: None,
         restart_backoff_ms: None,
+        strip_headers: Vec::new(),
     }
 }
 

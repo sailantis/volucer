@@ -96,6 +96,41 @@ pub struct ExternalConfig {
     #[serde(default)]
     pub request_timeout_ms: Option<u64>,
 
+    /// A command that reloads the server this backend points at, for a roll.
+    ///
+    /// **The `external` kind is the one volucer does not supervise**, so a sweep has no process of
+    /// its own to replace and used to answer `unmanaged` with "reload php-fpm yourself". This key is
+    /// how an operator writes that instruction once, in the file, instead of reissuing it on every
+    /// deploy.
+    ///
+    /// `php-fpm`'s own `SIGUSR2` is exactly the hand-over volucer implements for `spawn_cgi` — a new
+    /// master, then the old one drains its children — so
+    ///
+    /// ```toml
+    /// reload = "systemctl reload php8.3-fpm"
+    /// # or: reload = "kill -USR2 /run/php/php8.3-fpm.pid"
+    /// ```
+    ///
+    /// is the whole mechanism for this kind. It is run with the same discipline as every other
+    /// process volucer starts (drained output, killed with the process on shutdown), bounded by
+    /// [`ExternalConfig::reload_timeout`], and reported as `replaced` on exit `0` or `failed` with
+    /// the status otherwise.
+    ///
+    /// **No overlap key here**: a reload command hands the overlap decision to `php-fpm`, which has
+    /// already made it. Absent remains the default, so a deployment that never asked keeps today's
+    /// answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<String>,
+
+    /// How long a `reload` command may take before it is killed and reported as failed.
+    ///
+    /// Thirty seconds by default, the same order as [`Self::request_timeout_ms`]: a hand-over boots
+    /// a master, and an application that takes longer to boot than a request may take to run is still
+    /// a legitimate application. `0` is refused for the reason every other timeout in this file is —
+    /// it would be "wait for ever" spelled as a number.
+    #[serde(default)]
+    pub reload_timeout_ms: Option<u64>,
+
     /// Which control namespaces this backend's application may call over `[rpc]`.
     ///
     /// **The same allow-list a worker's channel gets**, and deliberately the same key with the same
@@ -114,6 +149,11 @@ pub struct ExternalConfig {
     /// before this key existed reaches exactly what it reached before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
+
+    /// Request headers this pool must never receive from a client. See
+    /// [`UpstreamConfig::strip_headers`](super::UpstreamConfig::strip_headers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strip_headers: Vec<String>,
 }
 
 impl ExternalConfig {
@@ -132,6 +172,25 @@ impl ExternalConfig {
             Some(0) => Err(format!(
                 "backends.{backend}: request_timeout_ms = 0 would give a request no deadline at \
                  all, so one hung request could hold a connection for ever; write the number of \
+                 milliseconds you mean instead"
+            )),
+            Some(millis) => Ok(std::time::Duration::from_millis(millis)),
+        }
+    }
+
+    /// The deadline for the `reload` command, resolved or refused.
+    ///
+    /// Same rule as [`Self::request_timeout`], for the same reason: a reload that never returns would
+    /// hold the sweep for ever, and every later deploy would queue behind it.
+    pub fn reload_timeout(
+        &self,
+        backend: &str,
+    ) -> std::result::Result<std::time::Duration, String> {
+        match self.reload_timeout_ms {
+            None => Ok(std::time::Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)),
+            Some(0) => Err(format!(
+                "backends.{backend}: reload_timeout_ms = 0 would give the reload command no \
+                 deadline, so a reload that hangs would hold every later sweep; write the number of \
                  milliseconds you mean instead"
             )),
             Some(millis) => Ok(std::time::Duration::from_millis(millis)),
@@ -342,6 +401,11 @@ pub struct AttachConfig {
     /// The names [`Self::grpc_proto`] resolved. See [`WorkerConfig::grpc_proto_services`].
     #[serde(skip)]
     pub grpc_proto_services: Vec<String>,
+
+    /// Request headers these attached workers must never receive from a client. See
+    /// [`UpstreamConfig::strip_headers`](super::UpstreamConfig::strip_headers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strip_headers: Vec<String>,
 }
 
 impl AttachConfig {

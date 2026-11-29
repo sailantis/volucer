@@ -2924,6 +2924,24 @@ pub trait PoolLookup: Send + Sync {
     fn respawn_idle(&self) -> Vec<crate::respawn::RespawnReport> {
         Vec::new()
     }
+
+    /// The same sweep, restricted to what a selector names.
+    ///
+    /// A separate method with a default that **ignores the selector and sweeps everything**, and that
+    /// direction is deliberate: an implementation that has not been taught about targeting must not
+    /// silently roll nothing when asked for `all`, which is what delegating to `respawn_idle` gets
+    /// right. The reverse default — returning an empty report — would turn a missed `impl` into a
+    /// deploy that quietly did nothing and reported success.
+    fn respawn_idle_selected(
+        &self,
+        selector: &crate::respawn::RespawnSelector,
+    ) -> Vec<crate::respawn::RespawnReport> {
+        if selector.is_all() {
+            self.respawn_idle()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Why a `workers.reset` did not happen.
@@ -2988,7 +3006,12 @@ impl ResetRefusal {
 }
 
 /// One worker, as `workers.list` describes it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+///
+/// `Deserialize` as well as `Serialize` because `GET /workers` and `volucer workers list` have to
+/// agree about the document, and the way to make two readers agree is to make them one reader: the
+/// command decodes this type rather than walking a `serde_json::Value` by field name, so a renamed
+/// field is a compile error here instead of a blank column there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkerStatus {
     /// The backend the pool belongs to, e.g. `app`.
     pub backend: String,

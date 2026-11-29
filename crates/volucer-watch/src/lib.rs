@@ -409,6 +409,14 @@ pub struct Reloaded {
     /// next request to use it. `None` is the default and means the feature is off — every
     /// `X-Sendfile` is ignored and logged.
     sendfile: Option<volucer_core::SendfilePolicy>,
+    /// The per-site and per-route limits this generation configured.
+    ///
+    /// In `Reloaded` for two reasons that are really one. It must travel with the site table so a
+    /// request is judged by one generation — a reload that changes a route *and* its limit moves
+    /// both at once. And it is where buckets survive a reload, because
+    /// [`volucer_core::RouteLimits`] holds the policies themselves while the site table holds only
+    /// the configuration they were built from.
+    route_limits: volucer_core::RouteLimits,
 }
 
 impl Reloaded {
@@ -484,14 +492,41 @@ impl Reloaded {
             }
         }
         Reloaded {
-            sites,
             routings,
             statics,
             compression,
             grpc_grants,
             error_pages: pages_by_site,
             sendfile,
+            // Built here rather than by the caller, so that every constructor has them: a generation
+            // without its limits would be one that silently stopped limiting, and deriving them from
+            // the table this value already holds is what makes that impossible to forget.
+            //
+            // A build failure is not a request-path concern, so it does not become an error here:
+            // `validate` refuses every configuration this can reject, and `main` builds its first
+            // generation only after validating. A caller that skipped validation gets an empty set —
+            // no per-site or per-route limit, rather than no service — and `volucer check` is where
+            // the reason is reported.
+            route_limits: volucer_core::RouteLimits::from_sites(&sites).unwrap_or_default(),
+            sites,
         }
+    }
+
+    /// The per-site and per-route limits this generation configured.
+    ///
+    /// Read from *this* generation, so a request is judged by the same one that chose its route.
+    #[must_use]
+    pub fn route_limits(&self) -> &volucer_core::RouteLimits {
+        &self.route_limits
+    }
+
+    /// Give this generation a successor's buckets, where a policy is unchanged.
+    ///
+    /// Called by a caller that has both generations in hand — the reload path in `main` — because
+    /// carrying buckets is a decision about a *replacement*, not about a value's own construction.
+    /// Returns how many limits kept every caller's tokens.
+    pub fn adopt_route_limit_buckets(&mut self, previous: &Reloaded) -> usize {
+        self.route_limits.adopt_buckets(&previous.route_limits)
     }
 
     /// The page for a status on one site, if this generation has one.
@@ -824,13 +859,24 @@ impl Registry {
         for front_end in front_ends.iter() {
             // The *front-end's own* port, not the one in the shared table: a redirect has to name
             // the port the client actually reached, and two listeners on two ports share one table.
-            let next = Reloaded::from_sites_with_sendfile(
+            let mut next = Reloaded::from_sites_with_sendfile(
                 Arc::clone(&live),
                 front_end.port,
                 Arc::clone(&grpc_grants),
                 error_pages.clone(),
                 sendfile.clone(),
             );
+            // **Carry each per-site and per-route bucket across the reload**, by the rule the
+            // process-wide policy already follows: a change of rate or burst keeps every caller's
+            // tokens, and a change of identity starts fresh. Read from the generation being replaced
+            // rather than from a second copy, so there is exactly one live answer to "who had what".
+            //
+            // Skipped entirely when the new generation configures no such limits, which is the
+            // common case — the cost is then one `is_empty` check per reload.
+            let current = front_end.state.load();
+            if !next.route_limits().is_empty() && !current.route_limits().is_empty() {
+                let _carried = next.adopt_route_limit_buckets(&current);
+            }
             let replaced = front_end.state.replace(next);
             previous = previous.or(Some(replaced));
         }

@@ -332,7 +332,8 @@ enum Command {
 
     /// Replace the processes that run your application's code, without dropping a request.
     ///
-    /// See `volucer workers restart --help`.
+    /// `restart` is the rolling deploy; `list` reports the pools it acts on. See
+    /// `volucer workers restart --help` and `volucer workers list --help`.
     Workers {
         #[command(subcommand)]
         action: WorkersAction,
@@ -476,8 +477,8 @@ impl From<ServiceVerb> for Verb {
 
 /// What `volucer workers` can be asked to do.
 ///
-/// A nested subcommand rather than a flat `workers-restart`, because the namespace is a noun that
-/// will gain verbs — `list` is the obvious next one — and a flat spelling would have to invent a
+/// A nested subcommand rather than a flat `workers-restart`: the namespace is a noun with verbs —
+/// `restart` replaces the processes, `list` reports them — and a flat spelling would have to invent a
 /// new hyphenated name for each.
 #[derive(Subcommand, Debug)]
 enum WorkersAction {
@@ -492,12 +493,24 @@ enum WorkersAction {
     ///
     /// Calls the `[status]` route rather than doing the sweep itself, so a worker's own
     /// `workers.restart` call, a `SIGUSR2` and this command are one code path with one idea of what
-    /// an idle slot is. That route must be granted: `[status.workers] allow = ["workers.restart"]`.
+    /// an idle slot is. That route must be granted: `[status] allow = ["workers.restart"]`.
     Restart {
+        /// Which backends or slots to replace. Omit for all of them.
+        ///
+        /// Each value is a backend name (`app`), one slot of a backend (`app.3`), every slot of a
+        /// backend (`app.*`, the same as `app`), or a comma-separated list (`fpm,app`). The slot
+        /// number is the pool-local one `GET /workers` prints — not the global index a
+        /// `workers.reset` takes.
+        ///
+        /// A targeted roll is what makes an in-place deployment cheap: `volucer workers restart fpm`
+        /// recycles exactly the pool whose code changed instead of restarting every application on
+        /// the host, which is what keeps an otherwise-unrelated backend's OPcache warm.
+        #[arg(value_name = "TARGET")]
+        targets: Vec<String>,
+
         /// The URL of the status listener, e.g. `http://127.0.0.1:2114`.
         ///
-        /// The base address; `/workers/restart` is appended. Wins over `--config`, and over
-        /// `VOLUCER_STATUS_URL`.
+        /// The base address; `/workers/restart` is appended. Wins over `--config`.
         #[arg(long, conflicts_with = "config")]
         url: Option<String>,
 
@@ -522,6 +535,56 @@ enum WorkersAction {
         /// Longer than `health`'s default by design: one sweep may boot every worker in every pool,
         /// and each boot waits for the application's own handshake.
         #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
+    },
+
+    /// Show every worker in every pool: backend, pid, slot, address of the master, requests served.
+    ///
+    /// **The same document `GET /workers` answers**, printed rather than piped through `jq`, for the
+    /// deployment that has the binary and not the tooling: a `scratch` or `distroless` image has no
+    /// shell to run `curl` in and no `jq` to read the answer with — the same reason `volucer health`
+    /// exists rather than a `curl` in a `HEALTHCHECK`.
+    ///
+    /// It is also how a **targeted** roll gets its numbers. `workers restart app.3` takes a
+    /// *pool-local* slot, while `workers.reset` takes a *global* index; `--wide` prints both, so the
+    /// index a reset wants is readable off the same table.
+    ///
+    /// The route must be granted: `[status] allow = ["workers.list"]`.
+    List {
+        /// The URL of the status listener, e.g. `http://127.0.0.1:2114`.
+        ///
+        /// The base address; `/workers` is appended. Wins over `--config`.
+        #[arg(long, conflicts_with = "config")]
+        url: Option<String>,
+
+        /// Take the address from this configuration file's `[status] listen`.
+        ///
+        /// Defaults to `VOLUCER_STATUS_CONFIG`, then `VOLUCER_CONFIG`, then `volucer.toml` and
+        /// `.volucer.toml` beside the working directory — the same resolution `health` and
+        /// `workers restart` use, so one file answers all three.
+        #[arg(long, conflicts_with = "url")]
+        config: Option<PathBuf>,
+
+        /// Write the list to stdout as the JSON the route answered with, instead of a table.
+        ///
+        /// For a dashboard, or for a pipeline that was going to pipe the table into `awk` anyway.
+        #[arg(long)]
+        json: bool,
+
+        /// Print every column, including the global `index` a `workers.reset` takes.
+        ///
+        /// The two indexes are different numbers on a deployment with more than one backend, and the
+        /// difference is exactly what a person resetting a worker gets wrong. The default table is
+        /// narrow enough to fit a terminal; this one is for the moment you need the other number.
+        #[arg(long)]
+        wide: bool,
+
+        /// How long to wait for an answer, in milliseconds.
+        ///
+        /// A list answers from memory and takes milliseconds; the default is the same order as
+        /// `health`'s, because a *wedged* listener is the case this has to survive rather than a slow
+        /// one.
+        #[arg(long, default_value_t = 5_000)]
         timeout_ms: u64,
     },
 }
@@ -601,11 +664,28 @@ fn main() -> ExitCode {
         }),
         Command::Workers { action } => match action {
             WorkersAction::Restart {
+                targets,
                 url,
                 config,
                 json,
                 timeout_ms,
-            } => workers_restart(url.as_deref(), config.as_deref(), json, timeout_ms).map_err(
+            } => workers_restart(
+                &targets,
+                url.as_deref(),
+                config.as_deref(),
+                json,
+                timeout_ms,
+            )
+            .map_err(|err| ServerError::Probe {
+                reason: err.to_string(),
+            }),
+            WorkersAction::List {
+                url,
+                config,
+                json,
+                wide,
+                timeout_ms,
+            } => workers_list(url.as_deref(), config.as_deref(), json, wide, timeout_ms).map_err(
                 |err| ServerError::Probe {
                     reason: err.to_string(),
                 },
@@ -854,6 +934,9 @@ enum HealthError {
     #[error("{url} is not an http:// URL; `health` speaks plain HTTP, because the [status] listener has no TLS of its own")]
     NotHttp { url: String },
 
+    #[error("{reason}")]
+    Selector { reason: String },
+
     #[error("{url} does not say where to connect: expected http://host:port/path")]
     NoAuthority { url: String },
 
@@ -894,11 +977,34 @@ enum HealthError {
     #[error(
         "{address} answered {status}: {body}\n  \
          a 404 here means the deployment has not granted the route — \
-         [status.workers] allow = [\"workers.restart\"] — or has no worker pool at all"
+         [status] allow = [\"workers.restart\"] — or has no worker pool at all"
     )]
     SweepRefused {
         address: String,
         status: u16,
+        body: String,
+    },
+
+    #[error(
+        "{address} answered {status}: {body}\n  \
+         a 404 here means the deployment has not granted the route — \
+         [status] allow = [\"workers.list\"] — which is a separate method from \
+         `workers.restart`: a deployment that can roll its workers can still keep its pool private"
+    )]
+    ListRefused {
+        address: String,
+        status: u16,
+        body: String,
+    },
+
+    #[error(
+        "{address} answered a body this command cannot read as a worker list ({reason}), so \
+         nothing is reported. The body was: {body}\n  \
+         `--json` prints what arrived, unread, which is the way to see it"
+    )]
+    ListUnreadable {
+        address: String,
+        reason: String,
         body: String,
     },
 
@@ -987,42 +1093,136 @@ fn probe_url_for(config: &Path, path: &str) -> Result<String, HealthError> {
 /// the pools are; a CLI that reimplemented the sweep would either have to start a second server or
 /// reach into another process, and both are worse than an HTTP request. The consequence is worth
 /// stating because it is a real requirement: the deployment must have granted
-/// `[status.workers] allow = ["workers.restart"]`, and a server that did not answers 404.
+/// `[status] allow = ["workers.restart"]`, and a server that did not answers 404.
 ///
 /// **The exit status distinguishes three outcomes**, because a deploy script acts on it: `0` for a
 /// sweep that finished, `1` for a sweep that was accepted but left slots behind (a roll still in
 /// progress — sweep again), and the ordinary failure for anything else. That is why the route's
 /// `202` is not treated as success: a pipeline that read it as success would stop one sweep short of
 /// deploying, which is a defect that only shows up as "some requests still ran the old code".
+/// The query string a selector becomes: `?target=app` or `?target=app.3&target=fpm`.
+///
+/// Percent-encoded, because a backend name is a TOML key and one may contain characters an operator
+/// would have to quote in a shell too. An empty string means "everything", which is what the route
+/// reads as no `target` at all.
+fn encode_targets(selector: &volucer_server::RespawnSelector) -> String {
+    if selector.is_all() {
+        return String::new();
+    }
+    let mut query = String::from("?");
+    for target in selector.targets() {
+        let spelling = match target {
+            volucer_server::RespawnTarget::All => "*".to_string(),
+            volucer_server::RespawnTarget::Backend(name) => name.clone(),
+            volucer_server::RespawnTarget::Slot { backend, slot } => format!("{backend}.{slot}"),
+        };
+        if query.len() > 1 {
+            query.push('&');
+        }
+        query.push_str("target=");
+        query.push_str(&percent_encode(&spelling));
+    }
+    query
+}
+
+/// Percent-encode everything outside the unreserved set, which is what a query value must be.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// The status listener's base URL, and the configuration it was resolved from when there was one.
+///
+/// Shared by `workers list` and `workers restart`, which differ in the route they append and in
+/// nothing else about how they get there — the same rule `health` follows, so one file answers all
+/// three commands. The configuration is returned as well as the address because the sweep needs the
+/// backend names to resolve a selector against, and re-reading the file to get them would be a
+/// second parse that could see a different file.
+///
+/// `--url` wins and yields no configuration: an operator who names an address has said everything the
+/// client needs, and there is no file to check a selector against.
+fn status_base(
+    url: Option<&str>,
+    config: Option<&Path>,
+) -> Result<(String, Option<Config>), HealthError> {
+    if let Some(url) = url {
+        return Ok((url.to_string(), None));
+    }
+    let config = match config {
+        Some(config) => config.to_path_buf(),
+        None => resolve_config_path(None, Some("VOLUCER_STATUS_CONFIG"), &|name| {
+            std::env::var_os(name)
+        })
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_NAMES[0])),
+    };
+    let loaded = Config::load(&config).map_err(|err| HealthError::Config(Box::new(err)))?;
+    let address = loaded
+        .status
+        .as_ref()
+        .map(|status| status.listen.clone())
+        .ok_or(HealthError::NoProbeListener)?;
+    Ok((format!("http://{}", probe_host(&address)), Some(loaded)))
+}
+
 fn workers_restart(
+    targets: &[String],
     url: Option<&str>,
     config: Option<&Path>,
     json: bool,
     timeout_ms: u64,
 ) -> Result<(), HealthError> {
-    let base = match url {
-        Some(url) => url.to_string(),
-        None => {
-            let config = match config {
-                Some(config) => config.to_path_buf(),
-                None => resolve_config_path(None, Some("VOLUCER_STATUS_CONFIG"), &|name| {
-                    std::env::var_os(name)
-                })
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_NAMES[0])),
-            };
-            let loaded = Config::load(&config).map_err(|err| HealthError::Config(Box::new(err)))?;
-            let address = loaded
-                .status
-                .as_ref()
-                .map(|status| status.listen.clone())
-                .ok_or(HealthError::NoProbeListener)?;
-            format!("http://{}", probe_host(&address))
-        }
-    };
+    // **The targets are resolved here, against the file the operator pointed at**, for one reason: a
+    // typo has to be an error before a request is sent. The server would answer `202` for a selector
+    // naming nothing (there is nothing left behind by rolling nothing), and a deploy script looping
+    // on the exit status would spin for ever. `--url` has no file to check against, so the server
+    // answers and the operator reads the empty report — stated here rather than papered over.
+    let (base, loaded) = status_base(url, config)?;
     if !base.starts_with("http://") {
         return Err(HealthError::NotHttp { url: base });
     }
-    let url = format!("{}/workers/restart", base.trim_end_matches('/'));
+
+    // The one query parameter the route takes: `target`, repeated. Kept a query string rather than a
+    // JSON body because the route is a `POST` with no body today, and a `curl -XPOST` from a CI step
+    // has to keep working with no `Content-Type` and no payload.
+    let query = match &loaded {
+        Some(config) => {
+            let names: Vec<&str> = config.backends.keys().map(String::as_str).collect();
+            let selector =
+                volucer_server::RespawnSelector::parse(targets.iter().map(String::as_str), &names)
+                    .map_err(|reason| HealthError::Selector { reason })?;
+            encode_targets(&selector)
+        }
+        // No file to check against: the values go through as written and the server decides. A
+        // dotted name that is really a backend called `my-app.v2` therefore has to be spelled with
+        // `--config`, because the decision needs the names that exist.
+        None => {
+            let raw: Vec<&str> = targets.iter().map(String::as_str).collect();
+            match volucer_server::RespawnSelector::parse(raw, &[]) {
+                Ok(selector) => encode_targets(&selector),
+                // A bare name cannot be checked here, so it is sent and the server answers with an
+                // empty report. Refusing it locally would reject every legitimate `--url app`.
+                Err(_) => {
+                    let mut query = String::from("?");
+                    for (at, target) in targets.iter().enumerate() {
+                        if at > 0 {
+                            query.push('&');
+                        }
+                        query.push_str("target=");
+                        query.push_str(&percent_encode(target));
+                    }
+                    query
+                }
+            }
+        }
+    };
+    let url = format!("{}/workers/restart{}", base.trim_end_matches('/'), query);
 
     let (authority, status, body) = round_trip(&url, "POST", None, timeout_ms)?;
     // `200` and `202` are both answers; anything else is the route refusing. The message is this
@@ -1159,6 +1359,212 @@ fn why_incomplete(body: &str) -> String {
         // A 202 with nothing to report is a shape this does not know. Said plainly rather than
         // guessed at, because a wrong cause is worse than none.
         _ => "the report named no busy, failed, stale or unmanaged slot, and no reason".to_string(),
+    }
+}
+
+/// `workers list` prints what `GET /workers` answers, read back through the *server's own* type.
+///
+/// **Decoded into [`WorkerStatus`] rather than walked as a `serde_json::Value`**, which is the whole
+/// point of the command being small: the route's document and this rendering are two readers of one
+/// shape, and two readers agree only as long as somebody keeps them in step. Decoding makes a
+/// renamed field a compile error here instead of a blank column at a deploy. The `--json` path is the
+/// body untouched, because there the caller wants the server's bytes rather than this program's
+/// interpretation of them.
+///
+/// **A command rather than a `curl | jq` line in the docs**, for the reason `health` is: the images
+/// this server ships into are `scratch` and `distroless`, where there is no shell to pipe in and no
+/// `jq` to read the answer with. `--wide` exists for the same audience — the two index numbers a
+/// deployment with more than one backend has are exactly what a person resetting the wrong worker
+/// gets wrong, and the narrow table leaves out the one a reset takes on purpose.
+fn workers_list(
+    url: Option<&str>,
+    config: Option<&Path>,
+    json: bool,
+    wide: bool,
+    timeout_ms: u64,
+) -> Result<(), HealthError> {
+    let (base, _) = status_base(url, config)?;
+    if !base.starts_with("http://") {
+        return Err(HealthError::NotHttp { url: base });
+    }
+    let url = format!("{}/workers", base.trim_end_matches('/'));
+
+    let (authority, status, body) = round_trip(&url, "GET", None, timeout_ms)?;
+    if status != 200 {
+        return Err(HealthError::ListRefused {
+            address: authority,
+            status,
+            body: body.trim().to_string(),
+        });
+    }
+    if json {
+        println!("{}", body.trim());
+        return Ok(());
+    }
+
+    // Chunked framing is what the status listener answers with, so a de-chunk is required before the
+    // body is JSON at all. `round_trip` reads to EOF and a `Connection: close` request is what makes
+    // that a complete read; what it does not do is undo the transfer encoding.
+    let decoded = dechunk(&body);
+    let workers: Vec<volucer_server::WorkerStatus> = match serde_json::from_str(&decoded) {
+        Ok(workers) => workers,
+        // A body this program cannot read is not "a deployment with no workers". Said as what it is,
+        // with the body quoted, because the caller has no other way to see what arrived — and the
+        // `--json` flag is the way to get it verbatim.
+        Err(err) => {
+            return Err(HealthError::ListUnreadable {
+                address: authority,
+                reason: err.to_string(),
+                body: decoded.trim().to_string(),
+            })
+        }
+    };
+
+    if workers.is_empty() {
+        // Not an error: `[]` is the documented answer of a deployment whose `[status]` grants the list
+        // but whose backends have no pools (`external`, `upstream`), and a caller looping on this
+        // command should not have to special-case it.
+        println!("no worker pools: this deployment has no backend volucer forks processes for");
+        return Ok(());
+    }
+
+    print_workers(&workers, wide);
+    Ok(())
+}
+
+/// The table, which is the default because a person reads it and a script asks for `--json`.
+///
+/// Columns are padded rather than tab-separated: a terminal, a chat window and a `kubectl exec` all
+/// disagree about tab stops, and a table that lines up in only one of them is a table somebody reads
+/// wrongly. `boot` is the master's boot id, which is the column that answers "did the deploy land" —
+/// every slot reporting one value is a pool on one master, two values is a pool mid-hand-over, and
+/// `0` is an SDK that predates the field.
+fn print_workers(workers: &[volucer_server::WorkerStatus], wide: bool) {
+    for line in worker_table(workers, wide) {
+        println!("{line}");
+    }
+    println!("{} worker(s)", workers.len());
+}
+
+/// The rows, as lines, so the layout is assertable rather than only visible.
+fn worker_table(workers: &[volucer_server::WorkerStatus], wide: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(workers.len() + 1);
+    let header = if wide {
+        [
+            "BACKEND", "INDEX", "SLOT", "PID", "IDLE", "SERVED", "MEMORY", "BOOT", "RUNTIME",
+        ]
+        .map(String::from)
+        .to_vec()
+    } else {
+        ["BACKEND", "SLOT", "PID", "IDLE", "SERVED", "BOOT"]
+            .map(String::from)
+            .to_vec()
+    };
+    let rows: Vec<Vec<String>> = workers
+        .iter()
+        .map(|worker| {
+            let idle = if worker.idle { "yes" } else { "no" };
+            let boot = if worker.boot_id == 0 {
+                "unknown".to_string()
+            } else {
+                worker.boot_id.to_string()
+            };
+            let memory = if worker.memory_bytes == 0 {
+                "unknown".to_string()
+            } else {
+                format!("{} KiB", worker.memory_bytes / 1024)
+            };
+            let runtime = if worker.runtime.is_empty() {
+                "unknown".to_string()
+            } else {
+                worker.runtime.clone()
+            };
+            if wide {
+                vec![
+                    worker.backend.clone(),
+                    worker.index.to_string(),
+                    worker.slot.to_string(),
+                    worker.pid.to_string(),
+                    idle.to_string(),
+                    worker.served.to_string(),
+                    memory,
+                    boot,
+                    runtime,
+                ]
+            } else {
+                vec![
+                    worker.backend.clone(),
+                    worker.slot.to_string(),
+                    worker.pid.to_string(),
+                    idle.to_string(),
+                    worker.served.to_string(),
+                    boot,
+                ]
+            }
+        })
+        .collect();
+
+    // Width per column, computed from the header and every row, so nothing is truncated. The last
+    // column is never padded: trailing whitespace after the widest value is invisible in a terminal
+    // and noisy in a diff.
+    let width = (0..header.len())
+        .map(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .chain(std::iter::once(header[column].chars().count()))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect::<Vec<_>>();
+
+    for row in std::iter::once(&header).chain(rows.iter()) {
+        let mut line = String::new();
+        for (column, cell) in row.iter().enumerate() {
+            if column > 0 {
+                line.push_str("  ");
+            }
+            if column + 1 == row.len() {
+                line.push_str(cell);
+            } else {
+                line.push_str(&format!("{cell:<width$}", width = width[column]));
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Undo `Transfer-Encoding: chunked`, which the status listener may use.
+///
+/// A no-op on a body that is not chunk-sized, so it does not have to be told which one arrived: the
+/// listener is a `hyper` server, which chunk-encodes a response whose length it could not declare and
+/// sends a `Content-Length` when it could — both shapes reach this command, and a `dechunk` that
+/// assumed framing would turn the second into garbage.
+fn dechunk(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let Some((size, after)) = rest.split_once("\r\n") else {
+            // No chunk header at all: this is not a chunked body.
+            return body.to_string();
+        };
+        // A chunk extension (`3;ext=1`) is legal and carries no bytes.
+        let size = size.split(';').next().unwrap_or(size).trim();
+        let Ok(size) = usize::from_str_radix(size, 16) else {
+            return body.to_string();
+        };
+        if size == 0 {
+            return out;
+        }
+        // A chunk that claims more bytes than arrived is a truncated read. Handing back what did
+        // arrive lets the caller's parse fail with a message about the JSON rather than about
+        // framing, which is the more useful of the two.
+        let data = after.get(..size).unwrap_or(after);
+        out.push_str(data);
+        // Exactly one CRLF terminates the data — `strip_prefix` rather than `trim_start_matches`,
+        // which would also eat a `\r\n` that belongs to the *next* chunk's data.
+        rest = after.get(size..).unwrap_or("");
+        rest = rest.strip_prefix("\r\n").unwrap_or(rest);
     }
 }
 
@@ -2944,6 +3350,23 @@ fn serve(
             .map_err(|reason| ServerError::Listener { reason })?,
     ));
 
+    let client_ip = Arc::new(
+        config
+            .server
+            .client_ip()
+            .map_err(|reason| ServerError::Listener { reason })?,
+    );
+    // The per-backend removal lists, resolved **once** and shared by both front-ends. Building them
+    // per listener would be two answers to one question, and the request path must not have to
+    // combine `forwarded_for` with a backend's own list on every request.
+    let stripped_headers = Arc::new(
+        config
+            .backends
+            .iter()
+            .map(|(name, backend)| (name.clone(), config.server.stripped_headers(backend)))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    );
+
     // The FastCGI listener binds first, because binding is synchronous here while
     // the HTTP listener needs a runtime — and an occupied port should be reported
     // before the runtime is built.
@@ -2962,6 +3385,11 @@ fn serve(
             .with_observability(Arc::clone(&observe))
             .with_rate_limit(Arc::clone(&rate_limit))
             .with_access(Arc::clone(&access))
+            // The client-address policy, the **same** `Arc` the HTTP listeners get: one
+            // `[server.proxy]` table then covers both front-ends, so a `worker` behind nginx and an
+            // `upstream` behind the same nginx cannot disagree about who the client was.
+            .with_client_ip(Arc::clone(&client_ip))
+            .with_stripped_headers(Arc::clone(&stripped_headers))
             // The same tables the HTTP listeners get, from the same resolution — a deployment that
             // runs both front-ends must not answer one protocol with a page and the other with the
             // plain-text line, and a `404` behind nginx was exactly that before this.
@@ -3194,12 +3622,6 @@ fn serve(
     // deployment behind nginx and one that is not differ in the configuration alone. It is built
     // once, before the closure, because `[server.proxy]` is restart-only and so cannot move on a
     // reload — `restart_only` is the list an operator is shown, and it names this table.
-    let client_ip = Arc::new(
-        config
-            .server
-            .client_ip()
-            .map_err(|reason| ServerError::Listener { reason })?,
-    );
     let handles_for = |speaks_tls: bool| {
         let handles = volucer_http::ReloadHandles::new(Arc::clone(&registry))
             .with_observability(Arc::clone(&observe))
@@ -3225,7 +3647,7 @@ fn serve(
     // those face the public and may be TLS-only, while this one is meant to be reachable by a
     // scraper and an orchestrator and by nothing else.
     // **One gate for the process**, built before the status listener so the listener and the reloader
-    // hold the same cell. Replacing it on a reload is what makes `[status.workers] allow` changeable
+    // hold the same cell. Replacing it on a reload is what makes `[status] allow` changeable
     // without restarting: a method that is not granted does not exist, which is the same answer a
     // deployment that never asked for it gives.
     let reset_gate = Arc::new(match &config.status {
@@ -3505,7 +3927,7 @@ fn serve(
             reset_gate,
         },
         Roller {
-            pools: dispatcher.pools(),
+            dispatcher: Arc::clone(&dispatcher),
         },
     );
     // Only when this process is not being run by the SCM. A service has no console, so control
@@ -3786,7 +4208,7 @@ fn describe_collected(metrics: &volucer_core::config::StatusMetrics) {
 /// **One listener for one table**, because a deployment that wants a scraper and an orchestrator
 /// wants two paths on one port, and two ports would be two things to firewall. Which endpoints exist
 /// is decided by which sub-tables are present: `[status.metrics]` absent serves no exposition,
-/// `[status.workers]` absent serves no worker-control route, and the probes are always there.
+/// `[status] allow` absent serves no worker-control route, and the probes are always there.
 fn build_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
@@ -3830,7 +4252,7 @@ fn build_status(
         //
         // The gate is a second question and deliberately separate: `workers` says whether there is a
         // pool to control, the gate says whether a caller may reach it *now*. Splitting them is what
-        // lets `[status.workers] allow` be changed by a reload without dropping the pool handle — and
+        // lets `[status] allow` be changed by a reload without dropping the pool handle — and
         // an ungranted route is a 404 rather than a 403, which is the property that stops an attacker
         // enumerating them.
         workers: workers_control(dispatcher),
@@ -3844,7 +4266,7 @@ fn build_status(
         })
 }
 
-/// The methods a deployment's `[status.workers]` grants, as the listener's own type.
+/// The methods a deployment's `[status] allow` grants, as the listener's own type.
 ///
 /// The third seam between `volucer-core` and `volucer-http`, after the sampling policy and the
 /// readiness trait, and for the same reason as those: the configuration model stays free of the
@@ -3856,17 +4278,17 @@ fn build_status(
 /// path is a worse answer there than the route simply not existing.
 fn worker_grant(status: &volucer_core::config::StatusConfig) -> volucer_http::WorkerGrant {
     let mut grant = volucer_http::WorkerGrant::NONE;
-    let Some(workers) = &status.workers else {
+    let Some(allow) = &status.allow else {
         return grant;
     };
-    for method in &workers.allow {
+    for method in allow {
         match method.as_str() {
             "workers.list" => grant.list = true,
             "workers.reset" => grant.reset = true,
             "workers.restart" => grant.restart = true,
             other => tracing::error!(
                 method = other,
-                "[status.workers] names a method this listener does not serve; validation refuses \
+                "[status] allow names a method this listener does not serve; validation refuses \
                  one, so this configuration was never checked. The route is not granted"
             ),
         }
@@ -3932,6 +4354,24 @@ impl volucer_http::WorkerControl for PoolControl {
         // `WorkerPool`. A sweep that only walked the pool directory would report success having
         // replaced nothing on a `spawn_cgi` or `upstream` deployment.
         self.dispatcher.respawn_idle()
+    }
+
+    fn respawn_idle_selected(
+        &self,
+        selector: &volucer_server::RespawnSelector,
+    ) -> Vec<volucer_server::RespawnReport> {
+        self.dispatcher.respawn_idle_selected(selector)
+    }
+
+    fn backend_names(&self) -> Vec<String> {
+        // Every backend the dispatcher built, which is what a `target` may name. Not the worker list:
+        // `external` and `upstream` have no pool and so contribute no worker entry, but a roll can still
+        // reach them — `external` through its `reload` command, `upstream` through its supervisor.
+        self.dispatcher
+            .backend_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -4168,7 +4608,7 @@ struct Reloader {
     /// this is the *previous value* a failed reload falls back to, which no front end can answer
     /// because the generation that failed was never installed.
     sendfile: Arc<volucer_http::Swappable<Option<volucer_core::SendfilePolicy>>>,
-    /// The worker grant, so `[status.workers] allow` can be changed by a
+    /// The worker grant, so `[status] allow` can be changed by a
     /// reload.
     ///
     /// The **same cell the status listener reads**, which is what makes the change visible: the
@@ -4218,7 +4658,7 @@ impl std::fmt::Debug for Controls {
         // Not the closures: they have no identity worth printing, and a `Debug` that dereferenced
         // one would run it if it ever got that wrong.
         f.debug_struct("Controls")
-            .field("pools", &self.roll.pools.is_some())
+            .field("backends", &self.roll.dispatcher.has_backends())
             .finish()
     }
 }
@@ -4272,20 +4712,24 @@ pub(crate) enum Verb {
 
 /// The `SIGUSR2` / `workers.restart` action: replace every worker that is not serving a request.
 ///
-/// A struct rather than a method on [`Reloader`] because it needs *only* the pools, while a reload
-/// needs eleven other things — so putting it here keeps the two verbs from looking like one object
-/// with two modes, which is how they came to be confused on `SIGHUP` in the first place.
+/// A struct rather than a method on [`Reloader`] because it needs *only* the dispatcher, while a
+/// reload needs eleven other things — so putting it here keeps the two verbs from looking like one
+/// object with two modes, which is how they came to be confused on `SIGHUP` in the first place.
 struct Roller {
-    /// The pools a roll sweeps, or `None` when the deployment has none.
+    /// The dispatcher a roll sweeps.
     ///
-    /// **Taken from the dispatcher, and held only as the directory**, so a roll reaches exactly the
-    /// pools the call plane and the `[status]` route reach — one answer to "which pools exist"
-    /// rather than a second enumeration that could drift. Safe to hold because the handles inside are
-    /// `Weak`, so nothing here keeps a worker process alive.
+    /// **The dispatcher and not the pool directory**, and that distinction was a bug rather than a
+    /// preference: `PoolDirectory` holds `Weak<WorkerPool>` entries, which is every backend kind
+    /// *except* `spawn_cgi`, `external` and `upstream`. A sweep reached through the directory
+    /// therefore replaced the `worker` and `attach` slots and silently did nothing for the rest —
+    /// while `POST /workers/restart`, which goes through the dispatcher, rolled all of them. So the
+    /// same deployment answered the route and ignored the signal, and a `spawn_cgi`-only deployment
+    /// answered `SIGUSR2` with "no worker pool".
     ///
-    /// The field is still built on Windows, and still read there when a service control asks for a
-    /// roll: that is the whole point of the SCM support.
-    pools: Option<Arc<volucer_server::PoolDirectory>>,
+    /// The dispatcher is already held by the listeners and by [`workers_control`], so this adds no
+    /// lifetime the pools did not already have. It is still built and read on Windows, where a
+    /// service control asks for the same roll.
+    dispatcher: Arc<Dispatcher>,
 }
 
 impl Roller {
@@ -4295,21 +4739,33 @@ impl Roller {
     /// no way to know whether new code is in front of traffic, so an empty sweep is a warning that
     /// names the reason rather than a quiet success.
     fn roll(&self) {
-        let Some(pools) = &self.pools else {
+        self.roll_selected(&volucer_server::RespawnSelector::all())
+    }
+
+    /// The same roll, restricted to what a selector names.
+    ///
+    /// `SIGUSR2` and a service control both want *everything* — there is no target in a signal number
+    /// — so they pass [`volucer_server::RespawnSelector::all`]. The selector exists for the CLI and
+    /// the route, and it reaches this same method so that a targeted roll and a signal cannot
+    /// disagree about what an idle slot is.
+    fn roll_selected(&self, selector: &volucer_server::RespawnSelector) {
+        if !self.dispatcher.has_backends() {
             tracing::warn!(
-                "roll: this deployment has no worker pool, so there is no application code to \
-                 roll; a `worker` or `attach` backend is what this restarts"
+                "roll: this deployment has no backends, so there is no application code to roll; \
+                 a `worker`, `attach`, `spawn_cgi` or supervised `upstream` backend is what this \
+                 replaces"
             );
             return;
-        };
-        // Through the trait, so a signal, a service control, a `workers.restart` call and the
+        }
+        // Through the dispatcher, so a signal, a service control, a `workers.restart` call and the
         // `volucer workers restart` command are one implementation rather than four that could
-        // disagree about what an idle slot is.
-        let reports = volucer_server::PoolLookup::respawn_idle(&**pools);
+        // disagree about what an idle slot is — and so every backend kind is reached, not only the
+        // ones whose pool the directory happens to hold.
+        let reports = self.dispatcher.respawn_idle_selected(selector);
         if reports.is_empty() {
             tracing::warn!(
-                "roll: the pool directory is empty, so nothing was rolled — the pools are not up \
-                 yet, or this process has no `worker` backend"
+                "roll: nothing was rolled — the backends are not up yet, or the selector named \
+                 no backend this deployment has"
             );
             return;
         }
@@ -4915,6 +5371,61 @@ fn check(
         None => println!("    rate limit: none (server.rate_limit is unset; nothing is throttled)"),
     }
 
+    // The two header-policy answers, printed together because they are read together: one decides
+    // whether a client's own address header survives, the other names headers no client may set.
+    // A deployment that changes neither sees no line at all, which is what "nothing changed for
+    // me" should look like.
+    if let Some(proxy) = &config.server.proxy {
+        if !proxy.trusted_subnets.is_empty() || proxy.forwarded_for != Default::default() {
+            println!("    proxy headers:");
+            println!("      forwarded_for:   {}", proxy.forwarded_for.describe());
+            println!(
+                "      trusted_headers: {}",
+                if proxy.trusted_headers.is_empty() {
+                    "the defaults (Forwarded, then the X-Forwarded-For family)".to_string()
+                } else {
+                    proxy.trusted_headers.join(", ")
+                }
+            );
+        }
+    }
+    let mut any_stripped = false;
+    for (name, backend) in &config.backends {
+        let headers = config.server.stripped_headers(backend);
+        if headers.is_empty() {
+            continue;
+        }
+        if !any_stripped {
+            println!("    stripped headers:");
+            any_stripped = true;
+        }
+        println!("      {name}: {}", headers.join(", "));
+    }
+
+    // The per-site and per-route limits, which are **additive** to the one above rather than a
+    // replacement for it. Printed only when one exists, because the ordinary deployment has none and
+    // a line restating "no site states a limit" on every check is noise.
+    //
+    // Printed as resolved policies rather than as their tables, for the reason the process limit is:
+    // what matters is the rate a request will actually face, and a table's `burst` default is not
+    // visible in the file.
+    let limits = volucer_core::RouteLimits::from_sites(&volucer_core::Sites::from_config_with(
+        &config,
+        &document_root,
+        front_controller.as_deref(),
+    ))
+    .map_err(volucer_core::Error::Config)?;
+    if !limits.is_empty() {
+        println!(
+            "    route and site limits: {} (each is additive to the one above; a route's own \
+             limit replaces its site's for the requests it selects)",
+            limits.len()
+        );
+        for described in limits.describe() {
+            println!("      {described}");
+        }
+    }
+
     // The access list. Printed in the off case as well, for the same reason the rate limit is: "no
     // list" and "a list I wrote wrongly" look identical from a client's behaviour, and only one of
     // them is intended.
@@ -5313,13 +5824,11 @@ fn check(
         // absence to be noticed.
         println!("      concurrency:       {}", backend.concurrency());
         // The request deadline, because thirty seconds is a limit no file states and a sixty-second
-        // report would hit it. Printed only for the two kinds that have the key — the other three
-        // have no process whose slot a deadline would bound.
-        let timeout = match backend {
-            volucer_core::config::BackendConfig::Worker(w) => w.request_timeout_ms,
-            volucer_core::config::BackendConfig::SpawnCgi(c) => c.request_timeout_ms,
-            _ => None,
-        };
+        // report would hit it. Printed only for the two kinds whose deadline is applied by a pool
+        // volucer owns — `external` prints its resolved value below, where the reason it needs one
+        // more than the others is worth saying, and an `upstream` deadline is new enough that its
+        // absence is the ordinary case.
+        let timeout = backend.request_timeout_ms();
         if matches!(
             backend,
             volucer_core::config::BackendConfig::Worker(_)
@@ -5334,6 +5843,30 @@ fn check(
                     " (the default; a request that outlasts it is killed and answered 502)"
                 }
             );
+        }
+        // An `upstream` deadline bounds a different thing and so reads differently: this server does
+        // not kill the origin, it stops waiting for it. Saying so is the difference between an
+        // operator expecting a restarted process and one expecting a 504.
+        if let volucer_core::config::BackendConfig::Upstream(upstream) = backend {
+            println!(
+                "      request timeout:   {}",
+                match upstream.request_timeout() {
+                    Some(timeout) => format!(
+                        "{} ms to the response head (a slower origin is answered 504; the body is \
+                         not bounded)",
+                        timeout.as_millis()
+                    ),
+                    None => "none (an origin that accepts a connection and never answers holds it)"
+                        .to_string(),
+                }
+            );
+            if let Some(idle) = upstream.stream_idle_timeout() {
+                println!(
+                    "      body idle timeout: {} ms (an origin that stops sending mid-body is \
+                     abandoned; server-sent events need this unset)",
+                    idle.as_millis()
+                );
+            }
         }
         // The relay is the one thing an operator has to look at for an `attach` backend, and it
         // is the one thing volucer does not own: nothing in this process started it, so "is it
@@ -5601,6 +6134,18 @@ fn check(
         }
         if volucer_core::config::skip_stat(route, interprets_path, extensions) {
             println!("{indent}  stat: skipped (the pattern proves the extension)");
+        }
+        // The rewrite, shown as a worked example for the same reason a redirect's expansion is: the
+        // subtraction is not obvious from two keys, and printing it is cheaper than a `curl` against
+        // a live host. Deliberately a *request under the prefix*, so what is printed is what the
+        // backend will actually be asked for.
+        if route.strip_prefix {
+            if let Some(prefix) = route.path_prefix.as_deref() {
+                let example = format!("{}/api/send?q=1", prefix.trim_end_matches('/'));
+                let rewritten = volucer_core::config::strip_route_prefix(&example, Some(prefix))
+                    .unwrap_or_else(|| example.clone());
+                println!("{indent}  strip_prefix: {example} => {rewritten}");
+            }
         }
     };
     // Whether the backend reads the path as a file to execute. A worker does not, and neither does
@@ -6017,9 +6562,9 @@ fn check(
             println!("  status:           {}", status.listen);
             let has = |method: &str| {
                 status
-                    .workers
+                    .allow
                     .as_ref()
-                    .is_some_and(|workers| workers.allow.iter().any(|m| m == method))
+                    .is_some_and(|allow| allow.iter().any(|m| m == method))
             };
             // Built from the grant rather than from a table of the eight combinations, because the
             // number of combinations is now three independent bits and a table that enumerated them
@@ -6035,7 +6580,7 @@ fn check(
                 served.push("POST /workers/restart");
             }
             let routes = if served.is_empty() {
-                "none ([status.workers] is absent, so the routes do not exist)".to_string()
+                "none ([status] allow is absent, so the routes do not exist)".to_string()
             } else {
                 let mut line = format!("{} (no authentication)", served.join(" and "));
                 // Worth its own note: the list is how a caller learns an index, so a grant of the
@@ -7046,6 +7591,7 @@ mod tests {
             protocols: volucer_core::sites::SiteProtocols::default(),
             redirect_to_https: false,
             hsts: None,
+            rate_limit: None,
         };
         let routing = routing_of(&site);
         assert_eq!(routing.front_controller.as_deref(), Some("index.php"));
@@ -7096,6 +7642,7 @@ document_root = "/from/file"
             protocols: volucer_core::sites::SiteProtocols::default(),
             redirect_to_https: false,
             hsts: None,
+            rate_limit: None,
         };
         assert_eq!(routing_of(&site).front_controller, None);
     }
@@ -7246,7 +7793,7 @@ document_root = "/from/file"
             "statics",
             "static_files",
             "server.rate_limit",
-            "[status.workers]",
+            "[status] allow",
             "grpc_services",
         ] {
             assert!(
@@ -7558,4 +8105,113 @@ fn a_sweep_that_never_began_reports_its_own_reason() {
         why_incomplete(&stale.to_string()).contains("restart the supervisor"),
         "a stale sweep with an explanation still gets the instruction that finishes the deploy"
     );
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// The listener chunk-encodes, so the body is not JSON until it is undone — and undoing it has to
+    /// leave an unchunked body alone.
+    ///
+    /// Asserted in both directions because the second half is the one that breaks silently: a
+    /// `dechunk` that assumed chunked framing would mangle the day the listener declares a length
+    /// instead, and a mangled worker list fails as "no workers" rather than as a framing bug.
+    #[test]
+    fn a_chunked_body_is_reassembled_and_a_plain_one_is_untouched() {
+        // Two chunks, which is the shape a long pool actually arrives in: "ab" + "cde".
+        assert_eq!(
+            dechunk("2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n"),
+            "abcde".to_string()
+        );
+
+        // **A CRLF inside the data is data**, and only the framing CRLF after each chunk is
+        // framing. `trim_start_matches` here stripped both, which is a body silently shorter than
+        // what the server sent — and on a JSON array that is a parse failure blamed on the wrong
+        // thing.
+        assert_eq!(
+            dechunk("4\r\na\r\nb\r\n0\r\n\r\n"),
+            "a\r\nb".to_string(),
+            "the CRLF that terminates a chunk is framing; the one before it is not"
+        );
+
+        // One chunk.
+        assert_eq!(
+            dechunk("2\r\n[]\r\n0\r\n\r\n"),
+            "[]".to_string(),
+            "a single chunk"
+        );
+
+        let plain = r#"[{"backend":"app","slot":0}]"#;
+        assert_eq!(
+            dechunk(plain),
+            plain,
+            "a body that is not chunked has to survive: otherwise the day the route declares a \
+             length is the day this command reports no workers"
+        );
+
+        // A chunk extension is legal and carries no bytes, so it must not shift the data.
+        assert_eq!(dechunk("3;ext=1\r\nabc\r\n0\r\n\r\n"), "abc".to_string());
+    }
+
+    /// The table has to show the two numbers a person confuses, and only `--wide` shows both.
+    ///
+    /// `workers restart app.3` takes the *pool-local* slot; `workers.reset 3` takes the *global*
+    /// index. With one backend they are the same number, which is exactly why the bug they cause is
+    /// found on the deployment that has two.
+    #[test]
+    fn the_list_table_shows_the_slot_and_wide_shows_the_index() {
+        let workers = vec![volucer_server::WorkerStatus {
+            backend: "app".to_string(),
+            index: 7,
+            slot: 1,
+            pid: 4242,
+            idle: true,
+            served: 11,
+            memory_bytes: 2048,
+            runtime: "php-cgi".to_string(),
+            boot_id: 0,
+        }];
+
+        let narrow = worker_table(&workers, false);
+        assert_eq!(narrow[0].split_whitespace().next(), Some("BACKEND"));
+        assert!(
+            !narrow[0].contains("INDEX"),
+            "the narrow table omits the global index on purpose: {}",
+            narrow[0]
+        );
+        assert!(
+            narrow[1].contains("app") && narrow[1].contains("4242"),
+            "the row names the backend and the pid: {}",
+            narrow[1]
+        );
+        assert!(
+            narrow[1].contains("no"),
+            "an SDK that predates boot_id is reported as unknown, not as the oldest boot: {}",
+            narrow[1]
+        );
+
+        // **The half that matters**, and the reason `--wide` exists at all: 7 and 1 are different
+        // numbers here, so a table that printed only one of them would send a reset to the wrong
+        // worker.
+        let wide = worker_table(&workers, true);
+        assert!(
+            wide[0].contains("INDEX") && wide[0].contains("SLOT"),
+            "{}",
+            wide[0]
+        );
+        let wide_cells: Vec<&str> = wide[1].split_whitespace().collect();
+        assert_eq!(
+            &wide_cells[..3],
+            ["app", "7", "1"],
+            "the wide row is backend, global index, pool-local slot — in that order, so the two \
+             numbers cannot be read for each other: {}",
+            wide[1]
+        );
+
+        // A narrow row has no index at all, so its third cell is already the pid — which is the
+        // misreading this table exists to prevent.
+        let narrow_cells: Vec<&str> = narrow[1].split_whitespace().collect();
+        assert_eq!(&narrow_cells[..3], ["app", "1", "4242"], "{}", narrow[1]);
+    }
 }

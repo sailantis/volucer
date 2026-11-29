@@ -592,10 +592,42 @@ Set `preserve_host = true` only for origins that route by the client's hostname.
 Keep it off for origins that validate their own hostname; they may reject a foreign name with
 `421 Misdirected Request`. The `Host` and `X-Forwarded-Host` headers are forwarded in either case.
 
+### Stripping headers a client may not assert
+
+`strip_headers` names request headers no client is allowed to set as far as this backend is
+concerned. It is the one decision Volucer cannot make on your behalf:
+
+```toml
+[backends.umami]
+kind = "upstream"
+origin = "http://127.0.0.1:3001"
+strip_headers = ["CF-Connecting-IP", "True-Client-IP", "Fastly-Client-IP"]
+```
+
+A name like `CF-Connecting-IP` is the truth behind Cloudflare and a fabrication anywhere else,
+and nothing in a request says which deployment you are in. Leaving one in place lets a client
+choose its own geolocation and evade an IP allow-list; naming it here is a statement that this
+origin must never believe it from a client.
+
+Three properties of the list matter:
+
+- **It applies to every backend kind, on both front-ends.** A worker reached through a CGI
+  environment sees the same header as `HTTP_CF_CONNECTING_IP`, so a name stripped on one path
+  and not the other would be a hole that opens the day a deployment gains the other protocol.
+- **It is applied before Volucer writes its own `X-Forwarded-*`**, so naming `X-Forwarded-For`
+  yields exactly the resolved address rather than nothing.
+- **Names are compared case-insensitively**, and a blank name, a repeat, or one this server must
+  send (`Host`, `Content-Type`, `Content-Length`, `Connection`) is refused at startup. A removal
+  list that matches nothing fails silently in the dangerous direction, so a typo is an error
+  rather than a line that looks like protection.
+
+`[server.proxy].forwarded_for = "replace"` is the other half and answers a different question:
+it is about the address Volucer resolved, where `strip_headers` is about a name it cannot resolve
+at all.
+
 ### Supervising the origin
 
-Volucer can also start and supervise the process that serves an upstream. This lets a
-Python or Ruby application run behind Volucer without implementing another protocol:
+Volucer can also start and supervise the process that serves an upstream. This lets other applications run behind Volucer without implementing another protocol:
 
 ```toml
 [backends.django]
@@ -639,10 +671,43 @@ run resets the count.
   the CGI path, where the request length must be known before `php-cgi` reads the body.
   Configure request limits in the upstream application.
 - Response bodies also stream, supporting server-sent events (SSE) and large downloads.
+- **`request_timeout_ms` bounds the wait for the response head, not the body.** This is the one
+  deadline Volucer applies to an origin, and it is deliberately only half of one: an origin that
+  accepts the connection and never answers is a wedged process, while a response that takes ten
+  minutes is a body being streamed. A whole-exchange deadline would kill SSE and large downloads,
+  so the body is not bounded by it. `stream_idle_timeout_ms` is the other half — see below.
+
+  Absent means no deadline, and that is the default: this key arrived after the backend did, so a
+  deployment that upgrades keeps waiting exactly as long as it did before. `0` is refused on both
+  keys, the same as on the other four backend kinds.
 - Upstreams require an HTTP listener. A configuration with an upstream but no
   `server.http` listener is invalid.
 - Backends are restart-only during reload. See [Operations](11-OPERATIONS.md).
 - WebSockets are not supported; SSE is supported.
+
+### Request deadlines
+
+```toml
+[backends.node]
+kind = "upstream"
+origin = "http://127.0.0.1:3000"
+request_timeout_ms = 5000          # time to the response head
+stream_idle_timeout_ms = 30000     # optional: the longest gap between body chunks
+```
+
+| Key | Default | Bounds |
+|---|---|---|
+| `request_timeout_ms` | absent — no deadline | Connecting and receiving the response **head**. Expiry is a `504`, like the other backends' deadline. |
+| `stream_idle_timeout_ms` | absent — never | The gap **between body frames**, re-armed after each one. Expiry truncates the response as an error; it never ends it cleanly, because a clean end would tell the client it had the whole body. |
+
+The two are separate because the failures they describe are separate, and a deployment routinely
+wants one without the other. A server-sent-events endpoint needs `stream_idle_timeout_ms` unset and
+still benefits from a head deadline; a file-download origin wants both. The idle deadline is
+**per gap, not for the body as a whole**: a 1 GB download legitimately takes longer than any number
+an operator would name, so what a timeout can honestly mean is "the origin stopped producing".
+
+Volucer does not kill the process for either deadline — it stops waiting and answers. Restarting a
+wedged origin is the origin's own supervisor's job, unless you used `command` above.
 
 ## Large responses: what each backend does
 

@@ -184,6 +184,13 @@ pub struct ResolvedSite {
     /// `None` is "send no header" — either nobody asked for one, or this site turned off a policy
     /// it would otherwise inherit. Sent only over TLS; see [`HstsPolicy`].
     pub hsts: Option<crate::config::HstsPolicy>,
+    /// This site's own rate limit, if it stated one.
+    ///
+    /// Carried as the *configuration table* rather than a built policy, because the policies are
+    /// built once into a [`crate::ratelimit::RouteLimits`] that a reload can hand to its successor,
+    /// and the site is what names them. `None` is the ordinary case and means only the deployment's
+    /// limit applies.
+    pub rate_limit: Option<crate::config::RateLimitConfig>,
 }
 
 /// The site table, with the `[server]` values it falls back to.
@@ -279,6 +286,10 @@ impl Sites {
                 .hsts
                 .as_ref()
                 .and_then(|hsts| hsts.resolved(None)),
+            // `[server]` *is* the deployment's own table, so the process-wide limit is not repeated
+            // here: it is consulted before the site is resolved, and a second copy of it would be a
+            // second bucket for every client.
+            rate_limit: None,
         };
         suppress_unused_static_layer(
             &mut default,
@@ -724,6 +735,11 @@ fn resolve_site(
             Some(hsts) => hsts.resolved(default_hsts),
             None => default_hsts.cloned(),
         },
+        // **Not inherited**, and that is the difference from every key above it. A limit is additive
+        // to the deployment's, not a default it replaces: inheriting `[server.rate_limit]` here would
+        // make the site's own bucket a copy of the process-wide one, and a site that states nothing
+        // would pay a second identical gate for no protection at all.
+        rate_limit: site.rate_limit.clone(),
     }
 }
 

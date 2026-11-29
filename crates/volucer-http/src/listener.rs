@@ -2505,6 +2505,60 @@ fn header_str<'a>(headers: &'a hyper::HeaderMap, name: &str) -> Option<&'a str> 
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
+/// Ask one rate limit whether this request may proceed.
+///
+/// `Ok(())` admits it, `Err` is the refusal the caller returns. Shared by the process-wide limit
+/// (consulted before routing) and by the site and route limits (consulted after), which is the point:
+/// a second gate that computed its identity, its gRPC mapping or its `Retry-After` differently from
+/// the first would be a second policy rather than a second limit.
+///
+/// **A limited gRPC call is refused as a gRPC failure, not as an HTTP 429.** The protocol is known
+/// here and cannot be recovered later — `error_response` sees only the error — so the branch is
+/// decided while the headers are still in hand. `RESOURCE_EXHAUSTED` is the specification's retryable
+/// code, which is the same instruction the HTTP side's `Retry-After` carries; a 429 is unreadable to
+/// a gRPC client, which reports "unexpected HTTP status" and never retries. `Retry-After` has no gRPC
+/// equivalent and is not lost: it goes to the log with the rest of the failure.
+fn check_limit(
+    limit: &volucer_core::RateLimitPolicy,
+    headers: &hyper::HeaderMap,
+    resolved_peer: Option<std::net::IpAddr>,
+) -> Result<()> {
+    let identity = match limit.key() {
+        volucer_core::KeyMode::Global => Some(volucer_core::Identity::Global),
+        volucer_core::KeyMode::Ip => resolved_peer.map(volucer_core::Identity::Address),
+        volucer_core::KeyMode::Header => Some(volucer_core::Identity::Header(
+            limit
+                .header()
+                .and_then(|name| header_str(headers, name))
+                .unwrap_or_default(),
+        )),
+    };
+    // An IP-keyed limit with no peer address has no identity, so there is no bucket and no decision
+    // to make. The alternative would be one bucket shared by every caller on a unix socket, which
+    // reads as a working per-caller limit and is a global one.
+    let Some(verdict) = identity.map(|identity| limit.check(identity, Instant::now())) else {
+        return Ok(());
+    };
+    let volucer_core::Verdict::Limited { retry_after, .. } = verdict else {
+        return Ok(());
+    };
+
+    if volucer_upstream::is_grpc(headers) {
+        return Err(HttpError::Grpc {
+            status: volucer_upstream::GrpcStatus::ResourceExhausted,
+            reason: format!(
+                "the {} rate limit refused this call; retry in {}s",
+                limit.key().as_str(),
+                retry_after.as_secs().max(1)
+            ),
+        });
+    }
+    Err(HttpError::RateLimited {
+        key: limit.key(),
+        retry_after,
+    })
+}
+
 /// The name this request was addressed to: `Host`, or the URI's authority when there is no
 /// `Host`.
 ///
@@ -2703,44 +2757,7 @@ async fn prepare(
     // identity and the request is not counted. The alternative would be one bucket shared by every
     // caller on the socket, which reads as a working per-caller limit and is a global one.
     if let Some(limit) = front_end.rate_limit.load().as_ref() {
-        let identity = match limit.key() {
-            volucer_core::KeyMode::Global => Some(volucer_core::Identity::Global),
-            volucer_core::KeyMode::Ip => resolved_peer.map(volucer_core::Identity::Address),
-            volucer_core::KeyMode::Header => Some(volucer_core::Identity::Header(
-                limit
-                    .header()
-                    .and_then(|name| header_str(&parts.headers, name))
-                    .unwrap_or_default(),
-            )),
-        };
-        // An IP-keyed limit with no peer address has no identity, so there is no bucket and no
-        // decision to make. See the comment above.
-        let verdict = identity.map(|identity| (identity, limit.check(identity, Instant::now())));
-        if let Some((_, volucer_core::Verdict::Limited { retry_after, .. })) = verdict {
-            // **A limited gRPC call is refused as a gRPC failure, not as an HTTP 429.** The protocol
-            // is known here and cannot be recovered later — `error_response` sees only the error,
-            // and the request has been consumed by this point — so the branch is decided while the
-            // headers are still in hand. `RESOURCE_EXHAUSTED` is the specification's retryable
-            // code, which is the same instruction the HTTP side's `Retry-After` carries; a 429 is
-            // unreadable to a gRPC client, which reports "unexpected HTTP status" and never retries.
-            //
-            // `Retry-After` has no gRPC equivalent and is not lost: it is written to the log with
-            // the rest of the failure, where the operator reads it.
-            if volucer_upstream::is_grpc(&parts.headers) {
-                return Err(HttpError::Grpc {
-                    status: volucer_upstream::GrpcStatus::ResourceExhausted,
-                    reason: format!(
-                        "the {} rate limit refused this call; retry in {}s",
-                        limit.key().as_str(),
-                        retry_after.as_secs().max(1)
-                    ),
-                });
-            }
-            return Err(HttpError::RateLimited {
-                key: limit.key(),
-                retry_after,
-            });
-        }
+        check_limit(limit, &parts.headers, resolved_peer)?;
     }
 
     // The site is resolved before the redirect, because **the redirect is per site**: a site bound
@@ -2834,7 +2851,27 @@ async fn prepare(
     // and the two layers could disagree about which subtree they were serving. One selection,
     // used by both, is the same rule the `skip_stat` work established: two answers to one
     // question is the drift.
-    let route = volucer_core::config::select_route(&site.routes, host, parts.uri.path());
+    let (route, route_index) =
+        match volucer_core::config::select_route_indexed(&site.routes, host, parts.uri.path()) {
+            Some((route, index)) => (Some(route), Some(index)),
+            None => (None, None),
+        };
+
+    // **The second gate, and it is deliberately here rather than beside the first.** The process-wide
+    // limit was consulted before the site was known, so that a refused request cost a map lookup
+    // rather than the `stat` and the body it meant to spend. These limits cannot be consulted there —
+    // they are named by the site and the route, which *are* the routing decision — so they are
+    // applied the moment routing produces an answer and before anything else costs work.
+    //
+    // Additive: the deployment's limit is still in force above, and this only ever adds a bucket. See
+    // `volucer_core::route_limits` for why a route can narrow the allowance but never loosen it.
+    //
+    // The route's limit wins over its site's when both exist, and the reason is the route table's
+    // own — the more specific answer applies — rather than both applying, which would make the
+    // site's limit an unavoidable floor under every route that tried to be tighter.
+    if let Some(limit) = state.route_limits().effective(resolved.site, route_index) {
+        check_limit(limit, &parts.headers, resolved_peer)?;
+    }
 
     // A redirect answers the request here and reaches neither layer below. It is placed **after
     // the route is selected and before the static layer**, which is the only position that makes
@@ -2934,6 +2971,19 @@ async fn prepare(
         .and_then(|route| route.backend.clone())
         .unwrap_or_else(|| front_end.dispatcher.default_backend().to_string());
 
+    // **The one place a route may change the path a backend receives.** Validated at startup to be
+    // impossible for a backend that resolves scripts, so this cannot produce a `SCRIPT_FILENAME` for
+    // a file the client did not name — it only ever applies on the two paths that read the path as a
+    // URL. Computed once, here, because both of them start from this decision.
+    let strip_prefix: Option<String> = route.filter(|route| route.strip_prefix).and_then(|route| {
+        let target = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        volucer_core::config::strip_route_prefix(target, route.path_prefix.as_deref())
+    });
+
     // A gRPC call leaves this function twice as often as a plain request does, so the one answer is
     // decided here rather than at each of them.
     let is_grpc = volucer_upstream::is_grpc(&parts.headers);
@@ -2961,6 +3011,7 @@ async fn prepare(
             remote_addr.as_deref(),
             cleartext,
             outbound_traceparent,
+            strip_prefix,
         )
         .await;
     }
@@ -3157,6 +3208,7 @@ async fn prepare(
                 outbound_traceparent.as_deref(),
                 &front_end,
                 skips_stat,
+                strip_prefix.as_deref(),
             )
         } else {
             // Taken before `front_end` is cloned into the closure: `Arc::clone` needs a reference,
@@ -3172,6 +3224,7 @@ async fn prepare(
             let prepare_body = body;
             let prepare_remote = remote_addr.clone();
             let prepare_traceparent = outbound_traceparent.clone();
+            let prepare_strip = strip_prefix.clone();
             tokio::task::spawn_blocking(move || {
                 prepare_request(
                     &prepare_parts,
@@ -3183,6 +3236,7 @@ async fn prepare(
                     prepare_traceparent.as_deref(),
                     &prepare_front_end,
                     skips_stat,
+                    prepare_strip.as_deref(),
                 )
             })
             .await
@@ -3554,6 +3608,11 @@ fn sendfile_header(stdout: &[u8]) -> Option<(&'static str, String)> {
 /// and it is stated in the README beside the limit rather than only here — with one exception that
 /// is stated where it happens: the HTTP/3 transport has no choice but to buffer, so its own
 /// `max_body_bytes` does apply there, and `http3.rs` says so.
+///
+/// `strip_prefix` carries a route's rewritten target, or `None` when the client's path is forwarded
+/// as asked. It is a parameter rather than resolved here because the route table is the caller's:
+/// this function sees one backend and no routes, which is the same reason `backend` arrives by name.
+#[allow(clippy::too_many_arguments)]
 async fn upstream(
     front_end: &Arc<FrontEnd>,
     backend: &str,
@@ -3562,12 +3621,21 @@ async fn upstream(
     remote_addr: Option<&str>,
     cleartext: bool,
     outbound_traceparent: Option<String>,
+    strip_prefix: Option<String>,
 ) -> Result<Response<ResponseBody>> {
-    let uri = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str().parse::<hyper::Uri>())
-        .unwrap_or_else(|| "/".parse())
+    // The path the origin is asked for. A route with `strip_prefix` has already removed its own
+    // prefix — see `prepare` — so this is the client's path or the rewritten one, never both. The
+    // parse is of the *rewritten* string, because an origin receiving a malformed target is a
+    // backend failure rather than a client's fault once we have edited it.
+    let target = strip_prefix.as_deref().unwrap_or_else(|| {
+        parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/")
+    });
+    let uri = target
+        .parse::<hyper::Uri>()
         .map_err(|err| HttpError::BadRequest(format!("the request path is not a URI: {err}")))?;
 
     // The listener carries the peer's *address* — an IP with no port, and the port of an incoming
@@ -3634,6 +3702,8 @@ async fn upstream(
         body.into_upstream(),
         peer,
         cleartext,
+        front_end.dispatcher.forwarded_for(),
+        front_end.dispatcher.stripped_headers(backend),
     );
 
     // A gRPC call, so a failure has to be reported the way gRPC reports one: HTTP 200 with a status
@@ -3909,6 +3979,7 @@ fn prepare_request(
     outbound_traceparent: Option<&str>,
     front_end: &FrontEnd,
     skips_stat: bool,
+    strip_prefix: Option<&str>,
 ) -> std::result::Result<(String, volucer_fcgi::Request), BackendFailure> {
     let mut cgi_request = if skips_stat {
         to_cgi_routed(
@@ -3934,6 +4005,40 @@ fn prepare_request(
         .dispatcher
         .backend_for_routes(routes, &cgi_request)
         .to_string();
+    // **The path a `worker` or `attach` backend reads, rewritten once the route has decided.** The
+    // CGI environment carries the target twice — `REQUEST_URI` is what the client asked for and
+    // `PATH_INFO` is what the application dispatches on — and both have to move together or an
+    // application that builds a URL from one and routes on the other disagrees with itself.
+    //
+    // `SCRIPT_FILENAME` and `SCRIPT_NAME` are deliberately untouched: `Config::validate` refuses
+    // `strip_prefix` on a backend that resolves scripts, so a request reaching here named no file
+    // for the router to have resolved. A backend kind that did would be a startup error, not a
+    // request-time surprise.
+    if let Some(target) = strip_prefix {
+        set_cgi_param(&mut cgi_request, "REQUEST_URI", target);
+        // The path half only: `PATH_INFO` is not a URI and a query in it would make an application
+        // that appends it to a link produce `/api/send?x=1?y=2`.
+        let path_only = target.split('?').next().unwrap_or(target);
+        set_cgi_param(&mut cgi_request, "PATH_INFO", path_only);
+    }
+    // **The header the client may not assert, dropped before the backend reads it.** Applied here
+    // rather than inside `to_cgi` because the list is a property of the *backend*, and the backend
+    // is only known once the route table has chosen it — which happens on the line above. This is
+    // also the one point both preparation branches pass through, so the hop-less path and the
+    // `spawn_blocking` path cannot strip differently.
+    //
+    // The rule itself lives in `volucer-core` because the FastCGI front-end applies it to the same
+    // names in the same CGI spelling, and one implementation is what makes "stripped" mean the same
+    // thing on both protocols.
+    let stripped = front_end.dispatcher.stripped_headers(&selected);
+    let removed = volucer_core::strip::remove_from_params(&mut cgi_request.params, stripped);
+    if removed > 0 {
+        tracing::debug!(
+            backend = %selected,
+            removed,
+            "dropped client-supplied request headers before dispatch"
+        );
+    }
     front_end
         .dispatcher
         .inject_rpc_params(&selected, &mut cgi_request);

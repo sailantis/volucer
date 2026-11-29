@@ -257,15 +257,16 @@ reaches this server, so `error_page` in `nginx.conf` is still the right place fo
 
 ## The worker-control routes
 
-Worker-control routes are absent by default. To expose them, name the methods under
-`[status.workers]`:
+Worker-control routes are absent by default. To expose them, name the methods under `allow` on the
+`[status]` table:
 
 ```toml
 [status]
 listen = "127.0.0.1:2114"
-
-[status.workers]
 allow = ["workers.list", "workers.reset", "workers.restart"]
+
+[status.metrics]
+path = "/metrics"          # a sibling table may follow the key in any order
 ```
 
 ```sh
@@ -273,6 +274,9 @@ curl -sf http://127.0.0.1:2114/workers | jq        # the list
 curl -sf -XPOST http://127.0.0.1:2114/workers/3/reset
 curl -sf -XPOST http://127.0.0.1:2114/workers/restart   # roll application code
 ```
+
+The same list without the tooling: `volucer workers list --config …` prints it as a table and
+`--json` prints the route's bytes. See [Rolling application code](11-OPERATIONS.md#rolling-application-code).
 
 **`allow` is a grant of methods, not a switch.** `allow = ["workers.list"]` publishes the list and
 answers `404` to a reset, so an operator or a dashboard can see a pool without the file arming a

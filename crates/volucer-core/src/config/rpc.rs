@@ -121,7 +121,7 @@ impl RpcConfig {
     pub fn validate(&self) -> std::result::Result<(), String> {
         let listener = parse_listener(&self.listen).map_err(|err| format!("rpc.listen: {err}"))?;
 
-        // A TCP listener has to be loopback, and the rule is the one `[status.workers]`
+        // A TCP listener has to be loopback, and the rule is the one `[status] allow`
         // already follows — with a stronger reason, because every path on this socket mutates
         // something. A unix socket needs no such check: its permissions are the operator's access
         // control, and they set them with `chmod` on a path they chose, which is a decision this

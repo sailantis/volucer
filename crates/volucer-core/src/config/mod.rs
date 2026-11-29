@@ -55,6 +55,7 @@ pub use listener::*;
 pub use metrics::*;
 pub use paths::*;
 pub use rpc::*;
+pub use rules::strip_route_prefix;
 pub use server::*;
 pub use services::*;
 pub use sites::*;

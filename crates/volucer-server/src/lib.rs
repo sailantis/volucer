@@ -28,6 +28,7 @@ pub use calls::{
     WorkerStatus, WorkersNamespace,
 };
 pub use dispatch::Dispatcher;
+pub use dispatch::ManagedPool;
 pub use dispatch::PoolDirectory;
 // For `serve` to declare a deployment's `[metrics.collect]` names in the process registry before the
 // listener exists, and for the pool tests to call the same function rather than copy it.
@@ -40,7 +41,7 @@ pub use listener::{FastCgiListener, Limits, ShutdownHandle, Stats};
 pub use params::{decode_base64, encode_base64, Params};
 pub use pool::{CgiPool, Delivery};
 pub use relay::Relayed;
-pub use respawn::{RespawnReport, Unmanaged};
+pub use respawn::{RespawnReport, RespawnSelector, RespawnTarget, Unmanaged};
 pub use rpc::{new_secret, RpcGrants, RpcListener, RpcStats, RpcStopHandle, Token, TokenHandler};
 pub use upstream_pool::Supervisor;
 pub use worker_pool::WorkerPool;

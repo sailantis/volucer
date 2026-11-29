@@ -194,6 +194,31 @@ pub struct SpawnCgiConfig {
     #[serde(default)]
     pub request_timeout_ms: Option<u64>,
 
+    /// How many slots may have a replacement running beside them during a roll. **One by default.**
+    ///
+    /// A graceful replacement boots a new master before it stops the old one, because `php-cgi` can
+    /// only bind one listener and two cannot share an address — see [`Self::socket`]. That doubles the
+    /// processes of every slot it touches, so this is the knob that decides how much of the
+    /// green/blue cost is paid at once: one slot's tree, or the whole pool's.
+    ///
+    /// It defaults to one rather than to the pool's width on purpose. A roll that hands over
+    /// everything at once peaks at **twice** the memory for the duration, which on a memory-sized
+    /// host is an OOM kill of exactly the processes serving traffic. One at a time peaks at one extra
+    /// slot, and a deployment with the headroom can raise it.
+    ///
+    /// `0` is refused: it would mean "never hand over", which is not a roll.
+    #[serde(default)]
+    pub overlap_slots: Option<u32>,
+
+    /// How long a replaced generation may keep serving before it is killed, in milliseconds.
+    ///
+    /// A retiring master is stopped the moment its slot reports no request in flight, which is the
+    /// ordinary case and needs no bound. This is for the one that never arrives — a request already
+    /// past `request_timeout_ms` still holds the slot — so that a stuck request costs one slot's
+    /// replacement rather than stalling the sweep for ever. Defaults to `request_timeout_ms`.
+    #[serde(default)]
+    pub drain_timeout_ms: Option<u64>,
+
     /// Working directory for each started process.
     ///
     /// The key `worker`, a job consumer and `upstream` already have, and its absence here was
@@ -244,6 +269,11 @@ pub struct SpawnCgiConfig {
     /// is what a token from this backend entitles it to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
+
+    /// Request headers this CGI pool must never receive from a client. See
+    /// [`UpstreamConfig::strip_headers`](super::UpstreamConfig::strip_headers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strip_headers: Vec<String>,
 }
 
 fn default_bind_host() -> String {

@@ -189,6 +189,55 @@ pub struct UpstreamConfig {
     /// the alternative is an operator discovering by experiment.
     #[serde(default = "default_upstream_idle_timeout_ms")]
     pub idle_timeout_ms: u64,
+
+    /// How long this origin has to start answering, in milliseconds.
+    ///
+    /// The key every other backend kind already has, and its absence here was an inconsistency
+    /// rather than a decision: a `worker`, `attach`, `external` and `spawn_cgi` backend all bound a
+    /// request, while an origin that accepted a connection and then never produced a response head
+    /// held that connection for as long as it liked. `0` is refused for the same reason it is
+    /// refused on the other four — see [`BackendConfig::request_timeout`].
+    ///
+    /// # What it bounds, and what it deliberately does not
+    ///
+    /// **It bounds the wait for the response head, not the whole exchange.** That is the line
+    /// between "this origin is wedged" and "this response is long", and only the first is a
+    /// deadline's business. A whole-exchange deadline would kill server-sent events and a
+    /// multi-gigabyte download halfway through, both of which
+    /// [the upstream backend exists to support](https://github.com/sailantis/volucer/blob/main/docs/02-BACKENDS.md).
+    ///
+    /// [`Self::stream_idle_timeout_ms`] is the other half, for an origin that answers and then goes
+    /// quiet mid-body.
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+
+    /// How long a response body may stall before the request is abandoned, in milliseconds.
+    ///
+    /// Absent, and that is the default, means a body is never abandoned for silence — which keeps
+    /// server-sent events working, since an idle SSE stream is *supposed* to be quiet for minutes.
+    /// Naming a number is a deployment saying "my origin streams, but a stall this long means it has
+    /// gone away rather than that it has nothing to say".
+    ///
+    /// Named for the gap between chunks rather than for the body as a whole, for the reason
+    /// [`crate::config::ExternalConfig`] gives about relayed responses: a large body legitimately
+    /// takes longer than any fixed deadline, so what a timeout can honestly mean is "the origin
+    /// stopped producing". `0` is refused, like `request_timeout_ms`.
+    #[serde(default)]
+    pub stream_idle_timeout_ms: Option<u64>,
+
+    /// Request headers this origin must never receive from a client.
+    ///
+    /// The one decision Volucer cannot make on the operator's behalf. A name such as
+    /// `CF-Connecting-IP` is the truth behind Cloudflare and a fabrication anywhere else, and this
+    /// server cannot tell which deployment it is in — only the operator knows what sits in front.
+    /// Naming a header here says the origin must never believe it from a client.
+    ///
+    /// **Applied before this server writes its own `X-Forwarded-*`**, so naming `X-Forwarded-For`
+    /// yields exactly the resolved address rather than nothing. Names are matched
+    /// case-insensitively; a name that is blank is refused, because a typo in a removal list fails
+    /// silently in the dangerous direction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strip_headers: Vec<String>,
 }
 
 /// How long a pooled origin connection is kept when the configuration says nothing.
@@ -281,6 +330,9 @@ impl UpstreamConfig {
             ready_timeout_ms: default_upstream_ready_timeout_ms(),
             services: Vec::new(),
             idle_timeout_ms: default_upstream_idle_timeout_ms(),
+            request_timeout_ms: None,
+            stream_idle_timeout_ms: None,
+            strip_headers: Vec::new(),
         }
     }
 
@@ -291,6 +343,33 @@ impl UpstreamConfig {
     /// `Config::validate` enforces.
     pub fn restart_policy(&self) -> UpstreamRestart {
         self.restart.unwrap_or(UpstreamRestart::OnFailure)
+    }
+
+    /// How long this origin has to produce a response head, or `None` for no deadline.
+    ///
+    /// The one resolution of [`Self::request_timeout_ms`]'s `None`, so the client, `check` and the
+    /// documentation cannot disagree about what an absent key means. `None` is the honest default
+    /// here rather than a number: this key is new, and inventing a thirty-second deadline for every
+    /// deployment that upgrades would turn a slow origin into a 504 after a `cargo install`.
+    ///
+    /// A `Some(0)` is refused by [`Config::validate`] and by
+    /// [`crate::config::BackendConfig::request_timeout`], so it never reaches a caller that resolved
+    /// the value — the two paths are the same rule, checked where the file is read and where the
+    /// client is built.
+    pub fn request_timeout(&self) -> Option<std::time::Duration> {
+        self.request_timeout_ms
+            .filter(|millis| *millis > 0)
+            .map(std::time::Duration::from_millis)
+    }
+
+    /// How long a body may stall before the request is abandoned, or `None` for never.
+    ///
+    /// Resolved the same way [`Self::request_timeout`] is, and absent is the default that keeps an
+    /// idle server-sent-events stream alive.
+    pub fn stream_idle_timeout(&self) -> Option<std::time::Duration> {
+        self.stream_idle_timeout_ms
+            .filter(|millis| *millis > 0)
+            .map(std::time::Duration::from_millis)
     }
 }
 

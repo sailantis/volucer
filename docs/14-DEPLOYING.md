@@ -72,10 +72,7 @@ it is the same protection `[status]` uses for every other route:
 
 ```toml
 [status]
-listen = "127.0.0.1:2114"
-
-[status.workers]
-allow = ["workers.restart"]
+listen = "127.0.0.1:2114"\nallow = ["workers.restart"]
 ```
 
 `workers.restart` is the only grant the sweep needs: the command posts to
@@ -196,15 +193,16 @@ than a longer loop.
 | Backend              | A sweep…                                                                      |
 | -------------------- | ----------------------------------------------------------------------------- |
 | `worker`             | replaces each idle slot's process, in place                                    |
-| `spawn_cgi`          | replaces each idle slot's process **on its own address**                       |
+| `spawn_cgi`          | boots a successor on a versioned address, swaps, then drains the old master   |
 | `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
 | `attach` (no `command`) | re-dials nothing — the master is somebody else's; reported as *unmanaged*   |
-| `external` (php-fpm) | does nothing — reload php-fpm instead (`SIGHUP`/`USR2` to its own master)      |
+| `external` (php-fpm) | runs the backend's `reload` command, or does nothing (reload php-fpm yourself) |
 | `upstream`           | restarts the origin **if** volucer supervises it; in-flight requests are lost  |
 
-`external` and an **unsupervised** `attach` are reported as *unmanaged*, with the reason, rather
-than counted as success. A `spawn_cgi` slot keeps its address across a replacement, which is why
-the sweep can run without closing a listener.
+`external` with no `reload`, and an **unsupervised** `attach`, are reported as *unmanaged* with the
+reason rather than counted as success. A `spawn_cgi` slot hands over to a successor on its own new
+address, which is why the sweep runs without a listener ever closing — see
+[rolling application code](11-OPERATIONS.md#rolling-application-code).
 
 An `upstream` origin is the one kind that cannot be rolled without losing requests: it serves
 many at once and has no idle state, so the restart is announced and the origin's readiness gate

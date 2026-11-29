@@ -400,7 +400,17 @@ pub struct ServerConfig {
 /// client are two buckets, and a route table would need the policy's name in the key. RoadRunner
 /// has the same restriction and states it. A deployment that needs several limits puts a second
 /// proxy in front, or waits for this to grow a route table.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// **A route and a site may each state their own limit**, and each is *additive*: the process limit
+/// is consulted before routing, and a matched route's limit is a second gate after it. Two policies
+/// over one client are two buckets rather than one shared counter, because a
+/// [`RateLimitPolicy`](crate::ratelimit::RateLimitPolicy) owns its own table — which is what made
+/// this a configuration key rather than a redesign of the limiter.
+///
+/// What is still impossible, deliberately, is a route that *loosens* the deployment's limit. That
+/// would need the process limit consulted after routing, and it is consulted before routing so that
+/// a refused request costs a map lookup rather than the `stat` or the body it meant to spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Who a bucket belongs to: `"ip"` (the default), `"header"`, or `"global"`.
@@ -451,6 +461,34 @@ pub struct RateLimitConfig {
 
 fn default_rate_interval_ms() -> u64 {
     1000
+}
+
+impl RateLimitConfig {
+    /// Build the policy this table describes, or say why it is not usable.
+    ///
+    /// `where_` is the configuration path the table was written at — `server.rate_limit`,
+    /// `sites.blog.rate_limit`, a route's — and it is a parameter because the refusal has to name
+    /// the line the operator can go and fix. A message that named only the value would be one an
+    /// operator with three limits has to guess about.
+    ///
+    /// One builder for all three places a limit may appear, so the rule (what `burst` defaults to,
+    /// which keys are refused together, what a blank header means) cannot be written twice and
+    /// disagree. [`ServerConfig::rate_limiter`] is the same function, reached through the deployment's
+    /// own table.
+    pub fn policy(
+        &self,
+        where_: &str,
+    ) -> std::result::Result<crate::ratelimit::RateLimitPolicy, String> {
+        crate::ratelimit::RateLimitPolicy::new(
+            self.key,
+            self.header.as_deref(),
+            self.rate,
+            std::time::Duration::from_millis(self.interval_ms),
+            self.burst,
+            self.max_entries,
+        )
+        .map_err(|reason| format!("{where_}: {reason}"))
+    }
 }
 
 /// Which addresses may reach this server, as an ordered rule list.
@@ -560,7 +598,82 @@ pub struct ProxyConfig {
     /// usable without a code change.
     #[serde(default)]
     pub trusted_headers: Vec<String>,
+
+    /// Whether the address headers are **appended to** or **replaced** on the way to a backend.
+    ///
+    /// `"append"` (the default) keeps whatever the client sent and adds this server's own address
+    /// after it, so the true client is the *last* element. That is the rule a correct origin
+    /// follows — walk right to left, skip the hops you know, take the first you do not — and it is
+    /// the safe default because it never destroys information.
+    ///
+    /// The cost of the default is that it only works if the origin knows the rule. An origin that
+    /// reads the *first* element — which is what an application does when it has no
+    /// trusted-proxy setting at all, Umami's `X-Forwarded-For` handling and PHP's
+    /// `$_SERVER['HTTP_X_FORWARDED_FOR'][0]` being two — reads the client's own claim, so a client
+    /// that sends `X-Forwarded-For: 1.2.3.4` is believed. `"replace"` is the answer for that
+    /// deployment: the client's value is discarded and only the resolved address is written, so
+    /// first-element and last-element readers agree because there is one element.
+    ///
+    /// # What `"replace"` discards, exactly
+    ///
+    /// Every header this table would *read* — `trusted_headers`, plus the family's standard names
+    /// (`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded`) — not only
+    /// `X-Forwarded-For`. Leaving `X-Forwarded-Proto` or a CDN's `Cf-Connecting-Ip` in place would
+    /// leave the client able to assert an address through the header an origin happens to prefer,
+    /// which is the same defect one name over.
+    ///
+    /// # It is not a substitute for trusting the right things
+    ///
+    /// Replacing makes an origin that reads left-most correct. It does **not** make a header this
+    /// server never resolved safe, and it says nothing about an origin that prefers a name this
+    /// table does not resolve at all. Where those are a problem, name them in the backend's
+    /// `strip_headers`.
+    #[serde(default)]
+    pub forwarded_for: ForwardedFor,
 }
+
+/// Whether the address headers are appended to or replaced. See [`ProxyConfig::forwarded_for`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedFor {
+    /// Keep the client's value and add ours after it. The safe default.
+    #[default]
+    Append,
+    /// Discard the client's value and write only the resolved address.
+    Replace,
+}
+
+impl ForwardedFor {
+    /// The mode, as `volucer check` prints it.
+    pub fn describe(self) -> &'static str {
+        match self {
+            ForwardedFor::Append => "append (the client's value is kept, ours follows)",
+            ForwardedFor::Replace => "replace (only the resolved address is written)",
+        }
+    }
+
+    /// Whether a client-supplied address header survives this mode.
+    pub fn keeps_the_clients_value(self) -> bool {
+        matches!(self, ForwardedFor::Append)
+    }
+}
+
+/// The header names an address chain arrives in, and the ones [`ForwardedFor::Replace`] discards.
+///
+/// One list for both front-ends and for every backend kind, because it is one statement: these are
+/// the names by which a client can try to say where it came from. A name that only the HTTP path
+/// dropped would leave a `worker` deployment asserting an address the `upstream` next to it does
+/// not, which is the divergence this whole phase exists to remove.
+///
+/// `X-Forwarded-Host` and `-Proto` are here even though they name no address: `"replace"` means the
+/// client's *claim about the hop* is discarded, and a client that could keep claiming `proto=https`
+/// while its address was normalised would only have moved the problem one header sideways.
+pub const ADDRESS_HEADERS: &[&str] = &[
+    "Forwarded",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+];
 
 /// The access log's destination and shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1119,6 +1232,42 @@ impl ServerConfig {
             .map_err(|reason| format!("server.proxy.trusted_subnets: {reason}"))
     }
 
+    /// Whether the address headers are appended to or replaced on their way to a backend.
+    ///
+    /// `Append` when there is no `[server.proxy]` table, which is the mode that changes nothing:
+    /// a deployment that never mentioned the table keeps writing the client's value followed by
+    /// its own.
+    pub fn forwarded_for(&self) -> crate::config::ForwardedFor {
+        self.proxy
+            .as_ref()
+            .map_or(crate::config::ForwardedFor::Append, |proxy| {
+                proxy.forwarded_for
+            })
+    }
+
+    /// The header names a client's own value must be dropped from before a backend sees it.
+    ///
+    /// `[server.proxy].forwarded_for = "replace"` contributes the standard four, and each backend
+    /// contributes its own `strip_headers` — because the two answer different questions. `replace`
+    /// is about the *address* this server resolved; `strip_headers` is about a name this server
+    /// cannot resolve at all, such as a CDN's `CF-Connecting-IP`, which is correct behind that CDN
+    /// and forged without one. Only the operator knows which they have.
+    ///
+    /// Returned as a set of names that are compared **case-insensitively**, which is what a header
+    /// name is. The order is irrelevant: this is a removal list.
+    pub fn stripped_headers(&self, backend: &BackendConfig) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if !self.forwarded_for().keeps_the_clients_value() {
+            names.extend(
+                crate::config::ADDRESS_HEADERS
+                    .iter()
+                    .map(|name| (*name).to_string()),
+            );
+        }
+        names.extend(backend.strip_headers().iter().cloned());
+        names
+    }
+
     /// The rate-limit policy this deployment asks for, or the reason it is not usable.
     ///
     /// `Ok(None)` when there is no `[server.rate_limit]` table, which is the default and means no
@@ -1133,16 +1282,7 @@ impl ServerConfig {
         let Some(limit) = &self.rate_limit else {
             return Ok(None);
         };
-        crate::ratelimit::RateLimitPolicy::new(
-            limit.key,
-            limit.header.as_deref(),
-            limit.rate,
-            std::time::Duration::from_millis(limit.interval_ms),
-            limit.burst,
-            limit.max_entries,
-        )
-        .map(Some)
-        .map_err(|reason| format!("server.rate_limit: {reason}"))
+        limit.policy("server.rate_limit").map(Some)
     }
 
     /// The access policy this deployment asks for, or the reason it is not usable.

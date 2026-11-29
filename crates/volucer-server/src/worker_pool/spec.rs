@@ -242,6 +242,7 @@ impl Spec {
                 checksum: config.checksum,
                 transport: config.transport,
                 socket: config.socket.clone(),
+                strip_headers: Vec::new(),
             },
         )
     }
@@ -457,6 +458,7 @@ mod tests {
             measure_wait: false,
             transport: Default::default(),
             socket: Default::default(),
+            strip_headers: Vec::new(),
         }
     }
 
@@ -480,6 +482,7 @@ mod tests {
             ready_timeout_ms: None,
             restart_limit: None,
             restart_backoff_ms: None,
+            strip_headers: Vec::new(),
         }
     }
 

@@ -145,6 +145,7 @@ fn worker_config(workers: u32) -> Config {
                 measure_wait: false,
                 transport: Default::default(),
                 socket: None,
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()
@@ -884,7 +885,10 @@ fn unreachable_config() -> Config {
                 socket,
                 max_connections: None,
                 request_timeout_ms: None,
+                reload: None,
+                reload_timeout_ms: None,
                 services: Vec::new(),
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()
@@ -2306,6 +2310,9 @@ enum OriginBehaviour {
     /// written. The origin-side half of `[rpc]`: a FastCGI application reads a CGI param and an HTTP
     /// origin reads a header, and only a fixture on this side can prove the second.
     EchoCallPlane,
+    /// Answer with the request target the origin was asked for, verbatim. The one fixture that can
+    /// tell a rewritten path from an untouched one, which is the whole of a route's `strip_prefix`.
+    EchoTarget,
 }
 
 /// A test origin: a stdlib listener that answers every request the same way.
@@ -2456,6 +2463,24 @@ fn serve_origin(mut stream: TcpStream, behaviour: OriginBehaviour, seen: &Arc<At
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
         }
+        OriginBehaviour::EchoTarget => {
+            let raw = read_request(&mut stream, false);
+            let head = String::from_utf8_lossy(&raw);
+            // The request line's target, verbatim: `GET /api/send HTTP/1.1` gives `/api/send`. This
+            // is what the origin routes on, so it is the assertion `strip_prefix` needs.
+            let body = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("-")
+                .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
@@ -2537,6 +2562,71 @@ fn upstream_server(origin: &Origin, limits: HttpLimits) -> Option<Server> {
         limits,
         volucer_core::config::StaticConfig::default(),
     )
+}
+
+/// A listener whose one route to `origin` states `strip_prefix`, plus a second route that does not.
+///
+/// Two routes so the test can tell "the rewrite happened" from "every path was rewritten": a
+/// deployment where every request loses its prefix would pass a single-route assertion.
+fn strip_prefix_server(origin: &Origin) -> Option<Server> {
+    let mut config = upstream_config(origin);
+    config.server.routes = vec![
+        volucer_core::config::RouteConfig {
+            path_prefix: Some("/analytics".to_string()),
+            backend: Some("node".to_string()),
+            strip_prefix: true,
+            ..Default::default()
+        },
+        volucer_core::config::RouteConfig {
+            path_prefix: Some("/plain".to_string()),
+            backend: Some("node".to_string()),
+            ..Default::default()
+        },
+    ];
+    let routing = front_controller_routing();
+    let dispatcher = match Dispatcher::from_config(&config, routing.clone()) {
+        Ok(dispatcher) => dispatcher,
+        Err(err) => {
+            eprintln!("skipping: the upstream backend could not be built: {err}");
+            return None;
+        }
+    };
+    // **The site table from *this* config, not from `sites_for`.** A site carries its own routes,
+    // and the request path reads the site's table — so a fixture that built the sites from a second
+    // configuration would route every request by that one and the route keys here would be inert.
+    let sites = Arc::new(Sites::from_config(&config, &routing.document_root));
+    Server::start_sites(dispatcher, sites, HttpLimits::default())
+}
+
+#[test]
+fn a_route_strips_its_own_prefix_before_the_origin_sees_the_path() {
+    let origin = Origin::start(OriginBehaviour::EchoTarget);
+    let Some(server) = strip_prefix_server(&origin) else {
+        return;
+    };
+
+    // The rewrite: the origin routes on the target, so this is exactly what it would dispatch on.
+    let rewritten = get(&server.address, "/analytics/api/send?x=1");
+    assert_eq!(rewritten.status, 200, "{rewritten:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&rewritten.body),
+        "/api/send?x=1",
+        "the origin must be asked for the path without the prefix, query intact"
+    );
+
+    // The prefix alone becomes `/`, never the empty string — an origin cannot route `""`.
+    let root = get(&server.address, "/analytics");
+    assert_eq!(root.status, 200, "{root:?}");
+    assert_eq!(String::from_utf8_lossy(&root.body), "/");
+
+    // **The control**: the neighbouring route states no `strip_prefix`, so its path is untouched.
+    // Without this a proxy that rewrote every path would pass the assertions above.
+    let untouched = get(&server.address, "/plain/api/send");
+    assert_eq!(
+        String::from_utf8_lossy(&untouched.body),
+        "/plain/api/send",
+        "a route without the key must forward the client's path verbatim"
+    );
 }
 
 /// **The body cap does not apply to an upstream, and the same body to a CGI backend is still a
@@ -3558,6 +3648,218 @@ fn rate_limited_server(limit: volucer_core::RateLimitPolicy) -> Option<Server> {
     Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
 }
 
+/// A server whose static layer answers `/api/*` and whose route table states its own limit.
+///
+/// The static layer is deliberate: it answers without PHP, so a refusal cannot be confused with a
+/// backend failure and a request that reaches it is observable as a 200 — the same fixture reasoning
+/// the process-wide limit tests use, one level down. `/api` is a plain prefix with no `root`, so the
+/// path is joined as written and `/api/a.css` is served from `root/api/a.css`.
+fn route_limited_server(routes: &str) -> Option<Server> {
+    let root = static_root("route-limit");
+    std::fs::create_dir_all(root.join("api")).expect("create api");
+    for name in ["a.css", "b.css", "c.css", "d.css"] {
+        std::fs::write(root.join("api").join(name), "body { margin: 0 }")
+            .expect("write a css file");
+    }
+    let routing = Routing {
+        document_root: root.to_path_buf(),
+        front_controller: Some("index.php".to_string()),
+        ..Routing::default()
+    };
+    let text = format!(
+        "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n\
+         front_controller = \"index.php\"\n\
+         static_files = {{ enabled = true }}\n{routes}"
+    );
+    let config = volucer_core::config::Config::from_toml(&text).expect("the test's file parses");
+    config.validate().expect("a route limit validates");
+    let sites = Arc::new(Sites::from_config(&config, &routing.document_root));
+    let dispatcher = Dispatcher::from_config(&unreachable_config(), routing.clone())
+        .expect("a dispatcher that starts no process");
+    let handles = volucer_http::ReloadHandles::new(Arc::new(volucer_http::Registry::new(
+        volucer_http::SharedState::new((*sites).clone()),
+    )));
+    Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
+}
+
+#[test]
+fn a_route_limit_throttles_only_the_route_that_states_it() {
+    // The stated use: one expensive endpoint gets a tight allowance while the rest of the deployment
+    // is untouched. `/api` allows one request; `/assets/app.css` matches no route and must not be
+    // affected at all.
+    let Some(server) = route_limited_server(
+        "\n[[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
+         rate_limit = { rate = 1, interval_ms = 3600000, key = \"ip\" }\n",
+    ) else {
+        return;
+    };
+
+    assert_eq!(
+        get(&server.address, "/api/a.css").status,
+        200,
+        "the fixture must serve the route from disk so a refusal is unambiguous"
+    );
+    let refused = get(&server.address, "/api/b.css");
+    assert_eq!(refused.status, 429, "{refused:?}");
+    assert_eq!(refused.header("retry-after"), Some("3600"), "{refused:?}");
+
+    // **The half that makes a route limit usable**: a path that matched no route keeps working. A
+    // limit that throttled the whole site would be a deployment-wide limit written in the wrong
+    // place, which is what this key must not become.
+    for _ in 0..3 {
+        assert_eq!(
+            get(&server.address, "/assets/app.css").status,
+            200,
+            "an unlimited path must not be charged to the route's bucket"
+        );
+    }
+}
+
+#[test]
+fn a_route_limit_and_the_rest_of_the_site_are_independent_buckets_over_one_client() {
+    // Two buckets rather than one shared counter, which is the whole reason this is a config key
+    // rather than a redesign of the limiter: a policy owns its own table. The route's single token is
+    // spent, and the same client is still admitted to a path the route does not select.
+    let Some(server) = route_limited_server(
+        "\n[[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
+         rate_limit = { rate = 1, interval_ms = 3600000, key = \"ip\" }\n",
+    ) else {
+        return;
+    };
+
+    assert_eq!(get(&server.address, "/api/a.css").status, 200);
+    assert_eq!(
+        get(&server.address, "/api/b.css").status,
+        429,
+        "the route's single token is spent"
+    );
+    assert_eq!(
+        get(&server.address, "/assets/app.css").status,
+        200,
+        "an unmatched path must not have been charged to the route's bucket"
+    );
+}
+
+#[test]
+fn a_route_over_its_own_limit_does_not_spend_the_process_bucket() {
+    // The ordering rule the documentation promises: the process limit is consulted first and a route
+    // limit is additive. A route's refusal must therefore not consume the deployment's allowance —
+    // otherwise hitting one endpoint would push the process-wide limit over for everybody.
+    let root = static_root("route-limit-order");
+    std::fs::create_dir_all(root.join("api")).expect("create api");
+    for name in ["a.css", "b.css"] {
+        std::fs::write(root.join("api").join(name), "body { margin: 0 }")
+            .expect("write a css file");
+    }
+    let routing = Routing {
+        document_root: root.to_path_buf(),
+        front_controller: Some("index.php".to_string()),
+        ..Routing::default()
+    };
+    let text = format!(
+        "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n\
+         front_controller = \"index.php\"\n\
+         static_files = {{ enabled = true }}\n\
+         [server.rate_limit]\nrate = 100\ninterval_ms = 3600000\nburst = 100\n\
+         [[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
+         rate_limit = {{ rate = 1, interval_ms = 3600000, key = \"ip\" }}\n"
+    );
+    let config = volucer_core::config::Config::from_toml(&text).expect("parses");
+    config.validate().expect("validates");
+    let sites = Arc::new(Sites::from_config(&config, &routing.document_root));
+    let dispatcher = Dispatcher::from_config(&unreachable_config(), routing.clone())
+        .expect("a dispatcher that starts no process");
+    let limit = config
+        .server
+        .rate_limiter()
+        .expect("valid")
+        .expect("the table states one");
+    let handles = volucer_http::ReloadHandles::new(Arc::new(volucer_http::Registry::new(
+        volucer_http::SharedState::new((*sites).clone()),
+    )))
+    .with_rate_limit(Arc::new(volucer_http::RateLimitCell::new(Some(limit))));
+    let Some(server) = Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
+    else {
+        panic!("the listener must start");
+    };
+
+    assert_eq!(get(&server.address, "/api/a.css").status, 200);
+    assert_eq!(
+        get(&server.address, "/api/b.css").status,
+        429,
+        "the route's limit is the one that refused"
+    );
+    // The process bucket had 100 tokens and one was spent by the request that reached it. If a route
+    // refusal charged the process bucket too, this loop would run out far sooner.
+    for n in 0..98 {
+        assert_eq!(
+            get(&server.address, "/assets/app.css").status,
+            200,
+            "request {n} must still be inside the process allowance"
+        );
+    }
+}
+
+#[test]
+fn a_route_limit_is_reloadable_and_keeps_a_callers_tokens() {
+    // The same promise the process limit's `SIGHUP` makes, one level down: tightening a rate applies
+    // to the usage a caller already has rather than granting a fresh burst. Without this a reload
+    // would be a way to reset every bucket by editing an unrelated line.
+    let root = static_root("route-limit-reload");
+    std::fs::create_dir_all(root.join("api")).expect("create api");
+    for name in ["a.css", "b.css", "c.css", "d.css"] {
+        std::fs::write(root.join("api").join(name), "body { margin: 0 }")
+            .expect("write a css file");
+    }
+    let routing = Routing {
+        document_root: root.to_path_buf(),
+        front_controller: Some("index.php".to_string()),
+        ..Routing::default()
+    };
+    let text = |rate: u32| {
+        format!(
+            "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n\
+             front_controller = \"index.php\"\n\
+             static_files = {{ enabled = true }}\n\
+             [[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
+             rate_limit = {{ rate = {rate}, interval_ms = 3600000, key = \"ip\" }}\n"
+        )
+    };
+    let first = volucer_core::config::Config::from_toml(&text(2)).expect("parses");
+    first.validate().expect("validates");
+    let sites = Arc::new(Sites::from_config(&first, &routing.document_root));
+    let dispatcher = Dispatcher::from_config(&unreachable_config(), routing.clone())
+        .expect("a dispatcher that starts no process");
+    let registry = Arc::new(volucer_http::Registry::new(volucer_http::SharedState::new(
+        (*sites).clone(),
+    )));
+    let handles = volucer_http::ReloadHandles::new(Arc::clone(&registry));
+    let Some(server) = Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
+    else {
+        panic!("the listener must start");
+    };
+
+    // Spend the allowance of two.
+    assert_eq!(get(&server.address, "/api/a.css").status, 200);
+    assert_eq!(get(&server.address, "/api/b.css").status, 200);
+    assert_eq!(get(&server.address, "/api/c.css").status, 429);
+
+    // Reload with the same identity and a lower rate: the caller keeps the empty bucket, so the next
+    // request is still refused rather than handed a fresh allowance.
+    let second = volucer_core::config::Config::from_toml(&text(1)).expect("parses");
+    second.validate().expect("validates");
+    let _carried = registry.apply(
+        Sites::from_config(&second, &routing.document_root),
+        Arc::new(second.grpc_grants_all()),
+        std::collections::BTreeMap::new(),
+    );
+    assert_eq!(
+        get(&server.address, "/api/d.css").status,
+        429,
+        "a reload that changes only the rate must not hand the caller a new bucket"
+    );
+}
+
 /// A policy of `burst` requests, refilling slowly enough that a test cannot outlast it.
 fn slow_limit(burst: u32) -> volucer_core::RateLimitPolicy {
     volucer_core::RateLimitPolicy::new(
@@ -4016,7 +4318,10 @@ fn sendfile_server(response: &'static str, roots: Option<Vec<PathBuf>>) -> Optio
             socket,
             max_connections: None,
             request_timeout_ms: None,
+            reload: None,
+            reload_timeout_ms: None,
             services: Vec::new(),
+            strip_headers: Vec::new(),
         }),
     );
 
@@ -5192,7 +5497,10 @@ fn streaming_server(
             socket,
             max_connections: None,
             request_timeout_ms: None,
+            reload: None,
+            reload_timeout_ms: None,
             services: Vec::new(),
+            strip_headers: Vec::new(),
         }),
     );
     let routing = front_controller_routing();

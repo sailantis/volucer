@@ -1,6 +1,7 @@
 //! The upstream backend: origins, restart policy, and the HTTP version spoken.
 
 use super::*;
+use std::time::Duration;
 
 /// A config with one upstream backend, for the tests below.
 fn upstream_config(backend_body: &str) -> String {
@@ -36,15 +37,24 @@ fn an_upstream_backend_parses_and_names_itself() {
 fn an_upstream_is_restart_only_like_every_other_backend() {
     // A URL looks reloadable in a way a `command` does not, which is why the README says so and
     // why the restart-only list names backends as a class. Pinned here so a later change that
-    // made an origin reloadable has to decide about this deliberately: the *only* thing
-    // `preflight` has to say about a loopback origin is nothing.
+    // made an origin reloadable has to decide about this deliberately.
+    //
+    // A loopback origin raises nothing about *reaching* it — no clear-text hop, no missing socket.
+    // It does raise the header one, because `preflight` cannot know whether the origin reads
+    // left-most; that is a separate concern and is asserted by its own test.
     let warnings = crate::preflight::inspect(
         &Config::from_toml(&upstream_config("origin = \"http://127.0.0.1:3000\"")).expect("parses"),
         std::path::Path::new("."),
     );
     assert!(
-        !warnings.iter().any(|w| w.message.contains("backends.node")),
-        "a loopback origin raises nothing of its own: {warnings:?}"
+        !warnings.iter().any(|w| w.message.contains("clear text")),
+        "a loopback origin crosses no network: {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.message.contains("nothing is listening")),
+        "a loopback origin has no socket to be missing: {warnings:?}"
     );
 }
 
@@ -349,6 +359,8 @@ binary = "/usr/bin/php-cgi"
             backend: Some(name.to_string()),
             redirect: None,
             root: None,
+            rate_limit: None,
+            strip_prefix: false,
         };
         skip_stat(
             &route,
@@ -485,6 +497,8 @@ fn skip_stat_reads_the_sites_list_rather_than_a_constant() {
         backend: Some("app".to_string()),
         redirect: None,
         root: None,
+        rate_limit: None,
+        strip_prefix: false,
     };
 
     assert!(skip_stat(&route(".php"), false, &php));
@@ -800,4 +814,87 @@ fn an_origin_connection_is_pooled_by_default_and_can_be_dialled_per_request() {
         panic!("the backend is an upstream");
     };
     assert_eq!(upstream.idle_timeout_ms, 0);
+}
+
+/// The two deadlines an `upstream` now shares with the other four kinds, and the `0` rule.
+///
+/// `request_timeout_ms` was the one key the four CGI-and-worker kinds had and this one did not, which
+/// meant an origin that accepted a connection and never answered held it for ever — the failure is a
+/// hung request, not a slow one, so no origin-side setting can bound it. The absence of the key stays
+/// the absence of a deadline rather than a default number: inventing a deadline on upgrade would turn
+/// a slow origin into a 504 for every deployment that never wrote the key.
+#[test]
+fn an_upstream_has_the_request_deadline_the_other_kinds_have() {
+    let config =
+        Config::from_toml(&upstream_config("origin = \"http://127.0.0.1:3000\"")).expect("parses");
+    config.validate().expect("validates");
+    let Some(BackendConfig::Upstream(upstream)) = config.backends.get("node") else {
+        panic!("the backend is an upstream");
+    };
+    assert_eq!(
+        upstream.request_timeout_ms, None,
+        "absent must stay absent, so an upgrading deployment keeps waiting as long as it did"
+    );
+    assert_eq!(
+        upstream.request_timeout(),
+        None,
+        "an absent key is no deadline, not a default one"
+    );
+    assert_eq!(upstream.stream_idle_timeout_ms, None);
+
+    let set = Config::from_toml(&upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\nrequest_timeout_ms = 2500",
+    ))
+    .expect("parses");
+    set.validate().expect("validates");
+    let Some(BackendConfig::Upstream(upstream)) = set.backends.get("node") else {
+        panic!("the backend is an upstream");
+    };
+    assert_eq!(
+        upstream.request_timeout(),
+        Some(Duration::from_millis(2_500))
+    );
+    // The key is read through the backend as well, so `validate` and the client that applies the
+    // deadline cannot disagree about which kinds have it.
+    assert_eq!(set.backends["node"].request_timeout_ms(), Some(2_500));
+
+    // `0` is refused for the same reason it is on every other kind: it would be "no deadline"
+    // spelled as a number, and the request that hangs is the one nobody is watching.
+    let zero = Config::from_toml(&upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\nrequest_timeout_ms = 0",
+    ))
+    .expect("parses");
+    let refusal = zero.validate().expect_err("zero must be refused");
+    let message = refusal.to_string();
+    assert!(
+        message.contains("request_timeout_ms = 0") && message.contains("connection"),
+        "the refusal names the key and what is held: {message}"
+    );
+
+    // The body half is opt-in and refuses `0` on its own terms: zero would abandon every body at its
+    // first pause, which is what server-sent events are.
+    let stalled = Config::from_toml(&upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\nstream_idle_timeout_ms = 0",
+    ))
+    .expect("parses");
+    let refusal = stalled
+        .validate()
+        .expect_err("a zero body deadline must be refused");
+    assert!(
+        refusal.to_string().contains("stream_idle_timeout_ms = 0"),
+        "the refusal names the key: {refusal}"
+    );
+
+    let streamed = Config::from_toml(&upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\nstream_idle_timeout_ms = 30000",
+    ))
+    .expect("parses");
+    streamed.validate().expect("a body window is legal");
+    let Some(BackendConfig::Upstream(upstream)) = streamed.backends.get("node") else {
+        panic!("the backend is an upstream");
+    };
+    assert_eq!(
+        upstream.stream_idle_timeout(),
+        Some(Duration::from_millis(30_000))
+    );
 }

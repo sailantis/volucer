@@ -44,6 +44,12 @@ WORK=${WORK:-$HOME/sigcheck}
 
 PORT=${PORT:-23911}
 STATUS=${STATUS:-23912}
+CGI_PORT=${CGI_PORT:-23921}
+
+# The `spawn_cgi` case needs a `php-cgi`, which is a *different binary* from the `php` the worker and
+# attach cases use. Looked up once, and skipped rather than failed: a host with no CGI build is a host
+# that cannot run this backend at all, not a host where the signal is broken.
+PHP_CGI=${PHP_CGI:-$(command -v php-cgi || command -v php-cgi8 || true)}
 
 rm -rf "$WORK"
 mkdir -p "$WORK/v1" "$WORK/v2" "$WORK/v3"
@@ -62,6 +68,15 @@ ok() { echo "  ok: $*"; }
 
 for v in v1 v2 v3; do printf '%s' "$v" > "$WORK/$v/VERSION"; done
 ln -sfn "$WORK/v1" "$WORK/current"
+
+# A plain CGI script for case C, which needs a *FastCGI* application rather than a Volucer worker:
+# `app.php` below speaks the worker protocol over a pipe and cannot be served by `php-cgi`.
+for v in v1 v2 v3; do cat > "$WORK/$v/version.php" <<'PHP'
+<?php
+header('Content-Type: text/plain');
+echo trim((string) @file_get_contents(__DIR__ . '/VERSION'));
+PHP
+done
 
 cat > "$WORK/app.php" <<'PHP'
 <?php
@@ -187,7 +202,16 @@ wait_settled() { # expected-version
 
 # Every PHP process this deployment owns, as pids, so "were they replaced" is a set comparison and
 # not a string comparison of two `/workers` readings that might both be stale.
+#
+# **One helper for all three kinds**, and their shapes differ: `worker` and `attach` run
+# `php … app.php`, while a `spawn_cgi` slot is a `php-cgi` master of its own. The pattern is chosen by
+# what is actually running rather than by the case, so a `worker` case cannot accidentally count a
+# `php-cgi` left over from the one before it.
 php_pids() {
+    if [ -n "${PHP_CGI:-}" ] && pgrep -f -- "$PHP_CGI" >/dev/null 2>&1; then
+        pgrep -f -- "$PHP_CGI" | sort -n | tr '\n' ' '
+        return
+    fi
     ps -eo pid=,args= | grep -F "$WORK/app.php" | grep -v grep |
         awk '{print $1}' | sort -n | tr '\n' ' '
 }
@@ -235,8 +259,6 @@ enabled = false
 
 [status]
 listen = "127.0.0.1:$STATUS"
-
-[status.workers]
 allow = ["workers.list", "workers.restart"]
 
 [backends.app]
@@ -334,8 +356,6 @@ enabled = false
 
 [status]
 listen = "127.0.0.1:$STATUS"
-
-[status.workers]
 allow = ["workers.list", "workers.restart"]
 
 [backends.app]
@@ -449,9 +469,180 @@ grep -q 'SIGHUP ignored' "$WORK/attach.toml.log" \
 
 stop_server
 
+# ================================================================ C. kind = "spawn_cgi"
+#
+# The kind that had no signal coverage at all, and the one where the *mechanism* is most specific:
+# `php-cgi` binds its own listener and cannot share an address, so a graceful roll boots a successor
+# on a versioned address and drains the predecessor. Two properties matter and neither implies the
+# other: the master processes are new (so the OPcache segment is fresh), and the pool serves
+# throughout (so no client saw a 502 while a listener was momentarily absent).
+echo
+echo "=== C. kind = \"spawn_cgi\": does SIGUSR2 hand over to new masters? ==="
+
+if [ -z "${PHP_CGI:-}" ]; then
+    echo "  skip: no php-cgi on PATH (set PHP_CGI=/path/to/php-cgi to run this case)"
+    case_skipped=1
+else
+    case_skipped=0
+fi
+
+if [ "$case_skipped" = "0" ]; then
+
+cat > "$WORK/cgi.toml" <<TOML
+[server]
+http = "127.0.0.1:$PORT"
+default_backend = "cgi"
+document_root = "$WORK/current"
+front_controller = "version.php"
+
+[server.static_files]
+enabled = false
+
+[status]
+listen = "127.0.0.1:$STATUS"
+allow = ["workers.list", "workers.restart"]
+
+[backends.cgi]
+kind = "spawn_cgi"
+binary = "$PHP_CGI"
+workers = 2
+bind_host = "127.0.0.1"
+base_port = $CGI_PORT
+children = 0
+TOML
+
+start_server "$WORK/cgi.toml" || exit 1
+
+e_version=$(served)
+e_pids=$(php_pids)
+echo "  version=$e_version"
+echo "  php-cgi pids: $e_pids"
+[ "$(wc -w <<< "$e_pids")" = "2" ] && ok "two php-cgi slots running" || note "expected 2 processes, saw: $e_pids"
+
+# --- SIGHUP must not replace them. This is the whole point of the distinction: a `spawn_cgi` slot
+# loads the application when the process boots, so reloading configuration deploys nothing.
+ln -sfn "$WORK/v2" "$WORK/current"
+kill -HUP "$VOL_PID"
+sleep 1.5
+[ "$(served)" = "$e_version" ] && ok "SIGHUP deployed nothing, as documented" \
+    || note "SIGHUP changed the code"
+[ "$(php_pids)" = "$e_pids" ] && ok "SIGHUP replaced no php-cgi process" \
+    || note "SIGHUP replaced the php-cgi processes"
+
+# --- SIGUSR2 must replace both masters, and must not drop a request while it does.
+#
+# The load is what makes the "no 502" half meaningful: a roll on an idle pool never has a request to
+# lose. `curl --parallel` keeps a handful of requests in flight across the hand-over, and any
+# non-2xx answer is a failure of the property this whole mechanism exists for.
+echo
+echo "  sending SIGUSR2 under load"
+(
+    bad=0
+    for _ in $(seq 1 120); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/version" || echo 000)
+        case "$code" in 2*) ;; *) bad=$((bad + 1));; esac
+    done
+    echo "$bad" > "$WORK/cgi-bad.txt"
+) &
+LOAD_PID=$!
+kill -USR2 "$VOL_PID"
+if wait_settled v2; then
+    ok "the pool settled on v2 after SIGUSR2"
+else
+    note "the pool did not settle on v2 (version '$(served)')"
+fi
+wait "$LOAD_PID" 2>/dev/null
+f_pids=$(php_pids)
+echo "    php-cgi pids: $f_pids"
+[ "$f_pids" != "$e_pids" ] && ok "the php-cgi masters are new" || note "the same masters are still running"
+for pid in $f_pids; do
+    case " $e_pids " in *" $pid "*) note "pid $pid survived the sweep";; esac
+done
+[ "$(wc -w <<< "$f_pids")" = "2" ] && ok "still two slots" || note "the pool has $(wc -w <<< "$f_pids") processes"
+bad=$(cat "$WORK/cgi-bad.txt" 2>/dev/null || echo unknown)
+[ "$bad" = "0" ] && ok "every request during the hand-over was answered 2xx" \
+    || note "$bad request(s) failed during the hand-over"
+grep -q 'SIGUSR2: restarting application workers' "$WORK/cgi.toml.log" \
+    && ok "the log records the SIGUSR2 dispatch" || note "no SIGUSR2 line in the log"
+
+stop_server
+fi
+
+# ================================================================ D. kind = "external" with `reload`
+#
+# The one kind volucer does not supervise, so a roll has no process of its own to replace. `reload`
+# is how a deployment delegates that to the server: php-fpm's own `SIGUSR2` is the same hand-over the
+# `spawn_cgi` case above implements, and this key is how the file says so once.
+#
+# A `php` script stands in for `systemctl reload php-fpm`, so the check is that the *command ran* and
+# that the sweep counted it — not that php-fpm restarted, which this host may not even have.
+echo
+echo "=== D. kind = \"external\" with reload: does a sweep run the command? ==="
+
+# Defined before the heredoc that interpolates it — a shell variable used by a `<<TOML` block has to
+# exist by then, and this one was written after it in the first version of this case.
+EXTERNAL_PORT=$((CGI_PORT + 40))
+
+cat > "$WORK/reload.php" <<'PHP'
+<?php file_put_contents(getenv('RELOAD_MARKER'), 'reloaded ' . getmypid() . "\n", FILE_APPEND);
+PHP
+
+rm -f "$WORK/reload.marker"
+cat > "$WORK/external.toml" <<TOML
+[server]
+http = "127.0.0.1:$PORT"
+default_backend = "fpm"
+document_root = "$WORK/current"
+front_controller = "version.php"
+
+[server.static_files]
+enabled = false
+
+[status]
+listen = "127.0.0.1:$STATUS"
+allow = ["workers.restart"]
+
+[backends.fpm]
+kind = "external"
+socket = "127.0.0.1:$EXTERNAL_PORT"
+reload = "$(command -v php) $WORK/reload.php"
+TOML
+
+# A real `php-cgi` behind it, because an `external` backend does not start one and a pool with nothing
+# behind it answers `502` to the readiness probe.
+# A real FastCGI listener behind it, so the readiness probe has something to reach: an `external`
+# backend does not start one, and a pool with nothing behind it answers 502.
+"$PHP_CGI" -b "127.0.0.1:$EXTERNAL_PORT" &
+EXTERNAL_PID=$!
+trap '[ -n "${EXTERNAL_PID:-}" ] && kill "$EXTERNAL_PID" 2>/dev/null' EXIT
+sleep 0.5
+
+RELOAD_MARKER="$WORK/reload.marker" start_server "$WORK/external.toml" || { tail -n 15 "$WORK/external.toml.log"; exit 1; }
+
+g_version=$(served)
+kill -USR2 "$VOL_PID"
+sleep 1.5
+# A liveness probe rather than `wait_settled`: that helper waits for boot ids to settle, and an
+# `external` backend has none — the master is php-fpm's, so there is nothing to watch move.
+if kill -0 "$VOL_PID" 2>/dev/null && [ "$(served)" = "$g_version" ]; then
+    ok "the server survived the sweep (a reload does not touch the request path)"
+else
+    note "the server died or changed code across a reload sweep"
+fi
+if [ -s "$WORK/reload.marker" ]; then
+    ok "the reload command ran: $(cat "$WORK/reload.marker")"
+else
+    note "the reload command did not run, so a roll of this backend did nothing"
+fi
+grep -q 'rolling restart: fpm: 1 of 1 replaced' "$WORK/external.toml.log" \
+    && ok "the sweep reported the backend as replaced rather than unmanaged" \
+    || note "the sweep did not report fpm as replaced: $(grep 'rolling restart' "$WORK/external.toml.log" | head -3)"
+
+stop_server
+
 echo
 if [ "$fails" = "0" ]; then
-    echo "PASS: SIGUSR2 replaced the php processes in both backend kinds; SIGHUP replaced none"
+    echo "PASS: SIGUSR2 rolled every backend kind, replaced the masters, dropped no request, and ran the reload command"
 else
     echo "$fails check(s) failed; logs in $WORK"
 fi

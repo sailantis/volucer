@@ -192,6 +192,12 @@ pub(super) fn validate_route(
             )));
         }
     }
+    validate_strip_prefix(
+        route,
+        where_,
+        index,
+        backend.and_then(|name| backends.get(name)),
+    )?;
     if route.path_prefix.is_none() && route.path_suffix.is_none() && route.host.is_none() {
         return Err(Error::Config(format!(
             "{where_}[{index}] has no path_prefix, path_suffix or host, so it would match every \
@@ -222,7 +228,142 @@ pub(super) fn validate_route(
     if let Some(root) = &route.root {
         validate_route_root(root, where_, index, route)?;
     }
+    // A limit on this route. Built here so a `rate = 0` is a startup message naming the entry rather
+    // than a limit that silently throttles nobody - or everybody.
+    if let Some(limit) = &route.rate_limit {
+        limit
+            .policy(&format!("{where_}[{index}].rate_limit"))
+            .map_err(Error::Config)?;
+    }
     Ok(())
+}
+
+/// A route's identity for a message, in the terms an operator reads its own file in.
+///
+/// Used where an index alone would be ambiguous: a site's own routes and the `[server]` routes are
+/// two lists, so "routes[2]" could be either. The prefix and host are what the operator wrote on the
+/// line, so quoting them reaches the line faster than counting does.
+pub(super) fn route_label(route: &RouteConfig) -> String {
+    let mut parts = Vec::new();
+    if let Some(prefix) = &route.path_prefix {
+        parts.push(format!("path_prefix = {prefix:?}"));
+    }
+    if let Some(suffix) = &route.path_suffix {
+        parts.push(format!("path_suffix = {suffix:?}"));
+    }
+    if let Some(host) = &route.host {
+        parts.push(format!("host = {host:?}"));
+    }
+    if parts.is_empty() {
+        "no matcher".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Check a route's `strip_prefix`.
+///
+/// Four refusals, and each is a way the key would otherwise be accepted and do nothing — or do
+/// something the operator cannot explain:
+///
+/// - **No `path_prefix`.** There is nothing to strip, so the line states an intention this server
+///   cannot carry out.
+/// - **A `static` route.** The static layer resolves a file under the document root *before* a
+///   backend is consulted, so the path it serves is the path the client asked for; stripping would
+///   apply to a request that never reaches a backend.
+/// - **A redirect.** It answers before any layer, so there is no path to forward.
+/// - **A backend that resolves scripts.** A `spawn_cgi` or `external` backend turns the path into a
+///   `SCRIPT_FILENAME` through the document root, so a stripped prefix would stat a file that is not
+///   the one the client named — a 404 with no visible cause, or worse, a different script.
+fn validate_strip_prefix(
+    route: &RouteConfig,
+    where_: &str,
+    index: usize,
+    backend: Option<&BackendConfig>,
+) -> Result<()> {
+    if !route.strip_prefix {
+        return Ok(());
+    }
+    if route.path_prefix.is_none() {
+        return Err(Error::Config(format!(
+            "{where_}[{index}] sets `strip_prefix` with no `path_prefix`, so there is nothing to \
+             strip; add the prefix this route is mounted at, or remove the key"
+        )));
+    }
+    if route.redirect.is_some() {
+        return Err(Error::Config(format!(
+            "{where_}[{index}] sets `strip_prefix` beside a `redirect`. A redirect answers the \
+             request itself and forwards no path, so `strip_prefix` would do nothing; remove it"
+        )));
+    }
+    if route.policy == RoutePolicy::Static {
+        return Err(Error::Config(format!(
+            "{where_}[{index}] sets `strip_prefix` with policy \"static\", which serves files from \
+             the document root and consults no backend — so the path is never rewritten. Remove the \
+             key, or route to a backend"
+        )));
+    }
+    if let Some(backend) = backend {
+        // A backend that *cannot be resolved* is the other check's business; this asks only about
+        // the ones that exist, so one mistake does not produce two messages.
+        if backend.interprets_path() {
+            return Err(Error::Config(format!(
+                "{where_}[{index}] sets `strip_prefix` on a route to a `{}` backend, which resolves \
+                 the path to a script under the document root — a stripped prefix would look for a \
+                 file the client did not name. `strip_prefix` is for a backend that reads the path as \
+                 a URL: `worker`, `attach` or `upstream`",
+                backend.kind()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove a route's `path_prefix` from a request path, or hand it back unchanged.
+///
+/// `path` is a path with an optional query (`/analytics/api/send?x=1`), which is the shape both
+/// front-ends have: the HTTP one builds it from `Uri::path_and_query`, and the FastCGI one reads
+/// `REQUEST_URI` verbatim. The query is preserved and never touched — a prefix has no query in it,
+/// so splitting on `?` first is what keeps a path that merely *looks* like it contains one correct.
+///
+/// Returns `None` when there is nothing to change, which is the common case: a route without
+/// `strip_prefix`, or a path that does not actually start with the prefix. Callers treat that as
+/// "leave the request alone" rather than "set an empty path".
+///
+/// # The three shapes, all pinned by tests
+///
+/// - `/analytics/api/send` with prefix `/analytics` becomes `/api/send`.
+/// - `/analytics` alone becomes `/` — **never the empty string**, because a request line with no
+///   target is not a request any origin accepts, and an application that mounts `/` expects `/`.
+/// - `/analyticsX/y` is left alone. The match is on a *segment* boundary: a stripped prefix that
+///   ended mid-segment would turn `/analyticsX/y` into `X/y`, which is neither what the client asked
+///   for nor what the operator meant. The routing match has already accepted the request by prefix
+///   alone, so this is the one place that can insist on the boundary.
+pub fn strip_route_prefix(path: &str, prefix: Option<&str>) -> Option<String> {
+    let prefix = prefix?;
+    // The prefix is validated at startup to start with `/` and not to end with one, but a trailing
+    // slash written by hand would otherwise strip `/analytics/` from `/analytics/api` only by luck.
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return None;
+    }
+
+    let (path_only, query) = match path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path, None),
+    };
+
+    // A segment boundary, so `/analyticsX` is not a match for `/analytics`.
+    let rest = match path_only.strip_prefix(prefix) {
+        Some("") => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => return None,
+    };
+
+    Some(match query {
+        Some(query) => format!("{rest}?{query}"),
+        None => rest.to_string(),
+    })
 }
 
 /// Validate a route's `root`.

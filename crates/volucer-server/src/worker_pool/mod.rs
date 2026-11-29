@@ -3277,11 +3277,29 @@ impl WorkerPool {
     /// reach the same master with certainty, so performing one and calling it a sweep would be
     /// work that cannot succeed dressed as work that might.
     pub fn respawn_idle(&self) -> RespawnReport {
+        self.respawn_idle_selected(&crate::RespawnSelector::all())
+    }
+
+    /// The sweep, restricted to the slots a selector names.
+    ///
+    /// The `respawn_idle` above is this with [`RespawnSelector::all`], so the six triggers
+    /// (a signal, a service control, the route, the CLI, a worker's own call, and a test) share one
+    /// implementation of both "what is an idle slot" and "which slots were asked for".
+    ///
+    /// **Slots outside the selection are not skipped slots.** A sweep of `app.3` reports about slot
+    /// 3 and says nothing about 0, 1 and 2 — the report's lists are indices this sweep *acted on*,
+    /// and a slot nobody asked about is not a slot left behind. That is why the filter is applied
+    /// here, per slot, rather than by the caller trimming the report afterwards: a report has to
+    /// mean one thing, and `0 of 1 replaced` is only true if the one is the one asked for.
+    pub fn respawn_idle_selected(&self, selector: &crate::RespawnSelector) -> RespawnReport {
         let mut report = RespawnReport::new(self.name.clone());
+        if !selector.selects(&self.name, None) {
+            return report;
+        }
 
         if let Launch::Attach(attach) = &self.spec.launch {
             return match &attach.supervisor {
-                Some(_) => self.redial_attached(report),
+                Some(_) => self.redial_attached(report, selector),
                 None => RespawnReport::unmanaged_by(
                     self.name.clone(),
                     self.slots.len(),
@@ -3296,6 +3314,13 @@ impl WorkerPool {
         }
 
         for index in 0..self.slots.len() {
+            // **A slot nobody asked for is skipped before any work**, and before the reservation:
+            // taking it off the free list to then put it back would be a window in which the pool
+            // was smaller for no reason. `None` in the second argument means "the backend as a
+            // whole", which is why a slot selector matches only its own index.
+            if !selector.selects(&self.name, Some(index)) {
+                continue;
+            }
             // Reserved from the free list *first*, and this is what makes the sweep safe rather than
             // the `try_lock` below. A slot on the list is one the request path may hand out, so
             // taking it off is what keeps a request from arriving between the idleness check and the
@@ -3352,13 +3377,23 @@ impl WorkerPool {
     /// leaves the slots migrated so far on the new master and the rest on the old one, and a
     /// per-slot comparison would report the *newly* deployed ones as stale on the next sweep.
     /// The pool's own maximum is what "current" means while the operation is in progress.
-    fn redial_attached(&self, mut report: RespawnReport) -> RespawnReport {
+    fn redial_attached(
+        &self,
+        mut report: RespawnReport,
+        selector: &crate::RespawnSelector,
+    ) -> RespawnReport {
         let Launch::Attach(attach) = &self.spec.launch else {
             return report;
         };
         let Some(supervisor) = &attach.supervisor else {
             return report;
         };
+
+        // **A targeted re-dial waits for its slot instead of giving up**, for the reason
+        // [`Self::take_for_sweep`] gives: an operator who asked for `app.3` will not sweep again in a
+        // loop, so "busy, try later" is not advice they are going to take. A whole-backend sweep
+        // keeps the give-up-at-once rule so one saturated pass still reports quickly.
+        let targeted = !selector.is_all();
 
         // **The successor is started before anything is re-dialled.** That ordering is what the whole
         // mechanism rests on: the successor boots and renames onto the relay while the predecessor is
@@ -3444,7 +3479,15 @@ impl WorkerPool {
         let mut dialled = Vec::new();
 
         for index in 0..self.slots.len() {
-            if !self.take_for_sweep(index) {
+            if !selector.selects(&self.name, Some(index)) {
+                continue;
+            }
+            let taken = if targeted {
+                self.take_for_sweep(index)
+            } else {
+                self.take_specific(index).is_some()
+            };
+            if !taken {
                 report.skipped_busy.push(index);
                 continue;
             }

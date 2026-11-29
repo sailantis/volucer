@@ -239,6 +239,9 @@ fn dispatcher_tuned(
                 max_connections,
                 request_timeout_ms,
                 services: Vec::new(),
+                reload: None,
+                reload_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()

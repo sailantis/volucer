@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! FastCGI client (standing in for nginx)
-//!     â”€â”€FastCGIâ”€â”€â–º volucer front-end â”€â”€â–º dispatcher â”€â”€FastCGIâ”€â”€â–º php-cgi
+//!     ──FastCGI──► volucer front-end ──► dispatcher ──FastCGI──► php-cgi
 //! ```
 //!
 //! This is the milestone the whole chain was built for. The client role is played
@@ -134,6 +134,9 @@ fn chain(root: &Path, binary: &Path, base_port: u16) -> Dispatcher {
                 env: Default::default(),
                 legacy_capacity: None,
                 services: Vec::new(),
+                overlap_slots: None,
+                drain_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()
@@ -269,6 +272,9 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
         max_connections: None,
         request_timeout_ms: None,
         services: Vec::new(),
+        reload: None,
+        reload_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
     let config = Config {
         server: ServerConfig {
@@ -282,6 +288,8 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
                 backend: Some("api_pool".to_string()),
                 redirect: None,
                 root: None,
+                rate_limit: None,
+                strip_prefix: false,
             }],
             ..Default::default()
         },
@@ -532,6 +540,9 @@ fn a_backend_failure_becomes_a_502_rather_than_a_broken_connection() {
                 max_connections: None,
                 request_timeout_ms: None,
                 services: Vec::new(),
+                reload: None,
+                reload_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()
@@ -739,6 +750,9 @@ fn a_body_over_server_max_body_bytes_is_a_413_over_a_real_connection() {
                 max_connections: None,
                 request_timeout_ms: None,
                 services: Vec::new(),
+                reload: None,
+                reload_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()
@@ -987,6 +1001,94 @@ document_root = {root:?}
 // all, since nginx is the front door and almost every request arrives here.
 
 #[test]
+fn a_route_limit_reaches_the_fastcgi_front_end_and_not_the_rest_of_the_site() {
+    // **The half of a route limit that is easy to forget**: a deployment behind nginx runs *both*
+    // front-ends, so a limit honoured by one and ignored by the other is not a partial limit — it is
+    // a bypass, decided by which protocol a client happened to use. This is the same assertion the
+    // HTTP path makes, reached through a `PARAMS` block instead of a request head.
+    //
+    // The backend is deliberately unreachable, so a *permitted* request is a 502 from the front
+    // controller and a refused one is a 429 — the two cannot be confused.
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-route-rate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let text = format!(
+        r#"
+[server]
+default_backend = "unreachable"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[[server.routes]]
+path_prefix = "/api"
+backend = "unreachable"
+rate_limit = {{ rate = 1, interval_ms = 3600000, key = "ip" }}
+"#,
+        root = root.to_string_lossy(),
+    );
+    let config = Config::from_toml(&text).expect("config parses");
+    // No backends declared, exactly as in the process-wide test beside this one: the fixture's point
+    // is the limiter, and a configuration that quietly stopped parsing would make it pass for the
+    // wrong reason.
+    assert!(
+        config.validate().is_err(),
+        "this fixture deliberately names a backend it does not declare"
+    );
+
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    // The limits travel with the site table, which is what `serve` builds — so this fixture exercises
+    // the same derivation rather than constructing a `RouteLimits` by hand.
+    let sites = SharedState::new(Sites::from_config(&config, &root));
+    let registry = Arc::new(Registry::new(sites));
+    let listener = FastCgiListener::bind_registered(
+        "127.0.0.1:0",
+        Arc::clone(&dispatcher),
+        Arc::clone(&registry),
+        Limits::default(),
+    )
+    .expect("bind the fastcgi listener");
+    let address = listener.local_addr().expect("bound address");
+    let shutdown = listener.shutdown_handle();
+    let handle = std::thread::spawn(move || listener.run());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let stream = TcpStream::connect(address).expect("connect");
+    let mut connection = std::io::BufReader::new(stream);
+
+    // The route's single token, from one client.
+    let permitted = request_from(&mut connection, 1, "203.0.113.7", "/api/send");
+    assert!(
+        !permitted.contains("429"),
+        "the first request to the route is inside its burst: {permitted}"
+    );
+    let refused = request_from(&mut connection, 2, "203.0.113.7", "/api/send");
+    assert!(
+        refused.contains("Status: 429 Too Many Requests"),
+        "the second request to the route must be refused: {refused}"
+    );
+
+    // **And the half that makes the route limit usable**: a path the route does not select is still
+    // admitted for the same client, because the two buckets are independent.
+    let elsewhere = request_from(&mut connection, 3, "203.0.113.7", "/other");
+    assert!(
+        !elsewhere.contains("429"),
+        "a path outside the route must not be charged to its bucket: {elsewhere}"
+    );
+
+    shutdown.shutdown();
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+//
+// `[server.access]` on the front end behind nginx. The list has to reach this path too, or a client
+// refused over HTTP is served over FastCGI — which is not a partial refusal, it is no refusal at
+// all, since nginx is the front door and almost every request arrives here.
+
+#[test]
 fn a_denied_fastcgi_client_is_a_403_and_the_connection_survives() {
     // The `REMOTE_ADDR` param, not the socket peer: nginx sets it from `$remote_addr`, the address it
     // saw the client at, so a list keyed on the peer would be a list on nginx. The backend is
@@ -1069,6 +1171,233 @@ document_root = {root:?}
     shutdown.shutdown();
     let _ = handle.join();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------ the client address
+//
+// The invariant this section pins is one sentence: **one configuration cannot produce two answers
+// to "who is this client"**. Four things read that answer — the access list, the rate limit, the
+// access log and `REMOTE_ADDR` as the backend receives it — and before phase 3 this front-end
+// resolved none of them, so a `[server.proxy]` table was inert on the FastCGI path and a `worker`
+// behind nginx saw a different client than an `upstream` behind the same nginx.
+//
+// The two cases below are the two shapes a deployment can be in, and neither is the interesting one
+// on its own: together they pin that the *table* decides, not the code path.
+
+/// Run one FastCGI request through a listener with the given proxy table and report the address its
+/// **access log** recorded for the peer.
+///
+/// The access log rather than the backend's answer, because a backend cannot be made to echo its
+/// environment without a script and a PHP binary, and the log is one of the four readers this phase
+/// is about — so asserting on it proves the property directly rather than by proxy. The log line and
+/// `REMOTE_ADDR` are written from the same resolved value (see `serve_connection`), which is what
+/// makes one assertion cover both.
+///
+/// The backend is a FastCGI pool that does not exist: the request is refused at dispatch, and a
+/// refusal is logged like any other request. That is deliberate — the address is resolved
+/// *before* dispatch, so the failure path records the value an answering backend would have seen.
+fn logged_peer(proxy: &str) -> String {
+    let root = std::env::temp_dir().join(format!(
+        "volucer-fcgi-client-addr-{}-{}",
+        std::process::id(),
+        proxy.len()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+    let log = root.join("access.log");
+
+    let text = format!(
+        r#"
+[server]
+default_backend = "unreachable"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+[server.proxy]
+{proxy}
+[server.access_log]
+path = "access.log"
+[backends.unreachable]
+kind = "external"
+socket = "127.0.0.1:1"
+request_timeout_ms = 1
+"#,
+        root = root.to_string_lossy(),
+    );
+    let config = Config::from_toml(&text).expect("config parses");
+    assert_eq!(
+        config
+            .server
+            .proxy
+            .as_ref()
+            .map(|proxy| proxy.forwarded_for),
+        Some(volucer_core::config::ForwardedFor::Append),
+        "the fixtures rely on the default mode"
+    );
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let sites = SharedState::new(Sites::from_config(&config, &root));
+    let registry = Arc::new(Registry::new(sites));
+    let policy = Arc::new(config.server.client_ip().expect("the trust list parses"));
+    let observe = Arc::new(volucer_observe::Observability::new(
+        volucer_observe::access_log::AccessLog::open(
+            &log,
+            volucer_observe::access_log::Format::Combined,
+        ),
+        None,
+    ));
+
+    let listener = FastCgiListener::bind_registered(
+        "127.0.0.1:0",
+        Arc::clone(&dispatcher),
+        Arc::clone(&registry),
+        Limits::default(),
+    )
+    .expect("bind the fastcgi listener")
+    .with_client_ip(policy)
+    .with_observability(observe);
+    let address = listener.local_addr().expect("bound address");
+    let shutdown = listener.shutdown_handle();
+    let handle = std::thread::spawn(move || listener.run());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let mut connection = fastcgi_connection(address);
+    let _ = request_from(&mut connection, 1, "203.0.113.7", "/index.php");
+
+    shutdown.shutdown();
+    let _ = handle.join();
+
+    let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    let line = recorded
+        .lines()
+        .find(|line| line.contains("/index.php"))
+        .unwrap_or_else(|| panic!("the request must be logged, got: {recorded:?}"));
+    // The `combined` shape starts with the peer, then `- -`, then the request id.
+    line.split_whitespace()
+        .next()
+        .expect("a record starts with the peer")
+        .to_string()
+}
+
+#[test]
+fn a_proxy_table_makes_the_relayed_address_the_one_every_reader_sees() {
+    // A peer we trust. The socket peer is 127.0.0.1 and the table names it, so this is the
+    // "nginx in front" shape: `REMOTE_ADDR` is nginx's statement about the client rather than the
+    // client's own claim.
+    let peer = logged_peer(r#"trusted_subnets = ["127.0.0.1"]"#);
+    assert_eq!(
+        peer, "203.0.113.7",
+        "the relayed client must be the address the log records, so a rate limit keyed on the same \
+         value buckets by client rather than by proxy"
+    );
+}
+
+#[test]
+fn with_no_trust_table_the_relayed_address_still_wins_over_the_socket_peer() {
+    // **The negative control, and it is the common deployment.** No `trusted_subnets`, so nothing a
+    // *client* sends is believed — but `REMOTE_ADDR` is the front-end's statement and nginx sets it
+    // from `$remote_addr`. Reading a header instead would be the spoofing hole; ignoring the param
+    // would log the proxy's own address for every client, which is the defect this phase exists to
+    // fix. Both tests together pin that the *table* decides rather than the code path.
+    let peer = logged_peer(r#"trusted_subnets = []"#);
+    assert_eq!(peer, "203.0.113.7");
+}
+
+// ------------------------------------------------------------ strip_prefix
+//
+// A route's `strip_prefix` on the front end behind nginx. It matters here for the reason the route
+// limit does: a deployment behind nginx runs *both* front-ends, so a rewrite honoured by one and
+// ignored by the other would send two different paths to one backend depending on which protocol a
+// client happened to use.
+//
+// The assertion is on the access log's target, because that is recorded from the request as the
+// backend receives it — so it is the value an application would route on, without needing a PHP
+// script to echo it back.
+
+#[test]
+fn a_route_strips_its_prefix_before_a_fastcgi_backend_sees_the_path() {
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-strip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+    let log = root.join("access.log");
+
+    let text = format!(
+        r#"
+[server]
+default_backend = "unreachable"
+http = "127.0.0.1:0"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+[server.access_log]
+path = "access.log"
+[[server.routes]]
+path_prefix = "/analytics"
+backend = "unreachable"
+strip_prefix = true
+[[server.routes]]
+path_prefix = "/plain"
+backend = "unreachable"
+[backends.unreachable]
+kind = "upstream"
+origin = "http://127.0.0.1:1"
+"#,
+        root = root.to_string_lossy(),
+    );
+    let config = Config::from_toml(&text).expect("config parses");
+    config
+        .validate()
+        .expect("strip_prefix is valid for a backend that reads the path as a URL");
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let sites = SharedState::new(Sites::from_config(&config, &root));
+    let registry = Arc::new(Registry::new(sites));
+    let observe = Arc::new(volucer_observe::Observability::new(
+        volucer_observe::access_log::AccessLog::open(
+            &log,
+            volucer_observe::access_log::Format::Combined,
+        ),
+        None,
+    ));
+
+    let listener = FastCgiListener::bind_registered(
+        "127.0.0.1:0",
+        Arc::clone(&dispatcher),
+        Arc::clone(&registry),
+        Limits::default(),
+    )
+    .expect("bind the fastcgi listener")
+    .with_observability(observe);
+    let address = listener.local_addr().expect("bound address");
+    let shutdown = listener.shutdown_handle();
+    let handle = std::thread::spawn(move || listener.run());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let mut connection = fastcgi_connection(address);
+    let _ = request_from(&mut connection, 1, "203.0.113.7", "/analytics/api/send?x=1");
+    // The control: a second route that does not state the key must be forwarded verbatim, or a
+    // front end that rewrote every request would pass the assertion above.
+    let _ = request_from(&mut connection, 2, "203.0.113.7", "/plain/api/send");
+
+    shutdown.shutdown();
+    let _ = handle.join();
+
+    let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(
+        recorded.contains("\"GET /api/send?x=1 HTTP/1.1\""),
+        "the backend must be asked for the path without the prefix: {recorded:?}"
+    );
+    assert!(
+        recorded.contains("\"GET /plain/api/send HTTP/1.1\""),
+        "a route without the key must forward the client's path: {recorded:?}"
+    );
+    assert!(
+        !recorded.contains("\"GET /analytics/api/send"),
+        "the prefixed form must not reach the backend: {recorded:?}"
+    );
 }
 
 // ------------------------------------------------------------ redirects
@@ -1217,6 +1546,9 @@ fn fastcgi_round_trip_with_trace(
                 env: Default::default(),
                 legacy_capacity: None,
                 services: Vec::new(),
+                overlap_slots: None,
+                drain_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )]
         .into_iter()
@@ -1449,6 +1781,9 @@ fn fastcgi_rpc_body(granted: bool) -> Option<String> {
             env: Default::default(),
             legacy_capacity: None,
             services,
+            overlap_slots: None,
+            drain_timeout_ms: None,
+            strip_headers: Vec::new(),
         })
     };
     let second = free_port_run(1).expect("a second free port");
@@ -1933,6 +2268,7 @@ fn a_workers_streamed_response_is_re_framed_as_separate_records() {
         measure_wait: false,
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
     let config = Config {
         backends: [("app".to_string(), BackendConfig::Worker(worker))]

@@ -16,7 +16,7 @@
 //!
 //! # One listing, two surfaces
 //!
-//! `[status.workers] allow` names the same methods as a backend's `services`, so the vocabulary an
+//! `[status] allow` names the same methods as a backend's `services`, so the vocabulary an
 //! operator learns for the HTTP routes is the vocabulary for the call plane. That is why the names
 //! here are spelled exactly as a call spells them.
 //!

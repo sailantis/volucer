@@ -76,6 +76,34 @@ pub trait WorkerControl: Send + Sync {
     fn respawn_idle(&self) -> Vec<volucer_server::RespawnReport> {
         Vec::new()
     }
+
+    /// The same sweep, restricted to what a selector names.
+    ///
+    /// A separate method with a default that **sweeps everything when asked for everything and
+    /// nothing when asked for a target**, which is the safe direction: a fixture that has not been
+    /// taught about targeting still answers the ordinary `POST /workers/restart`, and a targeted
+    /// request against it reports nothing rather than rolling the whole deployment.
+    fn respawn_idle_selected(
+        &self,
+        selector: &volucer_server::RespawnSelector,
+    ) -> Vec<volucer_server::RespawnReport> {
+        if selector.is_all() {
+            self.respawn_idle()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Every backend a sweep could name, so a `target` selector can be parsed against real names.
+    ///
+    /// **The listener cannot answer this from [`WorkerControl::workers`]**, and that is why it is a
+    /// method here: the worker list is built from pools, and `external` and `upstream` have no pool to
+    /// contribute an entry — so a selector naming either of them would be rejected as unknown by a parse
+    /// that trusted the list. The default is empty, which the parser reads as "cannot check", and that
+    /// is the right answer for a fixture with no deployment behind it.
+    fn backend_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The routes the worker-control surface adds, and what they answer.
@@ -228,13 +256,13 @@ pub struct StatusServices {
     /// `upstream` origin is restarted, and neither holds a `WorkerPool`. Gating the whole surface on
     /// this handle answered `405` to the sweep on exactly the deployments whose code it can roll.
     ///
-    /// Whether a grant of `[status.workers]` reaches any route is [`StatusServices::reset_gate`]'s
+    /// Whether a grant of `[status] allow` reaches any route is [`StatusServices::reset_gate`]'s
     /// answer, asked per request — this field answers "is there a pool to control", the gate answers
     /// "may a caller reach it now".
     pub workers: Option<Arc<dyn WorkerControl>>,
     /// Which worker-control routes answer.
     ///
-    /// Separated from [`StatusServices::workers`] so `[status.workers] allow` can be changed by a
+    /// Separated from [`StatusServices::workers`] so `[status] allow` can be changed by a
     /// reload without dropping the pool handle — and turned on only for a deployment that has a
     /// pool, which `workers` already encodes. `None` means the gate is permanently shut, which is what
     /// a listener built by a caller that never mentioned it gets.
@@ -276,7 +304,7 @@ impl std::fmt::Debug for StatusServices {
 
 /// Whether each worker-control route answers at all.
 ///
-/// **A live gate rather than a construction-time `Option`**, so `[status.workers] allow` can be
+/// **A live gate rather than a construction-time `Option`**, so `[status] allow` can be
 /// changed by a reload. The safety property is unchanged and still the point: while a method is not
 /// granted its route *does not exist* — `/workers` is a 404 and a `POST /workers/{i}/reset` is a 405,
 /// not a 403 — so an endpoint never appears just because somebody edited a file and signalled. What
@@ -285,7 +313,7 @@ impl std::fmt::Debug for StatusServices {
 ///
 /// **Two methods rather than one boolean**, because the routes are not equally dangerous. A list
 /// is a fact about this process; a reset is a lever on it. A deployment that wants to *see* a pool
-/// should not have to arm the recycle to do it, and `[status.workers] allow = ["workers.list"]` says
+/// should not have to arm the recycle to do it, and `[status] allow = ["workers.list"]` says
 /// exactly that. The third, `restart`, is the rolling deploy — a sweep of every idle slot rather than
 /// a kill switch for one worker — and is separable for the same reason: a pipeline wants the sweep,
 /// not the ability to pick a worker off.
@@ -318,7 +346,7 @@ impl WorkerGrant {
         restart: true,
     };
 
-    /// None, which is what a deployment that never wrote `[status.workers]` gets.
+    /// None, which is what a deployment that never wrote `[status] allow` gets.
     pub const NONE: Self = WorkerGrant {
         list: false,
         reset: false,
@@ -527,13 +555,16 @@ async fn answer(
     // The path only, so `/metrics?x=1` is the same endpoint. A query string is how a scraper adds a
     // cache-buster, and treating it as a different path would answer 404 to a legitimate scrape.
     let path = request.uri().path();
+    // The query only, for the worker routes that take a target. Split here rather than in the route so
+    // that a future route cannot accidentally see a scraper's cache-buster as a selector.
+    let query = request.uri().query();
 
     // The worker routes are checked **before** the metrics path and before readiness, and only when
     // they were configured. Order rather than precedence: the three sets of paths do not overlap, but
     // a `POST` has to reach the router at all, and the read-only routes below would answer a `POST` to
     // `/metrics` with the exposition — a body nobody asked for and a status code that says it worked.
     //
-    // The gate is consulted per request rather than baked into `workers`, so `[status.workers] allow`
+    // The gate is consulted per request rather than baked into `workers`, so `[status] allow`
     // can be changed by a reload. A method the file does not grant does not exist, which is the same
     // answer a deployment that never asked for it gives.
     //
@@ -548,8 +579,14 @@ async fn answer(
         .as_ref()
         .map_or(WorkerGrant::NONE, |gate| gate.routes());
     if grant.any() {
-        if let Some(response) =
-            worker_route(request.method(), path, services.workers.as_ref(), grant).await
+        if let Some(response) = worker_route(
+            request.method(),
+            path,
+            query,
+            services.workers.as_ref(),
+            grant,
+        )
+        .await
         {
             return response;
         }
@@ -643,6 +680,7 @@ async fn answer(
 async fn worker_route(
     method: &hyper::Method,
     path: &str,
+    query: Option<&str>,
     workers: Option<&Arc<dyn WorkerControl>>,
     grant: WorkerGrant,
 ) -> Option<Response<Full<Bytes>>> {
@@ -653,7 +691,12 @@ async fn worker_route(
             if !grant.restart {
                 return Some(not_found());
             }
-            return Some(sweep_response(method, None).await);
+            // No handle at all, so no names to resolve against: a `target` here is unparseable rather
+            // than unknown, and the sweep answers an empty report.
+            return Some(match selector_from(query, &[]) {
+                Ok(selector) => sweep_response(method, None, &selector).await,
+                Err(reason) => bad_request(&reason),
+            });
         }
         if path == WorkerRoutes::PATH || WorkerRoutes::reset_index(path).is_some() {
             return Some(not_found());
@@ -696,7 +739,11 @@ async fn worker_route(
         if !grant.restart {
             return Some(not_found());
         }
-        return Some(sweep_response(method, Some(workers)).await);
+        let known = workers.backend_names();
+        return Some(match selector_from(query, &known) {
+            Ok(selector) => sweep_response(method, Some(workers), &selector).await,
+            Err(reason) => bad_request(&reason),
+        });
     }
 
     let index = WorkerRoutes::reset_index(path)?;
@@ -780,6 +827,7 @@ async fn worker_route(
 async fn sweep_response(
     method: &hyper::Method,
     workers: Option<&Arc<dyn WorkerControl>>,
+    selector: &volucer_server::RespawnSelector,
 ) -> Response<Full<Bytes>> {
     if *method != hyper::Method::POST {
         return method_not_allowed();
@@ -789,7 +837,10 @@ async fn sweep_response(
             // Cloned because `spawn_blocking` needs a `'static` handle; `Arc::clone` of the trait
             // object, so this is the same implementation rather than a second one.
             let workers = Arc::clone(workers);
-            match tokio::task::spawn_blocking(move || workers.respawn_idle()).await {
+            let selector = selector.clone();
+            match tokio::task::spawn_blocking(move || workers.respawn_idle_selected(&selector))
+                .await
+            {
                 Ok(reports) => reports,
                 // A panic in the pool, reported rather than dropped, for the reason `reset` reports
                 // one.
@@ -834,6 +885,90 @@ fn not_found() -> Response<Full<Bytes>> {
         "not found\n".to_string(),
         "text/plain; charset=utf-8",
     )
+}
+
+/// `400` for a selector the listener could not parse.
+///
+/// A distinct answer from the `404` an ungranted route gives: this is a request that was malformed,
+/// which is the caller's bug rather than a fact about the deployment.
+fn bad_request(reason: &str) -> Response<Full<Bytes>> {
+    json(
+        StatusCode::BAD_REQUEST,
+        &serde_json::json!({ "error": reason }),
+    )
+}
+
+/// Read the `target` parameters of a sweep request into a selector.
+///
+/// One parameter, repeated — `?target=app&target=fpm` — as well as the comma-separated form a CLI
+/// argument uses. Two spellings rather than one because both callers already exist: the command sends
+/// repeated parameters, and a `curl` from a deploy script reads naturally with a comma.
+///
+/// **Parsed without the list of backends**, so a dotted name reads as `backend.slot`. The CLI resolves
+/// against the file before it sends anything, precisely so that a backend called `my-app.v2` reaches
+/// this unchanged; a caller using `curl` directly spells `?target=my-app` and rolls the whole backend.
+fn selector_from(
+    query: Option<&str>,
+    known: &[String],
+) -> std::result::Result<volucer_server::RespawnSelector, String> {
+    let Some(query) = query else {
+        return Ok(volucer_server::RespawnSelector::all());
+    };
+    let mut raw = Vec::new();
+    for pair in query.split('&') {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        match key {
+            "target" => raw.push(percent_decode(value)),
+            // Refused rather than ignored, and this is the point rather than pedantry: a caller who
+            // misspells the parameter would otherwise get a full roll of the deployment, which is the
+            // opposite of what a targeted request asks for.
+            other if !other.is_empty() => {
+                return Err(format!(
+                    "{other:?} is not a parameter of this route; the sweep takes `target` \
+                     (repeatable), as in ?target=app&target=fpm"
+                ))
+            }
+            _ => {}
+        }
+    }
+    // **Resolved against the deployment's own names**, so `my-app.v2` reads as a backend rather than as
+    // slot 2 of `my-app`, and so an unknown name is a `400` naming the alternatives instead of a `202`
+    // that rolled nothing. `known` is empty for a control surface that cannot enumerate — a fixture, or
+    // a deployment with no backends — which the parser treats as "no dotted resolution".
+    let names: Vec<&str> = known.iter().map(String::as_str).collect();
+    volucer_server::RespawnSelector::parse(raw.iter().map(String::as_str), &names)
+}
+
+/// Decode `%XX` and `+`, which is what a query value may contain.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' if at + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => {
+                        decoded.push(byte);
+                        at += 3;
+                    }
+                    None => {
+                        decoded.push(bytes[at]);
+                        at += 1;
+                    }
+                }
+            }
+            byte => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// A JSON answer, with the length that comes from the body.

@@ -67,11 +67,11 @@ which exists whether or not it holds a pool. `config.describe` likewise describe
 deployment whatever its backends are.
 
 **`workers.reset` is a different matter: it is refused on such a backend.** A reset acts on a
-pool slot by index, and only a `worker` or an `attach` backend owns a pool — an `external`,
-`spawn_cgi` or `upstream` application has none, so a reset granted there could never succeed.
+pool slot by index, and a `worker`, an `attach` **or a `spawn_cgi`** backend owns a pool — an
+`external` or `upstream` application has none, so a reset granted there could never succeed.
 That was previously accepted and documented as a grant of an answer nobody wants; it is now a
 startup refusal naming the kinds that can take it. If the goal is to *see* a pool rather than
-to give an application a call plane, `[status.workers]` is the surface to reach for.
+to give an application a call plane, `[status] allow` is the surface to reach for.
 
 ### Read, and read-write
 
@@ -82,7 +82,7 @@ slot that is not serving a request, and leaving the busy ones for the next sweep
 how a deployment rolls application code without dropping a request; it is what `SIGUSR2` triggers
 and what `volucer workers restart` calls. `services = ["workers"]` hands over all three;
 `services = ["workers.list"]` hands over the first. The same distinction is available to the
-HTTP routes as `[status.workers] allow`, which names the same methods.
+HTTP routes as `[status] allow`, which names the same methods.
 
 `services = ["workers"]` still means what it always did, so an application granted the whole
 namespace can roll its own siblings. Grant the individual methods when that is not wanted.

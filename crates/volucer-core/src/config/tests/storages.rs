@@ -393,7 +393,6 @@ fn the_example_configuration_parses_and_validates() {
         "# [status]",
         "# [status.health]",
         "# [status.metrics]",
-        "# [status.workers]",
         "# [telemetry]",
         "# [server.env]",
         "# include = [",
@@ -507,7 +506,7 @@ fn the_example_configuration_parses_and_validates() {
     // not also gained a way to recycle its workers.
     assert!(
         text.contains("# allow = [\"workers.list\"]"),
-        "{} no longer documents the [status.workers] allow list",
+        "{} no longer documents the [status] worker grant",
         path.display()
     );
     assert!(

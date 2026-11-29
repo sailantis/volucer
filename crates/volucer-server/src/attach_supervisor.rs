@@ -455,6 +455,7 @@ impl Spec {
             ready_timeout_ms: Some(SUCCESSOR_READY_MS),
             restart_limit: None,
             restart_backoff_ms: None,
+            strip_headers: Vec::new(),
         }
     }
 }
@@ -569,6 +570,7 @@ mod tests {
             ready_timeout_ms: Some(400),
             restart_limit: None,
             restart_backoff_ms: None,
+            strip_headers: Vec::new(),
         }
     }
 

@@ -690,13 +690,60 @@ adopting one from a request header.
 |---|---|---|---|
 | `trusted_subnets` | array of strings | empty | The peers whose forwarded headers are believed. |
 | `trusted_headers` | array of strings | empty | The headers to read, in order. |
+| `forwarded_for` | string | `"append"` | `"append"` or `"replace"` — whether a client's address headers survive. |
 
 Configure trusted proxies when Volucer runs behind a reverse proxy. Otherwise, requests
 appear to come from the proxy itself, so a per-client rate limit would apply to the proxy
 rather than to individual clients.
 
-## `[server.rate_limit]`
+### One address, on both front-ends
 
+The resolved address is **one value**, read by four things that must not disagree:
+
+- the access log's peer field,
+- a `key = "ip"` rate-limit bucket,
+- `[server.access]`,
+- the `REMOTE_ADDR` and `X-Forwarded-For` a backend receives.
+
+On the HTTP front-end the peer is the socket's. On the **FastCGI** front-end the
+`REMOTE_ADDR` param wins whenever the front-end set one: nginx fills it from
+`$remote_addr`, so it is already the client as nginx resolved it, and an HTTP client cannot
+set that param at all. `[server.proxy]` is consulted when the param is absent — a front-end
+forwarding raw FastCGI without it — and then the rules below apply.
+
+Before 0.9 the FastCGI path resolved nothing, which had two consequences: a `worker` backend
+behind nginx was told a different client than an `upstream` behind the same nginx, and
+`[server.proxy]` was inert there. Both are fixed; `volucer check` reports the resolved table.
+
+### `forwarded_for = "append"` (the default)
+
+The client's `X-Forwarded-For` is kept and this server's own address is added after it, so the
+true client is the **last** element. That is the rule a correct origin follows — walk right to
+left, skip known hops, take the first you do not — and it never destroys information.
+
+### `forwarded_for = "replace"`
+
+The client's value is discarded and only the resolved address is written. Use it when the
+origin reads the **first** element, which is what an application with no trusted-proxy setting
+does — PHP's `$_SERVER['HTTP_X_FORWARDED_FOR'][0]` and Umami's collector are two. Under the
+default such an origin believes whatever a client sends, so
+`curl -H 'X-Forwarded-For: 1.2.3.4'` chooses its own geolocation and evades an IP allow-list.
+
+`replace` drops the whole `X-Forwarded-*` family a client sent, not only `X-Forwarded-For`:
+`-Host` and `-Proto` are claims about the hop in the same way, and keeping one would move the
+problem to another header name.
+
+It makes an origin that reads left-most correct. It does **not** make a header Volucer never
+resolved safe: `CF-Connecting-IP` and its siblings are correct behind the CDN that sets them
+and forged from anywhere else, so each backend states which it has with `strip_headers`.
+
+### Restart-only
+
+`[server.proxy]` is not reloadable. A `SIGHUP` re-reads sites, routes, rate limits, error pages
+and the access list; which peer may assert an address is a statement about this deployment's
+topology, so changing it needs a restart. `forwarded_for` inherits that.
+
+## `[server.rate_limit]`
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `rate` | integer | **required** | Requests allowed per interval. |
@@ -721,6 +768,74 @@ rather than granting each a fresh burst.
 Changing `key` or `header` changes the identity definition, so Volucer starts new buckets
 and reports this in the log. Adding or removing the entire table also starts with empty
 buckets.
+
+### Per-site and per-route limits
+
+`[sites.<name>.rate_limit]` and a route's `rate_limit` are **additive** to the one above, not a
+replacement for it:
+
+```toml
+[server.rate_limit]
+rate = 600                  # generous: a dashboard needs it
+interval_ms = 60000
+
+[[server.routes]]
+path_prefix = "/api/send"   # one expensive endpoint
+backend = "app"
+rate_limit = { rate = 20, interval_ms = 60000 }
+```
+
+Each policy owns its own bucket table, so two limits over one client are two buckets rather
+than one shared counter. The consequence worth knowing: **a route or site limit can narrow the
+allowance but never loosen it.** `[server.rate_limit]` is consulted before the site is resolved —
+before the static `stat` and before the body is read — so a refused request costs a map lookup
+rather than the work it meant to spend. Moving it after routing to let a route *replace* it would
+give every request a `stat` it did not need.
+
+A request matching a route that states a limit is judged by **that** limit rather than by its
+site's, which is the route table's own rule that the more specific answer applies. Neither spends
+the other's tokens.
+
+Both are **reloadable** and carry buckets across a reload exactly as the process limit does. A
+limit that cannot be built — `rate = 0`, `burst = 0`, a `header` key with no name — is refused at
+startup by name, so a typo cannot become a limit that silently throttles nobody.
+
+### Serving a service from a subpath
+
+A route can remove its own `path_prefix` from the path a backend receives:
+
+```toml
+[[server.routes]]
+path_prefix = "/analytics"
+backend = "umami"
+strip_prefix = true
+```
+
+`/analytics/api/send` reaches the backend as `/api/send`. That is the whole feature: a service
+that owns its own paths at the root is served from a subpath without the application knowing.
+The prefix alone becomes `/`, never the empty string.
+
+It is a boolean rather than a `from`/`to` pair for the same reason `redirect` is not a rewrite
+engine — a deployment that needs to map `/a` onto `/b` names `path_prefix = "/a"` with
+`strip_prefix = true` and has the backend mount `/b`, which is where routing belongs.
+
+**The query is preserved** (`/analytics/x?y=1` becomes `/x?y=1`) and the match is on a segment
+boundary, so `/analyticsX` is untouched rather than becoming `X`.
+
+Refused at startup in four cases, each of which would otherwise be a line that looks like it
+works:
+
+| Refused because | Why |
+|---|---|
+| no `path_prefix` | there is nothing to strip |
+| `policy = "static"` | the static layer serves a file before any backend is consulted |
+| a `redirect` | it answers the request and forwards no path |
+| a backend that resolves scripts (`spawn_cgi`, `external`) | the path becomes a `SCRIPT_FILENAME` through the document root, so a stripped prefix would look for a file the client never named |
+
+It applies on both front-ends: on FastCGI it rewrites `REQUEST_URI` and `PATH_INFO` together, so
+an application that builds a link from one and routes on the other cannot disagree. Everything
+else keeps seeing the client's path — the static layer, a redirect's `{path}`, the route match and
+a `key = "header"` rate limit's bucket. `volucer check` prints the rewrite as a worked example.
 
 ## `[server.access]`
 
@@ -963,8 +1078,13 @@ the replacement setting.
 **Configuration changed in 0.4.0:** the `[metrics]` table is gone and `[status]` names one
 listener. Write `[status] listen` where you wrote `[status] address`, and `[status.metrics]`
 where you wrote `[metrics]`. `[status] allow_worker_reset = true` becomes
-`[status.workers] allow = ["workers.list", "workers.restart"]`. Both old spellings are
+`[status] allow = ["workers.list", "workers.restart"]`. Both old spellings are
 rejected by name at startup, so a file cannot half-work.
+
+**Configuration changed in 0.8.0:** the worker grant moved from `[status.workers] allow` onto the
+listener, as `[status] allow`, because the grant was the only key that table had. A file still
+carrying `[status.workers]` is rejected with a message naming `[status] allow`, so an upgrade
+cannot silently leave the routes ungranted.
 
 ## `[sites.<name>]`
 
@@ -1224,11 +1344,18 @@ or Ruby.
 | `restart_limit` | integer | `3` | How many times to restart the origin. |
 | `restart_backoff_ms` | integer | `1000` | The delay between restarts. |
 | `ready_timeout_ms` | integer | `30000` | How long to wait for the origin to answer. |
+| `request_timeout_ms` | integer | absent — no deadline | How long the origin has to produce a response head. `0` is refused. |
+| `stream_idle_timeout_ms` | integer | absent — never | The longest gap allowed between response body frames. `0` is refused. |
 | `services` | array of strings | empty | What this origin's application may reach over `[rpc]`, as headers. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
 The default, `restart = "on_failure"`, restarts a process that exits with an error. A
 process that receives `SIGTERM` and exits successfully is treated as an intentional
 shutdown and is not restarted.
+
+`request_timeout_ms` bounds the wait for the response **head**, not the whole exchange, because
+the bodies an origin streams — server-sent events, large downloads — legitimately take longer than
+any fixed deadline; `stream_idle_timeout_ms` bounds the gap between body frames and is opt-in for
+the same reason. See [Backends](02-BACKENDS.md#request-deadlines) for what each one ends.
 
 `[backends.app.upstream.tls]`:
 
@@ -1277,12 +1404,12 @@ same table, is a parse error ("cannot extend value of type inline table"). Overr
 affected — `-o status.metrics.collect.<name>.type=…` is applied after parsing, so it adds an entry
 to either spelling.
 
-`[status.workers]` — `GET /workers`, `POST /workers/{index}/reset` and `POST /workers/restart`.
-Absent means none exists.
+`allow` — `GET /workers`, `POST /workers/{index}/reset` and `POST /workers/restart`.
+Absent means none of the three exists.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `allow` | array of strings | **required** | The methods the routes may serve. |
+| `allow` | array of strings | absent | The worker-control methods the routes may serve. |
 
 The three names are `"workers.list"` (`GET /workers`), `"workers.reset"`
 (`POST /workers/{index}/reset`) and `"workers.restart"` (`POST /workers/restart`). **The list is a
@@ -1291,15 +1418,19 @@ grant, not a switch:**
 ```toml
 [status]
 listen = "127.0.0.1:2114"
-
-[status.workers]
 allow = ["workers.list"]     # read the pool, and nothing that mutates it
 ```
 
 A deployment that wants to *see* a pool should not have to arm a `POST` to do it, so
 `workers.list` alone publishes the list and answers `404` to a reset. Naming others adds them. An
-empty `allow` is refused: a table that grants nothing is a block an operator wrote expecting an
+empty `allow` is refused: a key that grants nothing is a line an operator wrote expecting an
 endpoint.
+
+`allow` is a key on `[status]` rather than a `[status.workers]` sub-table, because the grant is the
+only setting the worker routes have — a table whose whole content is its own `allow` is a level that
+says nothing. **One consequence of any key on `[status]`: it has to be written above the first
+`[status.*]` header**, or TOML puts it inside that table and the file is refused for an unknown
+field. Sibling tables — `[status.health]`, `[status.metrics]` — have no such ordering rule.
 
 **`workers.restart` is the rolling deploy and is not an alias for `workers.reset`.** A reset names
 one worker and either replaces it or is refused with `409`; a restart sweeps every slot and replaces
@@ -1309,7 +1440,7 @@ worker off by index, which is why granting one does not grant the other. See
 [Operations](11-OPERATIONS.md#rolling-application-code).
 
 These are the same names a backend's `services` list uses, so one vocabulary describes both
-surfaces: `services = ["workers.list"]` gives an application the call and this table gives an
+surfaces: `services = ["workers.list"]` gives an application the call and `[status] allow` gives an
 operator the route.
 
 **None of these routes authenticates.** What protects them is that they do not exist until the file

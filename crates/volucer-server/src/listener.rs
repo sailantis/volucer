@@ -160,6 +160,31 @@ pub struct FastCgiListener {
     /// is `Option` for the same reason `rate_limit` is: a caller that built a listener by hand has
     /// no list, and `None` costs one `Option` check per request rather than a cell load.
     access: Option<Arc<volucer_watch::AccessCell>>,
+    /// Which peer may assert a client address, and through which headers.
+    ///
+    /// **The defect this field closes, found while answering a review comment.** This listener held
+    /// `rate_limit` and `access` but no policy, so `[server.proxy]` was never consulted on the
+    /// FastCGI path at all — grep for `client_ip` in this crate returned nothing. Two consequences
+    /// followed, and neither is visible from a test that exercises one front-end:
+    ///
+    /// - `REMOTE_ADDR` reached a `worker` as whatever the front-end wrote, which behind nginx is
+    ///   nginx's `$remote_addr` and is right — but for volucer's *own* worker backend, reached
+    ///   directly, it was the socket peer, so a `[server.proxy]` table naming the real proxy was
+    ///   silently inert.
+    /// - `X-Forwarded-For` reached a worker as the client's claim with nothing after it, because this
+    ///   path never wrote one. A `worker` behind nginx and an `upstream` behind nginx therefore
+    ///   disagreed about who the client was, which is the divergence the phase exists to remove.
+    ///
+    /// Off by default and shared with the HTTP front-end, so one `[server.proxy]` table now covers
+    /// both and a deployment cannot get two different answers for "who visited".
+    client_ip: Arc<volucer_core::ClientIpPolicy>,
+    /// The names a client may not assert, resolved per backend once at bind time.
+    ///
+    /// **Not inherited from `[server.proxy]` alone**, unlike the HTTP front-end's use of it: the
+    /// FastCGI path receives an already-resolved `REMOTE_ADDR` from nginx, so the only thing this
+    /// list does here is honour a backend's own `strip_headers` — a CDN header a client can send to
+    /// nginx is exactly as forged when it reaches a worker.
+    stripped_headers: Arc<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 impl FastCgiListener {
@@ -231,7 +256,35 @@ impl FastCgiListener {
             observe: Arc::new(volucer_observe::Observability::disabled()),
             rate_limit: None,
             access: None,
+            client_ip: Arc::new(volucer_core::ClientIpPolicy::off()),
+            stripped_headers: Arc::new(std::collections::BTreeMap::new()),
         })
+    }
+
+    /// The same listener with the per-backend header-removal lists.
+    ///
+    /// Builder-shaped like the others, and taken as the dispatcher's own map rather than rebuilt: a
+    /// list that disagreed with the one the HTTP path applies would be a header stripped on one
+    /// protocol and not the other.
+    #[must_use]
+    pub fn with_stripped_headers(
+        mut self,
+        stripped: Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    ) -> Self {
+        self.stripped_headers = stripped;
+        self
+    }
+
+    /// The same listener with a client-address policy.
+    ///
+    /// Builder-shaped for the same reason [`FastCgiListener::with_rate_limit`] is, and it takes the
+    /// `Arc` the HTTP listener was given rather than building one: two policies would be two answers
+    /// to "who visited" for one deployment, and the one an operator would find in their log would
+    /// depend on which front-end answered.
+    #[must_use]
+    pub fn with_client_ip(mut self, client_ip: Arc<volucer_core::ClientIpPolicy>) -> Self {
+        self.client_ip = client_ip;
+        self
     }
 
     /// The same listener with request identity and an access log.
@@ -368,6 +421,8 @@ impl FastCgiListener {
                     let observe = Arc::clone(&self.observe);
                     let rate_limit = self.rate_limit.clone();
                     let access = self.access.clone();
+                    let client_ip = Arc::clone(&self.client_ip);
+                    let stripped_headers = Arc::clone(&self.stripped_headers);
                     let shared = Shared {
                         dispatcher,
                         state,
@@ -377,10 +432,20 @@ impl FastCgiListener {
                     };
                     handlers.retain(|handle: &std::thread::JoinHandle<()>| !handle.is_finished());
                     handlers.push(std::thread::spawn(move || {
-                        if let Err(err) =
-                            serve_connection(stream, shared, limits, rate_limit, access)
-                        {
-                            tracing::debug!(%peer, %err, "connection ended");
+                        let peer_text = peer.to_string();
+                        if let Err(err) = serve_connection(
+                            stream,
+                            shared,
+                            limits,
+                            rate_limit,
+                            access,
+                            ClientIdentity {
+                                policy: client_ip,
+                                stripped: stripped_headers,
+                                peer,
+                            },
+                        ) {
+                            tracing::debug!(peer = %peer_text, %err, "connection ended");
                         }
                     }));
                 }
@@ -678,6 +743,104 @@ fn param<'a>(params: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a str> {
     std::str::from_utf8(value).ok()
 }
 
+/// Set a `PARAMS` value, replacing it rather than appending a second copy.
+///
+/// **Replacing is the point.** A CGI environment read by a backend resolves a duplicated name by
+/// whichever entry the application finds first, so appending `REMOTE_ADDR` or `X-Forwarded-For`
+/// alongside the front-end's value would make the answer depend on the reader — the same failure
+/// `inject_rpc_params` avoids for the call plane, for the same reason.
+fn set_param(request: &mut volucer_fcgi::Request, key: &[u8], value: &[u8]) {
+    match request
+        .params
+        .iter_mut()
+        .find(|(candidate, _)| candidate.as_slice() == key)
+    {
+        Some(pair) => pair.1 = value.to_vec(),
+        None => request.params.push((key.to_vec(), value.to_vec())),
+    }
+}
+
+/// Remove the request headers a client may not assert, keeping everything else.
+///
+/// A thin wrapper over [`volucer_core::strip::remove_from_params`] that adds the debug line. The rule
+/// itself lives in `volucer-core` because both front-ends apply it to the same names in the same CGI
+/// spelling, and one implementation is what makes "stripped" mean the same thing on both protocols.
+fn apply_stripped(request: &mut volucer_fcgi::Request, stripped: &[String]) {
+    let removed = volucer_core::strip::remove_from_params(&mut request.params, stripped);
+    if removed > 0 {
+        tracing::debug!(
+            removed,
+            "dropped client-supplied request headers before dispatch"
+        );
+    }
+}
+
+/// The rate limit that applies to one FastCGI request: its matched route's, or its site's.
+///
+/// Matched with the same `select_route` the dispatcher uses, so a request routed to a backend and a
+/// request limited by that route cannot disagree about which entry matched. `REQUEST_URI` is the
+/// path the client asked for, which is what the route table matches on the HTTP path too.
+fn route_limit<'a>(
+    limits: &'a volucer_core::RouteLimits,
+    site: &volucer_core::ResolvedSite,
+    request: &volucer_fcgi::Request,
+) -> Option<&'a volucer_core::RateLimitPolicy> {
+    if limits.is_empty() {
+        return None;
+    }
+    let path = param(request.params.as_slice(), b"REQUEST_URI")
+        .and_then(|uri| uri.split('?').next())
+        .unwrap_or("/");
+    let host = param(request.params.as_slice(), b"HTTP_HOST");
+    let index = volucer_core::config::select_route_indexed(&site.routes, host, path)
+        .map(|(_, index)| index);
+    limits.effective(site, index)
+}
+
+/// Ask one rate limit whether this FastCGI request may proceed, and say how to refuse it.
+///
+/// The identity is the address `[server.proxy]` **resolved**, passed in rather than read from a
+/// param. That is the same identity the access list and the access log use, so one deployment cannot
+/// have three answers to "who is this". Reading `REMOTE_ADDR` here — as this did before the policy
+/// existed — meant the key was nginx's own statement, which is right behind nginx and wrong for a
+/// `worker` reached directly, where the value is the socket peer.
+fn limit_refusal(
+    limit: &volucer_core::RateLimitPolicy,
+    request: &volucer_fcgi::Request,
+    resolved_peer: Option<std::net::IpAddr>,
+) -> Option<(String, u64)> {
+    let identity = match limit.key() {
+        volucer_core::KeyMode::Global => Some(volucer_core::Identity::Global),
+        volucer_core::KeyMode::Ip => resolved_peer.map(volucer_core::Identity::Address),
+        volucer_core::KeyMode::Header => {
+            // The CGI environment carries a request header as `HTTP_` + the name with `-` replaced
+            // by `_` and upper-cased, which is the transformation nginx's own `fastcgi_params`
+            // performs.
+            let name = limit
+                .header()
+                .unwrap_or_default()
+                .to_ascii_uppercase()
+                .replace('-', "_");
+            Some(volucer_core::Identity::Header(
+                param(request.params.as_slice(), format!("HTTP_{name}").as_bytes())
+                    .unwrap_or_default(),
+            ))
+        }
+    }?;
+    let volucer_core::Verdict::Limited { retry_after, .. } = limit.check(identity, Instant::now())
+    else {
+        return None;
+    };
+    Some((
+        format!(
+            "the {} rate limit refused this request; retry in {}s",
+            limit.key().as_str(),
+            retry_after.as_secs().max(1)
+        ),
+        retry_after.as_secs().max(1),
+    ))
+}
+
 /// The status the client will see for a failed dispatch.
 ///
 /// Read off the same classification the error response uses, so the log and the answer cannot
@@ -751,6 +914,7 @@ fn record_fastcgi(
     observe: &Observability,
     context: &RequestContext,
     request: &volucer_fcgi::Request,
+    peer: Option<std::net::IpAddr>,
     status: u16,
     bytes_sent: u64,
     elapsed: std::time::Duration,
@@ -800,7 +964,7 @@ fn record_fastcgi(
             method: param(params, b"REQUEST_METHOD").unwrap_or("-"),
             target: param(params, b"REQUEST_URI").unwrap_or("-"),
             protocol: param(params, b"SERVER_PROTOCOL").unwrap_or("-"),
-            peer: param(params, b"REMOTE_ADDR").and_then(|value| value.parse().ok()),
+            peer,
             host: param(params, b"HTTP_HOST").or_else(|| param(params, b"SERVER_NAME")),
             user_agent: param(params, b"HTTP_USER_AGENT"),
             referer: param(params, b"HTTP_REFERER"),
@@ -815,8 +979,50 @@ fn record_fastcgi(
     }
 }
 
-/// What every connection on one listener shares.
+/// A FastCGI request's headers, as the client-address policy sees them.
 ///
+/// A newtype over the params for the same reason the HTTP side has one over `HeaderMap`: the trait is
+/// ours and the map is not, and wrapping keeps the resolution rule in `volucer-core` with one set of
+/// tests rather than a second copy per protocol.
+///
+/// **`REMOTE_ADDR` is deliberately not consulted.** It is the front-end's own statement — nginx sets
+/// it from `$remote_addr`, the address *it* saw the client at — so treating it as a header would let
+/// a raw-FastCGI front-end move the client by writing the parameter. The policy reads the `HTTP_*`
+/// params, which are the ones a client can influence, and that is the same trust rule the HTTP path
+/// applies to a `HeaderMap`.
+struct FastcgiHeaders<'a>(&'a [(Vec<u8>, Vec<u8>)]);
+
+impl volucer_core::HeaderLookup for FastcgiHeaders<'_> {
+    fn header(&self, name: &str) -> Option<&str> {
+        // The CGI spelling nginx produces: `HTTP_` + the name upper-cased with `-` replaced by `_`.
+        // Built into a stack buffer rather than a `String`: this runs once per configured header on
+        // every request, and the name is a few dozen bytes at most.
+        let mut key = [0u8; 96];
+        let prefix = b"HTTP_";
+        if name.len() + prefix.len() > key.len() {
+            return None;
+        }
+        key[..prefix.len()].copy_from_slice(prefix);
+        for (index, byte) in name.bytes().enumerate() {
+            key[prefix.len() + index] = match byte {
+                b'-' => b'_',
+                other => other.to_ascii_uppercase(),
+            };
+        }
+        let key = &key[..prefix.len() + name.len()];
+        let (_, value) = self
+            .0
+            .iter()
+            .find(|(candidate, _)| candidate.as_slice() == key)?;
+        // Borrowed rather than lossily converted, and an invalid byte reads as absent: the value
+        // cannot be an address, so "absent" is the honest answer and the one the HTTP side gives for
+        // the same input. A `Cow` here would allocate on every lookup for a header that is almost
+        // always an address.
+        std::str::from_utf8(value).ok()
+    }
+}
+
+/// What every connection on one listener shares.
 /// Grouped rather than passed as five parameters, and the grouping is not cosmetic: `serve_connection`
 /// had reached eight arguments when the rate limit was added, and the compiler's seven-argument limit
 /// is a fair signal that the list had become "everything the listener owns". These are exactly the
@@ -835,6 +1041,21 @@ struct Shared {
     observe: Arc<volucer_observe::Observability>,
 }
 
+/// The client-address decisions, grouped so a connection carries them as one value.
+///
+/// Grouped rather than passed separately for the reason [`Shared`] is: `serve_connection` reached the
+/// compiler's argument limit when these were added, and "the identity policy plus what it decides"
+/// is one thing rather than three. All three are shared `Arc`s that outlive the connection.
+struct ClientIdentity {
+    /// Which peer may assert an address, and through which headers.
+    policy: Arc<volucer_core::ClientIpPolicy>,
+    /// Per backend, the header names a client may not assert.
+    stripped: Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    /// The socket peer, when there is one. `Unix` has no address, which is a real state rather
+    /// than a stand-in.
+    peer: Peer,
+}
+
 /// Serve requests on one connection until the peer closes or keep-alive ends.
 fn serve_connection(
     stream: Connected,
@@ -842,7 +1063,13 @@ fn serve_connection(
     limits: Limits,
     rate_limit: Option<Arc<volucer_watch::RateLimitCell>>,
     access: Option<Arc<volucer_watch::AccessCell>>,
+    identity: ClientIdentity,
 ) -> Result<()> {
+    let ClientIdentity {
+        policy: client_ip,
+        stripped: stripped_headers,
+        peer,
+    } = identity;
     let Shared {
         dispatcher,
         state,
@@ -944,6 +1171,40 @@ fn serve_connection(
         // reaches the backend and nothing else, which is still the difference between one pool
         // and another.
         let request = incoming.into_backend_request();
+
+        // **The client's address, resolved once, and the one thing all four readers agree on.**
+        //
+        // The four are the access list, the rate limit, the access log and `REMOTE_ADDR` as the
+        // backend receives it. Resolving it twice is how a deployment ends up with a limit that
+        // throttles one client and a log that names another, so it is one value, here.
+        //
+        // # Why the param wins, and when the table is consulted at all
+        //
+        // Behind nginx, `REMOTE_ADDR` is `$remote_addr` — the address nginx saw the client at, already
+        // resolved by nginx's own `real_ip` handling — so the param is the client even though the
+        // socket belongs to nginx. **It is the front-end's statement, not the client's**: an HTTP
+        // client cannot set `REMOTE_ADDR`, only the process speaking FastCGI to us can, so preferring
+        // it is not the spoofing hole that preferring `HTTP_X_FORWARDED_FOR` would be.
+        //
+        // That is why the param is taken whenever it is present, whatever `[server.proxy]` says. The
+        // table is consulted for the case the param cannot answer: a front-end that forwards raw
+        // FastCGI without setting it. Then the socket peer decides — `resolve` walks the headers only
+        // if that peer is in `trusted_subnets`, and otherwise returns the peer itself — so an
+        // untrusted front-end's headers are ignored and an absent param stays absent on a unix socket.
+        //
+        // A unix socket has no peer, so the fallback yields `None`: an application reading
+        // `REMOTE_ADDR` sees that there is no address rather than a value it might parse.
+        let relayed = param(request.params.as_slice(), b"REMOTE_ADDR")
+            .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok());
+        let socket_peer = match peer {
+            Peer::Address(address) => Some(address.ip()),
+            Peer::Unix => None,
+        };
+        let resolved_peer = relayed.or_else(|| {
+            let headers = FastcgiHeaders(request.params.as_slice());
+            socket_peer.map(|address| client_ip.resolve(address, &headers))
+        });
+
         let host = request
             .params
             .iter()
@@ -992,6 +1253,39 @@ fn serve_connection(
         );
         let started = Instant::now();
 
+        // **The second rate-limit gate, placed so both front-ends agree.** The process-wide limit is
+        // consulted below; a site's or a route's limit is named by *routing*, so it can only be
+        // applied once this site is known — and it is applied here, still before the access list and
+        // the dispatch, because a limit exists to stop the work rather than to run beside it.
+        //
+        // A deployment behind nginx runs **both** front-ends, so a limit honoured by one and ignored
+        // by the other is not a partial limit: it is a bypass, and the protocol a client chose would
+        // decide whether it was throttled. `route_limit` selects with the same `select_route` the
+        // dispatcher uses, so a request routed to a backend and limited by that route cannot disagree
+        // about which entry matched.
+        if let Some(limit) = route_limit(snapshot.route_limits(), site.site, &request) {
+            if let Some((reason, retry_after)) = limit_refusal(limit, &request, resolved_peer) {
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(%reason, "refusing a request");
+                if observe.is_active() {
+                    record_fastcgi(
+                        &observe,
+                        &context,
+                        &request,
+                        resolved_peer,
+                        429,
+                        0,
+                        started.elapsed(),
+                    );
+                }
+                fastcgi::write_rate_limited(stream.get_mut(), request_id, &reason, retry_after)?;
+                if !keep_conn {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+
         // **The access list is consulted before the rate limit, and for the reason it is on the HTTP
         // path too**: a rate limit says "not yet" and an access list says "never", so checking the
         // limit first would spend a token out of a bucket the caller can never use and answer a
@@ -1017,7 +1311,15 @@ fn serve_connection(
                         // is no backend answer to wait for, and the alternative is a request an
                         // operator can see arrive and never see answered.
                         if observe.is_active() {
-                            record_fastcgi(&observe, &context, &request, 403, 0, started.elapsed());
+                            record_fastcgi(
+                                &observe,
+                                &context,
+                                &request,
+                                resolved_peer,
+                                403,
+                                0,
+                                started.elapsed(),
+                            );
                         }
                         let page = error_page_for(pages, 403);
                         fastcgi::write_forbidden_page(
@@ -1090,7 +1392,15 @@ fn serve_connection(
                     // no backend answer to wait for and the alternative is a request an operator can
                     // see arrive and never see answered.
                     if observe.is_active() {
-                        record_fastcgi(&observe, &context, &request, 429, 0, started.elapsed());
+                        record_fastcgi(
+                            &observe,
+                            &context,
+                            &request,
+                            resolved_peer,
+                            429,
+                            0,
+                            started.elapsed(),
+                        );
                     }
                     fastcgi::write_rate_limited(
                         stream.get_mut(),
@@ -1134,6 +1444,30 @@ fn serve_connection(
             .backend_for_routes(&site.site.routes, &request)
             .to_string();
 
+        // **The path a backend reads, rewritten once the route has decided.** The same rule as the
+        // HTTP front-end's, reached from a `PARAMS` block: `REQUEST_URI` is what the client asked
+        // for and `PATH_INFO` is what the application dispatches on, and both move together so an
+        // application that builds a link from one and routes on the other cannot disagree.
+        //
+        // `SCRIPT_FILENAME`/`SCRIPT_NAME` are untouched, and `Config::validate` is what guarantees
+        // that is safe: `strip_prefix` is refused beside a backend that resolves scripts, so a
+        // deployment that reached here named nothing for the router to have resolved.
+        //
+        // Resolved here rather than applied immediately: the redirect below and the route limit
+        // above both read the client's path, and they must keep seeing it. Only the backend does.
+        let strip_target = volucer_core::config::select_route(
+            &site.site.routes,
+            host.as_deref(),
+            param(request.params.as_slice(), b"REQUEST_URI")
+                .and_then(|uri| uri.split('?').next())
+                .unwrap_or("/"),
+        )
+        .filter(|route| route.strip_prefix)
+        .and_then(|route| {
+            let target = param(request.params.as_slice(), b"REQUEST_URI").unwrap_or("/");
+            volucer_core::config::strip_route_prefix(target, route.path_prefix.as_deref())
+        });
+
         // **A redirect answers before anything is dispatched**, and it is answered here rather than
         // on the HTTP path alone because a deployment behind nginx almost never has `[server.http]`
         // at all: a redirect written in the route table would otherwise be unreachable in exactly
@@ -1168,6 +1502,7 @@ fn serve_connection(
                     &observe,
                     &context,
                     &request,
+                    resolved_peer,
                     redirect.status,
                     0,
                     started.elapsed(),
@@ -1186,6 +1521,61 @@ fn serve_connection(
             }
             continue;
         }
+
+        // **The rewritten path, applied to the backend's copy of the request.** Before the
+        // `REMOTE_ADDR` write below rather than after it, so nothing this server sets is affected by
+        // the removal list — the list is about what a *client* asserted.
+        if let Some(target) = &strip_target {
+            set_param(&mut request, b"REQUEST_URI", target.as_bytes());
+            // The path half only: `PATH_INFO` is not a URI, and an application that appends it to a
+            // link would otherwise produce `/api/send?x=1?y=2`.
+            let path_only = target.split('?').next().unwrap_or(target);
+            set_param(&mut request, b"PATH_INFO", path_only.as_bytes());
+        }
+
+        // **The client address the backend is told, from the same value everything else uses.**
+        //
+        // `REMOTE_ADDR` is what a worker or SAPI application reads as the client. The front-end's
+        // own value is either nginx's statement or — for volucer's own worker backend — the socket
+        // peer, so writing the resolved address makes it the same one the access log records and
+        // the rate limit keys on. A deployment cannot then have three answers to "who visited".
+        //
+        // `None` (a unix socket) leaves the relayed value alone rather than erasing it: a socket
+        // belongs to one host, so the front-end's param is the only address there is.
+        if let Some(address) = resolved_peer {
+            set_param(&mut request, b"REMOTE_ADDR", address.to_string().as_bytes());
+        }
+
+        // **The header is written once, from that same value** — the other half of the divergence
+        // this phase exists to remove. A worker behind nginx used to receive the client's claim with
+        // nothing after it, while an upstream behind the same nginx received claim-then-real: two
+        // different answers for one configuration.
+        //
+        // Under `append` the front-end's chain is kept and ours follows, which is the rule a correct
+        // origin reads. Under `replace` the chain is dropped first, so an origin that reads
+        // left-most cannot be fooled by the client's own claim sitting in front.
+        if let Some(address) = resolved_peer {
+            let mut chain: Vec<u8> = Vec::new();
+            if dispatcher.forwarded_for().keeps_the_clients_value() {
+                if let Some(existing) = param(request.params.as_slice(), b"HTTP_X_FORWARDED_FOR") {
+                    if !existing.trim().is_empty() {
+                        chain.extend_from_slice(existing.trim().as_bytes());
+                        chain.extend_from_slice(b", ");
+                    }
+                }
+            }
+            chain.extend_from_slice(address.to_string().as_bytes());
+            set_param(&mut request, b"HTTP_X_FORWARDED_FOR", &chain);
+        }
+
+        // **A header a client may not assert, dropped before the backend reads it.** After the
+        // write above rather than before it, so a name the operator stripped is not resurrected by
+        // this server's own value: the list says the backend must not receive it at all.
+        let stripped: &[String] = stripped_headers
+            .get(&selected)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        apply_stripped(&mut request, stripped);
 
         dispatcher.inject_rpc_params(&selected, &mut request);
 
@@ -1225,6 +1615,7 @@ fn serve_connection(
                         &observe,
                         &context,
                         &request,
+                        resolved_peer,
                         status,
                         body.len() as u64,
                         started.elapsed(),
@@ -1254,6 +1645,7 @@ fn serve_connection(
                         &observe,
                         &context,
                         &request,
+                        resolved_peer,
                         status,
                         relayed_len,
                         started.elapsed(),
@@ -1271,6 +1663,7 @@ fn serve_connection(
                         &observe,
                         &context,
                         &request,
+                        resolved_peer,
                         server_error_status(&err),
                         0,
                         started.elapsed(),
@@ -1341,6 +1734,9 @@ mod tests {
                         max_connections: None,
                         request_timeout_ms: None,
                         services: Vec::new(),
+                        reload: None,
+                        reload_timeout_ms: None,
+                        strip_headers: Vec::new(),
                     },
                 ),
             )]

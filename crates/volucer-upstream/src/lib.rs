@@ -29,6 +29,7 @@
 
 pub mod client;
 pub mod error;
+pub mod idle_body;
 pub mod origin;
 pub mod translate;
 
@@ -36,11 +37,12 @@ pub use client::{
     collect, incoming_body, UpstreamBody, UpstreamClient, UpstreamRequest, UpstreamResponse,
 };
 pub use error::{Result, UpstreamError};
+pub use idle_body::with_idle_timeout;
 pub use origin::{Origin, UpstreamTls};
 pub use translate::{
     grpc_error, grpc_reply, grpc_trailers, is_grpc, is_grpc_media_type, is_never_forwarded,
-    prepare_request, translate_response, GrpcErrorBody, GrpcOutcome, GrpcReplyBody, GrpcStatus,
-    GRPC_MESSAGE, GRPC_STATUS,
+    prepare_request, translate_response, ForwardedFor, GrpcErrorBody, GrpcOutcome, GrpcReplyBody,
+    GrpcStatus, GRPC_MESSAGE, GRPC_STATUS,
 };
 
 /// The configuration model's checked origin, re-exported.

@@ -98,21 +98,70 @@ pub fn is_grpc_media_type(value: &str) -> bool {
     matches!(rest.as_bytes().first(), None | Some(b';' | b'+' | b'-'))
 }
 
+/// The rule for the `X-Forwarded-*` set: append or replace.
+///
+/// Owned by this crate rather than borrowed from the configuration so that three call sites — the
+/// listener, `check`, and the tests — cannot disagree about which is the default. It is a mirror of
+/// [`volucer_core::config::ForwardedFor`] for the reason [`ChecksumMode`] is a mirror of the worker
+/// protocol's policy: `volucer-core` is the leaf crate, so the *value* lives there and the *decision*
+/// lives here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForwardedFor {
+    /// Keep the client's value and write this server's after it. The default, and the safe one.
+    #[default]
+    Append,
+    /// Discard the client's family entirely and write only the resolved address.
+    Replace,
+}
+
+impl ForwardedFor {
+    /// Whether a client-supplied address header survives this mode.
+    ///
+    /// `Append` keeps it — that is what "append" means, and the origin is expected to discount it.
+    pub fn keeps_the_clients_value(self) -> bool {
+        matches!(self, ForwardedFor::Append)
+    }
+
+    /// The mode a `[server.proxy]` table asked for, as this crate's own type.
+    ///
+    /// One conversion, at the boundary, so no caller has to remember that the two enums exist.
+    pub fn from_config(mode: volucer_core::config::ForwardedFor) -> Self {
+        match mode {
+            volucer_core::config::ForwardedFor::Append => ForwardedFor::Append,
+            volucer_core::config::ForwardedFor::Replace => ForwardedFor::Replace,
+        }
+    }
+}
+
 /// Build the request an origin should receive.
 ///
 /// `peer` is the address the request came from, and `cleartext` whether it arrived without TLS —
 /// which is not the same question as "is this deployment TLS", because `[server.tls].plain` makes a
 /// cleartext request on a TLS port a real shape here. Both go into the `X-Forwarded-*` set.
 ///
-/// # `X-Forwarded-*` is appended, never replaced
+/// # `X-Forwarded-*` is appended, never replaced, unless the deployment says otherwise
 ///
 /// This is the one security-relevant rule in the function. An origin that trusts this server for
 /// `X-Forwarded-For` must not be reachable by a client that simply sent its own: if the client's
 /// value were replaced, the origin would read the attacker's claim as fact; if the client's value
 /// were kept and ours dropped, the origin would read nothing true. Appending puts the real peer
 /// *last*, which is the position a correct origin reads, and leaves the client's own claim visible
-/// for the origin to discount. `X-Forwarded-Proto` and `-Host` follow the same rule for the same
-/// reason.
+/// for the origin to discount.
+///
+/// **`ForwardedFor::Replace` is for the origin that does not know that rule.** An application that
+/// reads the *first* element — which is what anything without a trusted-proxy setting does — reads
+/// the client's claim under the append rule, so a client can choose its own geolocation and evade an
+/// IP allow-list. Replacing leaves one element, so both readings agree. The whole family is
+/// discarded, not only `X-Forwarded-For`: `X-Forwarded-Proto` and `-Host` are claims about the hop
+/// in exactly the same way, and a client that kept one would only have moved the problem to another
+/// name.
+///
+/// # `stripped` removes names the operator named
+///
+/// Applied to the client's map **before** this function writes its own values, so naming
+/// `X-Forwarded-For` here yields exactly the resolved address rather than nothing. Names such as
+/// `CF-Connecting-IP` are the truth behind the edge that sets them and a fabrication from anywhere
+/// else, and only the operator knows which they have — see [`volucer_core::config::BackendConfig::strip_headers`].
 ///
 /// # `Expect: 100-continue` is stripped
 ///
@@ -141,6 +190,7 @@ pub fn is_grpc_media_type(value: &str) -> bool {
 /// because it is precisely the hop-by-hop leak the list exists to prevent, and because a client
 /// could then ask an origin for `TE: gzip` and get a compressed reply this server would pass on
 /// without ever having negotiated it.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_request<B>(
     headers: HeaderMap,
     method: Method,
@@ -149,6 +199,8 @@ pub fn prepare_request<B>(
     body: B,
     peer: Option<std::net::IpAddr>,
     cleartext: bool,
+    forwarded_for: ForwardedFor,
+    stripped: &[String],
 ) -> UpstreamRequest<B> {
     // Read before filtering: `Connection: X-Private` says `X-Private` is hop-local *for this
     // message*, so it has to be dropped along with the names above. Skipping this rule is how a
@@ -161,7 +213,7 @@ pub fn prepare_request<B>(
     // An address, not a `SocketAddr`: the port of an *incoming* connection is not part of what
     // `X-Forwarded-For` carries, and a caller that has only the peer's address (which is what a
     // listener reports) must not have to invent one to satisfy this signature.
-    let forwarded_for = peer.map(|peer| peer.to_string());
+    let forwarded_for_value = peer.map(|peer| peer.to_string());
     let forwarded_host = headers
         .get(HOST)
         .and_then(|host| host.to_str().ok())
@@ -178,27 +230,55 @@ pub fn prepare_request<B>(
         if name == CONTENT_LENGTH {
             continue;
         }
+        // **`Replace` discards the client's whole claim about the hop**, not only the address. Kept
+        // as one `continue` so a name added to `ADDRESS_HEADERS` later cannot be stripped on the CGI
+        // side and forwarded here.
+        if !forwarded_for.keeps_the_clients_value()
+            && volucer_core::config::ADDRESS_HEADERS
+                .iter()
+                .any(|candidate| name.as_str().eq_ignore_ascii_case(candidate))
+        {
+            continue;
+        }
+        // The operator's own list, applied before this function writes anything — so naming
+        // `X-Forwarded-For` here yields the resolved address and not an empty header.
+        if volucer_core::is_stripped(name.as_str(), stripped) {
+            continue;
+        }
         outgoing.append(name.clone(), value.clone());
     }
     drop(headers);
 
-    if let Some(address) = forwarded_for {
-        // Appended, so a client-supplied value survives *before* ours rather than instead of it.
+    if let Some(address) = forwarded_for_value {
+        // Appended under the default, so a client-supplied value survives *before* ours rather than
+        // instead of it. Under `Replace` the loop above already discarded the client's, so this is
+        // the only element.
         if let Ok(value) = HeaderValue::from_str(&address) {
-            outgoing.append("x-forwarded-for", value);
+            let name = "x-forwarded-for";
+            // A name the operator stripped is not resurrected by this server's own write: the list
+            // says the origin must not receive it at all, and a value this server assembled is still
+            // a value the origin would read as "a proxy spoke to me".
+            if !volucer_core::is_stripped(name, stripped) {
+                outgoing.append(name, value);
+            }
         }
     }
     if let Some(host) = forwarded_host {
-        if let Ok(value) = HeaderValue::from_str(&host) {
-            outgoing.append("x-forwarded-host", value);
+        let name = "x-forwarded-host";
+        if !volucer_core::is_stripped(name, stripped) {
+            if let Ok(value) = HeaderValue::from_str(&host) {
+                outgoing.append(name, value);
+            }
         }
     }
     // From the socket, not from a header: `X-Forwarded-Proto` describes how *this* hop was
     // received, and a client cannot be allowed to claim it was TLS when it was not.
-    outgoing.append(
-        "x-forwarded-proto",
-        HeaderValue::from_static(if cleartext { "http" } else { "https" }),
-    );
+    if !volucer_core::is_stripped("x-forwarded-proto", stripped) {
+        outgoing.append(
+            "x-forwarded-proto",
+            HeaderValue::from_static(if cleartext { "http" } else { "https" }),
+        );
+    }
 
     // Constructed rather than forwarded — see this function's `TE` section. Appended after the
     // filter so a client-supplied value cannot survive alongside it, and added unconditionally
@@ -738,6 +818,8 @@ mod tests {
             Empty::new(),
             peer(),
             true,
+            ForwardedFor::Append,
+            &[],
         )
     }
 
@@ -1024,6 +1106,8 @@ mod tests {
             Empty::<bytes::Bytes>::new(),
             peer(),
             true,
+            ForwardedFor::Append,
+            &[],
         )
         .headers;
 
@@ -1031,6 +1115,91 @@ mod tests {
             values(&outgoing, "x-forwarded-proto"),
             vec!["https", "http"]
         );
+    }
+
+    #[test]
+    fn replace_discards_the_whole_address_family_the_client_sent() {
+        // The mode exists for an origin that reads the *first* element — which is what an
+        // application with no trusted-proxy setting does — so the client's claim must be gone
+        // entirely rather than merely preceded by ours.
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert(
+            hyper::header::HOST,
+            HeaderValue::from_static("example.test"),
+        );
+        headers.insert("x-forwarded-host", HeaderValue::from_static("evil.test"));
+        headers.insert("forwarded", HeaderValue::from_static("for=198.51.100.9"));
+        // Not an address header, so it must survive: the rule is about claims on the hop, not a
+        // blanket strip of anything beginning with `x-`.
+        headers.insert("x-request-id", HeaderValue::from_static("abc"));
+
+        let outgoing = prepare_request(
+            headers,
+            Method::GET,
+            Uri::from_static("/"),
+            Version::HTTP_11,
+            Empty::<bytes::Bytes>::new(),
+            peer(),
+            true,
+            ForwardedFor::Replace,
+            &[],
+        )
+        .headers;
+
+        assert_eq!(
+            values(&outgoing, "x-forwarded-for"),
+            vec!["203.0.113.7"],
+            "one element, and it is the address this server saw"
+        );
+        assert!(
+            !outgoing.contains_key("forwarded"),
+            "RFC 7239 is a claim too"
+        );
+        assert_eq!(values(&outgoing, "x-forwarded-proto"), vec!["http"]);
+        // The client cannot have named a host it was not asked to; the socket's hop decides.
+        assert_eq!(values(&outgoing, "x-forwarded-host"), vec!["example.test"]);
+        assert_eq!(values(&outgoing, "x-request-id"), vec!["abc"]);
+    }
+
+    #[test]
+    fn a_stripped_name_is_removed_before_this_servers_own_value_is_written() {
+        // The two halves of the header fix compose: `strip_headers` names a header the origin must
+        // never receive, and naming `X-Forwarded-For` must therefore remove the client's claim *and*
+        // stop this server writing one — an origin reading a forwarded address it never asked for is
+        // the same trust decision from the other side.
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("8.8.8.8"));
+        headers.insert("x-kept", HeaderValue::from_static("yes"));
+
+        let stripped = vec![
+            "X-Forwarded-For".to_string(),
+            "CF-Connecting-IP".to_string(),
+        ];
+        let outgoing = prepare_request(
+            headers,
+            Method::GET,
+            Uri::from_static("/"),
+            Version::HTTP_11,
+            Empty::<bytes::Bytes>::new(),
+            peer(),
+            true,
+            ForwardedFor::Append,
+            &stripped,
+        )
+        .headers;
+
+        assert!(
+            !outgoing.contains_key("x-forwarded-for"),
+            "the client's claim must not survive the list"
+        );
+        assert!(
+            !outgoing.contains_key("cf-connecting-ip"),
+            "a name the operator stripped must not reach the origin"
+        );
+        assert_eq!(values(&outgoing, "x-kept"), vec!["yes"]);
     }
 
     #[test]
@@ -1043,6 +1212,8 @@ mod tests {
             Empty::<bytes::Bytes>::new(),
             None,
             false,
+            ForwardedFor::Append,
+            &[],
         )
         .headers;
 

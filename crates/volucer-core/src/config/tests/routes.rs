@@ -199,6 +199,8 @@ fn a_files_only_route_never_skips_the_stat() {
         backend: None,
         redirect: None,
         root: None,
+        rate_limit: None,
+        strip_prefix: false,
     };
     let extensions = crate::script::ScriptExtensions::default();
     assert!(
@@ -824,5 +826,88 @@ redirect = { status = 301, to = "/new" }
     assert!(
         selected.redirect.is_some(),
         "the redirect must win the tie, not the route it is retiring"
+    );
+}
+
+/// A route's and a site's limit are validated where they are written, and `0` is refused by name.
+///
+/// The refusal has to name the line rather than the value, because a deployment with three limits
+/// is otherwise left guessing which one is wrong — and because `rate = 0` silently read as `1` would
+/// either throttle everybody or nobody with nothing in the log to say which.
+#[test]
+fn a_route_or_site_limit_that_cannot_be_built_is_refused_by_name() {
+    let base = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "."
+default_backend = "app"
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+"#;
+
+    let zero_route = format!(
+        "{base}\n[[server.routes]]\npath_prefix = \"/api\"\nbackend = \"app\"\n\
+         rate_limit = {{ rate = 0, interval_ms = 60000 }}\n"
+    );
+    let err = Config::from_toml(&zero_route)
+        .expect("the fixture parses")
+        .validate()
+        .expect_err("rate = 0 must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("rate_limit") && message.contains("at least 1"),
+        "the refusal names the key and the reason: {message}"
+    );
+
+    // A `header` key with no name is a line that believes it limits something, so it is refused
+    // rather than read as "limit on nothing".
+    let missing_header = format!(
+        "{base}\n[[server.routes]]\npath_prefix = \"/api\"\nbackend = \"app\"\n\
+         rate_limit = {{ rate = 1, interval_ms = 60000, key = \"header\" }}\n"
+    );
+    let err = Config::from_toml(&missing_header)
+        .expect("the fixture parses")
+        .validate()
+        .expect_err("key = header needs a name");
+    assert!(
+        err.to_string().contains("header"),
+        "the refusal names the missing key: {err}"
+    );
+
+    // A site's own limit, refused the same way.
+    let zero_site = format!(
+        "{base}\n[sites.blog]\nhosts = [\"blog.example.com\"]\ndocument_root = \".\"\n\
+         default_backend = \"app\"\n[sites.blog.rate_limit]\nrate = 0\n"
+    );
+    let err = Config::from_toml(&zero_site)
+        .expect("the fixture parses")
+        .validate()
+        .expect_err("a site rate of zero is refused");
+    assert!(
+        err.to_string().contains("sites.blog.rate_limit"),
+        "the refusal names the site's own table: {err}"
+    );
+
+    // And a valid one is accepted and resolvable.
+    let valid = format!(
+        "{base}\n[[server.routes]]\npath_prefix = \"/api\"\nbackend = \"app\"\n\
+         rate_limit = {{ rate = 20, interval_ms = 60000 }}\n"
+    );
+    let config = Config::from_toml(&valid).expect("the fixture parses");
+    config.validate().expect("a route limit validates");
+    let limits =
+        crate::RouteLimits::from_sites(&crate::Sites::from_config(&config, Path::new(".")))
+            .expect("the limit builds");
+    assert_eq!(limits.len(), 1);
+    assert!(
+        !limits.is_empty(),
+        "one route limit must be reported as a non-empty set"
+    );
+    assert_eq!(
+        limits.describe(),
+        vec!["sites.<default>.routes[0].rate_limit".to_string()],
+        "the default site's routes are described under its own name"
     );
 }

@@ -30,6 +30,9 @@ fn config_for(binary: &Path, workers: u32, base_port: u16) -> SpawnCgiConfig {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     }
 }
 
@@ -175,6 +178,8 @@ fn a_pool_bound_to_unix_sockets_serves_the_same_bytes() {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
     };
 
     let mut pool = CgiPool::start("unix-test", &config).expect("a unix-socket pool starts");
@@ -252,6 +257,9 @@ fn a_pool_bound_to_named_pipes_serves_the_same_bytes() {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
 
     let mut pool = CgiPool::start("pipe-test", &config).expect("a pipe pool starts");
@@ -310,6 +318,8 @@ fn a_dead_unix_socket_slot_is_replaced_on_the_same_path() {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
     };
 
     let mut pool = CgiPool::start("unix-restart", &config).expect("pool starts");
@@ -652,25 +662,37 @@ fn recycling_replaces_the_process_after_max_requests() {
         recycled, original,
         "the slot should have been recycled after max_requests"
     );
-    assert_eq!(pool.ports(), vec![base], "the recycled slot kept the port");
+    assert_ne!(
+        pool.ports(),
+        vec![base],
+        "the recycled slot's successor is on a new port, above the pool's range"
+    );
 
-    // The process that was replaced is *gone*, not merely no longer in the pool.
+    // The process that was replaced is *gone*, not merely no longer in the pool — which is what makes
+    // a deploy a deploy: the old master's OPcache segment has to die with it.
     //
-    // This is the half that the old order broke and that a "the replacement answered" check
-    // cannot see. `replace_locked` used to spawn the replacement before killing the original,
-    // so on a platform that hands two processes one listening socket the old worker stayed
-    // alive and kept serving connections it had already accepted — the pool reported a fresh
-    // slot while the previous process was still running. On macOS the second bind is refused
-    // instead, which surfaced as `StartupExited { status: 255 }` on the second request.
+    // **The address moved**, because recycling now hands over to a successor generation rather than
+    // stopping the process first: at `max_requests` a pool is under load by definition, and a
+    // kill-then-bind window there is a 502 on the very next request this slot would serve. The
+    // assertion used to be `pool.ports() == vec![base]`, which encoded the old stop-first order.
     //
-    // Waiting briefly because a kill is a signal: the process is reaped by `child.wait()` in
-    // `replace_locked`, so it has already exited by the time this returns, and the sleep only
-    // gives the OS a moment to make `is_running` agree on every platform.
-    std::thread::sleep(Duration::from_millis(300));
+    // The predecessor is stopped **when its last request finishes**, which the janitor notices within
+    // one poll — so this waits for the fact rather than assuming the instant. `watch` is not called
+    // here (this pool is a bare value, not an `Arc`), which is exactly the "no janitor" case: the next
+    // admission or sweep reaps instead, and `shutdown` always does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while is_running(original) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        // A request is what an unwatched pool uses to notice, and the successor serving it proves the
+        // hand-over is complete rather than merely started.
+        let response = pool
+            .request(&request_for(&root, &script_name, "after"))
+            .expect("the successor answers");
+        assert!(String::from_utf8_lossy(&response.stdout).contains("MARK=after"));
+    }
     assert!(
         !is_running(original),
-        "the replaced worker {original} is still running; the replacement did not take the \
-         address over cleanly"
+        "the replaced worker {original} is still running; the predecessor was not retired"
     );
 
     pool.shutdown();
@@ -899,6 +921,9 @@ fn a_command_driver_serves_through_the_address_it_was_given() {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
 
     let mut pool = CgiPool::start("command-test", &config).expect("a command pool starts");
@@ -953,6 +978,9 @@ fn a_command_with_no_address_placeholder_is_a_misconfiguration() {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
 
     let err = CgiPool::start("no-placeholder", &config).expect_err("must be refused");
@@ -997,6 +1025,9 @@ fn a_command_that_exits_is_not_retried_across_ports() {
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
+        overlap_slots: None,
+        drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
 
     let started = std::time::Instant::now();
@@ -1056,14 +1087,22 @@ fn is_running(pid: u32) -> bool {
     }
 }
 
-/// **A rolling restart replaces every idle `spawn_cgi` slot on its own address.**
+/// **A rolling restart replaces every idle `spawn_cgi` slot, and each successor gets a new address.**
 ///
-/// The FastCGI half of Phase 3a. Two properties are asserted together, because either alone passes
-/// against a broken implementation: every slot is a new pid (so new code is in front of traffic) and
-/// the pool still answers on the *same ports* afterwards (so a deploy did not move the addresses the
-/// front-end's routes were built from).
+/// The FastCGI half of a graceful roll. Three properties are asserted together, because any one alone
+/// passes against a broken implementation:
+///
+/// - every slot is a new pid, so new code (and a new OPcache segment) is in front of traffic;
+/// - the pool **serves throughout and afterwards**, which is what a pid comparison cannot prove;
+/// - each slot's address has **advanced a generation**, which is the mechanism rather than an
+///   implementation detail: `php-cgi` binds its own listener and cannot share one, so a successor that
+///   kept the predecessor's address could not have been booted before it was stopped.
+///
+/// The address *shape* is preserved — `…/cgi.0.sock` becomes `…/cgi.0.g1.sock` — so a route built from
+/// the prefix still resolves, but the exact path is no longer a constant, and asserting it was is what
+/// this test used to do before generations existed.
 #[test]
-fn a_sweep_replaces_every_idle_cgi_slot_and_keeps_its_addresses() {
+fn a_sweep_replaces_every_idle_cgi_slot_and_versions_its_addresses() {
     let _serial = serial();
     let Some(binary) = find_php_cgi() else {
         volucer_testkit::skip("no php-cgi on PATH");
@@ -1093,11 +1132,24 @@ fn a_sweep_replaces_every_idle_cgi_slot_and_keeps_its_addresses() {
     assert!(report.is_complete(), "{report:?}");
     assert!(report.unmanaged.is_none());
 
-    assert_eq!(
-        pool.endpoints(),
-        addresses,
-        "a sweep keeps each slot's address; the front-end's routes were built from them"
-    );
+    // The successor ran *beside* the predecessor, so the predecessor's port is gone from the pool and
+    // the successor's is new — and above the configured range, so it cannot have taken a port a later
+    // slot was meant to use.
+    let after_addresses = pool.endpoints();
+    for (old, new) in addresses.iter().zip(after_addresses.iter()) {
+        assert_ne!(
+            old, new,
+            "a graceful hand-over gives the successor its own address: {addresses:?} -> \
+             {after_addresses:?}"
+        );
+    }
+    let after_ports = pool.ports();
+    for port in &after_ports {
+        assert!(
+            *port as u32 >= base as u32 + 3,
+            "a successor's port is allocated above the pool's range, got {port} for base {base}"
+        );
+    }
     let after = pool.pids();
     for (old, new) in before.iter().zip(after.iter()) {
         assert_ne!(old, new, "{before:?} -> {after:?}");
@@ -1225,10 +1277,19 @@ fn a_command_driven_slot_is_swept_on_the_address_it_was_given() {
 
     let report = pool.respawn_idle();
     assert_eq!(report.replaced, vec![0], "{report:?}");
-    assert_eq!(
-        pool.endpoints(),
-        addresses,
-        "a replacement is handed the same address"
+    // **A `command` slot is swept the same way a `binary` one is**, because the address is the pool's
+    // to choose either way: `{address}` is substituted into the successor's own generation, so the
+    // driver never re-derives one and the predecessor keeps serving while it boots. The old assertion
+    // here was that the replacement was handed *exactly* the same address, which was true only while a
+    // sweep stopped the process first.
+    let after_addresses = pool.endpoints();
+    assert_ne!(
+        after_addresses, addresses,
+        "the successor binds a new generation of the address"
+    );
+    assert!(
+        after_addresses[0].contains("unix:") || after_addresses[0].contains("127.0.0.1:"),
+        "and the shape is still this pool's: {after_addresses:?}"
     );
     assert_ne!(pool.pids(), before);
 

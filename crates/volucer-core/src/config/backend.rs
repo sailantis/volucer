@@ -188,6 +188,26 @@ impl BackendConfig {
         )
     }
 
+    /// This backend's `request_timeout_ms`, for the kinds that have the key.
+    ///
+    /// One answer for the one rule that applies to all five, so that `validate`, `volucer check` and
+    /// the client that actually applies the deadline cannot disagree about which kinds have it or
+    /// what an absent value means. `None` means *no deadline*, which is the honest reading for a
+    /// kind that does not have the key at all — an `attach` pool's deadline is its master's, and a
+    /// table with no key is not the same claim as a table with one.
+    ///
+    /// A `Some(0)` never reaches a caller that honours this: [`Config::validate`] refuses it by name
+    /// for every kind, and each pool refuses it again at construction.
+    pub fn request_timeout_ms(&self) -> Option<u64> {
+        match self {
+            BackendConfig::Worker(w) => w.request_timeout_ms,
+            BackendConfig::SpawnCgi(c) => c.request_timeout_ms,
+            BackendConfig::External(e) => e.request_timeout_ms,
+            BackendConfig::Attach(a) => a.request_timeout_ms,
+            BackendConfig::Upstream(u) => u.request_timeout_ms,
+        }
+    }
+
     /// The parsed origin, for an `upstream` backend.
     ///
     /// `None` for the four CGI-and-worker-shaped kinds. Parsed rather than stored because the
@@ -207,6 +227,32 @@ impl BackendConfig {
                     .map(|spec| spec.with_preserve_host(upstream.preserve_host)),
             ),
             _ => None,
+        }
+    }
+
+    /// Request headers a client may send that this backend must never receive.
+    ///
+    /// **The one thing Volucer cannot decide alone.** A name like `CF-Connecting-IP` is the truth
+    /// behind Cloudflare and a fabrication anywhere else, and no configuration of this server can
+    /// tell the two apart from a request — only the operator knows what sits in front. Naming a
+    /// header here is a statement that this backend must never believe it from a client.
+    ///
+    /// Applied on **both** front-ends and on the way to every kind: a `worker` reached through a CGI
+    /// environment sees `HTTP_CF_CONNECTING_IP`, which is the same header with a different
+    /// spelling, and a name stripped on one path only is a hole that opens the day a deployment
+    /// gains the other protocol.
+    ///
+    /// **An upstream is the only kind that gets the server's `X-Forwarded-For` afterwards**, so
+    /// naming that header here yields exactly the resolved address rather than nothing; the CGI
+    /// kinds keep the front-end's own `X-Forwarded-For` unless `forwarded_for = "replace"` also
+    /// drops it. That is why the two keys exist and why the documentation pairs them.
+    pub fn strip_headers(&self) -> &[String] {
+        match self {
+            BackendConfig::Worker(w) => &w.strip_headers,
+            BackendConfig::Attach(a) => &a.strip_headers,
+            BackendConfig::External(e) => &e.strip_headers,
+            BackendConfig::SpawnCgi(c) => &c.strip_headers,
+            BackendConfig::Upstream(u) => &u.strip_headers,
         }
     }
 }

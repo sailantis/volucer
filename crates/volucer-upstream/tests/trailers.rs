@@ -131,6 +131,8 @@ async fn exchange(origin: &TestOrigin) -> volucer_upstream::UpstreamResponse {
         Empty::<Bytes>::new(),
         peer,
         true,
+        volucer_upstream::ForwardedFor::Append,
+        &[],
     );
     let answer = client.request(request).await.expect("a response");
     volucer_upstream::translate_response(answer)

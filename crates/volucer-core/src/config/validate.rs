@@ -109,12 +109,21 @@ impl Config {
                         .to_string(),
                 ));
             }
+            if status.workers.is_some() {
+                return Err(Error::Config(
+                    "[status.workers] allow moved onto the listener in 0.8.0, because the grant is \
+                     the only setting that table had: write `[status]` + `allow = \
+                     [\"workers.list\"]`, beside `listen` (and above the first [status.*] header, \
+                     or TOML puts it inside that table)"
+                        .to_string(),
+                ));
+            }
             if status.allow_worker_reset.is_some() {
                 return Err(Error::Config(
-                    "[status] allow_worker_reset was replaced by [status.workers] allow in 0.4.0, \
-                     which names the methods the routes may serve: `allow = [\"workers.list\"]` \
-                     publishes the list and `allow = [\"workers.list\", \"workers.reset\"]` adds \
-                     the recycle (allow_worker_reset is no longer read)"
+                    "[status] allow_worker_reset was replaced by a worker grant on the listener in \
+                     0.4.0, which names the methods the routes may serve: `allow = \
+                     [\"workers.list\"]` publishes the list and `allow = [\"workers.list\", \
+                     \"workers.reset\"]` adds the recycle (allow_worker_reset is no longer read)"
                         .to_string(),
                 ));
             }
@@ -235,20 +244,20 @@ impl Config {
                     }
                 }
             }
-            if let Some(workers) = &status.workers {
-                // An empty list is a table an operator wrote expecting an endpoint. Answering 404 to
+            if let Some(allow) = &status.allow {
+                // An empty list is a line an operator wrote expecting an endpoint. Answering 404 to
                 // the route it configured would be the "looks supported and cannot work" failure,
-                // and the fix is either a name or no table at all.
-                if workers.allow.is_empty() {
+                // and the fix is either a name or no key at all.
+                if allow.is_empty() {
                     return Err(Error::Config(
-                        "[status.workers] has an empty `allow`, so it turns on nothing; name the \
-                         methods the routes may serve — allow = [\"workers.list\"] for the list \
-                         alone, or add \"workers.reset\" — or remove the table"
+                        "[status] has an empty `allow`, so it turns on nothing; name the methods \
+                         the routes may serve — allow = [\"workers.list\"] for the list alone, or \
+                         add \"workers.reset\" — or remove the key"
                             .to_string(),
                     ));
                 }
                 let mut mutating: Option<&str> = None;
-                for method in &workers.allow {
+                for method in allow {
                     // Checked against the same catalogue a backend's `services` is, so the two
                     // surfaces cannot drift about what a method is called — and so a method the call
                     // plane gained without a route here is refused rather than silently published as
@@ -269,7 +278,7 @@ impl Config {
                         }
                         _ => {
                             return Err(Error::Config(format!(
-                                "status.workers.allow contains {method:?}, which is not a route this \
+                                "status.allow contains {method:?}, which is not a route this \
                                  listener serves; they are \"workers.list\" (GET /workers), \
                                  \"workers.reset\" (POST /workers/{{index}}/reset) and \
                                  \"workers.restart\" (POST /workers/restart)"
@@ -295,7 +304,7 @@ impl Config {
                     };
                     if broad {
                         return Err(Error::Config(format!(
-                            "status.workers.allow names {granted:?} and status.listen is {}, which \
+                            "status.allow names {granted:?} and status.listen is {}, which \
                              binds every interface; the worker-control routes replace processes and \
                              have no authentication, so give [status] a loopback or private address \
                              and reach it through the orchestrator's own network",

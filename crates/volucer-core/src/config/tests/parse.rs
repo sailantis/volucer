@@ -550,6 +550,9 @@ fn children_decides_process_count_and_concurrency_together() {
             env: Default::default(),
             legacy_capacity: None,
             services: Vec::new(),
+            overlap_slots: None,
+            drain_timeout_ms: None,
+            strip_headers: Vec::new(),
         }
     }
 

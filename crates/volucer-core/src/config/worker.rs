@@ -263,6 +263,12 @@ pub struct WorkerConfig {
     /// nothing looks supported and is not, which is why `spawn_fpm` was removed.
     #[serde(default)]
     pub socket: Option<String>,
+
+    /// Request headers this worker must never receive from a client. See
+    /// [`UpstreamConfig::strip_headers`](super::UpstreamConfig::strip_headers) for what naming one
+    /// means; the list applies to every backend kind and reaches a worker as `HTTP_<NAME>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strip_headers: Vec<String>,
 }
 
 /// How a worker process is connected to the server.
@@ -533,16 +539,21 @@ pub(super) fn validate_services(
 
 /// Whether a backend kind owns a worker pool that `workers.reset` can index.
 ///
-/// Only two do, and the reason is the process's shape rather than a preference: `WorkerPool` is what
-/// `Worker` and `Attach` build, because those are the kinds that speak the framed protocol over a
-/// pipe and hold a channel. `external`, `spawn_cgi` and `upstream` hold a FastCGI client pool, a CGI
-/// process pool and a hyper client respectively, and none of them can be told to restart a slot.
+/// **Three kinds do, and `spawn_cgi` is the one that was added.** `WorkerPool` is what `Worker` and
+/// `Attach` build — the kinds that speak the framed protocol over a pipe and hold a channel — and
+/// `CgiPool` is what `SpawnCgi` builds: a process per slot with an address of its own, which is
+/// exactly what "reset slot N" means. It was left out while a reset had no way to reach it, so the
+/// refusal here was honest; now that `CgiPool::restart` exists and the pool is published to
+/// `PoolDirectory`, a grant that would succeed must not be refused.
 ///
-/// This is the same set [`crate::preflight`] uses to warn that `[status.workers]` has nothing behind
-/// it, kept here so the call plane and the status routes cannot disagree about which backends have
-/// a pool.
+/// `external` and `upstream` still are: an `external` slot is one of `php-fpm`'s children, which
+/// volucer cannot signal, and an origin has no slots at all.
+///
+/// This is the same set the status routes and [`crate::preflight`] use to decide whether
+/// `[status] allow` has something behind it, kept here so the call plane and the routes cannot
+/// disagree about which backends have a pool.
 pub fn owns_a_worker_pool(kind: &str) -> bool {
-    matches!(kind, "worker" | "attach")
+    matches!(kind, "worker" | "attach" | "spawn_cgi")
 }
 
 /// How strictly the worker protocol's per-frame `crc32c` is enforced.

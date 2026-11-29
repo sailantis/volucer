@@ -78,6 +78,9 @@ fn a_backend_that_grants_nothing_is_told_nothing() {
             max_connections: None,
             request_timeout_ms: None,
             services: Vec::new(),
+            reload: None,
+            reload_timeout_ms: None,
+            strip_headers: Vec::new(),
         }),
     );
     let grants = config.rpc_grants();

@@ -147,7 +147,15 @@ pub struct StatusConfig {
     #[serde(default)]
     pub metrics: Option<StatusMetrics>,
 
-    /// `GET /workers` and `POST /workers/{index}/reset`. Absent means neither route exists.
+    /// The methods the worker-control routes may serve. Absent means none of them exists.
+    ///
+    /// **A key here rather than a `[status.workers]` table**, and that is the shape the other three
+    /// settings on this listener already had: `[status.metrics]` is a table because it *has*
+    /// settings, and the worker routes have exactly one — the method list. A table whose whole
+    /// content is its own `allow` is a level that says nothing, and it also made `workers` the one
+    /// `[status.*]` table whose presence was not the switch (a table with no `allow` did not parse,
+    /// and an empty list was refused), so the presence-is-enablement rule the rest of this listener
+    /// follows was only nominally true there.
     ///
     /// **Absent, and absent is not "not yet documented" — it is the whole safety of the feature.**
     /// A `GET` is safe to hand to whoever can reach a port; a `POST` that recycles a worker is not.
@@ -159,7 +167,15 @@ pub struct StatusConfig {
     /// The alternative protection — a token — was considered and not built: the listener is
     /// configured by whoever runs the process, and the same one-line misconfiguration that exposes
     /// it to the world would expose the token's own configuration too.
+    ///
+    /// One consequence of it being a plain key: it has to be written **above** the first
+    /// `[status.*]` header, or TOML puts it inside that table. Sibling tables have no such ordering
+    /// rule, which is the trade this shape makes — see `volucer.example.toml`.
     #[serde(default)]
+    pub allow: Option<Vec<String>>,
+
+    /// The pre-0.8 spelling of [`StatusConfig::allow`].
+    #[serde(default, skip_serializing)]
     pub workers: Option<StatusWorkers>,
 
     /// The pre-0.4 spelling of [`StatusConfig::listen`].
@@ -170,7 +186,7 @@ pub struct StatusConfig {
     #[serde(default, skip_serializing)]
     pub unavailable_status_code: Option<u16>,
 
-    /// The pre-0.4 spelling of [`StatusWorkers::allow`].
+    /// The pre-0.4 spelling of [`StatusConfig::allow`].
     #[serde(default, skip_serializing)]
     pub allow_worker_reset: Option<bool>,
 }
@@ -197,34 +213,24 @@ pub struct StatusHealth {
     pub unavailable_status: u16,
 }
 
-/// The worker-control routes, and what they may do.
+/// The pre-0.8 spelling of the worker grant: `[status.workers] allow`, one table down from
+/// [`StatusConfig::allow`].
 ///
-/// **A method list rather than a `reset = true` flag**, because the routes are not equally
-/// dangerous and a deployment that wants to *see* a pool should not have to arm a `POST` to do it.
-/// `allow = ["workers.list"]` publishes the list and answers 404 to a reset; naming `workers.reset`
-/// as well adds the recycle. An empty list is refused: a table that grants nothing is a block an
-/// operator wrote expecting an endpoint, and the honest answer is an error rather than a listener
-/// that answers 404 to a route it was configured for.
+/// Kept only so a file written that way is refused **by name** — with the line to write instead —
+/// rather than by `toml`'s `unknown field`, which is true and explains nothing. That is the same
+/// treatment the three pre-0.4 spelling shims on [`StatusConfig`] get.
 ///
-/// **`workers.restart` is the rolling deploy, and it is a third name rather than an alias.**
-/// `workers.reset` replaces one named worker or refuses with `409`; `workers.restart` sweeps every
-/// slot and replaces the ones that are not serving, answering `202` when a busy slot was left for the
-/// next pass. A deploy pipeline wants the sweep and has no business picking a worker off by index, so
-/// the two are granted separately. See `docs/11-OPERATIONS.md`.
-///
-/// The names are the call plane's own — the same `workers.list` a worker would name in `services` —
-/// so one vocabulary describes both surfaces, and the method catalogue that decides what `services`
-/// accepts decides what this accepts.
-///
-/// A wildcard address with a mutation in the list is refused, with the argument the flag used to get:
-/// a `POST` with no authentication that replaces worker processes, reachable from anywhere, is a
-/// remote deploy button. A list of `workers.list` alone is legal on any address, because a list of
-/// workers is a fact about this process rather than a lever on it.
+/// **The flattening is not cosmetic.** `[status.workers]` was the one `[status.*]` table whose
+/// presence was not the switch: `allow` had no default, so a bare table failed to parse, and an
+/// empty list was refused, so a table that existed always granted something. Every other sub-table
+/// on this listener — `[status.health]`, `[status.metrics]` — exists *because* it is written. With
+/// the grant as a key, the rule is true again: absent grants nothing, present with an empty list is
+/// refused, and each name that is not a route is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusWorkers {
-    /// The methods these routes may serve: `"workers.list"`, `"workers.reset"`, `"workers.restart"`,
-    /// or a subset of the three.
+    /// The methods these routes may serve: `"workers.list"`, `"workers.reset"`,
+    /// `"workers.restart"`, or a subset of the three.
     pub allow: Vec<String>,
 }
 

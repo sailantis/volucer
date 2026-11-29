@@ -1,6 +1,7 @@
 //! One backend, checked against the kind it declares.
 
 use super::rules::is_dns_name;
+use super::rules::is_header_name;
 use super::upstream::{
     default_upstream_ready_timeout_ms, default_upstream_restart_backoff_ms,
     default_upstream_restart_limit,
@@ -8,6 +9,55 @@ use super::upstream::{
 use super::*;
 
 impl Config {
+    /// Check one backend's `strip_headers` list.
+    ///
+    /// Three refusals, and each is a way the list fails *silently* if it is written wrongly:
+    ///
+    /// - **Blank or malformed.** A blank entry names nothing, and a name that is not an HTTP token
+    ///   cannot match a header — so the operator's belief that a header is stripped survives every
+    ///   run while the header keeps arriving.
+    /// - **Repeated.** Two spellings of one name (`X-Foo` and `x-foo`) are one header; keeping both
+    ///   means one line disagrees with the other for no reason. Compared case-insensitively, which
+    ///   is what a header name is.
+    /// - **A name this server must send.** Stripping `Host` or `Content-Type` produces a backend
+    ///   answer that is wrong in a way nobody attributes to this file.
+    pub(super) fn validate_strip_headers(&self, name: &str, backend: &BackendConfig) -> Result<()> {
+        let bad = |msg: String| Err(Error::Config(format!("backends.{name}: {msg}")));
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for header in backend.strip_headers() {
+            let trimmed = header.trim();
+            if trimmed.is_empty() {
+                return bad(
+                    "strip_headers contains an empty name, which matches no header; remove it or \
+                     write the header you mean"
+                        .to_string(),
+                );
+            }
+            if !is_header_name(trimmed) {
+                return bad(format!(
+                    "strip_headers contains {trimmed:?}, which is not a header name; a name is \
+                     letters, digits and !#$%&'*+-.^_`|~, e.g. \"CF-Connecting-IP\""
+                ));
+            }
+            // These are the names whose absence changes what the *request* is rather than what the
+            // application believes about the client, so dropping one is never the mitigation an
+            // operator is after. Refused rather than warned: the configuration would otherwise be
+            // accepted and every request to this backend would be subtly wrong.
+            if let Some(reason) = unstripable_reason(trimmed) {
+                return bad(format!(
+                    "strip_headers cannot contain {trimmed:?}: {reason}"
+                ));
+            }
+            if !seen.insert(trimmed.to_ascii_lowercase()) {
+                return bad(format!(
+                    "strip_headers names {trimmed:?} twice (a header name is case-insensitive, so \
+                     two spellings are one header)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_backend(&self, name: &str, backend: &BackendConfig) -> Result<()> {
         let bad = |msg: String| Err(Error::Config(format!("backends.{name}: {msg}")));
         // **`request_timeout_ms = 0` is refused for every kind that has the key**, and checked
@@ -15,19 +65,17 @@ impl Config {
         // pools also refuse it at construction, which is the load-bearing check — `Spec` and
         // `CgiPool` are reachable from a `Config` that never went through `validate` — so this is
         // the one `volucer check` reports, by name, before anything is started.
-        let timeout = match backend {
-            BackendConfig::Worker(w) => w.request_timeout_ms,
-            BackendConfig::SpawnCgi(c) => c.request_timeout_ms,
-            BackendConfig::External(e) => e.request_timeout_ms,
-            BackendConfig::Attach(_) | BackendConfig::Upstream(_) => None,
-        };
+        let timeout = backend.request_timeout_ms();
         if timeout == Some(0) {
             // The noun names what is actually held, because it is the difference an operator needs:
-            // a pool slot is a process of ours that stays busy, an `external` connection is one of
-            // somebody else's children that stays busy and that volucer can never reclaim.
+            // a pool slot is a process of ours that stays busy, while an `external` connection or
+            // an origin's connection is somebody else's that stays busy and that volucer can never
+            // reclaim.
             let held = match backend {
-                BackendConfig::External(_) => "connection",
-                _ => "slot",
+                BackendConfig::Worker(_)
+                | BackendConfig::SpawnCgi(_)
+                | BackendConfig::Attach(_) => "slot",
+                BackendConfig::External(_) | BackendConfig::Upstream(_) => "connection",
             };
             return bad(format!(
                 "request_timeout_ms = 0 would give a request no deadline at all, so one hung \
@@ -35,6 +83,24 @@ impl Config {
                  instead"
             ));
         }
+        // The body half of the same key, refused on the same terms: `0` would read as "abandon a
+        // body the instant it pauses", which is the opposite of what a deployment writing this key
+        // wants, and remove the key is how "never" is spelled.
+        if let BackendConfig::Upstream(u) = backend {
+            if u.stream_idle_timeout_ms == Some(0) {
+                return bad(
+                    "stream_idle_timeout_ms = 0 would abandon every response body the moment it \
+                     paused between chunks, which would break server-sent events; remove the key to \
+                     leave a body unbounded, or write the number of milliseconds you mean"
+                        .to_string(),
+                );
+            }
+        }
+        // Checked for every kind, before the per-kind match, for the reason the timeout above is: a
+        // new kind must not be able to inherit the key without the rule. This list is a *removal*
+        // list, so an entry that matches nothing at runtime fails silently in the direction that
+        // matters — the operator believes a header is stripped and it is not.
+        self.validate_strip_headers(name, backend)?;
         match backend {
             BackendConfig::Worker(w) => {
                 if w.command.trim().is_empty() {
@@ -131,6 +197,28 @@ impl Config {
             BackendConfig::External(e) => {
                 parse_listener(&e.socket)
                     .map_err(|err| Error::Config(format!("backends.{name}.socket: {err}")))?;
+                // **A `reload` command and its deadline**, checked here for the reason every other
+                // number in this file is: a `0` milliseconds deadline is "wait for ever" spelled as a
+                // number, and a command that is only whitespace is a roll that would silently do
+                // nothing while reporting success.
+                if let Some(command) = &e.reload {
+                    if command.trim().is_empty() {
+                        return bad(
+                            "reload is empty; write the command that makes the server hand over \
+                             (for example `systemctl reload php8.3-fpm`), or remove the key to keep \
+                             this backend unmanaged"
+                                .to_string(),
+                        );
+                    }
+                    if command.split_whitespace().next().is_none() {
+                        return bad("reload has no program to run".to_string());
+                    }
+                }
+                // Checked through the same resolver `Backend::from_config_with` uses, so a `0` is
+                // refused here by name rather than becoming a thirty-second error line at startup.
+                if let Err(reason) = e.reload_timeout(name) {
+                    return bad(reason);
+                }
                 // The same allow-list a worker's channel is checked against, because `[rpc]` is the
                 // same call plane reached a different way: an `external` backend's application
                 // dials the listener and asks for a namespace by name, and a name this file cannot
@@ -313,4 +401,29 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Why `name` may never be in a `strip_headers` list, or `None` when it may.
+///
+/// The list exists to stop a *client* asserting something. These names are not a client's assertion:
+/// they are the shape of the request, and removing one does not deny a claim — it produces a request
+/// an application cannot act on.
+fn unstripable_reason(name: &str) -> Option<&'static str> {
+    let reason = match &name.to_ascii_lowercase()[..] {
+        // The CGI kinds build `Host` from the authority, so stripping it here removes what *this
+        // server* sent rather than what the client did. It is also how a site is selected
+        // downstream, and an origin reached over HTTP/2 rebuilds `:authority` from it.
+        "host" => {
+            "it is how a site is selected and how an HTTP/2 origin is addressed; it is set by this \
+             server, not asserted by a client"
+        }
+        "content-type" | "content-length" => {
+            "it describes the body, and a request without one is malformed rather than untrusted"
+        }
+        // Consumed and dropped by the proxy anyway; naming it here would suggest to a reader that
+        // the proxy forwards it, which is the opposite of what this key is for.
+        "connection" => "it is hop-by-hop and already dropped before any backend sees a request",
+        _ => return None,
+    };
+    Some(reason)
 }

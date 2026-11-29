@@ -1,7 +1,7 @@
 //! The site table: host patterns, duplicates, and per-site settings.
 
 use super::rules::{
-    validate_front_controller, validate_host_pattern, validate_route, validate_statics,
+    route_label, validate_front_controller, validate_host_pattern, validate_route, validate_statics,
 };
 use super::*;
 
@@ -34,6 +34,26 @@ impl Config {
                 // file said otherwise.
                 if let Err(reason) = pages.validate(&format!("sites.{name}.error_pages")) {
                     return Err(Error::Config(reason));
+                }
+            }
+
+            // A site's own limit and every limit on its routes. Built here, at startup, for the
+            // reason the deployment's is: a rate is one of the settings where a silent correction is
+            // worse than a refusal, so `rate = 0` must be an error naming the line rather than a
+            // limit that either throttles everyone or nobody.
+            if let Some(limit) = &site.rate_limit {
+                limit
+                    .policy(&format!("sites.{name}.rate_limit"))
+                    .map_err(Error::Config)?;
+            }
+            for route in site.routes.as_deref().unwrap_or_default() {
+                if let Some(limit) = &route.rate_limit {
+                    limit
+                        .policy(&format!(
+                            "sites.{name}.routes[{}].rate_limit",
+                            route_label(route)
+                        ))
+                        .map_err(Error::Config)?;
                 }
             }
 

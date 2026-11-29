@@ -211,6 +211,8 @@ async fn exchange(
         Empty::<Bytes>::new(),
         peer,
         cleartext,
+        volucer_upstream::ForwardedFor::Append,
+        &[],
     );
     let answer = client.request(request).await.expect("a response");
     volucer_upstream::translate_response(answer)
@@ -353,6 +355,8 @@ async fn a_body_reaches_the_origin_intact() {
         http_body_util::Full::new(Bytes::from(payload.clone())),
         peer(),
         true,
+        volucer_upstream::ForwardedFor::Append,
+        &[],
     );
 
     let answer = client.request(request).await.expect("a response");

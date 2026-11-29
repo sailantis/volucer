@@ -283,18 +283,24 @@ pub fn inspect_with_front_controller(
     if config
         .status
         .as_ref()
-        .is_some_and(|status| status.workers.is_some())
-        && !config
-            .backends
-            .values()
-            .any(|backend| matches!(backend, BackendConfig::Worker(_) | BackendConfig::Attach(_)))
+        .is_some_and(|status| status.allow.is_some())
+        && !config.backends.values().any(|backend| {
+            // **`spawn_cgi` counts, and forgetting it was a bug rather than a warning.** A
+            // `spawn_cgi` pool has slots of its own, published to the same `PoolDirectory` the routes
+            // read, so `/workers` and a reset are meaningful there — this check named only `worker`
+            // and `attach` and told an operator to remove a grant that works.
+            matches!(
+                backend,
+                BackendConfig::Worker(_) | BackendConfig::Attach(_) | BackendConfig::SpawnCgi(_)
+            )
+        })
     {
         warnings.push(Warning::with_hint(
-            "[status.workers] is configured, but no backend is a worker pool: the routes exist and \
+            "[status] grants worker-control methods, but no backend has a pool: the routes exist and \
              every index is a 404",
-            "either add a `kind = \"worker\"` or `kind = \"attach\"` backend, or remove \
-             [status.workers] — a route with nothing behind it is an address an attacker can probe \
-             for free",
+            "either add a `kind = \"worker\"`, `kind = \"attach\"` or `kind = \"spawn_cgi\"` backend, \
+             or remove [status] `allow` — a route with nothing behind it is an address an attacker can \
+             probe for free",
         ));
     }
 
@@ -799,6 +805,49 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                         ),
                         "use `https://` if this hop crosses a network you do not control; \
                          `http://` is fine for a loopback address or a unix socket",
+                    ));
+                }
+                // **The one warning that names the spoofing trap rather than a mistake in the file.**
+                // An origin that reads the *first* `X-Forwarded-For` element — which is what an
+                // application without a trusted-proxy setting does, Umami's collector and PHP's
+                // `$_SERVER['HTTP_X_FORWARDED_FOR'][0]` being two — reads the client's own claim under
+                // the default append rule. So a deployment behind a proxy needs the trust table (which
+                // makes the appended value the real client) *and* this server's `replace` mode (which
+                // removes the claim in front of it), or it needs the operator to know why not.
+                //
+                // Warned rather than refused: an origin on a private network with no untrusted route
+                // to it has no spoofing problem at all, and only the operator knows which they run.
+                //
+                // **A trust table alone is not mitigation**: under `append` it makes the value this
+                // server writes correct and leaves the client's claim *in front of it*, which is
+                // exactly what a left-most reader takes. Both halves are needed, or the operator must
+                // name the header in `strip_headers` instead.
+                let trust_configured = config
+                    .server
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|proxy| !proxy.trusted_subnets.is_empty());
+                let names_address_headers = backend.strip_headers().iter().any(|name| {
+                    crate::config::ADDRESS_HEADERS
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(name))
+                });
+                let mitigated = (trust_configured
+                    && !config.server.forwarded_for().keeps_the_clients_value())
+                    || names_address_headers;
+                if !mitigated {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: this origin is handed the client's own \
+                             X-Forwarded-For value in front of the real one, and nothing here says \
+                             the origin is expected to read right-to-left"
+                        ),
+                        format!(
+                            "set [server.proxy] trusted_subnets to the proxy's address and \
+                             forwarded_for = \"replace\", or add {name} to strip_headers' \
+                             [\"X-Forwarded-For\"] -- otherwise an origin that reads the first \
+                             element believes whatever a client sends"
+                        ),
                     ));
                 }
                 // A supervised origin, reported because it is the one backend whose process volucer
@@ -1608,14 +1657,19 @@ origin = "http://10.0.0.5:3000"
 "#;
         let config = Config::from_toml(text).expect("parses");
         let warnings = inspect(&config, root.path());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].message.contains("clear text"), "{warnings:?}");
+        // Asserted by content rather than by count: this origin is also reported for handing a
+        // client-supplied `X-Forwarded-For` to an origin that may believe it, and a test that pinned
+        // the total would couple two unrelated checks. What this test is about is the `http://` hop.
+        let clear_text = warnings
+            .iter()
+            .find(|warning| warning.message.contains("clear text"))
+            .unwrap_or_else(|| panic!("the clear-text hop must be reported: {warnings:?}"));
         assert!(
-            warnings[0].message.contains("10.0.0.5"),
+            clear_text.message.contains("10.0.0.5"),
             "the message must name the origin at fault: {warnings:?}"
         );
         assert!(
-            warnings[0]
+            clear_text
                 .hint
                 .as_deref()
                 .is_some_and(|hint| hint.contains("https://")),
@@ -1658,6 +1712,79 @@ origin = "https://10.0.0.5:8443"
                 "{label} must not be warned about: {warnings:?}"
             );
         }
+    }
+
+    /// The spoofing trap, reported as a warning rather than a refusal.
+    ///
+    /// An upstream is handed the client's own `X-Forwarded-For` in front of the real address, so an
+    /// origin that reads the *first* element — which is what an application with no trusted-proxy
+    /// setting does — believes whatever a client sends. Only the operator knows whether that is their
+    /// origin, so this warns and states the two ways out rather than refusing to start.
+    #[test]
+    fn an_upstream_with_no_header_policy_is_reported_for_reading_the_wrong_element() {
+        let root = Fixture::new("upstream-forwarded-for");
+        root.write("index.php");
+
+        let warned = |extra: &str| {
+            let text = format!(
+                r#"
+[server]
+default_backend = "node"
+http = "127.0.0.1:8080"
+{extra}
+[backends.node]
+kind = "upstream"
+origin = "http://127.0.0.1:3000"
+"#
+            );
+            let config = Config::from_toml(&text).expect("parses");
+            inspect(&config, root.path())
+                .into_iter()
+                .any(|warning| warning.message.contains("X-Forwarded-For value in front"))
+        };
+
+        // Nothing configured: the trap is live.
+        assert!(warned(""), "an unmitigated upstream must be reported");
+
+        // A trust table alone is *not* mitigation under `append`: it fixes the value this server
+        // writes and leaves the client's claim in front of it, which is the element a left-most
+        // reader takes. This is the assertion that would fail if the check were written as
+        // "a trust table exists".
+        assert!(
+            warned(
+                r#"[server.proxy]
+trusted_subnets = ["127.0.0.1"]"#
+            ),
+            "trust alone must not silence the warning"
+        );
+
+        // Both halves together are the fix.
+        assert!(
+            !warned(
+                r#"[server.proxy]
+trusted_subnets = ["127.0.0.1"]
+forwarded_for = "replace""#
+            ),
+            "trust plus replace must silence the warning"
+        );
+
+        // And naming the header is the other route, for a deployment that resolves nothing here.
+        let named = r#"
+[server]
+default_backend = "node"
+http = "127.0.0.1:8080"
+[backends.node]
+kind = "upstream"
+origin = "http://127.0.0.1:3000"
+strip_headers = ["X-Forwarded-For"]
+"#;
+        let config = Config::from_toml(named).expect("parses");
+        assert!(
+            !inspect(&config, root.path())
+                .iter()
+                .any(|warning| warning.message.contains("X-Forwarded-For value in front")),
+            "stripping the header must silence the warning"
+        );
     }
 
     /// A unix-socket origin whose socket is not there is reported, exactly as the
@@ -1776,7 +1903,7 @@ include_subdomains = true
         );
     }
 
-    /// **`attach` is a worker pool for the purpose of `[status.workers]`.**
+    /// **`attach` is a worker pool for the purpose of the `[status]` worker grant.**
     ///
     /// The two are built as the same `Backend::Worker` and enumerated by the same `PoolDirectory`,
     /// so `workers.list` reports an attached pool's slots and `workers.restart` performs the
@@ -1798,8 +1925,6 @@ default_backend = "app"
 
 [status]
 listen = "127.0.0.1:2114"
-
-[status.workers]
 allow = ["workers.list", "workers.restart"]
 
 [backends.app]
@@ -1813,7 +1938,7 @@ workers = 4
         assert!(
             !warnings
                 .iter()
-                .any(|warning| warning.message.contains("no backend is a worker pool")),
+                .any(|warning| warning.message.contains("no backend has a pool")),
             "an attached pool is exactly what the routes read: {warnings:#?}"
         );
 
@@ -1831,7 +1956,7 @@ workers = 4
         assert!(
             warnings
                 .iter()
-                .any(|warning| warning.message.contains("no backend is a worker pool")),
+                .any(|warning| warning.message.contains("no backend has a pool")),
             "an external pool is not one of ours: {warnings:#?}"
         );
     }

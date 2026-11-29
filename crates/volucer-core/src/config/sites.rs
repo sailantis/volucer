@@ -167,6 +167,21 @@ pub struct SiteConfig {
     /// decision not to have one issued, and honouring both would mean the site had two answers.
     #[serde(default)]
     pub acme: Option<SiteAcmeConfig>,
+
+    /// A rate limit for every request to this site, in addition to `[server.rate_limit]`.
+    ///
+    /// **Additive, never a replacement.** The process-wide limit is consulted before the site is
+    /// known — before routing, before the static `stat`, before the body is read — because the whole
+    /// value of a limit is that a refused request costs a map lookup rather than the work it was
+    /// trying to spend. A site limit is a *second* gate, applied after this site has been resolved.
+    ///
+    /// That ordering is also why a site cannot loosen the deployment's limit: a line here can only
+    /// add a bucket, never remove one. The stated use is the opposite of loosening — one site that
+    /// deserves a tighter allowance than the rest — and it works without this key ever being able to
+    /// make the deployment *less* protected, which is the property that keeps it a one-line change
+    /// rather than an audit of the ordering above it.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 /// What a deployment serves.
@@ -677,6 +692,74 @@ pub struct RouteConfig {
     /// from, never a way out of one.
     #[serde(default)]
     pub root: Option<PathBuf>,
+
+    /// A rate limit for the requests this route selects, in addition to `[server.rate_limit]`.
+    ///
+    /// ```toml
+    /// [[server.routes]]
+    /// path_prefix = "/api/send"
+    /// backend = "app"
+    /// rate_limit = { rate = 20, interval_ms = 60000, key = "ip" }
+    /// ```
+    ///
+    /// **Additive, and the route cannot loosen the process limit.** `[server.rate_limit]` is
+    /// consulted before routing exists — before the site is resolved, before the static `stat`,
+    /// before the body is read — because a limit's whole value is that a refused request costs a map
+    /// lookup rather than the work it meant to spend. Moving it after the route table to let a route
+    /// *replace* it would give every request a `stat` it was not going to need.
+    ///
+    /// So the two buckets are independent: the deployment's limit stays in force, and a matched
+    /// route adds a second. Two policies over one client are two buckets rather than one shared
+    /// counter, because a [`RateLimitPolicy`] owns its own table — which is what makes this a route
+    /// key rather than a reason to redesign the limiter.
+    ///
+    /// The intended shape is a tight limit on one expensive endpoint and a generous deployment
+    /// limit everywhere else. It is the reason the process-wide limit is documented as "a floor
+    /// rather than the only limit": raising `[server.rate_limit]` so that a dashboard is comfortable
+    /// no longer means the collector endpoint lost its protection.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
+
+    /// Remove this route's `path_prefix` from the path before forwarding it.
+    ///
+    /// ```toml
+    /// [[server.routes]]
+    /// path_prefix = "/analytics"
+    /// backend = "umami"
+    /// strip_prefix = true
+    /// ```
+    ///
+    /// `/analytics/api/send` reaches the backend as `/api/send`. That is the whole feature: a
+    /// service that owns its own paths at the root — an analytics collector mounted under a
+    /// namespace, a metrics endpoint behind a name — can be served from a subpath without the
+    /// application knowing.
+    ///
+    /// # Why a boolean rather than a replacement string
+    ///
+    /// Because the only honest replacement is "delete the prefix". A `from`/`to` pair is a rewrite
+    /// engine, and the reason [`RouteConfig::redirect`] is deliberately not one applies here too:
+    /// **non-Turing-complete is the feature**. A deployment that needs to map `/a` onto `/b` names
+    /// `path_prefix = "/a"` with `strip_prefix = true` and has the backend mount `/b` — which is
+    /// where routing belongs, since it is the application that knows its own URLs.
+    ///
+    /// # What it refuses
+    ///
+    /// - **A backend that resolves scripts.** A `spawn_cgi` or `external` backend turns the path into
+    ///   a `SCRIPT_FILENAME` through the document root, so a stripped prefix would stat a file that is
+    ///   not the one the client asked for. Refused at startup rather than producing a 404 nobody can
+    ///   explain.
+    /// - **A route with no `path_prefix`**, because there is nothing to strip and an operator who
+    ///   wrote it is telling this server something it cannot do.
+    /// - **A prefix that would empty the path.** `/analytics` alone becomes `/`, never the empty
+    ///   string.
+    ///
+    /// # What it does not touch
+    ///
+    /// The static layer, a redirect's `{path}`, the route's own `path_prefix` match and
+    /// `REQUEST_URI` as a *routing* input — all decided before this. Only the path the **backend**
+    /// receives changes, which is why a route with `policy = "static"` refuses it.
+    #[serde(default)]
+    pub strip_prefix: bool,
 }
 
 /// A route's answer: a status and where to send the client.
@@ -974,10 +1057,28 @@ pub fn select_route<'a>(
     host: Option<&str>,
     path: &str,
 ) -> Option<&'a RouteConfig> {
+    select_route_indexed(routes, host, path).map(|(route, _)| route)
+}
+
+/// [`select_route`], keeping the matched route's position in its table.
+///
+/// The index is what lets a route's own settings be found without searching for it again. A caller
+/// that needs both — the request path, which looks up the route's rate limit — would otherwise have
+/// to compare each entry against the returned reference, which is a scan on a path whose whole point
+/// is to do no avoidable work.
+pub fn select_route_indexed<'a>(
+    routes: &'a [RouteConfig],
+    host: Option<&str>,
+    path: &str,
+) -> Option<(&'a RouteConfig, usize)> {
+    // Positions rather than the entries, so the winner's index comes back with it. `max_by` compares
+    // `(specificity, exact_host)` exactly as before; only what it carries changed, and it carries a
+    // `usize` rather than a clone so the comparison is unchanged in cost.
     routes
         .iter()
-        .filter(|route| route.matches(host, path))
-        .max_by(|left, right| {
+        .enumerate()
+        .filter(|(_, route)| route.matches(host, path))
+        .max_by(|(_, left), (_, right)| {
             let left = (left.specificity(), left.has_exact_host());
             let right = (right.specificity(), right.has_exact_host());
             // `>=` rather than `>`: on a tie the *earlier* route has to win, so as `max_by` walks
@@ -988,6 +1089,7 @@ pub fn select_route<'a>(
                 std::cmp::Ordering::Less
             }
         })
+        .map(|(index, route)| (route, index))
 }
 
 /// Whether a route proves its path names a script, so the caller need not `stat` it.

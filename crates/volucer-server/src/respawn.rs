@@ -11,6 +11,178 @@
 //! rolling restart that silently replaced two of eight workers and said nothing would be worse
 //! than no rolling restart at all, because the deployment would look done.
 
+/// One entry of a sweep's target: a whole backend, or one slot of one backend.
+///
+/// Parsed once, at the edge (a CLI argument, a query string), and handed down unchanged, so the
+/// three triggers cannot disagree with each other about what "roll `app.3`" means — the same rule
+/// [`crate::PoolLookup::respawn_idle`] follows for "what is an idle slot".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RespawnTarget {
+    /// Every slot of every backend: what a bare `SIGUSR2` or `workers restart` means.
+    All,
+    /// Every slot of one backend, by name.
+    Backend(String),
+    /// One slot of one backend. `slot` is the pool-local number `workers.list` prints, which is
+    /// what an operator reads off the list rather than the global index.
+    Slot { backend: String, slot: usize },
+}
+
+/// What a sweep should replace, parsed from one or more target strings.
+///
+/// # The grammar, and why it is resolved rather than parsed blindly
+///
+/// | written | means |
+/// |---|---|
+/// | *(nothing)* | every backend |
+/// | `app` | every slot of backend `app` |
+/// | `app.3` | slot 3 of backend `app` |
+/// | `app.*` | every slot of backend `app`, spelled out |
+/// | `fpm,app` | every slot of `fpm` **and** of `app` |
+///
+/// **The dots cannot be split syntactically**, because a backend is a TOML table key and
+/// `[backends.my-app.v2]` is a legal name. So splitting is only done when the part before the last
+/// dot names a *known* backend — see [`RespawnSelector::parse`], which takes the list. A selector
+/// parsed without the list would silently roll the wrong backend on such a deployment, which is
+/// the one failure mode worth spending a parameter on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RespawnSelector {
+    targets: Vec<RespawnTarget>,
+}
+
+impl RespawnSelector {
+    /// Everything, which is what an empty argument list means.
+    #[must_use]
+    pub fn all() -> Self {
+        RespawnSelector {
+            targets: vec![RespawnTarget::All],
+        }
+    }
+
+    /// The targets, in the order written.
+    #[must_use]
+    pub fn targets(&self) -> &[RespawnTarget] {
+        &self.targets
+    }
+
+    /// Whether every backend and slot is selected.
+    #[must_use]
+    pub fn is_all(&self) -> bool {
+        self.targets.is_empty()
+            || self
+                .targets
+                .iter()
+                .any(|target| matches!(target, RespawnTarget::All))
+    }
+
+    /// Whether `backend` (and, when given, `slot`) is selected.
+    ///
+    /// The one question a sweep asks, asked here so that two pools cannot answer it differently.
+    ///
+    /// **`slot == None` means "is this backend selected at all", not "is its whole pool selected".**
+    /// That distinction is the difference between a targeted roll working and silently doing
+    /// nothing. The dispatcher asks this with `None` to decide whether a backend's report belongs in
+    /// the answer at all, and the answer for `app.3` has to be yes or the report is filtered out and
+    /// `volucer workers restart app.3` prints "no worker pool reported" and **exits 0** — a deploy
+    /// step that reports success having replaced nothing. The per-slot half is asked by the pool,
+    /// with `Some(index)`.
+    #[must_use]
+    pub fn selects(&self, backend: &str, slot: Option<usize>) -> bool {
+        if self.is_all() {
+            return true;
+        }
+        self.targets.iter().any(|target| match target {
+            RespawnTarget::All => true,
+            RespawnTarget::Backend(name) => name == backend,
+            RespawnTarget::Slot {
+                backend: name,
+                slot: wanted,
+            } => name == backend && slot.is_none_or(|asked| asked == *wanted),
+        })
+    }
+
+    /// Parse one or more target strings against the backends this deployment actually has.
+    ///
+    /// `known` is `Backend::name()` for every built backend, in configuration order. It is used for
+    /// exactly one decision — whether `x.y` names slot `y` of backend `x` or the backend literally
+    /// called `x.y` — and for the refusal message, which names the backends that do exist rather
+    /// than leaving an operator to guess at a typo. **It is not used to pre-check the slots**: how
+    /// many a pool has is the pool's answer, and a selector naming a slot that does not exist is
+    /// reported by the sweep that walked it, in the same vocabulary as every other incomplete
+    /// reason.
+    pub fn parse<'a, I>(raw: I, known: &[&str]) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut targets = Vec::new();
+        for argument in raw {
+            for part in argument.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    return Err(format!(
+                        "{argument:?} has an empty target; write a backend name, `backend.slot`, \
+                         `backend.*`, or leave the argument out to roll everything"
+                    ));
+                }
+                targets.push(Self::one(part, known)?);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(RespawnSelector::all());
+        }
+        Ok(RespawnSelector { targets })
+    }
+
+    /// One target string, with the known backends in hand.
+    fn one(part: &str, known: &[&str]) -> Result<RespawnTarget, String> {
+        // A whole known backend wins outright, dots and all.
+        if known.contains(&part) {
+            return Ok(RespawnTarget::Backend(part.to_string()));
+        }
+        // `backend.*` — the same meaning as the bare name, spelled out. Accepted because an
+        // operator writing a deploy script reaches for it, and refusing it would teach nothing.
+        if let Some(backend) = part.strip_suffix(".*") {
+            if known.contains(&backend) {
+                return Ok(RespawnTarget::Backend(backend.to_string()));
+            }
+            return Err(Self::unknown(backend, known));
+        }
+        // `backend.<digits>` — only when the part before the dot is a backend we have. This is
+        // what lets `[backends.my-app.v2]` be named as `my-app.v2` and still be unambiguous.
+        if let Some((backend, slot)) = part.rsplit_once('.') {
+            if known.contains(&backend) {
+                let slot = slot.parse::<usize>().map_err(|_| {
+                    format!(
+                        "{part:?} names backend {backend:?} and a slot, but {slot:?} is not a slot \
+                         number; write `{backend}` for the whole backend, `{backend}.3` for one \
+                         slot, or `{backend}.*` for all of them"
+                    )
+                })?;
+                return Ok(RespawnTarget::Slot {
+                    backend: backend.to_string(),
+                    slot,
+                });
+            }
+        }
+        Err(Self::unknown(part, known))
+    }
+
+    /// The refusal for a name that matches nothing, naming what does exist.
+    fn unknown(name: &str, known: &[&str]) -> String {
+        if known.is_empty() {
+            return format!("{name:?} matches no backend, and this deployment has none configured");
+        }
+        format!(
+            "{name:?} matches no backend; this deployment has {} — write one of those, \
+             `backend.slot` for one slot, or `backend.*` for all of a backend's slots",
+            known
+                .iter()
+                .map(|known| format!("{known:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
 /// The slots a pool cannot replace, and why volucer is not the tool for them.
 ///
 /// A reason rather than a bare count, because "skipped" on its own reads like a failure. These
@@ -67,6 +239,20 @@ pub struct RespawnReport {
     /// SDK that predates the field — cannot be judged, and is here with [`Self::reason`] set
     /// rather than being assumed either way.
     pub stale: Vec<usize>,
+    /// The slots a sweep left alone because they were **already being replaced** by another
+    /// caller.
+    ///
+    /// A fourth reason for "not this pass", and distinct from [`Self::skipped_busy`] on purpose: a
+    /// busy slot is an unfinished roll that the next sweep finishes, while a slot mid-replacement
+    /// is one this sweep must not touch — a second `kill` would take out the successor another
+    /// caller has just booted. It happens when two triggers overlap (`SIGUSR2` and a
+    /// `workers.restart` a second apart) and on every `spawn_cgi` fallback, where a slot is marked
+    /// before its process is stopped and cleared only once the replacement is listening.
+    ///
+    /// It is *not* a failure and *not* permanent, so it is a list of its own rather than a
+    /// [`Self::reason`]: the honest advice is "sweep again", not "this deployment is broken".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_replacing: Vec<usize>,
     /// Why this sweep did not do what was asked, when the four lists above do not say it.
     ///
     /// One string for the whole pool rather than one per slot, because the cause is a property of
@@ -131,10 +317,15 @@ impl RespawnReport {
     /// clean sweep — and the route would answer `200` and the CLI exit `0` for a deploy that failed
     /// before it began. A reason is by definition something the operator has to act on, so a
     /// report carrying one has not finished anything.
+    ///
+    /// A [`Self::skipped_replacing`] slot fails this too: another caller is replacing it right now,
+    /// so this pass did not put new code in front of that slot. The next sweep, once the first one
+    /// has finished, is what completes the roll.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.unmanaged.is_none()
             && self.skipped_busy.is_empty()
+            && self.skipped_replacing.is_empty()
             && self.failed.is_empty()
             && self.stale.is_empty()
             && self.reason.is_none()
@@ -151,12 +342,15 @@ impl RespawnReport {
     ///
     /// `busy` is the half that is easy to omit. A slot that was serving a request is *not* re-dialled,
     /// so it is still on the predecessor: "busy, sweep again" is advice, not a clean bill of health.
+    /// For the same reason a [`Self::skipped_replacing`] slot is not settled either: it was never
+    /// re-dialled, so it is still on the predecessor while somebody else replaces it.
     #[must_use]
     pub fn hand_over_is_settled(&self) -> bool {
         self.unmanaged.is_none()
             && self.failed.is_empty()
             && self.stale.is_empty()
             && self.skipped_busy.is_empty()
+            && self.skipped_replacing.is_empty()
             && !self.replaced.is_empty()
     }
 
@@ -168,9 +362,16 @@ impl RespawnReport {
     ///
     /// So does a [`Self::reason`]: it is the whole report of a sweep that could not begin, and
     /// answering "nothing happened" to a failure is what would keep it out of the log.
+    ///
+    /// A [`Self::skipped_replacing`] slot is **not** a no-op: it says another sweep is running, which
+    /// is a fact an operator watching a roll wants, and hiding it would make two overlapping
+    /// triggers look like one quiet success.
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.replaced.is_empty() && self.stale.is_empty() && self.reason.is_none()
+        self.replaced.is_empty()
+            && self.stale.is_empty()
+            && self.skipped_replacing.is_empty()
+            && self.reason.is_none()
     }
 
     /// One line describing the sweep, for the log and for a status answer's message.
@@ -182,8 +383,11 @@ impl RespawnReport {
                 self.backend, unmanaged.reason
             );
         }
-        let total =
-            self.replaced.len() + self.skipped_busy.len() + self.failed.len() + self.stale.len();
+        let total = self.replaced.len()
+            + self.skipped_busy.len()
+            + self.skipped_replacing.len()
+            + self.failed.len()
+            + self.stale.len();
         let mut line = format!(
             "{}: {} of {total} replaced",
             self.backend,
@@ -197,6 +401,12 @@ impl RespawnReport {
         }
         if !self.skipped_busy.is_empty() {
             line.push_str(&format!(", {} busy", self.skipped_busy.len()));
+        }
+        if !self.skipped_replacing.is_empty() {
+            line.push_str(&format!(
+                ", {} already being replaced",
+                self.skipped_replacing.len()
+            ));
         }
         if !self.failed.is_empty() {
             line.push_str(&format!(", {} failed", self.failed.len()));
@@ -244,6 +454,42 @@ mod tests {
         };
         assert!(!report.is_complete());
         assert_eq!("app: 1 of 2 replaced, 1 failed", report.summary());
+    }
+
+    /// **A slot another sweep is already replacing is not this sweep's success.**
+    ///
+    /// Two triggers a second apart (`SIGUSR2` and `workers.restart`) both walk the same pool, and the
+    /// slot one of them is mid-way through must be reported rather than counted or retried: a second
+    /// kill would take out the successor the first caller has just booted. It is also the shape of
+    /// every `spawn_cgi` fallback, where the slot is marked before its process is stopped.
+    ///
+    /// Distinct from `skipped_busy` because the advice differs: "sweep again because it was serving"
+    /// against "sweep again once the other pass has finished".
+    #[test]
+    fn a_slot_being_replaced_by_another_pass_is_incomplete_but_not_a_noop() {
+        let report = RespawnReport {
+            backend: "app".to_string(),
+            replaced: vec![0],
+            skipped_replacing: vec![1],
+            ..RespawnReport::default()
+        };
+
+        assert!(
+            !report.is_complete(),
+            "this pass did not put new code in front of slot 1"
+        );
+        assert!(
+            !report.is_noop(),
+            "two overlapping triggers must not read as one quiet success"
+        );
+        assert!(
+            !report.hand_over_is_settled(),
+            "a slot that was never re-dialled is still on the predecessor"
+        );
+        assert_eq!(
+            "app: 1 of 2 replaced, 1 already being replaced",
+            report.summary()
+        );
     }
 
     #[test]
@@ -412,6 +658,88 @@ mod tests {
         assert_eq!(
             "app: 4 of 5 replaced, 1 still on the previous master — restart the supervisor",
             with_reason.summary()
+        );
+    }
+
+    /// The grammar, in both directions: what each spelling means, and what it selects.
+    ///
+    /// `my-app.v2` is the case that forces resolution against the known list rather than a split on
+    /// the last dot: it is a legal backend name, and a syntactic parser would read it as slot 2 of a
+    /// backend called `my-app` and roll the wrong thing.
+    #[test]
+    fn a_selector_resolves_against_the_backends_that_exist() {
+        let known = ["app", "fpm", "my-app.v2"];
+
+        let all = RespawnSelector::parse([], &known).expect("nothing means everything");
+        assert!(all.is_all());
+        assert!(all.selects("anything", Some(9)));
+
+        let backend = RespawnSelector::parse(["app"], &known).expect("a bare name");
+        assert_eq!(
+            backend.targets(),
+            [RespawnTarget::Backend("app".to_string())]
+        );
+        assert!(backend.selects("app", Some(0)) && backend.selects("app", Some(7)));
+        assert!(!backend.selects("fpm", Some(0)));
+
+        let star = RespawnSelector::parse(["app.*"], &known).expect("`.*` means the backend");
+        assert_eq!(star.targets(), [RespawnTarget::Backend("app".to_string())]);
+
+        let slot = RespawnSelector::parse(["app.3"], &known).expect("a slot");
+        assert_eq!(
+            slot.targets(),
+            [RespawnTarget::Slot {
+                backend: "app".to_string(),
+                slot: 3
+            }]
+        );
+        assert!(slot.selects("app", Some(3)));
+        assert!(
+            slot.selects("app", None),
+            "the backend-level question is `is app selected at all` — a slot target has to answer \
+             yes, or the dispatcher filters the report out and `restart app.3` replaces a slot while \
+             reporting (and exiting) as though nothing was asked for"
+        );
+        assert!(!slot.selects("app", Some(2)));
+        assert!(!slot.selects("fpm", None));
+
+        // The dotted backend name wins over the slot reading, and a comma is two targets.
+        let dotted = RespawnSelector::parse(["my-app.v2"], &known).expect("a dotted backend name");
+        assert_eq!(
+            dotted.targets(),
+            [RespawnTarget::Backend("my-app.v2".to_string())]
+        );
+        let two = RespawnSelector::parse(["fpm,app"], &known).expect("two backends");
+        assert_eq!(two.targets().len(), 2);
+        assert!(two.selects("fpm", Some(0)) && two.selects("app", Some(0)));
+        assert!(!two.selects("other", Some(0)));
+    }
+
+    /// Every way a selector can be wrong says what to write instead, and names what exists.
+    #[test]
+    fn a_bad_selector_names_the_backends_that_do_exist() {
+        let known = ["app", "fpm"];
+
+        let unknown = RespawnSelector::parse(["nope"], &known).expect_err("no such backend");
+        assert!(unknown.contains("\"nope\""), "{unknown}");
+        assert!(
+            unknown.contains("\"app\"") && unknown.contains("\"fpm\""),
+            "the refusal has to list the alternatives: {unknown}"
+        );
+
+        let bad_slot = RespawnSelector::parse(["app.three"], &known).expect_err("not a number");
+        assert!(
+            bad_slot.contains("`app.3`"),
+            "the refusal has to show the spelling that works: {bad_slot}"
+        );
+
+        let empty = RespawnSelector::parse(["app,"], &known).expect_err("an empty target");
+        assert!(empty.contains("empty"), "{empty}");
+
+        let no_backends = RespawnSelector::parse(["app"], &[]).expect_err("nothing configured");
+        assert!(
+            no_backends.contains("none configured"),
+            "a deployment with no backends must say so rather than list nothing: {no_backends}"
         );
     }
 }

@@ -771,13 +771,17 @@ services = ["lock.steal"]
 
 /// **A `workers.reset` grant on a backend with no pool is refused, not documented.**
 ///
-/// Only a `worker` or an `attach` backend owns a `WorkerPool`, so a FastCGI application granted a
-/// reset was a grant nothing could honour — it passed `check`, the application dialled the call
-/// plane, and the call could only ever fail. The refusal names the kinds that can take it, because
-/// the fix is either to drop the grant or to change the backend's kind.
+/// A `worker` and an `attach` backend own a `WorkerPool`, and **a `spawn_cgi` backend owns a
+/// `CgiPool`** — a process per slot with an address of its own, which is exactly what "reset slot N"
+/// means, so the grant is honoured there too (see `Config::owns_a_worker_pool`). The two kinds that
+/// still have nothing behind the grant are `external`, whose slots are `php-fpm`'s children and
+/// cannot be signalled, and `upstream`, which has no slots at all. A FastCGI application granted a
+/// reset there passed `check`, dialled the call plane, and the call could only ever fail; the
+/// refusal names the kinds that can take it, because the fix is either to drop the grant or to
+/// change the backend's kind.
 #[test]
 fn a_workers_reset_grant_is_refused_on_a_backend_with_no_pool() {
-    for kind in ["external", "spawn_cgi", "upstream"] {
+    for kind in ["external", "upstream"] {
         let text = format!(
             r#"
 [server]
@@ -794,7 +798,6 @@ services = ["workers.reset"]
         // completed only enough for parsing to reach `validate`.
         let text = match kind {
             "external" => format!("{text}socket = \"127.0.0.1:9000\"\n"),
-            "spawn_cgi" => format!("{text}command = \"php-cgi\"\n"),
             _ => format!("{text}origin = \"http://127.0.0.1:3000\"\n"),
         };
         let config =
@@ -813,6 +816,24 @@ services = ["workers.reset"]
         );
     }
 
+    // **And `spawn_cgi` is accepted now**, because a `CgiPool` has the slots a reset indexes. This
+    // half of the assertion is what would fail if the kind were dropped from `owns_a_worker_pool`
+    // while `CgiPool::restart` stayed — a grant refused for a method that works.
+    let text = r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+[rpc]
+listen = "127.0.0.1:22080"
+[backends.app]
+kind = "spawn_cgi"
+command = "php-cgi"
+services = ["workers.reset"]
+"#;
+    Config::from_toml(text)
+        .expect("the file parses")
+        .validate()
+        .expect("a spawn_cgi backend owns the slots a reset indexes");
     // And the same grant on a kind that does own a pool is accepted, so the rule follows the
     // capability rather than the table. No `[rpc]` here: a worker reaches its registry over its own
     // channel, and `[rpc]` refuses a file where no backend dials it — a rule that is about the

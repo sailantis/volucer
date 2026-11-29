@@ -2,14 +2,15 @@
 
 use super::*;
 
-/// The old shape is refused by name, not by `toml`'s `unknown field`.
+/// The old shapes are refused by name, not by `toml`'s `unknown field`.
 ///
 /// **This is the whole reason the shims exist.** `[metrics]` did not disappear, it moved one table
 /// down and its `address` became the listener's `listen` — so `unknown field 'metrics'` would be
 /// true and explain nothing. Each refusal has to name the key that replaced it, or an upgrading
-/// operator is left diffing documentation.
+/// operator is left diffing documentation. The same applies in the other direction: the worker grant
+/// moved one table *up* in 0.8.0.
 #[test]
-fn each_pre_nesting_key_is_refused_by_the_name_of_its_replacement() {
+fn each_superseded_key_is_refused_by_the_name_of_its_replacement() {
     let cases = [
         (
             "[server]\nhttp = \"127.0.0.1:8080\"\n[metrics]\naddress = \"127.0.0.1:2112\"\n",
@@ -27,7 +28,14 @@ fn each_pre_nesting_key_is_refused_by_the_name_of_its_replacement() {
         (
             "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
              allow_worker_reset = true\n",
-            "[status.workers] allow",
+            "allow = [\"workers.list\"]",
+        ),
+        // The nested grant, which is the pre-0.8 shape. Its refusal is checked here as well rather
+        // than only in its own test, so a future rename cannot silently drop one of the four.
+        (
+            "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
+             \n[status.workers]\nallow = [\"workers.list\"]\n",
+            "allow = [\"workers.list\"]",
         ),
     ];
     for (text, replacement) in cases {
@@ -39,7 +47,7 @@ fn each_pre_nesting_key_is_refused_by_the_name_of_its_replacement() {
             "the refusal has to name {replacement:?}: {message}"
         );
         assert!(
-            message.contains("0.4.0"),
+            message.contains("0.4.0") || message.contains("0.8.0"),
             "and say which release moved it: {message}"
         );
     }
@@ -173,23 +181,43 @@ fn a_unix_status_listener_is_refused() {
     );
 }
 
-/// An empty `allow` is a table that grants nothing, which is a block an operator wrote expecting
-/// an endpoint — so it is refused rather than left as a listener answering 404 to a configured
-/// route.
+/// An empty `allow` is a line that grants nothing, which is a key an operator wrote expecting an
+/// endpoint — so it is refused rather than left as a listener answering 404 to a configured route.
 #[test]
 fn an_empty_worker_grant_is_refused() {
     let text = "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
-                \n[status.workers]\nallow = []\n";
+                \nallow = []\n";
     let config = Config::from_toml(text).expect("config parses");
     let err = config.validate().expect_err("must be refused");
     assert!(err.to_string().contains("empty `allow`"), "{err}");
+}
+
+/// The pre-0.8 `[status.workers]` table is refused **by name**, with the line to write instead.
+///
+/// The grant did not disappear, it moved up one level — so `unknown field 'workers'` would be true
+/// and explain nothing. Same rule the three pre-0.4 shims follow.
+#[test]
+fn the_nested_worker_grant_is_refused_by_the_name_of_its_replacement() {
+    let text = "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
+                \n[status.workers]\nallow = [\"workers.list\"]\n";
+    let config = Config::from_toml(text).expect("the old shape must still parse");
+    let err = config.validate().expect_err("and then be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("[status.workers] allow") && message.contains("0.8.0"),
+        "the refusal has to name the table and the release: {message}"
+    );
+    assert!(
+        message.contains("`[status]`") && message.contains("allow"),
+        "and the line to write instead: {message}"
+    );
 }
 
 /// A name that is not one of the listener's routes is refused, and the message lists them.
 #[test]
 fn an_unknown_worker_method_is_refused() {
     let text = "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
-                \n[status.workers]\nallow = [\"workers.nuke\"]\n";
+                \nallow = [\"workers.nuke\"]\n";
     let config = Config::from_toml(text).expect("config parses");
     let err = config.validate().expect_err("must be refused");
     let message = err.to_string();
@@ -216,8 +244,6 @@ fn a_wildcard_status_address_cannot_carry_the_rolling_restart() {
 http = "127.0.0.1:8080"
 [status]
 listen = "0.0.0.0:2114"
-
-[status.workers]
 allow = ["workers.list", "workers.restart"]
 "#;
     let config = Config::from_toml(text).expect("config parses");
@@ -257,8 +283,10 @@ fn the_probes_are_present_whatever_the_sub_tables_say() {
     for extra in [
         "",
         "\n[status.metrics]\npath = \"/metrics\"\n",
-        "\n[status.workers]\nallow = [\"workers.list\"]\n",
-        "\n[status.metrics]\n\n[status.workers]\nallow = [\"workers.list\"]\n",
+        "\nallow = [\"workers.list\"]\n",
+        // The key has to precede a `[status.*]` header or TOML nests it inside that table, so both
+        // orders are exercised rather than assumed.
+        "\nallow = [\"workers.list\"]\n[status.metrics]\npath = \"/metrics\"\n",
     ] {
         let text = format!(
             "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n{extra}"
@@ -304,7 +332,7 @@ listen = "127.0.0.1:2114"
 "#;
     let config = Config::from_toml(text).expect("config parses");
     assert!(
-        config.status.expect("present").workers.is_none(),
+        config.status.expect("present").allow.is_none(),
         "a [status] table that says nothing about the worker routes must not enable them"
     );
 }
@@ -322,8 +350,6 @@ fn a_wildcard_status_address_cannot_carry_the_worker_routes() {
 http = "127.0.0.1:8080"
 [status]
 listen = "0.0.0.0:2114"
-
-[status.workers]
 allow = ["workers.list", "workers.reset"]
 "#;
     let config = Config::from_toml(text).expect("config parses");
@@ -361,14 +387,38 @@ fn a_specific_status_address_may_carry_the_worker_routes() {
 http = "127.0.0.1:8080"
 [status]
 listen = "{address}"
-
-[status.workers]
 allow = ["workers.list", "workers.reset"]
 "#
         );
         let config = Config::from_toml(&text).expect("config parses");
         config.validate().expect("a specific address is fine");
     }
+}
+
+/// The key has to precede the first `[status.*]` header, which is the one cost of flattening the
+/// grant — and the reason the example config spells the ordering out.
+///
+/// Writing it below the header is not silently accepted: TOML nests it inside that table, where
+/// `deny_unknown_fields` refuses it. That is the right failure, because the alternative — a `allow`
+/// that quietly grants nothing — is a deploy that reports 404 and looks like a missing grant.
+#[test]
+fn the_worker_grant_below_a_status_sub_table_is_refused_rather_than_ignored() {
+    let text = "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
+                \n[status.metrics]\npath = \"/metrics\"\n\nallow = [\"workers.list\"]\n";
+    let err = Config::from_toml(text).expect_err("the key lands inside [status.metrics]");
+    assert!(
+        err.to_string().contains("allow"),
+        "the refusal has to name the field that is in the wrong table: {err}"
+    );
+
+    // And written in the right place it is accepted, which is what keeps the assertion above about
+    // the ordering rather than about the key being unsupported.
+    let text = "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2114\"\n\
+                allow = [\"workers.list\"]\n\n[status.metrics]\npath = \"/metrics\"\n";
+    Config::from_toml(text)
+        .expect("the key above the header is the listener's")
+        .validate()
+        .expect("valid");
 }
 
 /// A status listener alone is not a listener in the request path.

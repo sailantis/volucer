@@ -506,6 +506,12 @@ pub enum Backend {
         /// pumping its body returns the connection to the pool after the last byte, so it needs a
         /// handle rather than a borrow.
         pool: Arc<ClientPool>,
+        /// The command that makes `php-fpm` hand over to a new master, when the file names one.
+        ///
+        /// `None` keeps today's answer — the pool is somebody else's, so a roll reports it as
+        /// unmanaged. `Some` is the operator having written the instruction into the file once, and
+        /// it turns a roll of this backend from a no-op into a real one.
+        reload: Option<ExternalReload>,
     },
     /// A pool of FastCGI processes that volucer starts and supervises: `php-cgi`, or any
     /// command that serves FastCGI on the address it is given.
@@ -518,7 +524,14 @@ pub enum Backend {
     /// there while a Linux CI run stays quiet. Boxing makes the size the same everywhere and drops
     /// the enum to `External`'s width. A `Backend` is reached through `&self` on the request path,
     /// so the box is one indirection on a path that then does a syscall.
-    SpawnCgi { name: String, pool: Box<CgiPool> },
+    SpawnCgi {
+        name: String,
+        /// Behind an `Arc` for the same two reasons the box was: it keeps the enum narrow, and it lets
+        /// the pool be published to [`PoolDirectory`](crate::PoolDirectory) weakly so `workers.list`,
+        /// `workers.reset` and a sweep can reach its slots — which a `Box` owned by the enum could not
+        /// offer without handing out a borrow of the dispatcher.
+        pool: Arc<CgiPool>,
+    },
     /// A pool of persistent PHP workers speaking volucer's own protocol.
     ///
     /// The application boots once and stays resident, so PHP does *not* reset
@@ -556,6 +569,20 @@ pub enum Backend {
         /// of a connection pool, which is the thing a `Backend` is used *per request* through. The
         /// client is reached on the request path; the supervisor is reached once, at shutdown.
         client: Box<volucer_upstream::UpstreamClient<UpstreamBody>>,
+        /// How long the origin has to produce a response head, resolved from
+        /// `request_timeout_ms`.
+        ///
+        /// Resolved at construction rather than read per request for the reason every other
+        /// deadline in this tree is: the value cannot change without a restart, and turning a
+        /// `Option<u64>` into a `Duration` on the request path would put arithmetic in front of a
+        /// decision that is otherwise one field read.
+        request_timeout: Option<std::time::Duration>,
+        /// How long a response body may stall, resolved from `stream_idle_timeout_ms`.
+        ///
+        /// Separate from `request_timeout` because the two bound different things and a deployment
+        /// routinely wants one without the other: an SSE stream needs no body deadline at all and
+        /// still wants to fail fast against a wedged origin.
+        stream_idle_timeout: Option<std::time::Duration>,
         /// The origin's process, when this backend was asked to start one.
         ///
         /// Behind a `Mutex`, because the process has to be killable from `shutdown` while a watcher
@@ -565,8 +592,105 @@ pub enum Backend {
     },
 }
 
-/// The body an inbound HTTP request carries on its way to an origin.
+/// A `reload` command for an `external` backend: what to run, and how long to give it.
 ///
+/// A value rather than two fields on [`Backend::External`], because the two travel together: a
+/// command with no deadline, or a deadline with no command, is a configuration the file cannot
+/// express and the sweep would have to guess about.
+#[derive(Debug, Clone)]
+pub struct ExternalReload {
+    /// The command line, split on whitespace exactly as `spawn_cgi`'s `command` is — so a quoted path
+    /// with a space in it needs `command` rather than this, and the refusal for a command that cannot
+    /// be split says so.
+    pub command: String,
+    /// How long it may take before it is killed and reported as a failed replacement.
+    pub timeout: std::time::Duration,
+}
+
+impl ExternalReload {
+    /// Run the reload command, reporting what happened rather than propagating a reason.
+    ///
+    /// **Spawned through [`crate::lifecycle::spawn`]** so a reload command inherits the same
+    /// "dies with us" protection as a slot: a `systemctl reload` that hangs while the server is
+    /// being stopped must not outlive it. Its output is drained to the log for the reason
+    /// [`spawn_cgi`'s slots](crate::CgiPool) drain theirs — the sentence explaining why php-fpm would
+    /// not reload is in one of those two pipes, and a full pipe would deadlock the very command that
+    /// has the answer.
+    fn run(&self) -> std::result::Result<(), String> {
+        let mut parts = self.command.split_whitespace();
+        let Some(program) = parts.next() else {
+            return Err("the reload command is empty".to_string());
+        };
+        let mut command = std::process::Command::new(program);
+        command
+            .args(parts)
+            // Nothing volucer starts reads a terminal, and a program that blocks waiting for one
+            // would hold the sweep rather than fail it.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = crate::lifecycle::spawn(command).map_err(|err| {
+            format!("could not run the reload command {program:?} ({err}); check the path")
+        })?;
+        if let Some(stdout) = child.stdout.take() {
+            drain_reload(child.id(), stdout, "reload stdout");
+        }
+        if let Some(stderr) = child.stderr.take() {
+            drain_reload(child.id(), stderr, "reload stderr");
+        }
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => return Err(format!("the reload command exited with {status}")),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    // Killed by group, so a shell wrapper's children go too — the same rule
+                    // `CgiPool` follows for a slot that will not die.
+                    let _ = crate::lifecycle::kill(&mut child);
+                    let _ = child.wait();
+                    return Err(format!(
+                        "the reload command did not finish within {} ms; it was killed",
+                        self.timeout.as_millis()
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!("could not wait for the reload command: {err}"));
+                }
+            }
+        }
+    }
+}
+
+/// Read a reload command's output into the log until it closes, so a full pipe cannot block it.
+fn drain_reload<R: std::io::Read + Send + 'static>(pid: u32, mut pipe: R, what: &'static str) {
+    let spawned = std::thread::Builder::new()
+        .name(format!("reload-{what}"))
+        .spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(&mut pipe);
+            let mut line = String::new();
+            while let Ok(read) = reader.read_line(&mut line) {
+                if read == 0 {
+                    break;
+                }
+                let text = line.trim_end();
+                if !text.is_empty() {
+                    tracing::info!(pid, pipe = what, "reload: {text}");
+                }
+                line.clear();
+            }
+        });
+    // Reported rather than ignored, because a reload whose output nobody reads is a reload whose
+    // failure explanation is lost.
+    if let Err(err) = spawned {
+        tracing::warn!(pid, pipe = what, %err, "could not read a reload command's output");
+    }
+}
+
+/// The body an inbound HTTP request carries on its way to an origin.///
 /// `hyper::body::Incoming`, boxed by the listener. Boxed rather than generic because a `Backend`
 /// is one type for every configured backend, and making the *dispatcher* generic over a body type
 /// to accommodate this one arm would drag the type parameter through every CGI call site that has
@@ -634,12 +758,27 @@ impl Backend {
                         external.max_connections,
                         request_timeout,
                     )),
+                    reload: external.reload.as_deref().map(|command| ExternalReload {
+                        command: command.to_string(),
+                        timeout: external.reload_timeout(name).unwrap_or_else(|reason| {
+                            // `Config::validate` refuses a `0` here, so this is the built-by-hand
+                            // path; a deadline is still better than none.
+                            tracing::error!(backend = %name, %reason);
+                            std::time::Duration::from_secs(30)
+                        }),
+                    }),
                 })
             }
-            BackendConfig::SpawnCgi(cgi) => Ok(Backend::SpawnCgi {
-                name: name.to_string(),
-                pool: Box::new(CgiPool::start(name, cgi)?),
-            }),
+            BackendConfig::SpawnCgi(cgi) => {
+                let pool = Arc::new(CgiPool::start(name, cgi)?);
+                // The janitor reaps a drained generation on a quiet host, where no request arrives to
+                // notice it — see `CgiPool::watch`.
+                pool.watch();
+                Ok(Backend::SpawnCgi {
+                    name: name.to_string(),
+                    pool,
+                })
+            }
             BackendConfig::Worker(worker) => Ok(Backend::Worker {
                 name: name.to_string(),
                 pool: crate::worker_pool::shared(WorkerPool::start_with(name, worker, registry)?),
@@ -701,6 +840,8 @@ impl Backend {
                 Ok(Backend::Upstream {
                     name: name.to_string(),
                     client: Box::new(client),
+                    request_timeout: upstream.request_timeout(),
+                    stream_idle_timeout: upstream.stream_idle_timeout(),
                     supervisor,
                 })
             }
@@ -791,7 +932,7 @@ impl Backend {
             // per in-flight request: measured at 185 threads against nginx's 5 at concurrency 100,
             // and 78.9 us of front-end CPU per request against 46.3 for the awaited worker path.
             // `volucer_fcgi::AsyncClient` is that `async fn`.
-            Backend::External { name, pool } => Self::external_async(name, pool, request).await,
+            Backend::External { name, pool, .. } => Self::external_async(name, pool, request).await,
             // **`spawn_cgi` is awaited too, and it took a change to the slot lifecycle rather than to
             // a socket.** Its permit used to be taken with a `Condvar`, which parks whichever thread
             // asked — a runtime thread, on this path, twelve of which is the whole runtime. That one
@@ -892,7 +1033,7 @@ impl Backend {
     ) -> Result<crate::pool::Delivery> {
         match self {
             Backend::Worker { pool, .. } => pool.request_relayed_async(request, relay).await,
-            Backend::External { name, pool } => {
+            Backend::External { name, pool, .. } => {
                 Self::external_relayed_async(name, pool, request, buffer, relay).await
             }
             // **A `spawn_cgi` slot is awaited too, when its own address is one a runtime can drive.**
@@ -965,7 +1106,7 @@ impl Backend {
     ) -> Result<crate::pool::Delivery> {
         match self {
             Backend::SpawnCgi { pool, .. } => pool.request_relayed(request, buffer, relay),
-            Backend::External { name, pool } => {
+            Backend::External { name, pool, .. } => {
                 Self::external_relayed(name, pool, request, buffer, relay)
             }
             Backend::Worker { pool, .. } => pool.request_relayed(request, relay),
@@ -1056,25 +1197,78 @@ impl Backend {
     /// unmanaged like `php-fpm` — the process is somebody else's, which is the default shape of an
     /// `upstream`.
     pub fn respawn_idle(&self) -> crate::respawn::RespawnReport {
+        self.respawn_idle_selected(&crate::RespawnSelector::all())
+    }
+
+    /// The sweep, restricted to the slots a selector names.
+    ///
+    /// Every arm applies the selector to **itself**, by name, so a sweep of `app.3` produces a report
+    /// for `app` alone: an unmanaged backend nobody asked about must not appear in the answer, or a
+    /// targeted roll would read as incomplete because `php-fpm` owns a pool it was never asked to
+    /// touch. The per-kind behaviour is [`Self::respawn_idle`]'s, unchanged.
+    pub fn respawn_idle_selected(
+        &self,
+        selector: &crate::respawn::RespawnSelector,
+    ) -> crate::respawn::RespawnReport {
+        let name = self.name();
+        if !selector.selects(name, None) {
+            return crate::respawn::RespawnReport::new(name.to_string());
+        }
         match self {
-            Backend::Worker { pool, .. } => pool.respawn_idle(),
-            Backend::SpawnCgi { pool, .. } => pool.respawn_idle(),
-            Backend::External { name, pool } => crate::respawn::RespawnReport::unmanaged_by(
-                name.clone(),
-                0,
-                format!(
-                    "this backend points at an already-running FastCGI server ({}), which \
-                     volucer does not start, so it has no process to replace; reload it with \
-                     php-fpm's own `kill -USR2`, or restart its service",
-                    pool.endpoint()
-                ),
-            ),
+            Backend::Worker { pool, .. } => pool.respawn_idle_selected(selector),
+            Backend::SpawnCgi { pool, .. } => pool.respawn_idle_selected(selector),
+            Backend::External { name, pool, reload } => {
+                if !selector.is_all() && !selector.selects(name, Some(0)) {
+                    return crate::respawn::RespawnReport::new(name.clone());
+                }
+                let Some(reload) = reload else {
+                    return crate::respawn::RespawnReport::unmanaged_by(
+                        name.clone(),
+                        0,
+                        format!(
+                            "this backend points at an already-running FastCGI server ({}), which \
+                             volucer does not start, so it has no process to replace; reload it with \
+                             php-fpm's own `kill -USR2`, restart its service, or name a `reload` \
+                             command on this backend to have a roll run it",
+                            pool.endpoint()
+                        ),
+                    );
+                };
+                // A reload command replaces the whole server, so it has no slots: the report says one
+                // process was replaced rather than inventing a slot index, exactly as the supervised
+                // `upstream` arm below does.
+                let mut report = crate::respawn::RespawnReport::new(name.clone());
+                match reload.run() {
+                    Ok(()) => report.replaced.push(0),
+                    Err(err) => {
+                        tracing::error!(backend = %name, %err, "the reload command failed");
+                        report.failed.push(0);
+                    }
+                }
+                report
+            }
             Backend::Upstream {
                 name,
                 supervisor: Some(supervisor),
                 ..
             } => {
+                // An origin has no slots, so its only index is 0 — which is the number the report
+                // uses for it. Asking for `origin.0` is how a script targets exactly one origin.
+                if !selector.is_all() && !selector.selects(name, Some(0)) {
+                    return crate::respawn::RespawnReport::new(name.clone());
+                }
                 let mut report = crate::respawn::RespawnReport::new(name.clone());
+                // **Loud, because this arm is the one that loses work.** A `worker`, `attach` or
+                // `spawn_cgi` sweep replaces processes that have an idle state; an HTTP origin has
+                // none, so its restart truncates whatever is in flight. An operator who sent
+                // `SIGUSR2` expecting "no request dropped" — which is what the documentation
+                // promises for the other kinds — has to be told that this backend is different,
+                // at the moment it happens rather than in a table they may not have read.
+                tracing::warn!(
+                    backend = %name,
+                    "rolling restart: this `upstream` origin is being restarted and its in-flight \
+                     requests will be lost; an HTTP origin has no idle state to wait for"
+                );
                 let supervisor = supervisor
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1091,13 +1285,18 @@ impl Backend {
                 name,
                 supervisor: None,
                 ..
-            } => crate::respawn::RespawnReport::unmanaged_by(
-                name.clone(),
-                0,
-                "this backend proxies to an origin volucer did not start (no `command` is \
-                 configured), so restarting it is the origin's own deploy's job"
-                    .to_string(),
-            ),
+            } => {
+                if !selector.is_all() && !selector.selects(name, Some(0)) {
+                    return crate::respawn::RespawnReport::new(name.clone());
+                }
+                crate::respawn::RespawnReport::unmanaged_by(
+                    name.clone(),
+                    0,
+                    "this backend proxies to an origin volucer did not start (no `command` is \
+                     configured), so restarting it is the origin's own deploy's job"
+                        .to_string(),
+                )
+            }
         }
     }
 
@@ -1115,7 +1314,7 @@ impl Backend {
     /// once, which is indistinguishable from the client's point of view and
     /// immune to the backend's choice.
     fn request_external(&self, request: &Request) -> Result<Response> {
-        let Backend::External { name, pool } = self else {
+        let Backend::External { name, pool, .. } = self else {
             unreachable!("only called for the external backend")
         };
 
@@ -1445,7 +1644,17 @@ impl Backend {
     /// reaps the processes, so nothing on the request path calls this.
     pub fn shutdown(&mut self) {
         match self {
-            Backend::SpawnCgi { pool, .. } => pool.shutdown(),
+            // `get_mut`, for the same reason the `Worker` arm below gives: the pool is behind an
+            // `Arc` so the directory can reach its slots, and nothing but this enum holds a strong
+            // handle. A failure here is a graceful stop that did not happen rather than a leaked
+            // process, since `Drop` still terminates every slot.
+            Backend::SpawnCgi { pool, .. } => match Arc::get_mut(pool) {
+                Some(pool) => pool.shutdown(),
+                None => tracing::warn!(
+                    "a FastCGI pool could not be stopped gracefully because it is still shared; its \
+                     processes will be reaped by the lifecycle guard instead"
+                ),
+            },
             Backend::Worker { pool, .. } => {
                 // `get_mut` because the pool is now behind an `Arc`: the dispatcher keeps a *weak*
                 // handle to it so that `workers.reset` can find it, and `get_mut` fails only if
@@ -1599,6 +1808,9 @@ mod tests {
                 max_connections: None,
                 request_timeout_ms: None,
                 services: Vec::new(),
+                reload: None,
+                reload_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )
         .unwrap();
@@ -1621,6 +1833,9 @@ mod tests {
                 max_connections: None,
                 request_timeout_ms: None,
                 services: Vec::new(),
+                reload: None,
+                reload_timeout_ms: None,
+                strip_headers: Vec::new(),
             }),
         )
         .unwrap_err();
@@ -1651,6 +1866,7 @@ mod tests {
                 measure_wait: false,
                 transport: Default::default(),
                 socket: None,
+                strip_headers: Vec::new(),
             }),
         )
         .unwrap_err();

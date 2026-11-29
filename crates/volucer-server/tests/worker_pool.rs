@@ -99,6 +99,7 @@ fn config(workers: u32) -> WorkerConfig {
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     }
 }
 
@@ -1087,6 +1088,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
     let pool = WorkerPool::start("test", &config).expect("pool starts");
 
@@ -1207,6 +1209,7 @@ fn a_worker_that_cannot_boot_is_refused_at_startup() {
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
 
     let err = WorkerPool::start("test", &config).unwrap_err();
@@ -1398,6 +1401,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
     // Opted in: this test is *about* the measurement, and the pool does not collect it unless
     // asked — precisely so that no other test, and no deployment, pays a clock read per request
@@ -1586,6 +1590,7 @@ fn slow_pool(tag: &str, workers: u32, micros: u64, max_wait: Option<Duration>) -
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
     let mut pool = WorkerPool::start("test", &config).expect("pool starts");
     pool.set_max_wait(max_wait);
@@ -3170,6 +3175,7 @@ $worker->run(static function (Request $request, Worker $worker): Response {{
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
     let pool = match WorkerPool::start("bound", &config) {
         Ok(pool) => pool,
@@ -3506,6 +3512,7 @@ fn booting_pool(tag: &str, workers: u32, marker_dir: &Path, micros: u64) -> Work
         grpc_proto_services: Vec::new(),
         transport: Default::default(),
         socket: None,
+        strip_headers: Vec::new(),
     };
     WorkerPool::start("roll", &config).expect("pool starts")
 }
@@ -3695,6 +3702,7 @@ fn an_attached_pool_reports_that_it_cannot_be_swept() {
         ready_timeout_ms: None,
         restart_limit: None,
         restart_backoff_ms: None,
+        strip_headers: Vec::new(),
     };
     let pool = match WorkerPool::start_attached("attached", &config, None) {
         Ok(pool) => pool,

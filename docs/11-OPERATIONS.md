@@ -22,6 +22,7 @@ console control event, an SCM control code, or the CLI:
 | --------------------- | ------------------------------- | -------------------------------------- |
 | Reload configuration  | Not available — restart         | `volucer service control … reload` (`PARAMCHANGE`) |
 | Roll application code | `volucer workers restart`, or `POST /workers/restart` | `volucer service control … roll` (control `128`) |
+| Inspect the pools      | `volucer workers list`, or `GET /workers` | `volucer workers list` |
 | Stop                  | Ctrl-C / Ctrl-Break / console close | `sc stop`, `volucer service control … stop`, or machine shutdown |
 
 Two things in that table are worth stating plainly, because they are easy to get wrong:
@@ -87,7 +88,7 @@ disagree about what an idle slot is:
 kill -USR2 $(pidof volucer)
 
 # 2. The command, which calls the [status] route. The deployment must grant it:
-#      [status.workers] allow = ["workers.restart"]
+#      [status] allow = ["workers.restart"]
 volucer workers restart --config /etc/volucer/volucer.toml
 
 # 3. The route directly, for a CI step or a supervisor that cannot send signals.
@@ -98,22 +99,62 @@ curl -f -XPOST http://127.0.0.1:2114/workers/restart
 a pipeline can loop on it; `--json` prints the per-backend report, which names the slots that
 were replaced, skipped as busy, or failed.
 
+**A sweep can be targeted**, which is what makes an in-place deploy cheap — recycling one pool
+instead of every application on the host leaves the others' OPcache warm:
+
+```sh
+volucer workers restart fpm          # one backend
+volucer workers restart app.3        # one slot of one backend
+volucer workers restart app.*        # every slot of app — the same as `app`
+volucer workers restart fpm,app      # two backends
+```
+
+The slot number is the **pool-local** one `GET /workers` prints. Over HTTP the same selection is a
+repeatable query parameter: `POST /workers/restart?target=app&target=fpm`. A target that names no
+backend is refused before the request is sent, so a typo cannot look like a completed deploy; an
+unknown query parameter is a `400` for the same reason.
+
+To see the numbers a targeted roll and a reset take, ask the same listener:
+
+```sh
+volucer workers list --config /etc/volucer/volucer.toml         # backend, slot, pid, idle, served, boot
+volucer workers list --wide                                     # adds the global index and the runtime
+volucer workers list --json                                     # the route's own bytes, untouched
+```
+
+The two indexes are different numbers on a deployment with more than one backend, and `--wide` is
+the table that prints both: **`workers restart app.3` takes the pool-local `slot`, `workers.reset 3`
+takes the global `index`**. The command exists rather than a documented `curl | jq` line because the
+images this server ships into are `scratch` and `distroless`, where there is no shell to pipe in and
+no `jq` to read the answer with. It needs `[status] allow = ["workers.list"]`, which is **not**
+implied by `workers.restart`.
+
 What each backend kind does:
 
 | Backend              | A sweep…                                                                      |
 | -------------------- | ----------------------------------------------------------------------------- |
 | `worker`             | replaces each idle slot's process, in place                                   |
-| `spawn_cgi`          | replaces each idle slot's process **on its own address**                      |
+| `spawn_cgi`          | boots a **successor** on a new address, swaps the dial target, then stops the old master once its requests finish |
 | `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
 | `attach` (no `command`) | does nothing — the master is somebody else's; reported as *unmanaged*      |
-| `external` (php-fpm) | does nothing — reload php-fpm instead (`SIGHUP`/`USR2` to its own master)     |
+| `external` (php-fpm) | runs the backend's `reload` command if the file names one; otherwise nothing — reported as *unmanaged* |
 | `upstream`           | restarts the origin **if** volucer supervises it; in-flight requests are lost |
 
-An **unsupervised** `attach` pool and `external` are reported as _unmanaged_, with the reason,
-rather than counted as success; a supervised `attach` pool is rolled, and reports each slot it
-re-dialled as `replaced` (a new master answered) or `stale` (the same master did). See
-[Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool). An `upstream` origin is
-the one kind that cannot be rolled without losing requests: it serves many at once and has no idle
+**A `spawn_cgi` sweep has no window in which a slot's address has no listener.** `php-cgi` binds its
+own socket and cannot share an address, so the successor is given a *versioned* one — `cgi.0.sock`
+becomes `cgi.0.g1.sock`, a pipe gains `.g1`, a TCP pool takes a free port above its range — and the
+old master keeps serving the requests it already accepted until its in-flight count reaches zero or
+`drain_timeout_ms` expires. That overlap doubles the processes of the slots it touches, so at most
+`overlap_slots` (default **1**) are handed over at a time: peak extra memory is one slot's tree, not
+the pool's. A slot whose successor cannot boot keeps serving its current generation and is reported
+`failed`.
+
+An **unsupervised** `attach` pool, and an `external` backend with no `reload`, are reported as
+_unmanaged_ with the reason, rather than counted as success; a supervised `attach` pool is rolled, and
+reports each slot it re-dialled as `replaced` (a new master answered) or `stale` (the same master
+did). See [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool). An `upstream`
+origin is the one kind that cannot be rolled without losing requests: it serves many at once and has
+no idle
 state, so the restart is announced and the origin's readiness gate is waited out before the sweep
 reports success.
 
@@ -150,7 +191,7 @@ The following settings can be reloaded:
   services to subsequent calls. Files are not watched; changes take effect after a reload.
 - `[server.rate_limit]`, with every tracked caller's bucket carried across when the `key` and
   `header` are unchanged
-- `[status.workers] allow`, in both directions
+- `[status] allow`, in both directions
 
 The following settings require a restart. Volucer reports them during reload:
 
@@ -528,7 +569,7 @@ services report ready. Use it to determine whether the instance should receive t
 Both endpoints return 404 for other paths. Bind the status listener to loopback or a private
 interface and restrict access through the deployment network.
 
-`[status.workers] allow` adds worker-control routes to the same listener. See
+`[status] allow` adds worker-control routes to the same listener. See
 [Observability](06-OBSERVABILITY.md#the-worker-control-routes) before turning it on — there
 is no authentication for those routes, and naming `workers.list` alone grants only the read.
 

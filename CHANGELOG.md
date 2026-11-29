@@ -9,6 +9,146 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`strip_prefix` on a route.** `path_prefix = "/analytics"` with `strip_prefix = true` forwards
+  `/analytics/api/send` to the backend as `/api/send`, so a service that owns its own paths at the
+  root — an analytics collector mounted under a namespace, a metrics endpoint behind a name — is
+  served from a subpath without the application knowing. The query is preserved, the prefix alone
+  becomes `/` rather than the empty string, and the match is on a segment boundary so `/analyticsX`
+  is untouched rather than becoming `X`. It is a boolean rather than a `from`/`to` pair for the same
+  reason `redirect` is not a rewrite engine: a deployment that must map `/a` onto `/b` names the
+  prefix and has the backend mount `/b`, which is where routing belongs. Applied on **both**
+  front-ends — on FastCGI it rewrites `REQUEST_URI` and `PATH_INFO` together, so an application that
+  builds a link from one and routes on the other cannot disagree — and **only** for a backend that
+  reads the path as a URL. Refused at startup beside `spawn_cgi` or `external` (which turn the path
+  into a `SCRIPT_FILENAME` through the document root, so a stripped prefix would look for a file the
+  client never named), beside `policy = "static"`, beside a `redirect`, and without a `path_prefix`.
+  Everything else keeps seeing the client's path: the static layer, a redirect's `{path}`, the route
+  match and the rate limiter's bucket. `volucer check` prints the rewrite as a worked example.
+
+- **`[server.proxy] forwarded_for = "append" | "replace"`.** `append` (the default, and unchanged)
+  keeps the client's `X-Forwarded-For` and adds this server's address after it, which is the rule a
+  correct origin follows. `replace` discards the client's value and writes only the resolved address,
+  and it is the answer for an origin that reads the **first** element — an application with no
+  trusted-proxy setting, which is what PHP's `$_SERVER['HTTP_X_FORWARDED_FOR'][0]` and Umami's
+  collector are. Under the default such an origin believes whatever a client sends, so a single
+  header chooses its own geolocation and evades an IP allow-list. `replace` drops the whole
+  `X-Forwarded-*` family rather than only `-For`: `-Host` and `-Proto` are claims about the hop in the
+  same way, and keeping one would move the problem to another name. `volucer check` prints the mode,
+  and `preflight` warns about an upstream that has neither this nor a `strip_headers` entry — the
+  configuration where a client-supplied address reaches an origin that will believe it.
+- **Per-backend `strip_headers`.** Names request headers no client may set as far as this backend is
+  concerned: `CF-Connecting-IP`, `True-Client-IP`, `Fastly-Client-IP`, or anything else. Volucer
+  cannot decide this one alone — such a header is correct behind the edge that sets it and forged
+  from anywhere else, and only the operator knows which they run — so naming one is a statement that
+  the origin must never believe it from a client. Applied on **both front-ends and every backend
+  kind**, because a worker sees the same header as `HTTP_CF_CONNECTING_IP` and a rule that held on
+  one protocol would be a hole that opens the day the deployment gains the other. Applied before
+  Volucer writes its own `X-Forwarded-*`, so naming `X-Forwarded-For` yields the resolved address
+  rather than nothing. A blank name, a repeat, or one this server must send (`Host`, `Content-Type`,
+  `Content-Length`, `Connection`) is refused at startup: a removal list that matches nothing fails
+  silently in the dangerous direction.
+- **The FastCGI front-end resolves the client address, and both front-ends now agree on it.** It held
+  a rate-limit cell and an access list but *no* client-address policy, so `[server.proxy]` was never
+  consulted on that path. Two consequences followed, and neither was visible from a test that
+  exercised one front-end: a `worker` behind nginx was told a different client than an `upstream`
+  behind the same nginx, and the parameter reached the backend with no `X-Forwarded-For` written at
+  all. The address is now resolved **once** per request and read by four things that cannot disagree
+  — the access log's peer, a `key = "ip"` bucket, `[server.access]`, and the `REMOTE_ADDR` plus
+  `X-Forwarded-For` a backend receives. The `REMOTE_ADDR` param wins when the front-end set one
+  (nginx fills it from `$remote_addr`, so it is already the client, and an HTTP client cannot set
+  that param), and `[server.proxy]` decides when it did not.
+
+### Fixed
+
+- **`request_timeout_ms` and `stream_idle_timeout_ms` for `upstream` backends.** The four other
+  backend kinds all bounded a request; an origin did not, so one that accepted a connection and
+  never answered held it — and the pooled connection — for as long as it liked. `request_timeout_ms`
+  bounds the wait for the response **head**, which is the failure a wedged application server
+  actually has: it is a 504, the same answer the other kinds' deadline produces. It deliberately does
+  **not** bound the body, because an origin streams server-sent events and large downloads and a
+  whole-exchange deadline would kill both; `stream_idle_timeout_ms` is the opt-in second half, and it
+  measures the gap *between* frames rather than a body's total lifetime. Both default to absent — no
+  deadline — so an upgrading deployment behaves exactly as it did, and both refuse `0` for the reason
+  the other kinds do. `volucer check` prints what each one is doing.
+
+### Changed
+
+- **The `docs/02-BACKENDS.md` note that `[server.proxy]` is deliberately not applied on the FastCGI
+  path is gone, because the conclusion was wrong.** Half of the reasoning was right — nginx does set
+  `REMOTE_ADDR = $remote_addr`, so the param is already the client — but that is a fact about the
+  stock `fastcgi_params`, not about this server. Volucer's own `worker` backend takes the parameter
+  from whatever this listener wrote, and this listener wrote the socket peer; a front-end forwarding
+  raw FastCGI without the parameter left it absent. The trust table now applies, and the resolution
+  is stated in one place per front-end.
+
+- **Per-site and per-route rate limits.** `[sites.<n>.rate_limit]` and a route's `rate_limit` add a
+  second gate beside `[server.rate_limit]`, and each policy keeps its own buckets — so two limits
+  over one client are two buckets rather than one shared counter. **Additive on purpose:** the
+  process limit is consulted before the site is resolved, so a refused request costs a map lookup
+  rather than the `stat` and the body it meant to spend; moving it after routing to let a route
+  replace it would give every request a `stat` it never needed. A route or site limit can therefore
+  narrow the allowance and never loosen it, and a route's limit replaces its site's for the requests
+  it selects. Both carry every tracked caller's tokens across a `SIGHUP`, and both are refused at
+  startup by name when they cannot be built.
+- **`volucer workers list`.** The same document `GET /workers` answers, printed as a table
+  (`--wide` adds the global index a `workers.reset` takes, `--json` prints the route's bytes), so
+  the two worker indexes are readable without a shell and a `jq` — which is what a `scratch` image
+  does not have. It decodes the answer into the server's own `WorkerStatus` rather than walking the
+  JSON by field name, so the route and the rendering cannot drift apart silently, and it needs
+  `[status] allow = ["workers.list"]`, which `workers.restart` does not imply. This closes the
+  `workers` namespace's own note that `list` was the obvious next verb.
+- **A `spawn_cgi` roll is graceful, and the master is replaced.** A sweep used to stop the slot's
+  process and bind the same address again, so for as long as the application took to boot the
+  address had no listener — up to the ten-second startup timeout — and a request admitted in that
+  window was a `502`. It now boots a **successor** on a versioned address (`cgi.0.sock` becomes
+  `cgi.0.g1.sock`, a pipe gains `.g1`, a TCP pool takes a free port above its range), swaps the pool's
+  dial target under the slot's lock, and stops the old master once the requests it already accepted
+  have finished. That is the OPcache segment gone, which is what a deploy means. `php-cgi` binds its
+  own listener and has no inherited-socket path and no `SO_REUSEPORT`, so the two masters must overlap
+  — bounded by **`overlap_slots`** (default `1`: one extra slot's process tree, not a doubled pool) and
+  **`drain_timeout_ms`** (default `request_timeout_ms`). A successor that cannot boot leaves the
+  current generation serving and is reported `failed`. A pool nobody watches still reaps its drained
+  generation on the next admission or sweep, and a janitor thread closes the gap on a quiet host.
+- **`SIGUSR2` and a service-control roll reach every backend kind.** `Roller` held the pool
+  directory, which contains `worker`/`attach` pools only, so a signal rolled those and silently
+  ignored `spawn_cgi`, `external` and supervised `upstream` — while `POST /workers/restart`, which
+  goes through the dispatcher, rolled all of them. A `spawn_cgi`-only deployment answered `SIGUSR2`
+  with "no worker pool". It now holds the dispatcher, like the status listener does.
+- **A sweep can be targeted.** `volucer workers restart app`, `app.3`, `app.*`, `fpm,app` — and
+  `POST /workers/restart?target=app&target=fpm` — replace one backend or one slot instead of the whole
+  deployment, which is what keeps a targeted in-place deploy from recycling every other application's
+  OPcache. A target naming no backend is refused before the request is sent; an unknown query
+  parameter is a `400`. Slots outside the selection are not reported as skipped, so `complete` is a
+  statement about the target.
+- **`spawn_cgi` pools are listable and resettable.** `GET /workers` shows their slots (master pid,
+  address, requests served, idle) and `workers.reset` can address one, through a new `ManagedPool`
+  trait behind `PoolDirectory`. A grant of `workers.reset` on a `spawn_cgi` backend is no longer
+  refused, because the method exists now.
+- **`external` backends take a `reload` command.** `reload = "systemctl reload php8.3-fpm"` (plus
+  `reload_timeout_ms`) makes a roll of a `php-fpm` pool run that command instead of reporting the
+  backend `unmanaged`. php-fpm's own `SIGUSR2` is the same hand-over; the key is how a deployment says
+  it once. Run through the same spawn path as a slot, with drained output and a deadline.
+
+### Changed
+
+- **The worker grant is `[status] allow`, not `[status.workers] allow`.** The three routes are still
+  granted per method, but the list is now a key on the listener because it was the only setting that
+  table had — `[status.metrics]` is a table because it holds `path`, `prefix` and `collect`, and a
+  table whose whole content is its own `allow` is a level that says nothing. It also made
+  `[status.workers]` the one `[status.*]` table whose presence was not the switch: a bare table
+  failed to parse and an empty list was refused, so the presence-is-enablement rule the rest of the
+  listener follows was only nominally true there. `[status.workers]` is now refused **by name**,
+  with the line to write instead. One consequence: a key must precede the first `[status.*]`
+  header, or TOML puts it inside that table — the example config spells the ordering out.
+- **A `spawn_cgi` slot is never handed a request while it has no listener.** An in-place replacement
+  marks the slot for the stop-and-boot window, and `next_slot_index` skips it — instead of admitting a
+  request that would be answered by the application's absence.
+- A supervised `upstream` rolled by a signal now logs that its in-flight requests will be lost. An
+  HTTP origin has no idle state, so this was always true; a signal that used to do nothing there makes
+  it worth saying at the moment it happens.
+- `RespawnReport` gained `skipped_replacing` for a slot another pass is mid-way through, and
+  `is_complete`/`hand_over_is_settled`/`is_noop` account for it.
+
 - **Volucer hosts itself as a Windows service.** `volucer service run` is the SCM entry point;
   `install`, `uninstall` and `control` manage the registration and send the three verbs. The service
   maps `STOP`/`PRESHUTDOWN` → stop, `PARAMCHANGE` → reload and user-defined control `128` → roll, so
@@ -30,6 +170,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `0`, shown as unknown. See [the worker protocol](docs/worker-protocol.md#boot_id-and-how-a-deploy-becomes-observable).
 - **`request_timeout_ms` for `attach` backends** is now configurable.
 
+### Upgrade notes
+
+- **`[status.workers] allow` becomes `[status] allow`.** Move the list up one level:
+
+  ```toml
+  [status]
+  listen = "127.0.0.1:2114"
+  allow = ["workers.list", "workers.restart"]
+  ```
+
+  It must sit **above** the first `[status.*]` header — `[status.health]`, `[status.metrics]` — or
+  TOML puts it inside that table and the file is refused for an unknown field. A file still
+  carrying `[status.workers]` is refused by name; nothing is silently left ungranted. The three
+  method names, and what each route does, are unchanged.
+
 ### Fixed
 
 - **A sweep whose successor master could not start no longer reports success.** The successor is
@@ -48,7 +203,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   liveness signal. See `Link::is_waitable`.
 - **Sweeps wait up to 30 seconds for busy slots** before reporting them, allowing more slots to
   migrate during hand-over.
-- **Attached pools are recognized by `[status.workers]` preflight checks.**
+- **Attached pools are recognized by the `[status]` worker grant in preflight checks.**
 - **Hand-over state is reset when the predecessor retires.** Subsequent sweeps reuse an existing
   successor instead of replacing it, preserving connections for slots that have not migrated yet.
 

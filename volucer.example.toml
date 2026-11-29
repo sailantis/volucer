@@ -559,10 +559,15 @@ fastcgi = "127.0.0.1:9080"
 # Restart-only, like `[server.tls]`'s `alpn`: it describes this deployment's
 # topology rather than a request, and `SIGHUP` reports that it was not applied.
 #
-# On the FastCGI listener this table is deliberately NOT consulted. nginx sets
-# `REMOTE_ADDR = $remote_addr`, so the param is already the client as nginx
-# resolved it; preferring a header there would replace a value the proxy
-# established with one the client merely asserted.
+# This table is consulted on BOTH front-ends. On the FastCGI listener the
+# `REMOTE_ADDR` param wins whenever the front-end set it -- nginx fills it from
+# `$remote_addr`, so it is already the client as nginx resolved it, and an HTTP
+# client cannot set that param at all. What changed in 0.9: the param is now the
+# ONE value the access log, the rate limit, `[server.access]` and the
+# `REMOTE_ADDR`/`X-Forwarded-For` a backend receives all read, so a `worker`
+# behind nginx and an `upstream` behind the same nginx cannot disagree about who
+# the client was. When the param is absent (a front-end forwarding raw FastCGI
+# without it), this table decides instead.
 # ---------------------------------------------------------------------------
 # [server.proxy]
 # trusted_subnets = ["127.0.0.1", "10.0.0.0/8"]
@@ -586,6 +591,32 @@ fastcgi = "127.0.0.1:9080"
 #   usable without a code change. A blank or repeated name is dropped rather than
 #   refused. Four spellings are accepted in a value: `203.0.113.7`,
 #   `2001:db8::1`, `203.0.113.7:51234` and `[2001:db8::1]:51234`.
+#
+# forwarded_for = "append"
+#   "append" (the default) keeps the client's X-Forwarded-For and adds this
+#   server's own address after it, so the true client is the LAST element. That is
+#   the rule a correct origin follows -- walk right to left, skip the hops you
+#   know, take the first you do not -- and it never destroys information.
+#
+#   "replace" discards the client's value and writes only the resolved address.
+#   Use it when the origin reads the FIRST element, which is what an application
+#   with no trusted-proxy setting does: PHP's `$_SERVER['HTTP_X_FORWARDED_FOR'][0]`
+#   and Umami's collector are two. Under the default such an origin believes
+#   whatever a client sends, so `curl -H 'X-Forwarded-For: 1.2.3.4'` chooses its
+#   own geolocation and evades an IP allow-list.
+#
+#   "replace" drops the whole `X-Forwarded-*` family the client sent, not only
+#   `X-Forwarded-For`: -Host and -Proto are claims about the hop in the same way,
+#   and keeping one would only move the problem to another name.
+#
+#   It makes an origin that reads left-most correct. It does NOT make a header this
+#   server never resolved safe -- `CF-Connecting-IP` and friends are correct behind
+#   the CDN that sets them and forged from anywhere else, so say which you have
+#   with a backend's `strip_headers`.
+#
+# NOTE both keys in this table are RESTART-ONLY. A SIGHUP re-reads sites, routes,
+# rate limits, error pages and the access list; which peer may assert an address
+# is a statement about this deployment's topology, so changing it needs a restart.
 
 # ---------------------------------------------------------------------------
 # Rate limiting: refuse a caller that has spent its allowance.
@@ -658,6 +689,41 @@ fastcgi = "127.0.0.1:9080"
 #   Required when `key = "header"`, and refused beside the other two modes: a
 #   header named next to a key that does not read one is a line that believes it
 #   limits that header.
+#
+# ---------------------------------------------------------------------------
+# Per-site and per-route limits, ADDITIVE to the table above.
+#
+# A route or a site may state its own `rate_limit`, and doing so adds a second
+# gate rather than replacing the deployment's. That is deliberate and it is the
+# whole reason the key is cheap: `[server.rate_limit]` is consulted BEFORE the
+# site is resolved -- before the static `stat`, before the body is read -- so a
+# refused request costs a map lookup rather than the work it meant to spend.
+# Moving it after routing so a route could replace it would give every request a
+# `stat` it did not need.
+#
+# So the two compose, and a line written below can NARROW the allowance but never
+# loosen it. The stated use is exactly that: a generous deployment limit so a
+# dashboard is comfortable, and a tight one on the one expensive endpoint.
+#
+#   [server.rate_limit]
+#   rate = 600
+#   interval_ms = 60000
+#
+#   [[server.routes]]
+#   path_prefix = "/api/send"
+#   backend = "app"
+#   rate_limit = { rate = 20, interval_ms = 60000 }
+#
+# Each policy owns its own bucket table, so two limits over one client are two
+# buckets rather than one shared counter -- neither spends the other's tokens. A
+# request matching a route that states a limit is judged by THAT limit rather than
+# by its site's, which is the route table's own rule that the more specific answer
+# applies.
+#
+# Both are reloadable on SIGHUP and carry every tracked caller's tokens across,
+# by the same rule the table above follows. A limit that cannot be built --
+# `rate = 0`, `burst = 0`, `key = "header"` with no name -- is refused at startup
+# by name, so a typo cannot become a limit that throttles nobody.
 # ---------------------------------------------------------------------------
 # IP allow/deny. Refuses a request before it costs anything: above the rate
 # limit, the redirect, the site table, the static `stat` and the body read.
@@ -905,6 +971,20 @@ working_dir = "."
 kind = "external"
 socket = "unix:/run/php/php-fpm.sock"
 
+# A roll of this backend runs this command, instead of reporting the pool as
+# unmanaged. php-fpm's own `SIGUSR2` is the same hand-over volucer implements
+# for `spawn_cgi` -- a new master, then the old one drains its children -- so
+# this is the whole mechanism for this kind. Without it, a roll says "reload
+# php-fpm yourself" and does nothing, which is the safe default: the processes
+# are somebody else's.
+#
+# reload = "systemctl reload php8.3-fpm"
+# reload = "kill -USR2 /run/php/php8.3-fpm.pid"
+#
+# How long the command may take before it is killed and reported as a failed
+# replacement. Defaults to thirty seconds. `0` is refused.
+# reload_timeout_ms = 30000
+
 # ---------------------------------------------------------------------------
 # Self-contained php-fpm: volucer does not start php-fpm. There is no
 # `spawn_fpm` kind -- a file that carries one is rejected by name -- and that
@@ -950,6 +1030,21 @@ socket = "unix:/run/php/php-fpm.sock"
 # absent means HTTP/1.1. It is refused beside an `https://` origin, where the
 # handshake is the answer.
 # protocol = "h2c"
+#
+# Request headers this origin must never receive from a client. The one decision
+# volucer cannot make for you: `CF-Connecting-IP` is the truth behind Cloudflare
+# and a fabrication anywhere else, and nothing in a request says which deployment
+# you are in. Naming a header here says the origin must never believe it from a
+# client. Applied before this server writes its own `X-Forwarded-*`, so naming
+# `X-Forwarded-For` yields exactly the resolved address rather than nothing.
+#
+# The list is per backend and applies to every kind -- a worker reached through a
+# CGI environment sees `CF-Connecting-IP` as `HTTP_CF_CONNECTING_IP`, the same
+# header under a different spelling. Names are case-insensitive; a blank name, a
+# repeat, or one this server must send (`Host`, `Content-Type`, `Content-Length`,
+# `Connection`) is refused at startup, because a removal list that matches nothing
+# fails silently in the dangerous direction.
+# strip_headers = ["CF-Connecting-IP", "True-Client-IP"]
 #
 # ---------------------------------------------------------------------------
 # Supervising the origin, for a runtime whose own server volucer should start.
@@ -999,6 +1094,29 @@ socket = "unix:/run/php/php-fpm.sock"
 # `gunicorn` is not listening the instant it is spawned. Without this the first
 # requests after a deploy are 502s from an origin that is merely still booting.
 # ready_timeout_ms = 30000
+#
+# How long the origin has to *start* answering, in milliseconds. The key every
+# other backend kind already has, and its absence here was an inconsistency rather
+# than a decision: a `worker`, `attach`, `external` and `spawn_cgi` backend all
+# bound a request, while an origin that accepted the connection and never produced
+# a response head held it for as long as it liked. Absent stays absent -- no
+# default deadline, so upgrading changes nothing.
+#
+#   It bounds the wait for the RESPONSE HEAD, not the whole exchange. That is the
+#   line between "this origin is wedged" and "this response is long", and a
+#   whole-exchange deadline would kill server-sent events and large downloads
+#   halfway through. A slower origin is answered 504, like the other kinds'
+#   deadline. `0` is refused, as it is on all of them.
+# request_timeout_ms = 5000
+#
+# The other half: how long a response body may pause between chunks before the
+# request is abandoned. Absent -- the default -- means a body is never abandoned
+# for silence, which is what keeps server-sent events alive, because an idle SSE
+# stream is *supposed* to be quiet for minutes. Name a number for an origin that
+# streams but should fail fast when it has gone away rather than when it has
+# nothing to say. Measured per gap, not for the body as a whole, because a large
+# body legitimately takes longer than any fixed deadline. `0` is refused.
+# stream_idle_timeout_ms = 30000
 
 # ---------------------------------------------------------------------------
 # Routes. The most specific matching route wins: a route stating both a host and
@@ -1094,6 +1212,37 @@ socket = "unix:/run/php/php-fpm.sock"
 #
 #   It also needs a `path_prefix`: the prefix is the mount point and is what the
 #   root replaces, so a root without one would have nowhere to be served from.
+#
+# `strip_prefix` removes this route's own `path_prefix` from the path the BACKEND
+# receives, which is how a service that owns its paths at the root is served from
+# a subpath without the application knowing:
+#
+# ```toml
+# [[server.routes]]
+# path_prefix = "/analytics"
+# backend = "umami"
+# strip_prefix = true
+# ```
+#
+#   `/analytics/api/send` reaches the backend as `/api/send`, query intact; the
+#   prefix alone becomes `/`, never the empty string. The match is on a segment
+#   boundary, so `/analyticsX` is untouched rather than becoming `X`.
+#
+#   It is a boolean rather than a from/to pair for the same reason `redirect` is
+#   not a rewrite engine: a deployment that must map `/a` onto `/b` names
+#   `path_prefix = "/a"` with `strip_prefix = true` and has the backend mount
+#   `/b`, which is where routing belongs.
+#
+#   ONLY for a backend that reads the path as a URL -- `worker`, `attach` or
+#   `upstream`. Refused beside `spawn_cgi` and `external`, which turn the path
+#   into a SCRIPT_FILENAME through the document root: a stripped prefix would
+#   look for a file the client never named. Also refused with no `path_prefix`,
+#   with `policy = "static"`, and beside a `redirect` (which forwards nothing).
+#
+#   On FastCGI it rewrites REQUEST_URI and PATH_INFO together, so an application
+#   that builds a link from one and routes on the other cannot disagree. Every
+#   other reader keeps the client's path: the static layer, a redirect's {path},
+#   the route match, and the rate limiter's bucket.
 
 # ---------------------------------------------------------------------------
 # php-cgi pool: N processes on N ports. The only option on Windows, where
@@ -1110,6 +1259,29 @@ base_port = 19001
 # the client is answered 502. Hard-coded at thirty seconds before this key
 # existed, so a slow report could not be served at all. `0` is refused.
 # request_timeout_ms = 30000
+
+# How many slots may have a replacement running beside them during a roll. Default 1.
+#
+# A sweep hands over gracefully: the successor boots on a *new* address, the pool swaps
+# which one it dials, and the old master is stopped once the requests it already accepted
+# finish. `php-cgi` binds its own listener and cannot share an address, so the two masters
+# overlap — which is why this is a memory knob. At 1 the peak is one extra slot's process
+# tree (~6% at 16 workers); raise it only if the host has the headroom, because handing the
+# whole pool over at once doubles memory for the duration.
+#
+# Addresses advance a generation, so what was `/run/volucer/cgi.0.sock` becomes
+# `/run/volucer/cgi.0.g1.sock` (pipes gain `.g1`, a TCP pool takes a free port above
+# `base_port + workers`). A route built from the *prefix* still resolves; an exact path
+# baked into a monitoring config does not, which is the one thing to check before relying on
+# this.
+#
+# 0 is refused: it would mean no slot is ever handed over.
+# overlap_slots = 1
+
+# How long a replaced generation may keep serving before it is killed. Defaults to
+# `request_timeout_ms`, which is what a slot that never reports itself idle has already
+# exceeded — so the bound is "give up on a stuck request", not "wait for a slow one".
+# drain_timeout_ms = 30000
 
 # A unix socket instead of TCP, where the platform has them (Linux, macOS).
 # This is a path PREFIX: slot 0 binds /run/volucer/cgi.0.sock, slot 1 the next.
@@ -1388,11 +1560,31 @@ base_port = 19001
 # prefix = "myapp_"
 # collect.example_total = { type = "counter", help = "..." }
 #
-# [status.workers]
+# [status]
+# listen = "127.0.0.1:2114"
 # allow = ["workers.list"]
 #
-# `[status.metrics]` absent means no exposition on this port. `[status.workers]`
-# absent means none of the worker routes exists.
+# `[status.metrics]` absent means no exposition on this port. `allow` absent means
+# none of the worker routes exists.
+#
+# `allow` is a KEY on [status], not a `[status.workers]` sub-table, because the grant
+# was the only setting that table had. That shape is what the rest of this listener
+# already used: a table exists because it has settings to hold. [status.metrics] has
+# `path`, `prefix` and `collect`; the worker routes have this list and nothing else.
+#
+# The one thing this costs: a key must be written ABOVE the first [status.*] header,
+# or TOML puts it inside that table and the file is refused for an unknown field.
+# Everything below stays as a comment so the ordering is visible.
+#
+#   [status]
+#   listen = "127.0.0.1:2114"
+#   allow = ["workers.list"]      # here, before any [status.*]
+#
+#   [status.health]
+#   unavailable_status = 503
+#
+#   [status.metrics]
+#   path = "/metrics"
 #
 # The worker grant is a *method* list rather than a boolean, because the three
 # routes are not equally dangerous:
@@ -1418,6 +1610,21 @@ base_port = 19001
 # what SIGUSR2 triggers, and what `volucer workers restart` calls. See
 # docs/11-OPERATIONS.md, "Rolling application code".
 #
+# The sweep takes an optional, repeatable `target`:
+#
+#   POST /workers/restart?target=app        every slot of backend `app`
+#   POST /workers/restart?target=app.3      slot 3 of `app` only
+#   POST /workers/restart?target=fpm&target=app
+#
+# and the command spells the same thing as arguments: `volucer workers restart
+# app.3 fpm`. Targeting one pool is what keeps an in-place deploy cheap: the
+# other backends keep their processes and their OPcache. A `target` that names no
+# backend is a 400, and an unknown parameter is a 400 for the same reason -- a
+# misspelled parameter would otherwise roll the whole deployment.
+#
+# `spawn_cgi` slots are listed by GET /workers and can be reset by index, because
+# a FastCGI pool has slots of its own; `external` and `upstream` have none.
+#
 # `{index}` is the global one from the GET, so `curl -f -XPOST` is the whole
 # command: no subcommand, no client, and `-f` fails on 404 (no such worker), 409
 # (that worker is serving a request, try again) and 500 (the replacement did not
@@ -1439,7 +1646,6 @@ base_port = 19001
 #
 # `listen` is not reloadable: the socket is already bound.
 #
-# [status.workers]
 # allow = ["workers.list"]
 
 # ---------------------------------------------------------------------------

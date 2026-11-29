@@ -494,7 +494,7 @@ fn an_absent_gate_leaves_no_worker_route() {
 
 /// **An ungranted method makes its route stop existing, and a granted one brings it back.**
 ///
-/// The reloadable half of `[status.workers] allow`. Both directions are asserted, and the
+/// The reloadable half of `[status] allow`. Both directions are asserted, and the
 /// *ungranted* answer is a 404/405 rather than a 403 — the property that stops an attacker
 /// enumerating the surface — so a test that only checked "not 200" would pass against a 403.
 #[test]

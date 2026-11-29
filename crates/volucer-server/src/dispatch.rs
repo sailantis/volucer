@@ -134,12 +134,43 @@ pub struct Dispatcher {
     /// refused with "no backend was issued this token".
     rpc: Option<Arc<RpcGrants>>,
     /// The address an application is told to dial, which is `[rpc].listen` verbatim.
-    ///
     /// A separate field rather than a lookup back into the configuration, because the dispatcher does
     /// not keep a `Config`: what it needs from one it has already turned into backends, routes and
     /// grants. Empty when [`Self::rpc`] is `None`, so the two cannot disagree about whether there is
     /// a call plane.
     rpc_address: String,
+    /// Whether the address headers are appended to or replaced on the way to an origin.
+    ///
+    /// Kept here as well as in the configuration because the path that writes them is the
+    /// **upstream** one, which is reached from both front-ends through this dispatcher — and a
+    /// front-end that had to remember to pass it would be a second place for the mode to live.
+    /// `[server.proxy]` is restart-only, so this never moves under a reload.
+    forwarded_for: volucer_upstream::ForwardedFor,
+    /// Per backend, the header names a client may not assert — already resolved with
+    /// `[server.proxy].forwarded_for` so a caller has one list rather than two rules to combine.
+    ///
+    /// A `BTreeMap` keyed by backend name, because the list is a property of the *backend*: two
+    /// kinds over one deployment can need different names, and the FastCGI front-end asks by name
+    /// just as the upstream path does.
+    stripped_headers: BTreeMap<String, Vec<String>>,
+}
+
+impl Dispatcher {
+    /// The header names a client's own value must be dropped from before `backend` sees a request.
+    ///
+    /// Empty for an unknown name, which is the answer that changes nothing: a request already on its
+    /// way to a `503` has not been made worse by a header surviving.
+    pub fn stripped_headers(&self, backend: &str) -> &[String] {
+        self.stripped_headers
+            .get(backend)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Whether the address headers are appended to or replaced on the way to an origin.
+    pub fn forwarded_for(&self) -> volucer_upstream::ForwardedFor {
+        self.forwarded_for
+    }
 }
 
 /// What `workers.reset` reaches the pools through, without holding one alive.
@@ -159,7 +190,38 @@ pub struct Dispatcher {
 /// operator can act on — and the window closes the moment the last backend is up.
 pub struct PoolDirectory {
     /// Pools by backend name, in the configuration's order.
-    pools: OnceLock<Vec<(String, Weak<crate::WorkerPool>)>>,
+    ///
+    /// **A trait object, because two kinds have a pool.** `WorkerPool` (`worker` and `attach`) and
+    /// `CgiPool` (`spawn_cgi`) both hold slots an operator can list and reset, and both can be swept;
+    /// keeping this `Weak<WorkerPool>` was why `GET /workers` silently omitted every `spawn_cgi` slot
+    /// and why `workers.reset` could not address one.
+    pools: OnceLock<Vec<(String, Weak<dyn ManagedPool>)>>,
+}
+
+/// What a pool has to answer to be driven by `workers.list`, `workers.reset` and a sweep.
+///
+/// Three methods rather than a wider surface, because these are the three questions the call plane
+/// and the status routes actually ask. `WorkerPool` and `CgiPool` answer them differently — a worker
+/// slot is a channel to a forked child, a CGI slot is an address with a process tree behind it — and
+/// that difference is entirely inside the implementations.
+pub trait ManagedPool: Send + Sync {
+    /// One entry per slot, in the pool's own numbering.
+    fn worker_status(&self) -> Vec<crate::calls::WorkerStatus>;
+
+    /// Replace one slot, by its index **within this pool**.
+    fn restart(&self, index: usize) -> std::result::Result<(), crate::calls::ResetRefusal>;
+
+    /// The sweep, restricted to what a selector names.
+    fn respawn_idle_selected(&self, selector: &crate::RespawnSelector) -> crate::RespawnReport;
+
+    /// How many slots this pool has, so a rebased refusal can name the pool's width.
+    fn len(&self) -> usize;
+
+    /// Whether the pool has no slots. Provided rather than required, because it has exactly one
+    /// meaning and every implementation would write the same line.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl std::fmt::Debug for PoolDirectory {
@@ -196,7 +258,7 @@ impl PoolDirectory {
     /// Called by [`Dispatcher::from_config`] after the backends are built. The second call is ignored
     /// rather than panicking, because the only caller is that one function and a panic there would be a
     /// startup crash for a condition that cannot occur.
-    fn install(&self, pools: Vec<(String, Weak<crate::WorkerPool>)>) {
+    fn install(&self, pools: Vec<(String, Weak<dyn ManagedPool>)>) {
         let _ = self.pools.set(pools);
     }
 
@@ -205,11 +267,13 @@ impl PoolDirectory {
     /// A pool whose strong handle has gone is skipped rather than resurrected: the `Weak` upgrade is a
     /// *borrow* that fails once the last strong reference goes, which is exactly the moment the pools
     /// are being torn down.
-    fn visit<T>(&self, mut f: impl FnMut(&str, &crate::WorkerPool) -> T) -> Vec<T> {
+    fn visit<T>(&self, mut f: impl FnMut(&str, &dyn ManagedPool) -> T) -> Vec<T> {
         match self.pools.get() {
             Some(pools) => pools
                 .iter()
-                .filter_map(|(backend, pool)| pool.upgrade().map(|pool| f(backend.as_str(), &pool)))
+                .filter_map(|(backend, pool)| {
+                    pool.upgrade().map(|pool| f(backend.as_str(), &*pool))
+                })
                 .collect(),
             None => Vec::new(),
         }
@@ -767,7 +831,7 @@ impl PoolLookup for PoolDirectory {
         self.visit(|_, pool| {
             let len = pool.len();
             if found.is_none() && index >= seen && index < seen + len {
-                found = Some((seen, pool.restart(index - seen)));
+                found = Some((seen, ManagedPool::restart(pool, index - seen)));
             }
             seen += len;
         });
@@ -796,7 +860,70 @@ impl PoolLookup for PoolDirectory {
     /// moment the pools are being torn down, and resurrecting one to sweep it would be a restart of
     /// a process that is already exiting.
     fn respawn_idle(&self) -> Vec<crate::respawn::RespawnReport> {
-        self.visit(|_, pool| pool.respawn_idle())
+        self.visit(|_, pool| pool.respawn_idle_selected(&crate::RespawnSelector::all()))
+    }
+
+    /// The sweep, restricted to what a selector names.
+    ///
+    /// The selector is applied twice on purpose — once to skip pools that were not asked for, and
+    /// once inside the pool for the slots. Skipping the pool is what keeps a targeted `app.3` from
+    /// re-dialling every slot of a second `attach` pool on the way to the one it was asked about.
+    fn respawn_idle_selected(
+        &self,
+        selector: &crate::respawn::RespawnSelector,
+    ) -> Vec<crate::respawn::RespawnReport> {
+        self.visit(|name, pool| {
+            if selector.selects(name, None) {
+                pool.respawn_idle_selected(selector)
+            } else {
+                crate::respawn::RespawnReport::new(name.to_string())
+            }
+        })
+        .into_iter()
+        .filter(|report| selector.selects(&report.backend, None))
+        .collect()
+    }
+}
+
+/// What every pool in the directory has to answer, and the two implementations.
+///
+/// Inherent methods rather than trait impls, and that is a deliberate split: the pools' own APIs say
+/// "restart slot N" and "sweep", while the directory's say "reset the worker at global index N". The
+/// glue between the two vocabularies lives here so neither pool has to know that a global index
+/// exists.
+impl ManagedPool for crate::WorkerPool {
+    fn worker_status(&self) -> Vec<crate::calls::WorkerStatus> {
+        crate::WorkerPool::worker_status(self)
+    }
+
+    fn restart(&self, index: usize) -> std::result::Result<(), crate::calls::ResetRefusal> {
+        crate::WorkerPool::restart(self, index)
+    }
+
+    fn respawn_idle_selected(&self, selector: &crate::RespawnSelector) -> crate::RespawnReport {
+        crate::WorkerPool::respawn_idle_selected(self, selector)
+    }
+
+    fn len(&self) -> usize {
+        crate::WorkerPool::len(self)
+    }
+}
+
+impl ManagedPool for crate::CgiPool {
+    fn worker_status(&self) -> Vec<crate::calls::WorkerStatus> {
+        crate::CgiPool::worker_status(self)
+    }
+
+    fn restart(&self, index: usize) -> std::result::Result<(), crate::calls::ResetRefusal> {
+        crate::CgiPool::restart_refused(self, index)
+    }
+
+    fn respawn_idle_selected(&self, selector: &crate::RespawnSelector) -> crate::RespawnReport {
+        crate::CgiPool::respawn_idle_selected(self, selector)
+    }
+
+    fn len(&self) -> usize {
+        crate::CgiPool::len(self)
     }
 }
 
@@ -890,7 +1017,16 @@ impl Dispatcher {
             backends
                 .iter()
                 .filter_map(|(name, backend)| match backend {
-                    Backend::Worker { pool, .. } => Some((name.clone(), Arc::downgrade(pool))),
+                    // **Both pool kinds**, so `spawn_cgi` slots appear in `workers.list` and can be
+                    // addressed by `workers.reset`. Only the kinds with no slots of their own —
+                    // `external`, whose children belong to php-fpm, and `upstream`, which has no
+                    // slots at all — are left out; a sweep still reaches them through the dispatcher.
+                    Backend::Worker { pool, .. } => {
+                        Some((name.clone(), Arc::downgrade(pool) as Weak<dyn ManagedPool>))
+                    }
+                    Backend::SpawnCgi { pool, .. } => {
+                        Some((name.clone(), Arc::downgrade(pool) as Weak<dyn ManagedPool>))
+                    }
                     _ => None,
                 })
                 .collect(),
@@ -928,6 +1064,14 @@ impl Dispatcher {
             routing,
             routes: config.server.routes.clone(),
             grpc_grants: Arc::new(config.grpc_grants_all()),
+            forwarded_for: volucer_upstream::ForwardedFor::from_config(
+                config.server.forwarded_for(),
+            ),
+            stripped_headers: config
+                .backends
+                .iter()
+                .map(|(name, backend)| (name.clone(), config.server.stripped_headers(backend)))
+                .collect(),
             directory,
             queues: jobs,
             // Minted here if and only if the deployment asked for the call plane *and* has something
@@ -1016,7 +1160,12 @@ impl Dispatcher {
     /// `workers.reset` exists to get right.
     pub fn pools(&self) -> Option<Arc<PoolDirectory>> {
         self.backends.values().find_map(|backend| match backend {
-            Backend::Worker { .. } => Some(Arc::clone(&self.directory)),
+            // **A `spawn_cgi` pool counts**, and this arm is the one that made `GET /workers` answer
+            // `[]` on a FastCGI deployment: the directory held the slots, but the *handle* that reaches
+            // it was only built when a `worker` or `attach` backend existed, so the status routes and
+            // the `workers` namespace were gated out for the one kind whose slots are easiest to
+            // forget. `external` and `upstream` still contribute nothing — they have no slots.
+            Backend::Worker { .. } | Backend::SpawnCgi { .. } => Some(Arc::clone(&self.directory)),
             _ => None,
         })
     }
@@ -1033,7 +1182,33 @@ impl Dispatcher {
     /// **`&self`, and not a stop-then-start**: the whole point is that the dispatcher and the
     /// listeners keep running, so the front-ends never see the pools change shape.
     pub fn respawn_idle(&self) -> Vec<crate::respawn::RespawnReport> {
-        let reports: Vec<_> = self.backends.values().map(Backend::respawn_idle).collect();
+        self.respawn_idle_selected(&crate::RespawnSelector::all())
+    }
+
+    /// The sweep, restricted to what a selector names.
+    ///
+    /// The selector is applied by [`Backend::respawn_idle_selected`], per backend name, so the answer
+    /// is one report per **asked-for** backend — not one per backend plus empty entries for the rest.
+    /// That is what lets a caller print the answer without filtering it a second time, and it is why
+    /// a targeted sweep's `complete` is a statement about the target rather than about the
+    /// deployment.
+    ///
+    /// **An unknown name still reaches here.** Whether a selector names a backend that exists is the
+    /// caller's question — the CLI answers it against its own configuration and the route against the
+    /// dispatcher — and answering it twice would be two chances to disagree. A name that matches
+    /// nothing therefore produces no reports at all, and `is_complete()` over an empty list is `true`
+    /// for the same reason [`crate::RespawnReport::is_complete`] documents: nothing was asked of
+    /// anything, so nothing was left behind.
+    pub fn respawn_idle_selected(
+        &self,
+        selector: &crate::RespawnSelector,
+    ) -> Vec<crate::respawn::RespawnReport> {
+        let reports: Vec<_> = self
+            .backends
+            .values()
+            .map(|backend| backend.respawn_idle_selected(selector))
+            .filter(|report| selector.selects(&report.backend, None))
+            .collect();
         for report in &reports {
             if report.is_noop() {
                 continue;
@@ -1187,6 +1362,29 @@ impl Dispatcher {
     /// the front-end: choosing the backend, knowing whether it is an upstream, and holding the
     /// client are all the dispatcher's business, so the listener has exactly one call to make for
     /// either path.
+    ///
+    /// # The deadline is applied here, not in the client
+    ///
+    /// `volucer_upstream::UpstreamClient::request` stays free of deadlines on purpose: it is the
+    /// reusable half, and a caller that wants to wait for ever — a test fixture, a tool that reads a
+    /// deliberately slow origin — must be able to. What a *backend* promises is the deployment's
+    /// policy, and the backend's own `request_timeout` is where that policy lives.
+    ///
+    /// Two deadlines, and they bound different things:
+    ///
+    /// - **The head.** `request_timeout` covers "dial, send, and get a status line back". That is
+    ///   the failure an origin cannot recover from on its own: a wedged Next.js process accepts the
+    ///   connection and never answers, and without this the connection, the pooled slot and the
+    ///   client's patience are held indefinitely.
+    /// - **The body.** `stream_idle_timeout` covers the gap *between* frames after the head has
+    ///   arrived. It is opt-in because an idle server-sent-events stream is indistinguishable from a
+    ///   stalled one, and choosing for the operator would break the feature the origin backend
+    ///   exists to serve.
+    ///
+    /// A timeout surfaces as [`UpstreamError::Timeout`], which
+    /// [`ServerError::is_timeout`](crate::ServerError::is_timeout) already maps to `504` — the same
+    /// answer a `worker` or `external` deadline produces, so an operator sees one shape whatever the
+    /// backend kind.
     pub async fn dispatch_upstream(
         &self,
         backend: &str,
@@ -1205,13 +1403,55 @@ impl Dispatcher {
                 },
             });
         };
-        client
-            .request(request)
-            .await
-            .map_err(|source| ServerError::Upstream {
-                backend: backend.to_string(),
-                source,
-            })
+        let (request_timeout, stream_idle_timeout) = match self.backends.get(backend) {
+            Some(Backend::Upstream {
+                request_timeout,
+                stream_idle_timeout,
+                ..
+            }) => (*request_timeout, *stream_idle_timeout),
+            // `upstream()` above already proved this is an `Upstream`, and a second lookup rather
+            // than a wider return type keeps `upstream()`'s borrow of the client free of the two
+            // deadlines — which are `Copy` and could not be borrowed alongside it anyway.
+            _ => (None, None),
+        };
+
+        let answer = match request_timeout {
+            Some(deadline) => match tokio::time::timeout(deadline, client.request(request)).await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(source)) => {
+                    return Err(ServerError::Upstream {
+                        backend: backend.to_string(),
+                        source,
+                    })
+                }
+                // The origin accepted the connection and then said nothing. Reported as the
+                // timeout it is rather than as an unreachable origin, so the client gets a 504 and
+                // the log says which deadline expired.
+                Err(_elapsed) => {
+                    return Err(ServerError::Upstream {
+                        backend: backend.to_string(),
+                        source: volucer_upstream::UpstreamError::Timeout,
+                    })
+                }
+            },
+            None => client
+                .request(request)
+                .await
+                .map_err(|source| ServerError::Upstream {
+                    backend: backend.to_string(),
+                    source,
+                })?,
+        };
+
+        Ok(match stream_idle_timeout {
+            Some(idle) => volucer_upstream::UpstreamResponse {
+                status: answer.status,
+                headers: answer.headers,
+                version: answer.version,
+                body: volucer_upstream::with_idle_timeout(answer.body, idle),
+            },
+            None => answer,
+        })
     }
 
     /// Whether this deployment configures an upstream backend at all.
@@ -1656,6 +1896,9 @@ mod tests {
             max_connections: None,
             request_timeout_ms: None,
             services: Vec::new(),
+            reload: None,
+            reload_timeout_ms: None,
+            strip_headers: Vec::new(),
         })
     }
 
@@ -2336,6 +2579,9 @@ url = "redis://127.0.0.1:6379"
                     max_connections: None,
                     request_timeout_ms: None,
                     services: Vec::new(),
+                    reload: None,
+                    reload_timeout_ms: None,
+                    strip_headers: Vec::new(),
                 }),
             )],
             "fpm",
@@ -2360,6 +2606,8 @@ url = "redis://127.0.0.1:6379"
             backend: Some("legacy".to_string()),
             redirect: None,
             root: None,
+            rate_limit: None,
+            strip_prefix: false,
         }];
         let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
 
@@ -2399,6 +2647,8 @@ url = "redis://127.0.0.1:6379"
                 backend: Some("api".to_string()),
                 redirect: None,
                 root: None,
+                rate_limit: None,
+                strip_prefix: false,
             },
             RouteConfig {
                 policy: RoutePolicy::All,
@@ -2408,6 +2658,8 @@ url = "redis://127.0.0.1:6379"
                 backend: Some("admin_api".to_string()),
                 redirect: None,
                 root: None,
+                rate_limit: None,
+                strip_prefix: false,
             },
         ];
         let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
@@ -2538,6 +2790,8 @@ url = "redis://127.0.0.1:6379"
                 backend: Some("api".to_string()),
                 redirect: None,
                 root: None,
+                rate_limit: None,
+                strip_prefix: false,
             },
             // A *suffix* route, deliberately, because it is the one that makes the stripping
             // load-bearing: `/api` as a prefix still matches `/api?x=1` with the query left on,
@@ -2550,6 +2804,8 @@ url = "redis://127.0.0.1:6379"
                 backend: Some("app".to_string()),
                 redirect: None,
                 root: None,
+                rate_limit: None,
+                strip_prefix: false,
             },
         ];
         let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
