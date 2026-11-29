@@ -9,6 +9,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`[server.compression]` now covers an `upstream` origin's answer, when the origin measured it.**
+  Compression needs the whole body, and a proxied response does not have one: `Content-Encoding` has
+  to be chosen before the first byte and `Content-Length` is then whatever the compressed body
+  measures. So the shape decides rather than a second setting. An answer carrying a `Content-Length`
+  at or under `stream_threshold_bytes` is read, compressed, and sent with the encoding and the
+  compressed length — `Vary: accept-encoding` included. A **chunked** answer is passed through
+  untouched whatever its size, and that row is the decision rather than a limitation: an origin's
+  stream has no length to stop at, so "buffer it and see" would mean reading a server-sent-events
+  feed or a 1 GB download into memory. An answer with its own `Content-Encoding` or `Content-Range`,
+  a non-2xx status and an already-compressed media type are all passed through, exactly as on the
+  CGI path. A body whose declared length does not match what arrives (a `HEAD`, or an origin that
+  lied) is passed through too, rather than turned into a truncated response this server created.
+  The budget is the same `stream_threshold_bytes` the CGI relay uses, so one deployment's page and
+  its large download are served by the same two keys; `stream_threshold_bytes = 0` buffers every
+  *measured* answer, which is what that key already meant on the other paths. `volucer check`
+  prints the settings and which answers they cover.
 - **`strip_prefix` on a route.** `path_prefix = "/analytics"` with `strip_prefix = true` forwards
   `/analytics/api/send` to the backend as `/api/send`, so a service that owns its own paths at the
   root — an analytics collector mounted under a namespace, a metrics endpoint behind a name — is

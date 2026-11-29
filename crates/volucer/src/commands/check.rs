@@ -93,6 +93,39 @@ pub(crate) fn check(
             threshold / 1024
         ),
     }
+    // Compression, printed with the two *conditional* facts beside it rather than as one line.
+    // "enabled" alone is not enough to know what it covers now: an origin's answer is only
+    // compressible when the origin measured it, so a deployment that turns this on for a Next
+    // application and sees nothing change has two keys to look at instead of one.
+    {
+        let compression = config.server.compression();
+        if compression.enabled {
+            let settings = volucer_http::compress::Settings::from(&compression);
+            let encodings: Vec<&str> = settings
+                .encodings
+                .iter()
+                .flatten()
+                .map(|encoding| encoding.as_str())
+                .collect();
+            println!(
+                "    compression:      {}, level {}, min {} (covers a CGI answer and a measured origin answer{})",
+                if encodings.is_empty() {
+                    "enabled but offers nothing".to_string()
+                } else {
+                    encodings.join(", ")
+                },
+                settings.level,
+                settings.min_length,
+                if config.server.stream_threshold_bytes() == 0 {
+                    " of any size"
+                } else {
+                    " under the threshold"
+                }
+            );
+        } else {
+            println!("    compression:      off");
+        }
+    }
     // And the connection ceiling, for the same reason: it used to exist only as a flag, so a
     // deployment driven by a file could not see that the value was 512 rather than its own.
     println!(

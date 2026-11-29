@@ -102,6 +102,13 @@ pub struct ServerConfig {
     /// `0` disables relaying entirely — every response is buffered, exactly as before this key
     /// existed — which is a legitimate way to say "I would rather have compression and a length than
     /// unbounded downloads".
+    ///
+    /// **An `upstream` origin reads it as a budget rather than as a relay trigger.** A proxied body
+    /// is not in hand when the decision has to be made, so the only shape that can be held is one
+    /// where the origin measured itself: a response carrying a `Content-Length` at or under this
+    /// number is read and compressed, and one that declared nothing (a chunked export, an SSE feed)
+    /// is passed through whatever its size. `0` therefore buffers every *measured* answer, which is
+    /// the same statement it makes for a CGI backend. See `volucer-http`'s `compress` module.
     #[serde(default)]
     pub stream_threshold_bytes: Option<usize>,
 

@@ -5,6 +5,14 @@
 //! module exists for what no build step can precompress — a backend's output, which does not
 //! exist until the request runs. If it is not compressed here, it is not compressed at all.
 //!
+//! Two of the five backend kinds reach it differently, and the difference is the body's shape
+//! rather than a policy: a CGI answer is a `Vec` that is already in hand ([`from_cgi`] takes it),
+//! while an origin streams and has to be asked to declare its length first —
+//! [`compress_upstream`] is that half, and it does nothing at all to the answers that cannot be
+//! measured.
+//!
+//! [`from_cgi`]: crate::listener::from_cgi
+//!
 //! # What it deliberately does not do
 //!
 //! - **Brotli.** The `brotli` crate defaults to quality 11, which is a build-time setting
@@ -29,6 +37,8 @@
 //! default.
 
 use bytes::Bytes;
+use http_body_util::BodyExt as _;
+use hyper::body::Body as _;
 use hyper::header::{
     HeaderMap, HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, VARY,
@@ -152,6 +162,24 @@ pub fn compress(
     content_type: Option<&str>,
     body: Bytes,
 ) -> Outcome {
+    let accept = request_headers
+        .get(ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok());
+    compress_for(settings, accept, response_headers, content_type, body)
+}
+
+/// [`compress`] for a caller that already has the `Accept-Encoding` value.
+///
+/// The split exists for an `upstream` request, whose header map is moved into the outbound request
+/// before the origin has answered — so the value has to be taken first, and re-assembling a
+/// `HeaderMap` around it to reach [`compress`] would be a copy per request to carry one `&str`.
+fn compress_for(
+    settings: &Settings,
+    accept: Option<&str>,
+    response_headers: &HeaderMap,
+    content_type: Option<&str>,
+    body: Bytes,
+) -> Outcome {
     if !settings.enabled || body.len() < settings.min_length {
         return Outcome::Unchanged;
     }
@@ -165,10 +193,7 @@ pub fn compress(
     if content_type.is_some_and(already_compressed) {
         return Outcome::Unchanged;
     }
-    let Some(accept) = request_headers
-        .get(ACCEPT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-    else {
+    let Some(accept) = accept else {
         return Outcome::Unchanged;
     };
 
@@ -183,6 +208,155 @@ pub fn compress(
             Outcome::Compressed(compressed, encoding)
         }
         _ => Outcome::Unchanged,
+    }
+}
+
+/// Compress an origin's answer **if it declared a length this server is willing to hold**.
+///
+/// # Why an origin needs its own entry point
+///
+/// [`compress`] needs the whole body, and a proxied response does not have one until it is read.
+/// So the shape decides, and the only shape that can be compressed without breaking a promise is
+/// one where the origin *measured itself*: a `200` with a `Content-Length` under `budget`.
+///
+/// - **A declared length over the budget is not touched.** Buffering 1 GB to save the client 300 KB
+///   is the trade `stream_threshold_bytes` exists to refuse.
+/// - **An unknown length is not touched.** A chunked `CSV` export, an SSE feed and a 1 GB download
+///   all arrive as one, and reading them whole would convert a relay into an out-of-memory. A
+///   response that cannot be compressed is the price of a response that arrives at all. This holds
+///   even when `budget` is `0`: unlike a CGI backend, whose reader already has a bounded buffer, an
+///   origin's body has no length to stop at, so "buffer everything" would mean "read an SSE feed
+///   until the client gives up".
+/// - **`budget = 0` buffers every *measured* answer**, however large. A deployment that wrote
+///   `stream_threshold_bytes = 0` said it would rather have compression and a declared length than
+///   unbounded downloads, which is the same statement the CGI path's `Relay::for_threshold` reads.
+///
+/// # What is not carried over
+///
+/// A `304` is refused by the status check, and a `204` carries no body to compress. A `HEAD` is the
+/// one shape that *does* carry a non-zero `Content-Length` and no bytes: hyper reports the body it
+/// is actually going to hand over, so the declared length and the size hint disagree and the
+/// response is left alone rather than read. Buffering it would have produced zero bytes under the
+/// origin's `Content-Length`, which is a truncated response this server created.
+///
+/// That same comparison is how "the origin declared a length" is checked against "the transport will
+/// deliver one": a chunked answer has no `Content-Length` and is refused above, and an `Incoming`
+/// whose hint is not exact is a stream however a header describes it. One comparison covers `HEAD`
+/// and any other shape where the two disagree, without naming them.
+///
+/// A gRPC reply is refused by `content-type`, for the reason `already_compressed` states: its
+/// encoding is negotiated inside the protocol, and a `Content-Encoding` this server chose would
+/// describe the gRPC frames rather than the message they carry.
+///
+/// # The one failure that is reported
+///
+/// A body that stops arriving mid-stream is a `502` from the caller's side: the origin promised `n`
+/// bytes and the connection failed before they were all sent, and compressing is the *only* reason
+/// this server would have noticed — a streamed answer is the client's to interpret. Every other
+/// reason to skip compression is silent, because a response that is not compressed is still a
+/// correct response.
+pub async fn compress_upstream(
+    settings: &Settings,
+    accept: Option<&str>,
+    answer: volucer_upstream::UpstreamResponse,
+    budget: usize,
+) -> volucer_upstream::Result<volucer_upstream::UpstreamResponse> {
+    use volucer_upstream::UpstreamResponse;
+
+    if !settings.enabled {
+        return Ok(answer);
+    }
+    // `status` is the origin's, after `translate_response` has dropped hop-by-hop headers.
+    if !answer.status.is_success() {
+        return Ok(answer);
+    }
+    if answer.headers.contains_key(CONTENT_ENCODING) || answer.headers.contains_key(CONTENT_RANGE) {
+        return Ok(answer);
+    }
+    if content_type_of(&answer.headers).is_some_and(already_compressed) {
+        return Ok(answer);
+    }
+    let Some(length) = answer.headers.get(CONTENT_LENGTH) else {
+        return Ok(answer);
+    };
+    let Some(length) = length
+        .to_str()
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    else {
+        return Ok(answer);
+    };
+    // A length this server is willing to hold, and one worth compressing at all. Both checks come
+    // before the body is read, which is the point of taking them here.
+    let over_budget = budget != 0 && length > budget;
+    if over_budget || length < settings.min_length {
+        return Ok(answer);
+    }
+    // A `HEAD` carries the length of a body that is not coming, so the two disagree and the answer
+    // is refused here rather than read into zero bytes under the origin's `Content-Length`.
+    if answer.body.size_hint().exact() != Some(length as u64) {
+        return Ok(answer);
+    }
+
+    let UpstreamResponse {
+        status,
+        mut headers,
+        body,
+        version,
+    } = answer;
+    // **`collected` rather than `Bytes`, because a body can end with a trailer section.** A gRPC
+    // outcome travels there and is already refused above by `content-type`, but nothing stops
+    // another origin from using one — and `Bytes` has nowhere to put it, so swallowing the frames
+    // would turn a response with trailers into a response without them. Detected after reading,
+    // because an HTTP/2 origin may send trailers without declaring them in `Trailer`.
+    let collected = body
+        .collect()
+        .await
+        .map_err(|err| volucer_upstream::UpstreamError::Unreachable(err.to_string()))?;
+    if collected.trailers().is_some() {
+        // Handed back whole, uncompressed: the only way to keep the trailer section on this body
+        // type is to leave the body as the collector produced it.
+        return Ok(UpstreamResponse {
+            status,
+            headers,
+            body: http_body_util::BodyExt::boxed_unsync(http_body_util::BodyExt::map_err(
+                collected,
+                std::io::Error::other,
+            )),
+            version,
+        });
+    }
+    let body = collected.to_bytes();
+
+    let outcome = compress_for(
+        settings,
+        accept,
+        &headers,
+        content_type_of(&headers),
+        body.clone(),
+    );
+    match outcome {
+        Outcome::Compressed(ref compressed, _encoding) => {
+            // `apply` writes the encoding, the measured length and the `Vary` a cache needs. The
+            // body was replaced wholesale, so the `Bytes` handle taken above is the last reference
+            // to the original and the uncompressed payload is released here rather than living
+            // beside the compressed one for the life of the response.
+            apply(&mut headers, &outcome);
+            let compressed = compressed.clone();
+            drop(body);
+            Ok(UpstreamResponse {
+                status,
+                headers,
+                body: crate::listener::body_of(compressed),
+                version,
+            })
+        }
+        Outcome::Unchanged => Ok(UpstreamResponse {
+            status,
+            headers,
+            body: crate::listener::body_of(body),
+            version,
+        }),
     }
 }
 
@@ -773,5 +947,125 @@ mod tests {
             ),
             Outcome::Unchanged
         ));
+    }
+
+    /// One origin answer, built by hand so the decision can be asked of it directly.
+    fn answer(headers: HeaderMap, body: Bytes) -> volucer_upstream::UpstreamResponse {
+        volucer_upstream::UpstreamResponse {
+            status: hyper::StatusCode::OK,
+            headers,
+            body: crate::listener::body_of(body),
+            version: hyper::Version::HTTP_11,
+        }
+    }
+
+    fn settled(
+        settings: &Settings,
+        answer: volucer_upstream::UpstreamResponse,
+        budget: usize,
+    ) -> volucer_upstream::UpstreamResponse {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(compress_upstream(settings, Some("gzip"), answer, budget))
+            .expect("a body whose hint matches its header never fails")
+    }
+
+    /// A body the transport will not deliver whole is left alone, whatever its header says.
+    ///
+    /// The `HEAD` case, and the reason it is checked against the size hint rather than the method:
+    /// hyper reports the body it is actually going to hand over, so a `HEAD` whose header promises
+    /// 2000 bytes is a response whose two lengths disagree. Buffering it would produce zero bytes
+    /// under a 2000-byte `Content-Length`, which is a truncated response this server created.
+    #[test]
+    fn a_declared_length_the_body_does_not_have_is_not_compressed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("2000"));
+        let settings = Settings {
+            enabled: true,
+            min_length: 0,
+            ..Settings::default()
+        };
+
+        let out = settled(&settings, answer(headers, Bytes::new()), 1024 * 1024);
+        assert!(
+            out.headers.get(CONTENT_ENCODING).is_none(),
+            "a body that will not arrive must not be described as compressed"
+        );
+        assert_eq!(
+            out.headers.get(CONTENT_LENGTH).unwrap(),
+            "2000",
+            "and the origin's own length must survive untouched"
+        );
+    }
+
+    /// A measured body under the budget is compressed, and the header block is rewritten.
+    #[test]
+    fn a_measured_body_is_compressed_within_the_budget() {
+        let text = Bytes::from_static(b"volucer volucer volucer volucer volucer volucer");
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&text.len().to_string()).unwrap(),
+        );
+        let settings = Settings {
+            enabled: true,
+            min_length: 0,
+            ..Settings::default()
+        };
+
+        let original = text.len();
+        let out = settled(&settings, answer(headers, text), 1024 * 1024);
+        assert_eq!(out.headers.get(CONTENT_ENCODING).unwrap(), "gzip");
+        // `Content-Length` is the compressed measurement, not the origin's: the two cannot both be
+        // right, and the wrong one desynchronises the connection.
+        let declared: usize = out
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .expect("a declared length");
+        assert!(
+            declared < original,
+            "the declared length {declared} must be the compressed body's, not the origin's \
+             {original}"
+        );
+    }
+
+    /// **Nothing is compressed for a client that sent no `Accept-Encoding`.**
+    ///
+    /// The reason this is asserted here rather than only end to end: the value is taken from the
+    /// header map *before* it moves into the outbound request, and a mistake in that plumbing would
+    /// be invisible except as a body no client can decode.
+    #[test]
+    fn a_request_without_accept_encoding_gets_the_origins_bytes() {
+        let text = Bytes::from_static(b"volucer volucer volucer volucer volucer volucer");
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&text.len().to_string()).unwrap(),
+        );
+        let settings = Settings {
+            enabled: true,
+            min_length: 0,
+            ..Settings::default()
+        };
+
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(compress_upstream(
+                &settings,
+                None,
+                answer(headers, text),
+                1024 * 1024,
+            ))
+            .expect("nothing fails");
+        assert!(out.headers.get(CONTENT_ENCODING).is_none());
     }
 }

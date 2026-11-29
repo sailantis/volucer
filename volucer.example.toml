@@ -157,6 +157,13 @@ fastcgi = "127.0.0.1:9080"
 # `0` disables relaying entirely: every response is buffered, exactly as before
 # this key existed. That is the honest way to say "I would rather have compression
 # and a declared length than unbounded downloads", and it is a legitimate choice.
+#
+# An `upstream` origin reads this key for its ANSWER, with one extra rule: a body
+# the origin did not measure (no Content-Length, so it is chunked) is always passed
+# through, because an origin's stream has no length to stop at. A measured answer
+# under this budget is buffered and then compressed by [server.compression] if that
+# table is enabled -- so one deployment's page and its 1 GB download are both served
+# by the same two keys.
 # stream_threshold_bytes = 1048576   # 1 MiB
 
 # The most concurrent client connections the HTTP front-end accepts. It used to

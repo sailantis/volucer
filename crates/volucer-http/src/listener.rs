@@ -3012,6 +3012,7 @@ async fn prepare(
             cleartext,
             outbound_traceparent,
             strip_prefix,
+            site_compression,
         )
         .await;
     }
@@ -3622,6 +3623,7 @@ async fn upstream(
     cleartext: bool,
     outbound_traceparent: Option<String>,
     strip_prefix: Option<String>,
+    compression: &volucer_core::config::CompressionSetting,
 ) -> Result<Response<ResponseBody>> {
     // The path the origin is asked for. A route with `strip_prefix` has already removed its own
     // prefix — see `prepare` — so this is the client's path or the rewritten one, never both. The
@@ -3643,6 +3645,11 @@ async fn upstream(
     // there is no client address to forward: an origin told `X-Forwarded-For: ` with an empty value
     // would resolve the client as the empty string, which is worse than being told nothing.
     let peer = remote_addr.and_then(|addr| addr.parse::<std::net::IpAddr>().ok());
+    // **Taken before the header map moves into the request**, because the answer may be compressed
+    // and the choice of encoding is the client's. A `HeaderValue` clone rather than a `&str`,
+    // because the map it borrows from is handed to the origin below: `HeaderValue` is refcounted, so
+    // this is a pointer bump rather than the copy re-assembling a map around a string would be.
+    let accept_encoding = parts.headers.get(hyper::header::ACCEPT_ENCODING).cloned();
     // **The header is set before `prepare_request` filters the map**, so the injection goes through
     // the same never-forwarded rule as everything else rather than around it: `traceparent` is not
     // on that list, and a value this server assembled cannot be one a client chose. Replacing rather
@@ -3726,6 +3733,28 @@ async fn upstream(
     };
 
     let answer = volucer_upstream::translate_response(answer);
+
+    // **An origin's answer is buffered only when it declared its own length and that length fits the
+    // deployment's budget.** Every other answer — a chunked export, an SSE feed, a 1 GB download —
+    // is passed through untouched, because compressing it would mean holding it, which is the one
+    // thing the streaming path exists to avoid.
+    let answer = match crate::compress::compress_upstream(
+        &crate::compress::Settings::from(compression),
+        accept_encoding
+            .as_ref()
+            .and_then(|value| value.to_str().ok()),
+        answer,
+        front_end.limits.max_stream_bytes,
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        // The connection failed while a body whose length the origin had declared was being read.
+        // `translate_response` has already decided 502 is the answer for an unusable origin, and
+        // this is one: what it promised to send never arrived, so the client would otherwise be
+        // handed a response whose `Content-Length` it cannot trust.
+        Err(err) => return Err(HttpError::BadGateway(err.to_string())),
+    };
 
     let mut outgoing = Response::builder().status(answer.status);
     if let Some(headers) = outgoing.headers_mut() {

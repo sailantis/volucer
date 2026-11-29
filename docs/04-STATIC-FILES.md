@@ -252,7 +252,10 @@ min_length = 1024              # bodies below this are passed through
 ```
 
 Runtime compression is disabled by default and uses CPU on the request path. Enable it
-when the reduction in response size is worth the cost for your workload.
+when the reduction in response size is worth the cost for your workload. An `upstream`
+origin is covered too, but only for an answer that declared its own `Content-Length` — a
+chunked one is passed through rather than read. See
+[Backends](02-BACKENDS.md#compression-of-an-origins-answer).
 
 Gzip is listed first because it is widely supported. Zstandard can also produce smaller
 text responses. Its window is limited to 8 MiB, the largest size accepted by current

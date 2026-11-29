@@ -753,6 +753,34 @@ instruction and a measured body are all answered as they always were. `stream_th
 turns relaying off everywhere. A relayed response is never compressed and carries no
 `Content-Length` — both need the whole body, which is what does not exist.
 
+## Compression of an origin's answer
+
+`[server.compression]` covers an `upstream` too, and the rule is narrower there than on the CGI
+path because the body is not in hand when the decision has to be made.
+
+| The origin answered with | What happens |
+|---|---|
+| `Content-Length` at or under `stream_threshold_bytes` | The body is read, compressed, and sent with `Content-Encoding` and the compressed `Content-Length` |
+| `Content-Length` over `stream_threshold_bytes` | Passed through untouched — not read at all |
+| No `Content-Length` (chunked) | Passed through untouched, whatever the size |
+| `Content-Encoding` or `Content-Range` already | Passed through: it is encoded, or it is a window into another representation |
+| A non-2xx status, or a type that is already compressed (`image/`, `video/`, `application/grpc`, …) | Passed through, exactly as on the CGI path |
+
+**The chunked row is the one that matters, and it is not a limitation to work around.** An origin's
+stream has no length to stop at, so "buffer it and see" would mean reading a server-sent-events feed
+or a 1 GB download into memory — the one thing the streaming path exists to prevent. A response
+that is not compressed is still a correct response; a response that is buffered is not a response
+at all until it ends.
+
+A body whose declared length does not match what arrives is passed through uncompressed rather than
+buffered: `HEAD` is the everyday case (its `Content-Length` describes the body a `GET` would have
+returned), and an origin that lied about its length is the other.
+
+**This is often not worth enabling.** A Node or Next application compresses its own output by
+default, and doing it twice costs CPU for a smaller gain than either alone. Check what the origin
+already sends before adding the table — a `Content-Encoding` on the origin's answer is passed
+through, so the two never conflict, and they never help each other either.
+
 `X-Sendfile` is still the best answer for a download that is a *file*, on any backend: the static
 layer serves it with ranges and validators, and costs 64 KiB whatever the size. Relaying is for a
 body the application generates — a CSV export, a log, a media file it streams itself.

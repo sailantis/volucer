@@ -493,9 +493,10 @@ them early: a response only arrives incrementally if the application calls `flus
 output buffers are configured to allow it). A `.php` that builds a 200 MB string and echoes it once
 has already paid for the memory, in PHP, before volucer sees a byte.
 
-This applies to both FastCGI backends — `spawn_cgi` and `external` — and to `[server.http]`. It does
-not apply to an `upstream`, which already streams, or to a `worker`, whose response is framed by
-volucer's own protocol.
+This applies to both FastCGI backends — `spawn_cgi` and `external` — and to `[server.http]`. On an
+`upstream` it applies to the *answer only*, and only when the origin declared a `Content-Length`:
+an origin's body has no length to stop at, so a chunked response of any size is passed through
+rather than read. See [Backends](02-BACKENDS.md#compression-of-an-origins-answer).
 
 ### `serve_only`
 

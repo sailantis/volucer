@@ -2313,6 +2313,17 @@ enum OriginBehaviour {
     /// Answer with the request target the origin was asked for, verbatim. The one fixture that can
     /// tell a rewritten path from an untouched one, which is the whole of a route's `strip_prefix`.
     EchoTarget,
+    /// Answer with a `Content-Length` and a highly compressible body of exactly that size.
+    ///
+    /// The shape an origin is in when it can be compressed at all: it measured itself, so this
+    /// server may hold the body without breaking a promise about streaming.
+    Measured { length: usize },
+    /// Answer with the same bytes, chunked, so no length exists.
+    ///
+    /// The contrast that makes the compression test a test of the *shape*: the body is identical and
+    /// compresses just as well, so an implementation that compressed it would pass a weaker test
+    /// that only checked the bytes shrank.
+    Unmeasured,
 }
 
 /// A test origin: a stdlib listener that answers every request the same way.
@@ -2479,6 +2490,28 @@ fn serve_origin(mut stream: TcpStream, behaviour: OriginBehaviour, seen: &Arc<At
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        OriginBehaviour::Measured { length } => {
+            let _ = read_request(&mut stream, false);
+            let body = "volucer ".repeat(length / 8 + 1);
+            let body = &body.as_bytes()[..length];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+        OriginBehaviour::Unmeasured => {
+            let _ = read_request(&mut stream, false);
+            // One chunk, but framed as chunked: the length exists on the wire and not in the head,
+            // which is the difference between a measurable answer and a stream.
+            let body = "volucer ".repeat(64);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            let _ = stream.write_all(format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).as_bytes());
             let _ = stream.flush();
         }
     }
@@ -2821,6 +2854,190 @@ fn a_slow_origin_is_served_concurrently_rather_than_thread_at_a_time() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Compression of an origin's answer: only what the origin measured.
+//
+// The CGI path has buffered its body by the time `from_cgi` runs, so compression there is a
+// choice about CPU. Here it is a choice about *memory*, which is why the shape decides: a
+// measured body can be held, and a streamed one cannot. Both halves are asserted together —
+// a test that only checked "the text got smaller" would pass against an implementation that
+// buffered an SSE feed.
+// ---------------------------------------------------------------------------
+
+/// A listener in front of `origin` whose default site compresses with `min_length = 0`.
+///
+/// The threshold is lowered rather than the bodies grown: `min_length` is what would otherwise
+/// refuse these fixtures on size, and it is not what is under test.
+fn compressing_server(origin: &Origin, limits: HttpLimits) -> Option<Server> {
+    let mut config = upstream_config(origin);
+    config.server.compression = Some(volucer_core::config::CompressionSetting {
+        enabled: true,
+        encodings: vec!["gzip".to_string()],
+        min_length: Some(0),
+        level: 1,
+    });
+    let routing = front_controller_routing();
+    let dispatcher = match Dispatcher::from_config(&config, routing.clone()) {
+        Ok(dispatcher) => dispatcher,
+        Err(err) => {
+            eprintln!("skipping: the upstream backend could not be built: {err}");
+            return None;
+        }
+    };
+    // **The site table from *this* config.** Compression is resolved per site, so a listener built
+    // from a second configuration would have the server-level table with no site, and the request
+    // path reads the site — which is how a fixture that "enabled compression" changes nothing.
+    let sites = Arc::new(Sites::from_config(&config, &routing.document_root));
+    Server::start_sites(dispatcher, sites, limits)
+}
+
+/// **A measured answer is compressed, and the client can read it back.**
+///
+/// The round trip is the assertion rather than the header: `Content-Encoding: gzip` beside the
+/// original bytes would be a response every browser rejects, and a header-only check cannot tell
+/// the two apart. The length is recomputed too, because a compressed body under the origin's
+/// `Content-Length` desynchronises the connection.
+#[test]
+fn an_origin_that_declares_a_length_is_compressed_and_round_trips() {
+    let origin = Origin::start(OriginBehaviour::Measured { length: 8192 });
+    let Some(server) = compressing_server(&origin, HttpLimits::default()) else {
+        return;
+    };
+
+    let answer = exchange(
+        &server.address,
+        b"GET /page HTTP/1.1\r\nHost: example.test\r\nAccept-Encoding: gzip\r\nConnection: \
+          close\r\n\r\n",
+    );
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(
+        answer.header("content-encoding"),
+        Some("gzip"),
+        "a measured body with compression enabled must be compressed: {answer:?}"
+    );
+    assert!(
+        answer
+            .header("vary")
+            .is_some_and(|value| value.eq_ignore_ascii_case("accept-encoding")),
+        "a cache must be told the answer depends on the encoding: {answer:?}"
+    );
+    assert!(
+        answer.body.len() < 8192,
+        "the body must actually be smaller than the origin's 8192 bytes: {}",
+        answer.body.len()
+    );
+    let expected = "volucer ".repeat(8192 / 8 + 1);
+    assert_eq!(
+        answer.header("content-length"),
+        Some(answer.body.len().to_string().as_str()),
+        "the declared length must be the compressed one, not the origin's: {answer:?}"
+    );
+    assert_eq!(
+        gunzip(&answer.body),
+        expected.as_bytes()[..8192].to_vec(),
+        "the compressed bytes must decode to exactly what the origin sent"
+    );
+}
+
+/// **An answer with no declared length is passed through byte for byte.**
+///
+/// The body is identical to the one above, so an implementation that compressed every body it could
+/// read would pass a "did it shrink" test and fail this one. That is the point: a chunked export is
+/// a stream, and reading it whole to save bytes converts a working download into an out-of-memory.
+#[test]
+fn an_origin_that_declares_no_length_is_never_buffered_to_compress_it() {
+    let origin = Origin::start(OriginBehaviour::Unmeasured);
+    let Some(server) = compressing_server(&origin, HttpLimits::default()) else {
+        return;
+    };
+
+    let answer = exchange(
+        &server.address,
+        b"GET /export HTTP/1.1\r\nHost: example.test\r\nAccept-Encoding: gzip\r\nConnection: \
+          close\r\n\r\n",
+    );
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(
+        answer.header("content-encoding"),
+        None,
+        "an unmeasured body must not be compressed, so no encoding may be claimed: {answer:?}"
+    );
+    assert_eq!(
+        answer.text(),
+        "volucer ".repeat(64),
+        "and the origin's bytes must arrive unchanged"
+    );
+}
+
+/// **A measured body larger than the budget is passed through unread.**
+///
+/// The budget is the deployment's answer to "how large a response will you hold", and it applies to
+/// an origin's answer exactly as it applies to a CGI relay. The same fixture as the first test, so
+/// the only difference is the limit — which is what makes the assertion about the budget rather than
+/// about the body.
+#[test]
+fn a_measured_body_past_the_budget_is_not_buffered_to_compress_it() {
+    let origin = Origin::start(OriginBehaviour::Measured { length: 8192 });
+    let small = HttpLimits {
+        max_stream_bytes: 1024,
+        ..HttpLimits::default()
+    };
+    let Some(server) = compressing_server(&origin, small) else {
+        return;
+    };
+
+    let answer = exchange(
+        &server.address,
+        b"GET /big HTTP/1.1\r\nHost: example.test\r\nAccept-Encoding: gzip\r\nConnection: \
+          close\r\n\r\n",
+    );
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(
+        answer.header("content-encoding"),
+        None,
+        "8192 bytes against a 1024-byte budget must not be buffered: {answer:?}"
+    );
+    assert_eq!(answer.body.len(), 8192, "and arrives whole, uncompressed");
+}
+
+/// **A client that sent no `Accept-Encoding` is charged nothing and told nothing.**
+///
+/// The trap the CGI path's own comment names: the compression decision is per request, so a
+/// deployment with it enabled must cost a client that cannot read the result exactly what it cost
+/// before the feature existed — no `Content-Encoding`, no `Vary` claim it will not honour.
+#[test]
+fn an_origin_is_not_compressed_for_a_client_that_did_not_ask() {
+    let origin = Origin::start(OriginBehaviour::Measured { length: 8192 });
+    let Some(server) = compressing_server(&origin, HttpLimits::default()) else {
+        return;
+    };
+
+    let answer = exchange(
+        &server.address,
+        b"GET /page HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(
+        answer.header("content-encoding"),
+        None,
+        "a client that sent no Accept-Encoding must receive the origin's bytes: {answer:?}"
+    );
+    assert_eq!(answer.body.len(), 8192);
+}
+
+/// Gunzip a body a test read off the socket.
+///
+/// The response's own framing is what `exchange` parses, so this only has to undo the encoding —
+/// and undoing it is the assertion that the bytes are a valid gzip stream rather than something a
+/// client would reject.
+fn gunzip(body: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(body)
+        .read_to_end(&mut out)
+        .expect("the body must be a valid gzip stream");
+    out
+}
 // ---------------------------------------------------------------------------
 // A supervised origin: the origin's *process* is volucer's.
 //
