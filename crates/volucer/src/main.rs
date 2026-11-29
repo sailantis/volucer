@@ -6652,18 +6652,6 @@ fn check(
     Ok(())
 }
 
-/// Ask an already-running FastCGI server what it says about its own capacity.
-///
-/// `FCGI_GET_VALUES` is the protocol's own channel for this, and the two PHP servers behave
-/// differently enough that the answer is worth printing rather than assuming — measured:
-/// a preforking `php-cgi` answers `FCGI_MAX_CONNS=4` for `PHP_FCGI_CHILDREN=4`, and `php-fpm`
-/// answers with an empty result even though `fpm_php.c` fills the same variables in.
-///
-/// **Only called from `check`.** It is a round trip to a socket the operator named, with a
-/// short timeout, made once while a human waits. `serve` never calls it: php-fpm only answers
-/// after a child has been forked to serve the connection (1.5 s after start on the bench host),
-/// so on the accept path this would trade a reliable queue for an unreliable gauge. The two
-/// numbers are reported, never acted on.
 /// One backend's `services` list, whichever kind it is.
 ///
 /// A free function because `check` prints this for every kind and the list lives in a different field
@@ -6749,6 +6737,18 @@ fn backend_env_names(
     server.env_for(own).into_keys().collect()
 }
 
+/// Ask an already-running FastCGI server what it says about its own capacity.
+///
+/// `FCGI_GET_VALUES` is the protocol's own channel for this, and the two PHP servers behave
+/// differently enough that the answer is worth printing rather than assuming — measured:
+/// a preforking `php-cgi` answers `FCGI_MAX_CONNS=4` for `PHP_FCGI_CHILDREN=4`, and `php-fpm`
+/// answers with an empty result even though `fpm_php.c` fills the same variables in.
+///
+/// **Only called from `check`.** It is a round trip to a socket the operator named, with a
+/// short timeout, made once while a human waits. `serve` never calls it: php-fpm only answers
+/// after a child has been forked to serve the connection (1.5 s after start on the bench host),
+/// so on the accept path this would trade a reliable queue for an unreliable gauge. The two
+/// numbers are reported, never acted on.
 fn print_advertised_capacity(external: &volucer_core::config::ExternalConfig) {
     use std::time::Duration;
 
