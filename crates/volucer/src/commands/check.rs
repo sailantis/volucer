@@ -4,6 +4,11 @@
 //! binds, which backend a site reaches, what an inherited setting resolved to — so the
 //! output is the resolved configuration rather than a restatement of the TOML.
 
+use crate::resolution::{
+    absolute_document_root, certificate_lifetime, print_hsts, resolve_document_root,
+    resolve_error_pages, resolve_sendfile, resolve_tls_path, resolved_server_tls,
+    resolved_site_tls, server_tls_is_generated, status_ranges,
+};
 use crate::*;
 
 /// `check` validates configuration and reports the PHP binaries found here.

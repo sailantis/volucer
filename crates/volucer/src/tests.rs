@@ -7,6 +7,7 @@
 
 use crate::commands::workers::{advice_for, describe_sweep, why_incomplete};
 use crate::config_path::{first_existing, key_segments, literal, named_by};
+use crate::resolution::{certificate_lifetime, contention_line};
 use crate::*;
 use volucer_core::config::BackendConfig;
 

@@ -6,6 +6,10 @@
 //! would have said, acted on), which is why the two share `resolve_document_root`,
 //! `resolved_server_tls` and `resolve_error_pages`.
 
+use crate::resolution::{
+    absolute_document_root, acme_authority, acme_cache, contention_line, endpoint, report_tls,
+    resolve_document_root, resolve_error_pages, resolve_sendfile,
+};
 use crate::*;
 
 pub(crate) fn serve(
