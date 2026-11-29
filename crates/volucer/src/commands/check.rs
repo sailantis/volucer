@@ -84,12 +84,13 @@ pub(crate) fn check(
     // be buffered.
     match config.server.stream_threshold_bytes() {
         0 => println!(
-            "    stream above:     never (every response is buffered; a response larger than \
-             memory cannot be served)"
+            "    stream above:     never (every CGI answer is buffered; an origin's unmeasured \
+             answer still streams, because it has no length to stop at)"
         ),
         threshold => println!(
-            "    stream above:     {threshold} bytes ({} KiB; larger responses are relayed \
-             uncompressed, with no Content-Length)",
+            "    stream above:     {threshold} bytes ({} KiB; larger CGI responses are relayed \
+             uncompressed, with no Content-Length; a larger measured origin answer is passed \
+             through as it arrives)",
             threshold / 1024
         ),
     }

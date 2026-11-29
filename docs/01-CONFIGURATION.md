@@ -485,8 +485,11 @@ The three things that never take this path, each because the alternative is wors
 | A non-2xx response | An error page has to be answered whole: `error_pages` reads its body, and a status already on the wire cannot be rewritten. |
 | An `X-Sendfile` / `X-Accel-Redirect` answer | It is an *instruction*. The static layer answers it, with ranges, `ETag` and `Last-Modified`. See [Static Files](04-STATIC-FILES.md#x-sendfile). |
 
-`0` disables relaying: every response is buffered, exactly as before this key existed. That is the
-honest spelling of "I would rather have compression and a declared length than unbounded downloads".
+`0` disables relaying: every CGI response is buffered, exactly as before this key existed. That is
+the honest spelling of "I would rather have compression and a declared length than unbounded
+downloads". On an `upstream` it is a budget rather than a relay trigger — an origin's answer with no
+declared length still streams, because it has no length to stop at — so `0` means every *measured*
+origin answer is buffered however large it is.
 
 **PHP buffers by default.** Volucer stops holding bytes, but it cannot make an application emit
 them early: a response only arrives incrementally if the application calls `flush()` (and its
