@@ -21,7 +21,8 @@ use std::time::Duration;
 use volucer_core::config::{BackendConfig, Config, ServerConfig, SpawnCgiConfig};
 use volucer_core::sites::Sites;
 use volucer_fcgi::{
-    message::BeginRequest, nvpair, protocol::RecordType, record, Endpoint, Request, Response,
+    message::BeginRequest, nvpair, protocol::RecordType, record, Endpoint, FcgiError, Request,
+    Response,
 };
 use volucer_server::listener::{FastCgiListener, Limits};
 use volucer_server::{backend, Dispatcher};
@@ -348,10 +349,18 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
 fn fastcgi_connection(address: std::net::SocketAddr) -> std::io::BufReader<TcpStream> {
     let stream = TcpStream::connect(address).expect("connect to the front-end");
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(READ_TIMEOUT))
         .expect("read timeout");
     std::io::BufReader::new(stream)
 }
+
+/// How long a test waits for the front-end to answer.
+///
+/// Named rather than written at the call site so the panic a timeout produces can quote the number
+/// it actually used. Five seconds is far longer than an in-process listener needs and much shorter
+/// than the default `request_timeout_ms` an `external` backend is given, which is what keeps a test
+/// that dispatches to a dead socket from *passing* after 30 s of waiting.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Send one request on an existing connection, and read the answer.
 ///
@@ -394,6 +403,24 @@ fn request_on(
         let record = match record::read_record(reader) {
             Ok(Some(record)) => record,
             Ok(None) => break,
+            // **A timeout is reported as a timeout, not as a malformed record.** Both arrive as
+            // `FcgiError::Io`, and the `WouldBlock`/`TimedOut` kinds mean the opposite of
+            // malformed: the front-end sent nothing at all. The distinction matters because the
+            // two have entirely different causes — a stall inside the listener, or a dispatch to a
+            // backend that never answers — and reporting the first as "malformed record" sends the
+            // reader looking at the codec, which is the one part that is working.
+            Err(FcgiError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!(
+                    "the front-end answered nothing within the {READ_TIMEOUT:?} read timeout, \
+                     having sent {} bytes so far: {out:?}",
+                    out.len()
+                )
+            }
             Err(err) => panic!("the front-end sent a malformed record: {err}"),
         };
         let end = record.record_type() == RecordType::EndRequest;
