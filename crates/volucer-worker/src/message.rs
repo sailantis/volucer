@@ -114,6 +114,20 @@ pub struct HelloAck {
     /// [`RespawnReport::is_complete`]: volucer_server::RespawnReport::is_complete
     #[serde(default)]
     pub boot_id: u64,
+    /// Whether this worker can serve a WebSocket connection's events.
+    ///
+    /// **The server must never route a WebSocket event to a worker that did not say this**, and the
+    /// direction of that rule is the same one [`Self::stream_request_body`] and [`Self::answers_ping`]
+    /// follow: the party that has to cope is the party that advertises. An SDK that predates the field
+    /// decodes it as `false` and is simply never offered a connection, which is exactly the behaviour it
+    /// had before — whereas a server that routed one anyway would send a request carrying `websocket`,
+    /// which an older SDK does not know and therefore cannot answer meaningfully.
+    ///
+    /// The advertised capability is what a route's `backend` is checked against at configuration time and
+    /// what a handshake is refused against at run time: a pool in which every worker said `false` refuses
+    /// the upgrade rather than accepting it and failing on the first message.
+    #[serde(default)]
+    pub websocket: bool,
 }
 
 /// What the server tells a worker when asking it to serve a request.
@@ -148,6 +162,75 @@ pub struct RequestHeader {
     /// Whether the request arrived over TLS.
     #[serde(default)]
     pub https: bool,
+    /// What this request is, when it is not an HTTP request at all.
+    ///
+    /// **`None` on every ordinary request**, which is the whole of the interoperability story: an SDK
+    /// that predates this field decodes an absent key as `None` and serves the request exactly as it
+    /// always did. The field is additive in the strict sense — a request without it is byte-for-byte
+    /// the frame it was before the field existed, because [`serde`] skips the key.
+    ///
+    /// One field rather than a new [`crate::MessageType`], and that is the load-bearing decision. A new
+    /// frame type would be an unknown frame type to every deployed SDK, and an unknown frame type is not
+    /// ignored by this protocol: a worker treats it as an error and **exits**, because skipping a frame
+    /// would silently misalign its reader. A field inside the request's own JSON cannot do that.
+    ///
+    /// Only a worker that set [`HelloAck::websocket`] is ever sent a request carrying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket: Option<WebSocketEvent>,
+}
+
+/// What happened on a WebSocket connection, for the request that reports it.
+///
+/// # Why the message is a `REQUEST` with this attached
+///
+/// The alternative — a `WEBSOCKET` frame the application answers — would describe a second exchange and
+/// a second way to reply, and the whole point of the Phase-2 design is that there is **one** way: the
+/// pool is asked to run something, and the answer is an ordinary `RESPONSE`. So a message arriving down a
+/// socket becomes a request whose body *is* the message, whose `uri`/`headers` are the handshake's (so an
+/// application can authenticate once, at `Open`), and which carries this struct to say which connection
+/// and which kind of event.
+///
+/// # The three kinds and what an application must do with each
+///
+/// - [`WsKind::Open`] — the connection was accepted and its handshake completed. `uri` and `headers` are
+///   the client's, so this is where an application authenticates and decides which channels to join. Its
+///   reply's status decides whether the connection stays: anything but `2xx` closes it.
+/// - [`WsKind::Message`] — one message arrived. The body is the payload; `binary` says which frame type to
+///   send back. The reply is sent to this connection.
+/// - [`WsKind::Close`] — the connection ended, for any reason including a deploy. **No reply is sent and
+///   none should be produced**; the request exists so a handler can clean up per-connection state.
+///
+/// `Close` arrives once per connection and cannot be retried, so a handler that allocates per connection
+/// must free there rather than rely on a timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSocketEvent {
+    /// The connection's id, as the registry numbers it.
+    ///
+    /// The same number a `websocket.*` call uses, so a handler can reply to a *different* connection
+    /// than the one that spoke — which is what a chat room needs and what makes a connection id worth
+    /// carrying at all.
+    pub connection: u64,
+    /// Which of the three events this is.
+    pub kind: WsKind,
+    /// Whether the message arrived as a binary frame.
+    ///
+    /// Meaningful for [`WsKind::Message`] only, and stated here rather than as a header because it
+    /// belongs to the *request*: an application that reads it from a header would have to know which
+    /// header name this server chose, which is the kind of implicit coupling a typed field avoids.
+    #[serde(default)]
+    pub binary: bool,
+}
+
+/// Which event on a connection a request reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WsKind {
+    /// The handshake completed and the connection is live.
+    Open,
+    /// A message arrived.
+    Message,
+    /// The connection ended.
+    Close,
 }
 
 impl RequestHeader {
@@ -189,6 +272,7 @@ impl RequestHeader {
             body_len,
             script_filename: &self.script_filename,
             https: self.https,
+            websocket: self.websocket.as_ref(),
         }
     }
 }
@@ -667,6 +751,7 @@ mod tests {
             body_len: Some(17),
             script_filename: "/srv/app/public/index.php".to_string(),
             https: true,
+            websocket: None,
         };
 
         let encoded = Json::encode(&header).unwrap();

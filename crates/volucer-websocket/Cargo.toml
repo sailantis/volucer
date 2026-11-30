@@ -1,0 +1,46 @@
+[package]
+name = "volucer-websocket"
+description = "The WebSocket protocol: the opening handshake, RFC 6455 framing, and the connection registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# SHA-1, for `Sec-WebSocket-Accept`. The algorithm is chosen by RFC 6455 §4.2.2 rather than by this
+# project, so it is a fixed formula rather than a security decision — which is why a small
+# implementation is the right one. It is already in the lockfile through `volucer-lock`'s Lua
+# scripts (`redis`'s `script` feature), so naming it adds **no package** to the graph.
+#
+# A hand-written SHA-1 was the alternative, and it was rejected for the reason
+# `volucer-server::params` gives for its base64: this value is compared by a *client*, so an
+# implementation that differs in one bit produces a handshake every browser refuses, with no
+# server-side symptom beyond a refusal that looks like the client's fault.
+sha1_smol = "1"
+# Base64 for the same value. **Deliberately not the `base64` crate**, following the decision
+# `volucer-server::params` records: a *protocol* format should not depend on a version chosen by
+# the TLS stack, and the encoder is a page of specification. The alphabet is written out here
+# rather than re-exported because this crate must not need `volucer-server` to compute a
+# handshake.
+tracing.workspace = true
+thiserror.workspace = true
+# The `HeaderMap`, `StatusCode` and `Method` a handshake is read from. Taken at `1` directly rather
+# than through `hyper`'s re-export: `http` *is* the types, and the workspace already has it in the
+# graph through both `hyper` and `hyper-util`, so naming it adds no package.
+http = "1"
+# One `Bytes` of message text can be handed to every connection in a channel; a broadcast is then N
+# reference-count bumps rather than N copies of the payload. Already in the graph through
+# `volucer-http`.
+bytes.workspace = true
+# `AsyncRead`/`AsyncWrite` and `split` for the two halves of a connection, plus the bounded queue
+# whose bound is the back-pressure policy. `time` is for the liveness deadline.
+tokio.workspace = true
+
+[dev-dependencies]
+# The skip gate. Shared rather than copied: `VOLUCER_E2E=1` has to mean the same thing in every
+# suite, and it did not — see the crate's own docs for what that cost.
+volucer-testkit.workspace = true
+# `#[tokio::test]` and the paused clock the close-handshake deadline is asserted against. Additive to
+# the workspace set, so nothing outside this crate's tests sees it.
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

@@ -185,6 +185,7 @@ fn get(path: &str) -> UpstreamRequest<Empty<Bytes>> {
         version: hyper::Version::HTTP_11,
         headers: hyper::HeaderMap::new(),
         body: Empty::new(),
+        extensions: hyper::http::Extensions::new(),
     }
 }
 
@@ -418,5 +419,189 @@ async fn a_silent_origin_times_out_rather_than_hanging_forever() {
     assert!(
         outcome.is_err(),
         "a silent origin must not produce a response out of nothing"
+    );
+}
+
+/// A `101 Switching Protocols` from a real origin, end to end.
+///
+/// This is the test the whole Phase-1 translation rests on, and it asserts the **three** things that
+/// make an upgrade possible rather than just the one that is easy:
+///
+/// 1. the handshake headers cross the request leg (constructed, not the client's `Connection`);
+/// 2. `hyper` accepted the `101` and put a real `OnUpgrade` in the response extensions — which is
+///    the half that `UpstreamResponse` used to discard;
+/// 3. the same extensions survive `translate_response`, which rebuilds the header map and would
+///    otherwise drop them.
+///
+/// The origin is a raw socket rather than a `hyper` server on purpose: `hyper`'s *server* refuses to
+/// let a service return a `101` without the upgrade machinery attached, so a `hyper`-based fixture
+/// would be testing `hyper` rather than this crate. Bytes on a socket is exactly what an origin is.
+#[tokio::test]
+async fn a_101_from_an_origin_survives_translation_with_its_upgrade_half() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = listener.local_addr().expect("an address");
+    let (seen_tx, seen_rx) = channel();
+
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        // Read the request head. The body is empty for a handshake, so the blank line is the end.
+        let mut reader = BufReader::new(stream.try_clone().expect("a clone"));
+        let mut request_line = String::new();
+        let _ = reader.read_line(&mut request_line);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let line = line.trim_end().to_string();
+            if line.is_empty() {
+                break;
+            }
+            headers.push(line);
+        }
+        let _ = seen_tx.send((request_line.trim_end().to_string(), headers));
+
+        // A well-formed grant. `Connection: Upgrade` and `Upgrade` are what the client validates;
+        // `Sec-WebSocket-Accept` is the origin's own value and must not be recomputed by the proxy.
+        let _ = stream.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Connection: Upgrade\r\n\
+              Upgrade: websocket\r\n\
+              Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+              \r\n",
+        );
+        let _ = stream.flush();
+        // Hold the socket open so the client can complete the upgrade rather than seeing EOF
+        // immediately. A `101` whose connection closes is indistinguishable from a refusal.
+        std::thread::sleep(Duration::from_secs(2));
+    });
+
+    let origin = Origin::parse(&format!("http://{address}")).expect("a usable origin");
+    let client: UpstreamClient<Empty<Bytes>> =
+        UpstreamClient::new(origin, Some(Duration::from_secs(30))).expect("a client");
+
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("keep-alive, Upgrade"),
+    );
+    headers.insert(
+        hyper::header::UPGRADE,
+        hyper::header::HeaderValue::from_static("websocket"),
+    );
+    headers.insert(
+        hyper::header::HOST,
+        hyper::header::HeaderValue::from_str(&address.to_string()).expect("an authority"),
+    );
+    headers.insert(
+        "sec-websocket-key",
+        hyper::header::HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+    );
+    headers.insert(
+        "sec-websocket-version",
+        hyper::header::HeaderValue::from_static("13"),
+    );
+
+    let request = volucer_upstream::prepare_request(
+        headers,
+        hyper::Method::GET,
+        "/ws".parse().expect("a valid path"),
+        hyper::Version::HTTP_11,
+        Empty::<Bytes>::new(),
+        peer(),
+        true,
+        volucer_upstream::ForwardedFor::Append,
+        &[],
+    )
+    .headers;
+    let request = UpstreamRequest {
+        method: hyper::Method::GET,
+        uri: "/ws".parse().expect("a valid path"),
+        version: hyper::Version::HTTP_11,
+        headers: request,
+        body: Empty::new(),
+        extensions: hyper::http::Extensions::new(),
+    };
+
+    let answer = client.request(request).await.expect("an answer");
+    assert_eq!(
+        answer.status,
+        hyper::StatusCode::SWITCHING_PROTOCOLS,
+        "a handshake an origin granted must not be rewritten"
+    );
+    assert!(
+        answer
+            .extensions
+            .get::<hyper::upgrade::OnUpgrade>()
+            .is_some(),
+        "the response must carry the upgrade half, or the connection can never be completed — \
+         this is the field `UpstreamResponse` was missing"
+    );
+
+    let translated = volucer_upstream::translate_response(answer);
+    assert_eq!(translated.status, hyper::StatusCode::SWITCHING_PROTOCOLS);
+    assert!(
+        translated
+            .extensions
+            .get::<hyper::upgrade::OnUpgrade>()
+            .is_some(),
+        "a translation that rebuilt the extensions would strip the connection"
+    );
+    assert_eq!(
+        translated
+            .headers
+            .get(hyper::header::UPGRADE)
+            .and_then(|value| value.to_str().ok()),
+        Some("websocket"),
+        "the client validates the `Upgrade` echo"
+    );
+    assert_eq!(
+        translated
+            .headers
+            .get("sec-websocket-accept")
+            .and_then(|value| value.to_str().ok()),
+        Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "the accept value belongs to the origin and must cross untouched"
+    );
+
+    // **The assertion that actually matters.** An `OnUpgrade` in the extensions proves the plumbing
+    // is wired; only awaiting it proves the pooled connection really hands its socket over rather
+    // than the future failing with "no upgrade". `client-legacy` drives HTTP/1.1 connections with
+    // `with_upgrades()`, so this is expected to resolve — and if that ever changed, every WebSocket
+    // in front of an `upstream` would fail at the handshake with no other symptom.
+    let upgraded = translated
+        .extensions
+        .get::<hyper::upgrade::OnUpgrade>()
+        .expect("checked above")
+        .clone();
+    let upgraded = tokio::time::timeout(Duration::from_secs(5), upgraded)
+        .await
+        .expect("the upgrade must resolve rather than hang")
+        .expect("the pooled connection must hand over its socket");
+    // A `101 Upgraded` is a raw bidirectional stream. Proving it is usable is the whole point: the
+    // front-end's splice is `copy_bidirectional` over exactly this.
+    drop(upgraded);
+
+    // What the origin actually received. `Connection` is this hop's construction, not the client's
+    // `keep-alive, Upgrade`; the key and version are end-to-end and unchanged.
+    let (request_line, sent) = seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the origin should have seen the handshake");
+    assert_eq!(request_line, "GET /ws HTTP/1.1");
+    let value = |name: &str| -> Vec<String> {
+        sent.iter()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_string())
+            .collect()
+    };
+    assert_eq!(value("connection"), vec!["upgrade".to_string()]);
+    assert_eq!(value("upgrade"), vec!["websocket".to_string()]);
+    assert_eq!(
+        value("sec-websocket-key"),
+        vec!["dGhlIHNhbXBsZSBub25jZQ==".to_string()]
     );
 }

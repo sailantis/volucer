@@ -903,6 +903,7 @@ impl Config {
         }
 
         self.validate_sites()?;
+        self.validate_websockets()?;
         self.validate_acme()?;
 
         // Last, because two of its rules read the answers above: a `[server.http3]` refused for

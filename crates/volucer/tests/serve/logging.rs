@@ -1,0 +1,278 @@
+//! The access log, the request id a client sees, and worker-list agreement.
+//!
+//! Three tests that each observe the binary from outside: what it wrote to a file, what header it
+//! put on a response, and whether two pools describe themselves the same way.
+
+use crate::harness::*;
+
+/// **The assertion that the access log and the request id actually happen.**
+///
+/// Written as a request through `serve` rather than as a unit test of the formatter, for the reason
+/// this states: the formatter, the config and the sink can each be perfect while the front-end
+/// never calls any of them, and the result looks exactly like a working deployment.
+///
+/// Three things are asserted from one server, because they are one feature:
+///
+/// 1. A client's `X-Request-Id` is **adopted verbatim** and echoed on the response, so the client can
+///    find its own id in this server's log.
+/// 2. A request without one gets a **32-character generated id**, which is nginx's `$request_id`
+///    shape.
+/// 3. Both appear in the log file, on **nginx-shaped lines**, with the status the client was given.
+///
+/// The ids are read back from the file rather than from the response, because the response could be
+/// right while the file says something else — and the file is what an operator greps.
+#[test]
+fn the_access_log_records_the_id_the_client_sees() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-access-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let config_path = root.join("volucer.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = "."
+static_files = false
+
+[server.access_log]
+path = "access.log"
+format = "combined"
+"#,
+    )
+    .expect("write the config");
+
+    let Some(server) = Server::start(&binary, &config_path) else {
+        panic!("the server did not start with an access log configured");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the configuration asked for an HTTP listener");
+
+    // A client that already has an id: it must come back unchanged, including the hyphens that make
+    // it a UUID rather than 32 hex characters **and including its letter case**. This is the case an
+    // implementation that re-rendered an adopted id would fail, and it is the whole point of
+    // adopting one — a normalised value is not findable in the client's own log.
+    //
+    // The uppercase hex is deliberate rather than incidental: a first version of this test used an
+    // all-lowercase UUID, and lowercasing the echo then passed it, so the assertion was proving
+    // nothing about verbatim-ness. A value that already matches its normalised form cannot test a
+    // normalisation.
+    let adopted = "3F2504E0-4f89-11D3-9A0C-0305E82C3301";
+    let answer = http_get_with(&address, "/one", &[("X-Request-Id", adopted)]);
+    assert_eq!(
+        answer.header("x-request-id"),
+        Some(adopted),
+        "an adopted id must be echoed verbatim: {answer:?}"
+    );
+
+    // A client with no id: one is minted, and it must be nginx's shape so one `awk` reads this log
+    // and an nginx log in front of it.
+    let answer = http_get(&address, "/two");
+    let generated = answer
+        .header("x-request-id")
+        .expect("an id is always echoed, including on an error")
+        .to_string();
+    assert_eq!(generated.len(), 32, "{generated:?} is not nginx's shape");
+    assert!(
+        generated.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{generated:?} is not hex"
+    );
+
+    // **Read the file, after the response.** The log is flushed per record, so both lines are on
+    // disk by now; if that flush were removed this test would fail intermittently, which is exactly
+    // the property a "log you can trust after a crash" claim needs.
+    let log = std::fs::read_to_string(root.join("access.log")).expect("the access log was written");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per request: {log}");
+    assert!(
+        lines[0].contains(adopted),
+        "the adopted id is not in the log: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(&generated),
+        "the generated id is not in the log: {}",
+        lines[1]
+    );
+    for (line, target) in lines.iter().zip(["/one", "/two"]) {
+        // nginx's field order, so a script written for nginx reads this. The timestamp is two
+        // tokens because `$time_local` includes the `+0000` offset, exactly as nginx's does.
+        let fields: Vec<&str> = line.split(' ').collect();
+        assert_eq!(fields.len(), 16, "field count of {line:?}");
+        assert_eq!(fields[0], "127.0.0.1", "the peer: {line:?}");
+        assert_eq!(fields[5], "\"GET", "the request begins: {line:?}");
+        assert_eq!(fields[6], target, "the target: {line:?}");
+        assert_eq!(fields[7], "HTTP/1.1\"", "the protocol: {line:?}");
+        // The status is what the *client* was given, so the log and the answer cannot disagree.
+        assert!(fields[8].parse::<u16>().is_ok(), "no status in {line:?}");
+        assert_eq!(
+            fields[13], "-",
+            "no origin, so a dash and not zero: {line:?}"
+        );
+        // The trace id, then the request id — the two identifiers an operator copies out, in the
+        // order the document gives them. A request with no inbound `traceparent` still belongs to a
+        // trace this server started, so the field is 32 hex characters here rather than a dash; the
+        // dash case is covered beside the renderer, where it can be constructed directly.
+        assert_eq!(
+            fields[14].len(),
+            32,
+            "the trace id, nginx's $otel_trace_id: {line:?}"
+        );
+        assert!(
+            fields[14].bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "the trace id is hex: {line:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A deployment with no `[server.access_log]` writes nothing and still serves.
+///
+/// The control for "off by default changes nothing", asserted as a request rather than as a config
+/// check: the file must not exist, and the response must not carry an id header — a deployment that
+/// did not ask for observability must not have it appear on its responses, because a client may act
+/// on one.
+#[test]
+fn no_access_log_config_means_no_log_file_and_no_id_header() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-no-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let config_path = root.join("volucer.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = "."
+static_files = false
+"#,
+    )
+    .expect("write the config");
+
+    let Some(server) = Server::start(&binary, &config_path) else {
+        panic!("the server did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the configuration asked for an HTTP listener");
+
+    let answer = http_get(&address, "/anything");
+    assert!(
+        answer.header("x-request-id").is_none(),
+        "an id was echoed on a deployment that never asked for one: {answer:?}"
+    );
+    assert!(
+        !root.join("access.log").exists(),
+        "a log file was created with no [server.access_log]"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Two pools, a list, and a reset of the index the list gave.
+///
+/// **This is the test the index arithmetic needed.** `workers.list` reported each slot's *own*
+/// index, while `workers.reset` counted slots across every pool — so with one backend the two agreed
+/// and with two they did not, which is the arithmetic a single-pool test cannot see. Two is not an
+/// exotic deployment: it is a web backend and a jobs backend, which is what the queue
+/// design recommends.
+///
+/// It goes through the shipped binary, the `[status]` listener and the `POST` route, because the
+/// number in the answer is what an operator types next: a list that says worker 1 twice is an
+/// instruction to reset the wrong process, and no unit test of either half can be wrong in a way this
+/// notices.
+#[test]
+fn the_worker_list_and_the_reset_agree_about_a_worker_in_a_second_pool() {
+    require_binary!(binary);
+    require_php!(_php);
+    require_sdk!();
+
+    let root = std::env::temp_dir().join(format!("volucer-workers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the temp root");
+
+    let config_path = root.join("volucer.toml");
+    let script = example_worker();
+    let command = toml_string(&format!("php \"{}\"", script.display()));
+    let document_root = toml_string(&root.display().to_string());
+    // Two worker backends, one worker each, so the second pool's only worker is index 1 globally and
+    // index 0 locally. That is the whole defect: the two numbers differ by exactly the first pool's
+    // size, and reporting the local one sends an operator to the wrong process.
+    let config = format!(
+        "[server]\ndefault_backend = \"app\"\nhttp = \"127.0.0.1:0\"\ndocument_root = {document_root}\n\n\
+         [backends.app]\nkind = \"worker\"\ncommand = {command}\nworkers = 1\n\n\
+         [backends.jobs]\nkind = \"worker\"\ncommand = {command}\nworkers = 1\n\n\
+         [status]\nlisten = \"127.0.0.1:0\"\n\
+         \nallow = [\"workers.list\", \"workers.reset\"]\n"
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let Some(server) = Server::start(&binary, &config_path) else {
+        eprintln!("skipping: the server did not start");
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    let Some(status_address) = server.status_address.clone() else {
+        panic!("the status listener did not report an address; the banner was not parsed");
+    };
+
+    let listed = http_get(&status_address, "/workers");
+    assert_eq!(listed.status, 200, "{listed:?}");
+    let list: serde_json::Value =
+        serde_json::from_slice(&listed.body).expect("the worker list is JSON");
+    let entries = list.as_array().expect("an array of workers");
+    assert_eq!(entries.len(), 2, "one worker per backend: {list}");
+
+    // The two numbers, and the assertion that they are the ones an operator needs: `index` is the
+    // global one the reset takes, `slot` is the pool's own.
+    assert_eq!(entries[0]["index"], 0, "{list}");
+    assert_eq!(entries[0]["slot"], 0, "{list}");
+    assert_eq!(entries[0]["backend"], "app", "{list}");
+    assert_eq!(entries[1]["index"], 1, "{list}");
+    assert_eq!(
+        entries[1]["slot"], 0,
+        "the second pool's only worker is its slot 0: {list}"
+    );
+    assert_eq!(entries[1]["backend"], "jobs", "{list}");
+
+    let pid = entries[1]["pid"]
+        .as_u64()
+        .expect("the second worker has a pid");
+
+    // Reset the index the list gave. A `POST` to `slot` instead would recycle the *first* pool's
+    // worker, so the assertion below is about which process was replaced, not about a status code.
+    let reset = http_request(&status_address, "POST", "/workers/1/reset", &[]);
+    assert_eq!(reset.status, 200, "{reset:?}");
+
+    let after = http_get(&status_address, "/workers");
+    let after: serde_json::Value =
+        serde_json::from_slice(&after.body).expect("the worker list is JSON");
+    let replaced = after[1]["pid"]
+        .as_u64()
+        .expect("the second worker has a pid");
+    assert_ne!(
+        replaced, pid,
+        "the reset replaced the worker the list named: {after}"
+    );
+    assert_eq!(
+        after[0]["pid"].as_u64().expect("a pid"),
+        entries[0]["pid"].as_u64().expect("a pid"),
+        "and it left the first pool's worker alone: {after}"
+    );
+
+    // An index past the end is a 404 rather than a 500 or an empty success, because that is the one
+    // answer `curl -f` can act on without parsing the body.
+    let missing = http_request(&status_address, "POST", "/workers/9/reset", &[]);
+    assert_eq!(missing.status, 404, "{missing:?}");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}

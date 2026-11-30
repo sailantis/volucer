@@ -32,6 +32,7 @@ pub mod error;
 pub mod idle_body;
 pub mod origin;
 pub mod translate;
+pub mod upgrade;
 
 pub use client::{
     collect, incoming_body, UpstreamBody, UpstreamClient, UpstreamRequest, UpstreamResponse,
@@ -44,6 +45,7 @@ pub use translate::{
     prepare_request, translate_response, ForwardedFor, GrpcErrorBody, GrpcOutcome, GrpcReplyBody,
     GrpcStatus, GRPC_MESSAGE, GRPC_STATUS,
 };
+pub use upgrade::{is_granted, requested_upgrade};
 
 /// The configuration model's checked origin, re-exported.
 ///

@@ -297,6 +297,13 @@ where
     pub body_len: Option<u64>,
     pub script_filename: &'a str,
     pub https: bool,
+    /// The WebSocket event this request reports, or absent on every ordinary request.
+    ///
+    /// Borrowed and skipped when absent, so an ordinary request's JSON is byte-for-byte what it was
+    /// before this field existed — which is what lets one exchange type serve a WebSocket event
+    /// without making every HTTP request pay for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub websocket: Option<&'a crate::message::WebSocketEvent>,
 }
 
 /// The request's headers, as a sequence of serializable pairs.
@@ -2190,6 +2197,7 @@ mod tests {
             body_len: Some(0),
             script_filename: "/srv/app/public/index.php".to_string(),
             https: true,
+            websocket: None,
         };
         let body = b"{\"a\":1}";
         let expected = Json::encode(&RequestHeader {
@@ -2211,6 +2219,66 @@ mod tests {
             frames[0].1, expected,
             "the borrowed frame must encode identically to the cloned one"
         );
+    }
+
+    #[test]
+    fn an_ordinary_request_is_byte_identical_to_what_it_was_before_websockets_existed() {
+        // The whole interoperability claim in one assertion: a request that is not a WebSocket event
+        // must not gain a key, not even a `null` one. An SDK that predates the field is not asked to
+        // ignore it, because it never sees it.
+        let request = RequestHeader::default();
+        let encoded = String::from_utf8(Json::encode(&request.draft(Some(0))).unwrap()).unwrap();
+        assert!(
+            !encoded.contains("websocket"),
+            "an ordinary request gained a websocket key: {encoded}"
+        );
+        // And the owned encoding agrees with the borrowed one that has no length to declare, so
+        // `draft` cannot drift from the type it mirrors.
+        assert_eq!(
+            String::from_utf8(Json::encode(&request.draft(None)).unwrap()).unwrap(),
+            String::from_utf8(Json::encode(&request).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_websocket_request_carries_the_connection_and_the_kind() {
+        // The other half: when a request *is* an event, the three things an application needs are one
+        // JSON object, and the message bytes are the body rather than an encoded field.
+        for (kind, binary) in [
+            (crate::message::WsKind::Open, false),
+            (crate::message::WsKind::Message, true),
+            (crate::message::WsKind::Close, false),
+        ] {
+            let event = crate::message::WebSocketEvent {
+                connection: 17,
+                kind,
+                binary,
+            };
+            let request = RequestHeader {
+                websocket: Some(event),
+                ..RequestHeader::default()
+            };
+            let encoded =
+                String::from_utf8(Json::encode(&request.draft(Some(5))).unwrap()).unwrap();
+            assert!(encoded.contains("\"connection\":17"), "{encoded}");
+            assert!(
+                encoded.contains(&format!(
+                    "\"kind\":\"{}\"",
+                    match kind {
+                        crate::message::WsKind::Open => "open",
+                        crate::message::WsKind::Message => "message",
+                        crate::message::WsKind::Close => "close",
+                    }
+                )),
+                "{encoded}"
+            );
+            // `binary` is not skipped, so an ordinary text message says so explicitly: a reader that
+            // had to distinguish "absent" from "false" would read a missing field as binary.
+            assert!(
+                encoded.contains(&format!("\"binary\":{binary}")),
+                "{encoded}"
+            );
+        }
     }
 
     #[test]
@@ -2767,6 +2835,7 @@ mod tests {
                 stream_request_body: false,
                 answers_ping: false,
                 boot_id: 0,
+                websocket: false,
             },
         );
         let mut channel = script.channel();

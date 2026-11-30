@@ -419,7 +419,13 @@ pub const WORKERS_PLACEHOLDER: &str = "{workers}";
 /// here, which is the one place a reviewer has to look to see the whole surface a worker can reach.
 pub const CALL_NAMESPACES: &[&str] = &[
     // The deployment's own description, redacted. The pools: `workers.list` and `workers.reset`.
-    "config", "workers",
+    "config",
+    "workers",
+    // The live WebSocket connections: `websocket.send`, `publish`, `close`, `connections` and
+    // `channels`. Fixed rather than named — an application names the *channel* in the call, not the
+    // service — so it is here rather than checked against a table. Unlike `lock` and `jobs`, it needs
+    // no table of its own: the registry is created by whichever route configured one.
+    "websocket",
 ];
 
 /// Check one backend's `services` list, by name and for duplicates.

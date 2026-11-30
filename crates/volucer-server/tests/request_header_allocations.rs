@@ -142,6 +142,7 @@ fn owned_cost(header_count: usize) -> (usize, usize) {
         params: params(header_count),
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     };
     let mut channel = WorkerChannel::new(Vec::new(), std::io::Cursor::new(reply(1)));
 
@@ -160,6 +161,7 @@ fn borrowed_cost(header_count: usize) -> (usize, usize) {
         params: params(header_count),
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     };
     let mut channel = WorkerChannel::new(Vec::new(), std::io::Cursor::new(reply(1)));
 
@@ -223,6 +225,7 @@ fn translation_only_owned(header_count: usize) -> usize {
         params: params(header_count),
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     };
     allocations(|| {
         std::hint::black_box(request_header(&request));
@@ -235,6 +238,7 @@ fn translation_only_borrowed(header_count: usize) -> usize {
         params: params(header_count),
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     };
     allocations(|| {
         std::hint::black_box(borrowed_request(&request).draft(Some(0)));

@@ -25,6 +25,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::Empty;
 use hyper_util::client::legacy::connect::{Connected, Connection};
+use volucer_upstream::{Origin, OriginSpec, UpstreamClient, UpstreamRequest};
 
 /// The HTTP/2 connection preface a client sends before anything else.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -227,4 +228,71 @@ async fn without_the_claim_hyper_speaks_http_1_1() {
         !sent.starts_with(PREFACE),
         "and must not send the h2 preface"
     );
+}
+
+/// **A protocol switch to an `h2c` origin speaks HTTP/1.1, even though the configuration says
+/// HTTP/2.**
+///
+/// This is the shape that cannot be fixed by ALPN, because a plaintext origin has no handshake to
+/// narrow: `protocol = "h2c"` makes the connector answer `negotiated_h2()`, and `client-legacy`
+/// dispatches on *that* rather than on the request's version. So the switch client is built from a
+/// connector that declines the claim, and this asserts the decision on the bytes — the preface is
+/// the only direct evidence of which state machine hyper chose.
+///
+/// Without it the request would go out as HTTP/2, `hyper`'s h2 client would strip `Upgrade` and
+/// `Connection` (`CONNECTION_HEADERS` in `proto/h2/mod.rs`), and the origin would receive an
+/// ordinary `GET` for a path it serves a page on: a `200` the browser rejects as a handshake.
+#[tokio::test]
+async fn a_switch_to_an_h2c_origin_speaks_http_1_1() {
+    let origin = PrefetchOrigin::spawn();
+    let client = UpstreamClient::<Empty<Bytes>>::new(
+        declared_h2c(origin.address),
+        Some(Duration::from_secs(30)),
+    )
+    .expect("an h2c client");
+
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("upgrade"),
+    );
+    headers.insert(
+        hyper::header::UPGRADE,
+        hyper::header::HeaderValue::from_static("websocket"),
+    );
+    let request = UpstreamRequest {
+        method: hyper::Method::GET,
+        uri: "/ws".parse().expect("a valid path"),
+        version: hyper::Version::HTTP_11,
+        headers,
+        body: Empty::<Bytes>::new(),
+        extensions: hyper::http::Extensions::new(),
+    };
+    // The fixture answers a SETTINGS frame and nothing else, so the call cannot complete; the
+    // assertion is on what was sent, which is the one thing a proxy controls here.
+    let _ = tokio::time::timeout(Duration::from_secs(3), client.request(request)).await;
+
+    let sent = origin.waited();
+    assert!(
+        sent.starts_with(b"GET /ws HTTP/1.1"),
+        "a switch must reach an h2c origin as HTTP/1.1.\n\
+         got {:?}",
+        String::from_utf8_lossy(&sent)
+    );
+    assert!(
+        !sent.starts_with(PREFACE),
+        "and must not open with the HTTP/2 preface"
+    );
+}
+
+/// An origin declared `protocol = "h2c"`, built through the configuration model's parser so the
+/// claim arrives the way a deployment's does.
+fn declared_h2c(address: std::net::SocketAddr) -> Origin {
+    let spec = OriginSpec::parse_with(
+        &format!("http://{address}"),
+        None,
+        Some(volucer_core::config::UpstreamProtocol::H2c),
+    )
+    .expect("an h2c origin");
+    Origin::from_spec(&spec).expect("an h2c origin")
 }

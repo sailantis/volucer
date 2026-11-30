@@ -31,9 +31,9 @@ use volucer_server::Dispatcher;
 
 /// Find `php` on `PATH`, for the gRPC fixtures.
 ///
-/// The same search `frontend.rs` does, and for the same reason: the gRPC handler in these tests is
-/// the shipped PHP SDK's, so the test skips rather than passing vacuously on a machine without an
-/// interpreter. `VOLUCER_E2E` turns that skip into a failure in CI.
+/// The same search `frontend`'s harness does, and for the same reason: the gRPC handler in these
+/// tests is the shipped PHP SDK's, so the test skips rather than passing vacuously on a machine
+/// without an interpreter. `VOLUCER_E2E` turns that skip into a failure in CI.
 fn find_php() -> Option<PathBuf> {
     #[cfg(windows)]
     let names: &[&str] = &["php.exe", "php"];
@@ -83,7 +83,7 @@ fn grpc_skip_reason() -> Option<String> {
 /// Report that a gRPC fixture cannot run here, and fail if CI said it must.
 ///
 /// libtest hides the stderr of a passing test, so a skip is invisible in an ordinary run — which is
-/// the same reasoning, and the same `VOLUCER_E2E` switch, that `frontend.rs` uses.
+/// the same reasoning, and the same `VOLUCER_E2E` switch, that the `frontend` harness uses.
 fn report_skip(reason: String) {
     if std::env::var("VOLUCER_E2E").is_ok_and(|value| !value.is_empty() && value != "0") {
         panic!("VOLUCER_E2E is set, so a skipped test is a failure: {reason}");
@@ -201,6 +201,54 @@ listen = "127.0.0.1:0"
 /// `RunningHttp3` rather than a bare `Http3Listener` because that is the shape `serve` uses — own
 /// runtime, own thread — so the test exercises the startup path an operator gets.
 fn start(config: &Config, cert: &Cert) -> RunningHttp3 {
+    let dir = cert.dir();
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let registry = Arc::new(volucer_http::Registry::new(volucer_http::SharedState::new(
+        Sites::from_config(config, dir),
+    )));
+    let resolver = Arc::new(volucer_http::SniResolver::from_config(config, dir).expect("resolver"));
+
+    volucer_http::tls::install_crypto_provider();
+
+    let address = config
+        .server
+        .http3
+        .as_ref()
+        .expect("the table is in the config")
+        .listen
+        .clone();
+
+    RunningHttp3::start(
+        &address,
+        dispatcher,
+        ReloadHandles::new(registry).with_tls(resolver),
+        HttpLimits {
+            max_connections: 8,
+            max_body_bytes: 1024,
+            max_stream_bytes: 1024,
+        },
+        ListenerSettings {
+            tls: Some(TlsSettings {
+                config,
+                config_dir: dir,
+            }),
+            https_port: None,
+            alt_svc_port: None,
+            shutdown_timeout: std::time::Duration::from_secs(30),
+        },
+    )
+    .expect("bind the HTTP/3 listener")
+}
+
+/// [`start`], without a validating configuration.
+///
+/// One test needs it: the extended-`CONNECT` branch is reached by a configuration `validate` refuses ?
+/// an endpoint on an `upstream` ? and the point of that test is what `websocket_upgrade` does when it is
+/// reached. The refusal is asserted first, so the two halves of the rule are both stated: an operator
+/// cannot write the file, and a hand-built one is still refused at the handshake.
+fn start_ignoring_validation(config: &Config, cert: &Cert) -> RunningHttp3 {
     let dir = cert.dir();
     let dispatcher = Arc::new(
         Dispatcher::from_config(config, volucer_fcgi::Routing::default()).expect("dispatcher"),
@@ -491,6 +539,131 @@ fn an_http_3_request_is_answered_with_a_date_and_serves_a_static_file() {
 }
 
 /// A response over QUIC must not advertise the endpoint it arrived on.
+/// The h3 equivalent of the HTTP/1.1 and HTTP/2 switch tests: RFC 8441 over QUIC.
+///
+/// # What is different here, and why it is worth its own test
+///
+/// On a TCP transport a granted switch arrives as an `OnUpgrade` ? a future that resolves with the
+/// socket. On HTTP/3 it does not exist: `h3` hands the application the request stream for *every*
+/// request, so the tunnel is the stream this call is already holding. That is a different shape in
+/// `http3.rs`, and this is what proves the branch runs: an extended `CONNECT` to a configured endpoint
+/// is examined, and refused with the status the rule assigns ? which a broken branch could not produce,
+/// because an unrecognised `CONNECT` would reach the ordinary request path and answer something else
+/// entirely.
+///
+/// The refusal is the half worth testing without a worker: a `200` here would mean a switch was granted
+/// by a backend that cannot serve one, and that is the failure this pins.
+#[test]
+fn an_extended_connect_to_a_configured_endpoint_is_refused_when_no_worker_advertises_it() {
+    let cert = Cert::new("extended-connect", "a.test");
+
+    // An **`upstream`** backend, and that is deliberate rather than convenient: it starts no process, so
+    // this test needs no interpreter, and it is a kind `validate_websockets` refuses for an endpoint ? so
+    // the configuration below is one an operator could not write. That is the point: `websocket_upgrade`
+    // is what refuses it, which is the branch under test, and a configuration the validator accepted
+    // would test the validator instead.
+    let config = Config::from_toml(&format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = '{root}'
+
+[server.tls]
+certificate = "certs/server.crt"
+key = "certs/server.key"
+
+[server.http3]
+listen = "127.0.0.1:0"
+
+[backends.app]
+kind = "upstream"
+origin = "http://127.0.0.1:1"
+
+[sites.ws]
+hosts = ["a.test"]
+document_root = '{root}'
+
+[sites.ws.websockets]
+path = "/ws"
+backend = "app"
+"#,
+        root = cert.dir().display()
+    ))
+    .expect("the endpoint configuration parses");
+
+    // **`validate` refuses it, which is the stronger statement** ? an `upstream` cannot hold a
+    // connection, so an operator cannot write this file at all. The refusal names the fix. That is
+    // asserted here rather than `expect`ed away, because the branch this test is about would otherwise
+    // be the one that discovered it at handshake time.
+    let refusal = config
+        .validate()
+        .expect_err("an upstream endpoint must be refused by validation");
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("websocket")
+            && (refusal.contains("worker protocol") || refusal.contains("origin")),
+        "the refusal must name the endpoint and the reason: {refusal}"
+    );
+
+    // **The runtime is entered before the listener binds**, because `quinn` registers its endpoint with
+    // the runtime that is current, and `RunningHttp3::start` binds from the test's own thread.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let guard = runtime.enter();
+    let running = start_ignoring_validation(&config, &cert);
+    drop(guard);
+
+    runtime.block_on(async move {
+        let mut client = Client::connect(&cert, running.local_addr()).await;
+        let mut request = hyper::Request::builder()
+            .method(hyper::Method::CONNECT)
+            .uri("https://a.test/ws")
+            // RFC 8441 ?5 keeps the key, so the accept value stays computable.
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .expect("an extended CONNECT");
+        // **`:protocol` is a pseudo-header and cannot be spelled as one.** `h3` writes it from this
+        // extension and reads it back into one on the server ? the same extension `hyper`'s h2 client
+        // and server use, which is why one predicate recognises a switch on all three transports.
+        request
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+
+        let mut stream = client
+            .send_request
+            .send_request(request)
+            .await
+            .expect("send the extended CONNECT");
+
+        // **The send half is finished, which is what makes this a *request*** rather than the start of
+        // a tunnel: RFC 8441's extended `CONNECT` has no request body, and `h3`'s resolver does not
+        // produce the `Request` until the client has stopped sending. Leaving it open is what an
+        // earlier version of this test did, and the symptom was a 30-second timeout with no
+        // server-side log line ? because the server had never been handed a request to answer.
+        stream.finish().await.expect("finish the request");
+
+        let response = stream.recv_response().await.expect("a response head");
+
+        // **A refusal, not a grant.** An `upstream` has no worker protocol, so there is nothing to ask,
+        // and `websocket_upgrade` refuses ? which is what a broken branch could not produce: an
+        // unrecognised `CONNECT` would reach the ordinary request path and be *proxied* to the origin,
+        // answering a `502` from an address that is not listening. Asserting both is what tells the two
+        // apart.
+        assert_ne!(
+            response.status().as_u16(),
+            200,
+            "a backend with no worker protocol must not grant a switch"
+        );
+        assert_ne!(
+            response.status().as_u16(),
+            502,
+            "a 502 means the request went to the ordinary path and was proxied, so the branch did not run"
+        );
+    });
+}
+
 #[test]
 fn an_http_3_response_does_not_carry_alt_svc() {
     with_runtime(async {

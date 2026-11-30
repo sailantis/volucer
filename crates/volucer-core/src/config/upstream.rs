@@ -400,7 +400,7 @@ pub const UPSTREAM_RESTART_BACKOFF_CAP_MS: u64 = 60_000;
 /// project already refuses the equivalent shape on the serving side (`[server.tls]` will not put a
 /// self-signed certificate on a wire "for a certificate nothing ever trusted"). A deployment that
 /// wants that shape writes `http://` on a loopback port and says so out loud.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamTlsConfig {
     /// PEM file holding the roots to verify the origin against. Absent means the public roots.
@@ -411,6 +411,66 @@ pub struct UpstreamTlsConfig {
     /// dialling an IP or a service address while the certificate names a host.
     #[serde(default)]
     pub sni: Option<String>,
+
+    /// Whether ALPN may negotiate HTTP/2 on this hop. **On by default**, and `false` is the escape
+    /// hatch for one thing: proxying a WebSocket.
+    ///
+    /// The handshake offers `h2`, then `http/1.1`, so an origin that can multiplex is spoken to in
+    /// HTTP/2 and one that cannot downgrades. That is right for every ordinary request and wrong for
+    /// a protocol switch: RFC 8441's extended `CONNECT` is the only way a WebSocket may be switched
+    /// over HTTP/2, this client does not write one, and the HTTP/1.1 form sent down an h2 connection
+    /// arrives with its `Upgrade` and `Connection` already stripped by hyper — so the origin answers
+    /// an ordinary `200` and the client gets a page instead of a socket.
+    ///
+    /// Volucer refuses that combination rather than letting it fail obscurely, and this key is the
+    /// fix it names. It is deliberately **not** inferred: it does not turn HTTP/2 off for one route,
+    /// it describes what this hop speaks, and a deployment that proxies WebSockets should set it
+    /// once and know that every request to that origin is HTTP/1.1.
+    ///
+    /// Inert — and therefore an error — beside anything but `https://`, where there is no ALPN to
+    /// negotiate with. A plaintext origin's protocol is [`UpstreamConfig::protocol`]'s answer.
+    #[serde(
+        default = "default_upstream_http2",
+        skip_serializing_if = "is_upstream_http2_default"
+    )]
+    pub http2: bool,
+}
+
+/// HTTP/2 over ALPN is on unless a deployment turns it off — see
+/// [`UpstreamTlsConfig::http2`].
+///
+/// A named function rather than `bool`'s `Default`, because `upstream.http2` and this table's key
+/// spell a `bool` whose default is `true` and an `#[serde(default)]` on a `bool` is `false`. The
+/// alternative — an `Option<bool>` read through an accessor — would make every caller remember to
+/// resolve it, which is the shape this project avoids for every other defaulted key.
+fn default_upstream_http2() -> bool {
+    true
+}
+
+/// Omitted from the serialized form when it says what the default already says.
+fn is_upstream_http2_default(value: &bool) -> bool {
+    *value
+}
+
+impl Default for UpstreamTlsConfig {
+    fn default() -> Self {
+        Self {
+            ca: None,
+            sni: None,
+            http2: true,
+        }
+    }
+}
+
+impl UpstreamTlsConfig {
+    /// Whether ALPN may negotiate HTTP/2 on this hop.
+    ///
+    /// An accessor rather than a field read so the `true` default has exactly one spelling in this
+    /// tree: a caller that asks the question cannot get a different answer from the one the
+    /// handshake acts on.
+    pub fn http2(&self) -> bool {
+        self.http2
+    }
 }
 
 /// A parsed `origin`, in the configuration model's own terms.

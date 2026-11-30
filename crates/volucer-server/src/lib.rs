@@ -25,7 +25,7 @@ pub use backend::{Backend, Contention};
 pub use build::{MINIMUM_PHP_VERSION, VERSION, WORKER_PROTOCOL_VERSION};
 pub use calls::{
     ConfigNamespace, KvNamespace, MethodRegistry, Namespace, PoolLookup, ResetRefusal,
-    WorkerStatus, WorkersNamespace,
+    WebSocketNamespace, WorkerStatus, WorkersNamespace,
 };
 pub use dispatch::Dispatcher;
 pub use dispatch::ManagedPool;

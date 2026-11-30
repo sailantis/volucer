@@ -104,6 +104,7 @@ fn request_with(header_count: usize) -> RequestHeader {
         body_len: Some(0),
         script_filename: "/srv/app/public/index.php".to_string(),
         https: false,
+        websocket: None,
     }
 }
 

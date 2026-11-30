@@ -2166,6 +2166,7 @@ dependencies = [
  "volucer-otlp",
  "volucer-server",
  "volucer-testkit",
+ "volucer-websocket",
  "windows-service",
  "x509-parser",
 ]
@@ -2190,6 +2191,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "tracing",
+ "volucer-websocket",
 ]
 
 [[package]]
@@ -2240,6 +2242,7 @@ dependencies = [
  "volucer-testkit",
  "volucer-upstream",
  "volucer-watch",
+ "volucer-websocket",
  "volucer-worker",
  "zstd",
 ]
@@ -2335,6 +2338,7 @@ dependencies = [
  "volucer-testkit",
  "volucer-upstream",
  "volucer-watch",
+ "volucer-websocket",
  "volucer-worker",
  "windows-sys 0.61.2",
 ]
@@ -2370,6 +2374,19 @@ dependencies = [
  "arc-swap",
  "volucer-core",
  "volucer-fcgi",
+]
+
+[[package]]
+name = "volucer-websocket"
+version = "0.7.0"
+dependencies = [
+ "bytes",
+ "http",
+ "sha1_smol",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "volucer-testkit",
 ]
 
 [[package]]

@@ -239,6 +239,7 @@ fn client_request() -> UpstreamRequest<Empty<Bytes>> {
         version: hyper::Version::HTTP_11,
         headers,
         body: Empty::<Bytes>::new(),
+        extensions: hyper::http::Extensions::new(),
     }
 }
 

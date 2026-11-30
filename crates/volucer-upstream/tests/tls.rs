@@ -116,13 +116,66 @@ fn chain(name: &str) -> Chain {
 
 /// A TLS origin that answers one request and then stays up.
 fn tls_origin(chain: &Chain) -> SocketAddr {
+    let fixture = tls_origin_offering(chain, &[], Behaviour::Reply);
+    fixture.address
+}
+
+/// How a fixture origin answers an HTTP/1.1 request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Behaviour {
+    /// A `200` with a small body.
+    Reply,
+    /// Grant a `Connection: upgrade` with a `101`, the way a WebSocket origin does.
+    Grant,
+    /// Record the request and close without answering, for a case whose assertion is on what was
+    /// sent rather than on what came back.
+    RecordOnly,
+}
+
+/// A TLS origin offering **exactly** `alpn`, recording the protocol each handshake agreed.
+///
+/// The ALPN list is the whole variable several tests turn on — an origin that speaks only `h2`
+/// cannot carry an HTTP/1.1 upgrade — so it is a parameter rather than a constant, and what each
+/// handshake agreed is recorded rather than assumed: "the switch client offered `http/1.1` alone"
+/// is a claim about the wire, and asserting it on the server side is the only way to make it.
+struct Fixture {
+    address: SocketAddr,
+    /// One entry per completed handshake: the protocol rustls agreed, or `None` when the peer
+    /// offered nothing this origin knows.
+    agreed: Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>,
+    /// One entry per request head, as raw bytes.
+    requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Fixture {
+    fn agreed_protocols(&self) -> Vec<Option<Vec<u8>>> {
+        self.agreed.lock().expect("not poisoned").clone()
+    }
+
+    fn request_heads(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .collect()
+    }
+}
+
+fn tls_origin_offering(chain: &Chain, alpn: &[&[u8]], behaviour: Behaviour) -> Fixture {
     install_provider();
 
-    let config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(chain.chain.clone(), chain.key.clone_key())
         .expect("a server configuration");
+    // `rustls` refuses to *guess* here: an origin with an empty list agrees nothing, which is a
+    // legitimate shape for a client that offered something the origin does not serve.
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+    let agreed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     // A standard listener so the address is known before the runtime thread starts, which keeps
     // the test free of an async setup dance for a fixture.
@@ -132,6 +185,8 @@ fn tls_origin(chain: &Chain) -> SocketAddr {
         .set_nonblocking(true)
         .expect("a non-blocking listener");
 
+    let recorded = Arc::clone(&agreed);
+    let seen = Arc::clone(&requests);
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -144,12 +199,31 @@ fn tls_origin(chain: &Chain) -> SocketAddr {
                     break;
                 };
                 let acceptor = acceptor.clone();
+                let recorded = Arc::clone(&recorded);
+                let seen = Arc::clone(&seen);
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         // A refused or failed handshake is the *expected* outcome in the negative
                         // cases, so it is not an error here.
                         return;
                     };
+                    // Recorded *before* any read, because a client that agreed `h2` will speak
+                    // HTTP/2 and this fixture speaks raw bytes: the handshake is the thing under
+                    // test in those cases, and the connection is then dropped rather than faked.
+                    let negotiated = {
+                        let (_, session) = tls.get_ref();
+                        session.alpn_protocol().map(<[u8]>::to_vec)
+                    };
+                    recorded
+                        .lock()
+                        .expect("not poisoned")
+                        .push(negotiated.clone());
+                    if negotiated.as_deref() == Some(b"h2".as_ref())
+                        || negotiated.as_deref() == Some(b"h3".as_ref())
+                    {
+                        return;
+                    }
+
                     // Read the request head off the stream. Manual reading rather than
                     // `BufReader`, because a `BufReader` *owns* a `&mut` borrow of the stream and
                     // then the response cannot be written back through it.
@@ -167,17 +241,52 @@ fn tls_origin(chain: &Chain) -> SocketAddr {
                     if buffer.is_empty() {
                         return;
                     }
-                    let body = b"hello over tls";
-                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-                    let _ = tls.write_all(head.as_bytes()).await;
-                    let _ = tls.write_all(body).await;
-                    let _ = tls.flush().await;
+                    let head = String::from_utf8_lossy(&buffer).to_ascii_lowercase();
+                    seen.lock().expect("not poisoned").push(buffer.clone());
+
+                    match behaviour {
+                        // Read until the peer gives up, so the `close_notify` rustls sends on drop
+                        // does not race a real socket close. The test's assertion is on the
+                        // **handshake**, which is already recorded, so nothing is answered.
+                        Behaviour::RecordOnly => {
+                            let mut sink = [0u8; 4096];
+                            while tls.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+                        }
+                        Behaviour::Grant if head.contains("upgrade") => {
+                            // Echoed rather than computed, deliberately: what a proxy must carry
+                            // is the origin's own answer, and a fixture that invented the accept
+                            // value would let a proxy that recomputed it pass.
+                            let _ = tls
+                                .write_all(
+                                    b"HTTP/1.1 101 Switching Protocols\r\n\
+                                      Connection: Upgrade\r\n\
+                                      Upgrade: websocket\r\n\
+                                      Sec-WebSocket-Accept: fixture\r\n\r\n",
+                                )
+                                .await;
+                            let _ = tls.flush().await;
+                        }
+                        Behaviour::Grant | Behaviour::Reply => {
+                            let body = b"hello over tls";
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = tls.write_all(head.as_bytes()).await;
+                            let _ = tls.write_all(body).await;
+                            let _ = tls.flush().await;
+                        }
+                    }
                 });
             }
         });
     });
 
-    address
+    Fixture {
+        address,
+        agreed,
+        requests,
+    }
 }
 
 fn request() -> UpstreamRequest<Empty<Bytes>> {
@@ -187,6 +296,7 @@ fn request() -> UpstreamRequest<Empty<Bytes>> {
         version: hyper::Version::HTTP_11,
         headers: hyper::HeaderMap::new(),
         body: Empty::new(),
+        extensions: hyper::http::Extensions::new(),
     }
 }
 
@@ -208,6 +318,7 @@ async fn an_https_origin_signed_by_the_named_ca_is_reached() {
         Some(UpstreamTls {
             ca: Some(chain.root_path.clone()),
             sni: None,
+            http2: true,
         }),
     );
     let client: UpstreamClient<Empty<Bytes>> =
@@ -235,6 +346,7 @@ async fn an_https_origin_signed_by_a_different_root_is_refused() {
         Some(UpstreamTls {
             ca: Some(chain.other_root_path.clone()),
             sni: None,
+            http2: true,
         }),
     );
     let client: UpstreamClient<Empty<Bytes>> =
@@ -269,6 +381,7 @@ async fn an_https_origin_with_no_ca_named_is_checked_against_the_public_roots() 
         Some(UpstreamTls {
             ca: None,
             sni: None,
+            http2: true,
         }),
     );
     let client: UpstreamClient<Empty<Bytes>> =
@@ -291,6 +404,7 @@ async fn a_ca_file_that_cannot_be_read_is_a_startup_error() {
         tls: Some(UpstreamTls {
             ca: Some(PathBuf::from("no/such/ca.pem")),
             sni: None,
+            http2: true,
         }),
         h2c: false,
         preserve_host: false,
@@ -319,6 +433,7 @@ async fn a_ca_file_with_no_certificate_in_it_is_a_startup_error() {
         tls: Some(UpstreamTls {
             ca: Some(empty.clone()),
             sni: None,
+            http2: true,
         }),
         h2c: false,
         preserve_host: false,
@@ -343,4 +458,184 @@ fn an_https_origin_is_not_reachable_without_a_configuration() {
         preserve_host: false,
     };
     assert!(!origin.is_tls());
+}
+
+/// A `GET` that asks to switch to `websocket`, in the HTTP/1.1 form.
+///
+/// Hand-built rather than through `volucer_upstream::prepare_request`, because the point of every
+/// test below is what this client *does* with the two headers a switch needs; a fixture that went
+/// through the translation under test would be asserting on itself.
+fn upgrade_request() -> UpstreamRequest<Empty<Bytes>> {
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("upgrade"),
+    );
+    headers.insert(
+        hyper::header::UPGRADE,
+        hyper::header::HeaderValue::from_static("websocket"),
+    );
+    UpstreamRequest {
+        method: hyper::Method::GET,
+        uri: "/ws".parse().expect("a valid path"),
+        version: hyper::Version::HTTP_11,
+        headers,
+        body: Empty::new(),
+        extensions: hyper::http::Extensions::new(),
+    }
+}
+
+/// An `https:` origin whose certificate the client trusts, offering `alpn` only.
+fn origin_offering(fixture: &Fixture, chain: &Chain, alpn: &[&[u8]]) -> Origin {
+    let _ = alpn;
+    let spec = OriginSpec::parse(
+        &format!("https://{}", fixture.address),
+        Some(UpstreamTls {
+            ca: Some(chain.root_path.clone()),
+            sni: None,
+            http2: true,
+        }),
+    )
+    .expect("a usable origin");
+    Origin::from_spec(&spec).expect("a usable origin")
+}
+
+/// **The failing test the fix exists for.** An origin that speaks only HTTP/2 cannot carry an
+/// HTTP/1.1 upgrade, and an operator must be told that rather than being handed a `200` page.
+///
+/// Without the fix the request goes down the h2 connection, `hyper` strips `Upgrade` and
+/// `Connection`, the origin answers its ordinary `200`, and the client's WebSocket library reports
+/// a handshake failure with no server-side symptom at all.
+#[tokio::test]
+async fn a_switch_through_an_h2_only_origin_is_refused_by_name() {
+    let chain = chain("h2-only");
+    let fixture = tls_origin_offering(&chain, &[b"h2"], Behaviour::RecordOnly);
+
+    let origin = origin_offering(&fixture, &chain, &[b"h2"]);
+    let client: UpstreamClient<Empty<Bytes>> =
+        UpstreamClient::new(origin, Some(Duration::from_secs(5))).expect("a client");
+
+    let error = client
+        .request(upgrade_request())
+        .await
+        .expect_err("an h2-only origin cannot carry an HTTP/1.1 switch");
+
+    assert!(
+        matches!(
+            error,
+            volucer_upstream::UpstreamError::UpgradeOverHttp2 { .. }
+        ),
+        "the failure must name the hop rather than the network: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("HTTP/2"), "{message}");
+    assert!(message.contains("ALPN"), "{message}");
+    assert!(
+        !error.is_unreachable(),
+        "a protocol mismatch is not an unreachable origin: {error}"
+    );
+    // **Nothing was sent.** The refusal happens at the handshake, so the origin saw a TLS
+    // connection and not a request — which is what makes this a diagnosis rather than a guess, and
+    // what makes the message trustworthy: there is no `200` page behind it that a client could
+    // mistake for anything else.
+    assert!(
+        fixture.request_heads().is_empty(),
+        "an h2-only origin must be refused before a request is written; it saw {:?}",
+        fixture.request_heads()
+    );
+}
+
+/// **The control for the test above.** The same origin, the same request, and the one thing that
+/// differs is that the origin also speaks `http/1.1` — so a client that refused every switch would
+/// fail this, and the refusal above is attributable to the ALPN list rather than to something else.
+#[tokio::test]
+async fn a_switch_through_an_origin_that_also_speaks_http_1_1_is_carried() {
+    let chain = chain("h1-and-h2");
+    let fixture = tls_origin_offering(&chain, &[b"h2", b"http/1.1"], Behaviour::Grant);
+
+    let origin = origin_offering(&fixture, &chain, &[b"h2", b"http/1.1"]);
+    let client: UpstreamClient<Empty<Bytes>> =
+        UpstreamClient::new(origin, Some(Duration::from_secs(5))).expect("a client");
+
+    let answer = client
+        .request(upgrade_request())
+        .await
+        .expect("a switch the origin can carry");
+    assert_eq!(answer.status, hyper::StatusCode::SWITCHING_PROTOCOLS);
+    assert!(
+        answer
+            .extensions
+            .get::<hyper::upgrade::OnUpgrade>()
+            .is_some(),
+        "the origin's half of the switch must reach the caller"
+    );
+
+    // **The switch client must have offered `http/1.1` and nothing else.** An origin that prefers
+    // `h2` would otherwise agree `h2` and be handed an HTTP/1.1 request, which RFC 9113 §3.1 lets
+    // it answer with a connection error. Asserted on what the origin agreed rather than on what
+    // this end believes it offered, because only the origin saw the handshake.
+    let agreed = fixture.agreed_protocols();
+    assert_eq!(
+        agreed.first().map(|protocol| protocol.as_deref()),
+        Some(Some(b"http/1.1".as_ref())),
+        "a switch must not offer `h2` in ALPN; the origin agreed {agreed:?}"
+    );
+}
+
+/// A **proxied WebSocket through an `https:` origin that prefers HTTP/2** — the shape the docs
+/// claimed worked. It does, because a switch takes a connection of its own whose handshake offers
+/// `http/1.1` alone, and the ordinary requests on that backend keep their HTTP/2 hop.
+#[tokio::test]
+async fn an_ordinary_request_still_negotiates_h2_when_the_origin_prefers_it() {
+    let chain = chain("prefers-h2");
+    let fixture = tls_origin_offering(&chain, &[b"h2", b"http/1.1"], Behaviour::RecordOnly);
+
+    let origin = origin_offering(&fixture, &chain, &[b"h2", b"http/1.1"]);
+    let client: UpstreamClient<Empty<Bytes>> =
+        UpstreamClient::new(origin, Some(Duration::from_secs(5))).expect("a client");
+
+    // The fixture closes an `h2` connection without answering, so the request fails — and that is
+    // the assertion: it failed *after* agreeing `h2`, which is what "the ordinary path still
+    // multiplexes" means. A switch-only exception that narrowed every hop would agree `http/1.1`
+    // here instead.
+    let _ = client.request(request()).await;
+    let agreed = fixture.agreed_protocols();
+    assert_eq!(
+        agreed.first().map(|protocol| protocol.as_deref()),
+        Some(Some(b"h2".as_ref())),
+        "an ordinary request must keep the HTTP/2 hop; the origin agreed {agreed:?}"
+    );
+}
+
+/// `http2 = false` must reach the handshake, not only the request: an origin that offers `h2`
+/// first must be spoken to in HTTP/1.1 and **not** agree `h2` at all.
+#[tokio::test]
+async fn http2_false_removes_h2_from_the_handshake() {
+    let chain = chain("no-h2");
+    // The origin offers both and prefers `h2`, so a client that still offered `h2` would get it.
+    let fixture = tls_origin_offering(&chain, &[b"h2", b"http/1.1"], Behaviour::Reply);
+
+    let spec = OriginSpec::parse(
+        &format!("https://{}", fixture.address),
+        Some(UpstreamTls {
+            ca: Some(chain.root_path.clone()),
+            sni: None,
+            http2: false,
+        }),
+    )
+    .expect("a usable origin");
+    let origin = Origin::from_spec(&spec).expect("a usable origin");
+    let client: UpstreamClient<Empty<Bytes>> =
+        UpstreamClient::new(origin, Some(Duration::from_secs(5))).expect("a client");
+
+    let answer = client.request(request()).await.expect("an HTTP/1.1 answer");
+    assert_eq!(answer.status, hyper::StatusCode::OK);
+    assert_eq!(answer.version, hyper::Version::HTTP_11);
+
+    let agreed = fixture.agreed_protocols();
+    assert_eq!(
+        agreed.first().map(|protocol| protocol.as_deref()),
+        Some(Some(b"http/1.1".as_ref())),
+        "`http2 = false` must not offer `h2`; the origin agreed {agreed:?}"
+    );
 }

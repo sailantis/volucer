@@ -25,16 +25,16 @@
 //!
 //! TLS, HTTP/2 over TLS (ALPN) and HTTP/3. `hyper` handles HTTP/1.1 and,
 //! over plaintext, HTTP/2 negotiated by the **prior-knowledge** path — a client
-//! that opens with the connection preface. The **`Upgrade: h2c`** path does
-//! *not* work here, and that is a property of this crate rather than of
-//! `hyper`: upgrade-capable serving needs
-//! `hyper_util::server::conn::auto::Builder::serve_connection_with_upgrades`,
-//! and [`listener`] calls plain `serve_connection`, so a client that offers
-//! `Upgrade: h2c` is answered in HTTP/1.1 with no `101`. Verified by hand;
-//! the crate doc used to claim both paths. Both halves are now pinned by tests rather than by
-//! this paragraph — `alpn_h2_negotiates_a_real_http_2_connection`, which asserts a SETTINGS
-//! frame actually arrives, and `an_upgrade_h2c_offer_is_answered_in_http_1_1`, which asserts
-//! the offer is *not* taken — so the gap is a decision rather than an accident.
+//! that opens with the connection preface. `alpn_h2_negotiates_a_real_http_2_connection` asserts
+//! a SETTINGS frame actually arrives.
+//!
+//! **`Upgrade: h2c` is still not offered, and it is now a protocol decision rather than a gap.**
+//! The listener serves `serve_connection_with_upgrades`, because a protocol switch is what makes
+//! a proxied WebSocket work (see `listener`'s `Tunnel`) — but `hyper` completes an upgrade only
+//! when a service *answers* `101`, and nothing here answers `101` for `h2c`. So an `h2c` offer is
+//! answered in HTTP/1.1 because no one grants it, not because the machinery is missing.
+//! `an_upgrade_h2c_offer_is_answered_in_http_1_1` pins that, and the WebSocket suite pins that the
+//! same connection does switch when an origin grants one.
 //!
 //! **HTTP/3 is [`http3`], and it is `quinn` plus `h3` rather than `hyper`** — HTTP/3 is QUIC, a
 //! different transport, not a newer framing layer. It is behind the non-default `http3` feature
@@ -65,7 +65,7 @@ pub use http3::{Http3Listener, RunningHttp3};
 pub use listener::{
     from_cgi, to_cgi, to_cgi_routed, H3Counters, HttpLimits, HttpListener, HttpShutdown, HttpStats,
     ListenerSettings, Payload, ReloadHandle, ReloadHandles, Reloaded, Resolved, RunningHttp,
-    TlsSettings,
+    TlsSettings, Tunnel,
 };
 pub use status::{
     AlwaysReady, MetricsSource, Readiness, RunningStatus, StatusServices, StatusShutdown,

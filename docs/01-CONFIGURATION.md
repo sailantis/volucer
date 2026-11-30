@@ -1367,6 +1367,13 @@ the same reason. See [Backends](02-BACKENDS.md#request-deadlines) for what each 
 |---|---|---|---|
 | `ca` | path | absent | A CA bundle. Public roots are used when absent. |
 | `sni` | string | absent | The server name to send. |
+| `http2` | boolean | `true` | Whether ALPN may negotiate HTTP/2. `false` offers `http/1.1` alone. |
+
+`http2 = false` disables HTTP/2 negotiation for this TLS hop. WebSocket proxying normally uses a
+dedicated connection that offers HTTP/1.1 alongside HTTP/2, so an origin that prefers HTTP/2 needs
+no configuration change. An HTTP/2-only origin is unsupported: RFC 8441 extended `CONNECT` is not
+implemented toward origins, so the request returns a `502` identifying the failed handshake. See
+[Backends](02-BACKENDS.md#backends).
 
 ## `[status]`
 

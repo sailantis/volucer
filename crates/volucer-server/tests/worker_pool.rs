@@ -115,7 +115,7 @@ fn start(workers: u32) -> Option<WorkerPool> {
 /// and `/upload` arrived over three SDK commits, and CI clones the SDK's default branch, so an
 /// unpushed SDK change passes locally and fails in CI. The failure looks like a front-end that
 /// dropped a stream, because an unknown route answers with the worker's default page — five tests in
-/// this file and one in `frontend.rs` failed that way, and it read as a server bug.
+/// this file and one in `frontend`'s suite failed that way, and it read as a server bug.
 ///
 /// [`volucer_testkit::require_example_routes`] panics with the checkout named, so the two
 /// repositories' disagreement is reported as that instead.
@@ -229,6 +229,7 @@ fn request(method: &str, uri: &str, body: &[u8]) -> Request {
         params: build_params(&info, &routing).expect("params build"),
         body: body.to_vec(),
         keep_conn: true,
+        websocket: None,
     }
 }
 
@@ -250,6 +251,7 @@ fn request_with_type(method: &str, uri: &str, body: &[u8], content_type: &str) -
         params: build_params(&info, &routing).expect("params build"),
         body: body.to_vec(),
         keep_conn: true,
+        websocket: None,
     }
 }
 

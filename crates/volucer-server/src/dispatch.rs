@@ -18,7 +18,7 @@ use volucer_fcgi::{cgi, Request, Response};
 use crate::backend::{Backend, UpstreamBody};
 use crate::calls::{
     ConfigNamespace, JobsNamespace, KvNamespace, LockNamespace, MethodRegistry, PoolLookup,
-    ResetRefusal, WorkerStatus, WorkersNamespace,
+    ResetRefusal, WebSocketNamespace, WorkerStatus, WorkersNamespace,
 };
 use crate::error::{Result, ServerError};
 use crate::rpc::RpcGrants;
@@ -153,6 +153,14 @@ pub struct Dispatcher {
     /// kinds over one deployment can need different names, and the FastCGI front-end asks by name
     /// just as the upstream path does.
     stripped_headers: BTreeMap<String, Vec<String>>,
+    /// The live WebSocket connections, when a front-end was given one.
+    ///
+    /// **`None` is a deployment with no WebSocket route, and it is the shape that makes the feature
+    /// opt-in.** The registry is created by whichever front-end configured a route ? it is that
+    /// listener that accepts the sockets ? and handed here so the `websocket` namespace can publish
+    /// into it. A dispatcher built without one refuses the namespace rather than installing one over
+    /// a registry nobody fills, which would answer every publish with "no connections" for ever.
+    connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
 }
 
 impl Dispatcher {
@@ -170,6 +178,71 @@ impl Dispatcher {
     /// Whether the address headers are appended to or replaced on the way to an origin.
     pub fn forwarded_for(&self) -> volucer_upstream::ForwardedFor {
         self.forwarded_for
+    }
+
+    /// The live WebSocket connections, when this deployment has a WebSocket route.
+    ///
+    /// Read by the front-end that has to answer a handshake and by the one that has to close a site's
+    /// connections on shutdown. One handle rather than two, so a connection a listener accepted is a
+    /// connection a `websocket.publish` can reach ? which is the entire reason the registry exists.
+    pub fn connections(&self) -> Option<&Arc<volucer_websocket::ConnectionRegistry>> {
+        self.connections.as_ref()
+    }
+
+    /// Whether this backend's workers say they can serve a WebSocket connection's events.
+    ///
+    /// Asked at handshake time as well as at startup, and the duplication is deliberate: a worker
+    /// that never advertised `websocket` cannot serve one, and the pool can be mid-roll ? a slot that
+    /// said `false` is still a slot until its replacement handshakes. A `true` from the *kind* alone
+    /// would accept a connection and then find nothing to ask.
+    pub fn serves_websockets(&self, backend: &str) -> bool {
+        matches!(
+            self.backends.get(backend),
+            Some(Backend::Worker { pool, .. }) if pool.serves_websockets()
+        )
+    }
+
+    /// Ask a backend's pool to serve one WebSocket event, and turn its answer into a frame.
+    ///
+    /// # Why this is here rather than in the listener
+    ///
+    /// The listener owns the socket; what to *do* about a message is a question about the backend's
+    /// pool. Keeping it here means the frame loop never learns what a worker protocol is, and the
+    /// pool never learns what a socket is ? which is the same division that keeps the CGI path and
+    /// the WebSocket path from sharing a request type.
+    ///
+    /// # Why there is no retry
+    ///
+    /// A message cannot be replayed. The pool's ordinary retry rule is "a request that was never
+    /// sent may be sent again", and a WebSocket message has no such state: the client sent it once,
+    /// and a handler that ran and failed has already seen it. So a failure is reported, and the
+    /// connection stays open ? the *client* decides whether to resend.
+    ///
+    /// The answer's body becomes the reply frame, and `X-Volucer-Frame` says whether it is text or
+    /// binary. An empty body is `Ok(None)`: legal, and it means "nothing to send".
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_websocket(
+        &self,
+        backend: &str,
+        site: &str,
+        connection: u64,
+        kind: volucer_worker::message::WsKind,
+        binary: bool,
+        uri: &str,
+        headers: &[(String, String)],
+        protocol: Option<&str>,
+        payload: Option<bytes::Bytes>,
+    ) -> std::result::Result<Option<volucer_websocket::Frame>, String> {
+        let Some(Backend::Worker { pool, .. }) = self.backends.get(backend) else {
+            return Err(format!(
+                "backend {backend:?} owns no worker pool, so it cannot be asked to serve a \
+                 WebSocket connection"
+            ));
+        };
+        crate::worker_pool::websocket::dispatch(
+            pool, site, connection, kind, binary, uri, headers, protocol, payload,
+        )
+        .await
     }
 }
 
@@ -669,6 +742,7 @@ fn worker_registry(
     stores: &BTreeMap<String, Arc<dyn volucer_kv::Store>>,
     locks: &Option<Arc<dyn volucer_lock::Locks>>,
     jobs: &Option<Arc<JobsPlane>>,
+    connections: &Option<Arc<volucer_websocket::ConnectionRegistry>>,
 ) -> MethodRegistry {
     use volucer_core::config::Grant;
 
@@ -766,6 +840,20 @@ fn worker_registry(
                 None => tracing::error!(
                     "a worker is granted the `jobs` service but no queue was built; its calls will be \
                      refused, which should have been impossible"
+                ),
+            },
+            // A registry built by a caller that has no sockets ? a test, or a deployment with no
+            // WebSocket route ? refuses by name rather than installing a namespace over a registry
+            // nobody fills. That is the same shape the lock and jobs arms take, and for the same
+            // reason: "the server refused the call" is a worse message than "no registry was given".
+            "websocket" => match connections {
+                Some(connections) => registry = registry.with_grants(
+                    WebSocketNamespace::new(Arc::clone(connections)),
+                    grants.clone(),
+                ),
+                None => tracing::error!(
+                    "a worker is granted the `websocket` service but no registry was installed; its \
+                     calls will be refused, which means the front-end built no WebSocket route"
                 ),
             },
             other => {
@@ -947,6 +1035,24 @@ impl Dispatcher {
         routing: cgi::Routing,
         config_dir: &Path,
     ) -> Result<Self> {
+        Self::from_config_with_connections(config, routing, config_dir, None)
+    }
+
+    /// [`Dispatcher::from_config_in`], with the WebSocket registry the front-end will fill.
+    ///
+    /// A separate entry point rather than a fourth parameter on `from_config_in`, for the reason that
+    /// function's own documentation gives for existing: the argument has two production callers and
+    /// would otherwise be a `None` written into sixty tests, which is how a test ends up asserting
+    /// that a deployment has no WebSockets.
+    ///
+    /// The registry is the *same* `Arc` the listener holds, and that sharing is the whole mechanism:
+    /// the listener accepts the socket, the namespace delivers into it, and neither can see the other.
+    pub fn from_config_with_connections(
+        config: &Config,
+        routing: cgi::Routing,
+        config_dir: &Path,
+        connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
+    ) -> Result<Self> {
         // The directory is built first and installed on every worker channel as its pool boots, because
         // a channel needs its handler before the handshake and the handshake is inside
         // `WorkerPool::start`. It reaches the pools through a `Weak` filled in at the end of this
@@ -998,7 +1104,13 @@ impl Dispatcher {
             };
             let registry = (!services.is_empty()).then(|| {
                 let registry = Arc::new(worker_registry(
-                    services, config, &directory, &stores, &locks, &jobs,
+                    services,
+                    config,
+                    &directory,
+                    &stores,
+                    &locks,
+                    &jobs,
+                    &connections,
                 ));
                 registries.insert(name.clone(), Arc::clone(&registry));
                 registry
@@ -1101,6 +1213,7 @@ impl Dispatcher {
                 .map(|rpc| rpc.listen.clone())
                 .unwrap_or_default(),
             registries,
+            connections,
         })
     }
 
@@ -1447,6 +1560,10 @@ impl Dispatcher {
             Some(idle) => volucer_upstream::UpstreamResponse {
                 status: answer.status,
                 headers: answer.headers,
+                // **Carried, not dropped.** A `101`'s `OnUpgrade` lives here, and the idle timeout
+                // must not be the reason a protocol switch loses it. The timeout does not apply to
+                // an upgraded connection anyway — there is no response body left to idle on.
+                extensions: answer.extensions,
                 version: answer.version,
                 body: volucer_upstream::with_idle_timeout(answer.body, idle),
             },
@@ -2068,7 +2185,7 @@ mod tests {
         let directory = Arc::new(PoolDirectory::default());
         let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
         assert!(
-            worker_registry(&[], &config, &directory, &stores, &None, &None).is_empty(),
+            worker_registry(&[], &config, &directory, &stores, &None, &None, &None).is_empty(),
             "no services must mean no namespaces"
         );
 
@@ -2077,6 +2194,7 @@ mod tests {
             &config,
             &directory,
             &stores,
+            &None,
             &None,
             &None,
         );
@@ -2089,6 +2207,14 @@ mod tests {
         // Every name the validator allows has an implementation here. Asserted as a loop rather than
         // one case so that adding a name to `CALL_NAMESPACES` without an arm fails *this* test rather
         // than a deployment.
+        //
+        // A registry is supplied, and for `websocket` that matters: the namespace is installed only
+        // when a front-end created one, because a namespace over a registry nobody fills would answer
+        // every publish with "no connections" for ever. So the *absence* of a registry refuses the
+        // grant by name, and this test supplies one.
+        let connections = Arc::new(volucer_websocket::ConnectionRegistry::new(
+            volucer_websocket::RegistryLimits::default(),
+        ));
         for name in volucer_core::config::CALL_NAMESPACES {
             let registry = worker_registry(
                 &[name.to_string()],
@@ -2097,6 +2223,7 @@ mod tests {
                 &stores,
                 &None,
                 &None,
+                &Some(Arc::clone(&connections)),
             );
             assert_eq!(
                 registry.names(),
@@ -2141,7 +2268,18 @@ mod tests {
         // One registry holding every namespace, each granted everything, so that a catalogued verb
         // can be sent to the namespace that claims to serve it.
         let all: Vec<String> = METHODS.iter().map(|m| m.name.to_string()).collect();
-        let registry = worker_registry(&all, &config, &directory, &stores, &locks, &jobs);
+        let connections = Arc::new(volucer_websocket::ConnectionRegistry::new(
+            volucer_websocket::RegistryLimits::default(),
+        ));
+        let registry = worker_registry(
+            &all,
+            &config,
+            &directory,
+            &stores,
+            &locks,
+            &jobs,
+            &Some(connections),
+        );
         assert!(
             !registry.is_empty(),
             "granting every catalogued method must install at least one namespace"
@@ -2221,6 +2359,7 @@ mod tests {
             &stores,
             &None,
             &None,
+            &None,
         );
         for verb in Method::verbs_of("workers") {
             let answer = registry.serve(&named(&format!("workers.{verb}")));
@@ -2237,6 +2376,7 @@ mod tests {
             &config,
             &directory,
             &stores,
+            &None,
             &None,
             &None,
         );
@@ -2315,6 +2455,7 @@ mod tests {
             &stores,
             &Some(locks),
             &None,
+            &None,
         );
         assert_eq!(registry.names(), vec!["lock"]);
 
@@ -2364,6 +2505,7 @@ mod tests {
             &config,
             &directory,
             &stores,
+            &None,
             &None,
             &None,
         );
@@ -2430,6 +2572,7 @@ url = "redis://127.0.0.1:6379"
             &stores,
             &None,
             &None,
+            &None,
         );
 
         assert_eq!(
@@ -2487,6 +2630,7 @@ url = "redis://127.0.0.1:6379"
             &stores,
             &None,
             &None,
+            &None,
         );
 
         let key = crate::params::encode_base64(b"shared-key");
@@ -2528,6 +2672,7 @@ url = "redis://127.0.0.1:6379"
             &config,
             &directory,
             &stores,
+            &None,
             &None,
             &None,
         );
@@ -2749,6 +2894,7 @@ url = "redis://127.0.0.1:6379"
                             "/definitely/not/a/ca-certificate.pem",
                         )),
                         sni: None,
+                        http2: true,
                     });
                     upstream
                 }),

@@ -1,5 +1,11 @@
 //! Errors from the HTTP front-end.
 
+impl From<volucer_websocket::HandshakeError> for HttpError {
+    fn from(error: volucer_websocket::HandshakeError) -> Self {
+        HttpError::WebSocket(Box::new(error))
+    }
+}
+
 /// A failure that happens before a response can be produced.
 ///
 /// The variants exist so the listener can choose a status code without inspecting
@@ -42,6 +48,19 @@ pub enum HttpError {
     /// The server is at its connection limit.
     #[error("too many connections")]
     Overloaded,
+
+    /// A WebSocket handshake was refused, with the status the protocol assigns it.
+    ///
+    /// Boxed because [`volucer_websocket::HandshakeError`] carries the client's offered subprotocols
+    /// and the endpoint's list, which is a diagnostic worth keeping and not worth a large enum
+    /// variant on every `HttpError` in the process.
+    ///
+    /// The status comes **from the error** rather than from a table here, which is the point: RFC 6455
+    /// ?4.2.2 assigns `400`, `426` and `403` to different refusals, and a second table in this file
+    /// would be a second place for them to drift. A version refusal also needs an `Upgrade` header
+    /// naming the version this server speaks, which `error_response` cannot know.
+    #[error("websocket handshake refused: {0}")]
+    WebSocket(Box<volucer_websocket::HandshakeError>),
 
     /// A request that names no file reached a deployment with no backend configured.
     ///
@@ -154,6 +173,8 @@ impl HttpError {
             // 503 takes the node out of a load balancer's rotation, which is an outage caused by
             // one client. "Too Many Requests" says exactly what happened and what to do.
             HttpError::RateLimited { .. } => 429,
+            // Decided by the protocol crate, not here: see the variant's own note.
+            HttpError::WebSocket(error) => error.status().as_u16(),
             // None of these reaches a client: they stop the listener before it accepts anything, or
             // they are the listener failing to be served at all. Reported as a 500 rather than
             // panicking.

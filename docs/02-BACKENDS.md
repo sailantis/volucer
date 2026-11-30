@@ -683,7 +683,34 @@ run resets the count.
 - Upstreams require an HTTP listener. A configuration with an upstream but no
   `server.http` listener is invalid.
 - Backends are restart-only during reload. See [Operations](11-OPERATIONS.md).
-- WebSockets are not supported; SSE is supported.
+- **WebSockets: proxy an origin's socket or let the application handle messages.**
+
+  **With an `upstream` backend,** Volucer forwards the upgrade handshake and relays bytes in both
+  directions without parsing frames. The origin controls subprotocols, extensions, fragmentation,
+  and other upgrade protocols; no application SDK changes are needed.
+
+  **With a `worker` or `attach` backend,** Volucer owns the socket and sends messages to the
+  application. Idle connections use no worker slot. See
+  [Server-owned WebSockets](#server-owned-websockets).
+
+  For proxied tunnels:
+
+  - Each tunnel holds a listener connection for its lifetime and counts against
+    [`max_connections`](11-OPERATIONS.md#scaling-a-single-process), which defaults to 512. Raise
+    this limit and the file-descriptor limit for deployments with many sockets.
+  - A graceful stop closes tunnels when `shutdown_timeout_ms` expires. Because the connection is
+    byte-transparent, Volucer cannot send a WebSocket close frame; clients must reconnect.
+  - The origin must support HTTP/1.1 upgrades. Volucer uses a dedicated connection that offers
+    HTTP/1.1 alongside HTTP/2, so an origin that prefers HTTP/2 needs no configuration change.
+    HTTP/2-only origins are unsupported: RFC 8441 extended `CONNECT` is not implemented toward
+    origins, and the request fails with a `502` identifying the handshake. Set
+    `[backends.<n>.tls] http2 = false` to disable HTTP/2 negotiation for an HTTPS backend.
+  - HTTP/2 clients can use RFC 8441 extended `CONNECT`; the server advertises support and responds
+    with `200` for a successful switch. HTTP/3 clients can also use extended `CONNECT`. After the
+    handshake, both protocols use the same tunnel handling as HTTP/1.1.
+- SSE is supported, and unlike a WebSocket it needs no upgrade at all: it is an ordinary streaming
+  response, covered by the same `stream_threshold_bytes` and `stream_idle_timeout_ms` rules as any
+  other unmeasured body.
 
 ### Request deadlines
 
@@ -708,6 +735,108 @@ an operator would name, so what a timeout can honestly mean is "the origin stopp
 
 Volucer does not kill the process for either deadline — it stops waiting and answers. Restarting a
 wedged origin is the origin's own supervisor's job, unless you used `command` above.
+
+## Server-owned WebSockets
+
+With a `worker` or `attach` backend, Volucer accepts the handshake, handles RFC 6455 frames, and
+forwards connection events and messages to the application. Idle sockets remain in Volucer and use
+no worker slot.
+
+### Why it is not a process per connection
+
+As measured in [Benchmarks](12-BENCHMARKS.md), a concurrency slot costs about 21 MiB on `worker` and
+1.2–1.7 MiB per forked `attach` child. A process per connection would therefore use tens of gigabytes
+for a thousand idle sockets. A server-owned connection instead uses a socket and a small registry
+entry; worker slots are used only to handle events and messages.
+
+### Configuring one
+
+```toml
+[sites.example.websockets]
+path            = "/ws"            # required; matched exactly, leading slash required
+backend         = "app"            # required; must be a worker or attach backend
+max_connections = 1000             # per site; 0 is refused
+outbound_queue  = 32               # frames queued per connection before it is closed
+max_frame_bytes = 1048576
+max_message_bytes = 4194304
+idle_ping_ms    = 30000            # 0 disables the protocol-level ping
+subprotocols    = ["chat.v1"]
+```
+
+Only `worker` and `attach` backends are supported; `spawn_cgi` handles one process per request,
+`external` uses php-fpm, and `upstream` has no worker protocol. The path must start with `/` and have
+no query, `max_connections` must be positive, and `max_message_bytes` must be at least
+`max_frame_bytes`. The SDK must advertise the `websocket` capability; negotiation is refused if any
+worker in the pool lacks it.
+
+### What the application is asked
+
+Each event arrives as an ordinary worker `REQUEST` carrying a `websocket` field in its head:
+
+| `kind` | When | Its reply |
+| --- | --- | --- |
+| `open` | Immediately after the handshake, before any frame is read | Sent to the client as a frame, so a handler can greet |
+| `message` | One message arrived; the body *is* the message | Sent to this connection as a frame of the request's own type |
+| `close` | The connection ended, for any reason including a drain | Dropped — the socket it would travel on is being closed |
+
+`open` runs before the frame loop, so a greeting cannot arrive behind a message the client sent while
+it was being dispatched. A failure in either `open` or `close` is logged and does **not** close the
+connection: refusing at `open` would close a socket the client already believes it negotiated, and
+`close` has no peer left to tell. A handler that wants the connection gone calls `websocket.close`.
+
+The event's `uri` and `headers` come from the handshake, allowing authentication at `open`. The
+connection ID is available as `WEBSOCKET_CONNECTION` in the CGI environment and
+`websocket.connection` in the JSON head; it can differ from the connection that sent the message.
+The reply's body is the frame — the worker's `Status:` line and header block are stripped, so a
+handler's return value is exactly the bytes a client receives.
+
+Messages are not replayed after delivery: if handling fails, Volucer reports the failure and leaves
+the connection open. The client decides whether to resend.
+
+### Reaching a socket from application code
+
+The `websocket` namespace is available through worker-channel `CALL`s and `[rpc]` calls, so background
+processes can publish without a worker slot:
+
+| Method | Parameters | Answers |
+| --- | --- | --- |
+| `websocket.send` | `connection`, `data` (base64), `binary` | `delivered`, `closed` |
+| `websocket.publish` | `channel`, `data`, `binary`, `except` | `delivered`, `closed` |
+| `websocket.close` | `connection`, `code` | `closing` |
+| `websocket.join` / `websocket.leave` | `connection`, `channel` | `joined` / `left` |
+| `websocket.channelsOf` | `connection` | `channels` |
+| `websocket.connections` | `channel` (optional) | `connections` — a count, never a list |
+| `websocket.channels` | `site` (optional) | `channels` |
+
+Membership is a server call rather than a field on the handler's object: a connection joins a channel
+so that a `publish` from *another* connection's handler — or from a cron script over `[rpc]` — can
+reach it, and a field visible only to its own handler could not be.
+
+Grant access with `services = ["websocket"]` or limit it to a verb, such as
+`services = ["websocket.publish"]`. Backends without a grant cannot publish and receive no `[rpc]`
+address; see [Services](08-SERVICES.md).
+
+`publish` targets a channel, not a site. If multiple sites use the same channel name, the call is
+refused rather than choosing one.
+
+### The back-pressure policy, and what it costs
+
+Each connection has a bounded outbound queue (32 frames by default). A slow client is closed with
+`1011`, and its ID appears in the publisher's `closed` result. This prevents a client from growing the
+queue without limit or stalling a broadcast. Clients needing message history should retrieve it from
+the application.
+
+### What Volucer does without the application
+
+Volucer handles protocol pings and pongs without invoking the application. It also completes close
+handshakes: graceful shutdown sends `1001`; malformed frames, invalid UTF-8, and oversized messages
+send `1002`, `1007`, and `1009`, respectively.
+
+### The one honest limitation
+
+Application code or a background process must initiate each push. Volucer then delivers it from the
+connection registry, without a separate application invocation per recipient. One `publish` can reach
+many sockets while using no worker slots for delivery.
 
 ## Large responses: what each backend does
 

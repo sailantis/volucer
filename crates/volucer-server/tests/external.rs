@@ -273,6 +273,7 @@ fn plain_request() -> Request {
         .expect("params build"),
         body: b"x".to_vec(),
         keep_conn: true,
+        websocket: None,
     }
 }
 
@@ -293,6 +294,7 @@ fn request_for(root: &Path, marker: &str) -> Request {
         params: build_params(&info, &routing).expect("params build"),
         body,
         keep_conn: true,
+        websocket: None,
     }
 }
 
@@ -406,6 +408,7 @@ fn a_connection_cap_serialises_requests_instead_of_refusing_them() {
                         .expect("params build"),
                         body: b"x".to_vec(),
                         keep_conn: true,
+                        websocket: None,
                     };
                     let response = dispatcher.dispatch(&request).expect("served");
                     // Nothing was refused: a cap that answered 503 would be a different feature.
@@ -762,6 +765,7 @@ fn concurrent_requests_reach_the_backend_at_the_same_time() {
                     params: build_params(&info, &Routing::default()).expect("params build"),
                     body,
                     keep_conn: true,
+                    websocket: None,
                 };
                 let outcome = dispatcher
                     .dispatch(&request)

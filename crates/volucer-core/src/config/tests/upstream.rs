@@ -625,6 +625,63 @@ fn preserve_host_reaches_the_spec_the_client_reads() {
     assert!(parsed.with_preserve_host(true).preserve_host());
 }
 
+#[test]
+fn http2_is_on_by_default_on_an_https_hop_and_can_be_turned_off() {
+    // **On by default is the load-bearing half.** A hop that stopped offering `h2` unless asked
+    // would quietly cost every deployment its multiplexed upstream, and the regression would look
+    // like an origin getting slower rather than like a default changing.
+    let config = Config::from_toml(&upstream_config(
+        "origin = \"https://node.internal:8443\"\n[backends.node.tls]\nca = \"/tmp/ca.pem\"",
+    ))
+    .expect("the file parses");
+    let Some(BackendConfig::Upstream(upstream)) = config.backends.get("node") else {
+        panic!("the backend is an upstream");
+    };
+    let tls = upstream
+        .tls
+        .as_ref()
+        .expect("an https origin has a tls table");
+    assert!(tls.http2(), "absent must mean on");
+
+    // And the one reason to turn it off: a protocol switch needs an `http/1.1` offer, and an
+    // operator who wants the *whole* hop on HTTP/1.1 has to be able to say so.
+    let config = Config::from_toml(&upstream_config(
+        "origin = \"https://node.internal:8443\"\n\
+         [backends.node.tls]\nca = \"/tmp/ca.pem\"\nhttp2 = false",
+    ))
+    .expect("the file parses");
+    let Some(BackendConfig::Upstream(upstream)) = config.backends.get("node") else {
+        panic!("the backend is an upstream");
+    };
+    assert!(!upstream.tls.as_ref().expect("a tls table").http2());
+
+    // And it reaches the spec the client builds from, for the reason `preserve_host`'s test gives:
+    // a key that parsed but stopped at the table is a setting nothing consumes.
+    let spec = OriginSpec::parse(
+        &upstream.origin,
+        Some(UpstreamTlsConfig {
+            ca: None,
+            sni: None,
+            http2: false,
+        }),
+    )
+    .expect("an https origin");
+    assert!(
+        !spec.tls().expect("a tls table").http2(),
+        "the value the handshake reads must be the value the file set"
+    );
+
+    // A `tls` table beside a plaintext origin is already refused, so `http2` cannot be inert
+    // there — asserted through the same message rather than by a second rule.
+    let err = Config::from_toml(&upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\n[backends.node.tls]\nhttp2 = false",
+    ))
+    .expect("the file parses")
+    .validate()
+    .expect_err("a plaintext origin has no handshake to configure");
+    assert!(err.to_string().contains("no handshake"), "{err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_unix_socket_can_be_declared_to_speak_h2_too() {

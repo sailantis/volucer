@@ -63,6 +63,35 @@ pub struct UpstreamRequest<B> {
     pub headers: hyper::HeaderMap,
     /// The body, still streaming.
     pub body: B,
+    /// Request extensions, carried across the hop.
+    ///
+    /// **`Request::builder()` does not forward these, and that is why the field exists.** A
+    /// `http::Extensions` map travels with a request beside its headers and its body, and `hyper`
+    /// uses it for facts a header cannot express. The one that matters here is
+    /// `hyper::ext::Protocol`, which marks an extended `CONNECT` (RFC 8441, so a WebSocket over
+    /// HTTP/2 or HTTP/3): dropping it silently turns such a request into an ordinary `CONNECT` to
+    /// an origin that never asked for one.
+    ///
+    /// Empty for every ordinary request, so a caller that does not care can leave it `Default`.
+    pub extensions: hyper::http::Extensions,
+}
+
+impl<B> UpstreamRequest<B> {
+    /// Whether this request asks for a protocol switch in the **HTTP/1.1** form.
+    ///
+    /// `Connection: upgrade` plus an `Upgrade` token — the message [`crate::upgrade`] exists to
+    /// carry across a hop. Deliberately *not* true for RFC 8441's extended `CONNECT`, which is the
+    /// other spelling of the same intent and needs the opposite treatment: it is only meaningful on
+    /// an HTTP/2 hop, so a check that caught both would refuse the form that works.
+    ///
+    /// Read by [`UpstreamClient::request`] to refuse the one combination this client cannot carry:
+    /// an HTTP/1.1 switch over a hop that turned out to be HTTP/2.
+    pub fn switches_protocol(&self) -> bool {
+        if self.extensions.get::<hyper::ext::Protocol>().is_some() {
+            return false;
+        }
+        crate::upgrade::requested_upgrade(&self.headers).is_some()
+    }
 }
 
 /// What an origin answered.
@@ -77,6 +106,14 @@ pub struct UpstreamResponse {
     pub body: UpstreamBody,
     /// The version the origin answered with, not necessarily the one that was sent.
     pub version: hyper::Version,
+    /// Response extensions, carried back from the origin.
+    ///
+    /// **This is where `hyper` puts `hyper::upgrade::OnUpgrade` on a `101 Switching Protocols`,
+    /// and dropping it is what makes an upgrade impossible.** `UpstreamClient::request` used to
+    /// clone only `response.headers()`, so the half of the connection needed to complete a
+    /// handshake was discarded before a caller could see it. Also carries `hyper::ext::Protocol`
+    /// on an extended `CONNECT`.
+    pub extensions: hyper::http::Extensions,
 }
 
 /// The body type an origin's answer is boxed into.
@@ -95,6 +132,21 @@ pub type UpstreamBody = UnsyncBoxBody<Bytes, std::io::Error>;
 pub struct UpstreamClient<B> {
     origin: Arc<Origin>,
     client: Client<connect::Connector, B>,
+    /// The same pool, **pinned to HTTP/1.1**, used only for a protocol switch.
+    ///
+    /// Two clients rather than one because a `client-legacy` pool key carries the protocol: an h1
+    /// connection and an h2 one to the same authority are separate entries, and asking for
+    /// `Version::HTTP_2` on a hop that negotiated `h2` is the only way to reach the h2 state machine.
+    /// A switch needs the opposite — an h1 connection, whatever ALPN would prefer — and it cannot be
+    /// asked for per request, because the version selects the *state machine* rather than the
+    /// connection. So the second client exists, its pool is never shared with the first, and a
+    /// switch gets a connection of its own. That is honest rather than wasteful: a switched
+    /// connection cannot be pooled at all, since the origin hands it to the tunnel.
+    ///
+    /// `None` when the origin's transport is already HTTP/1.1 for certain — a plaintext origin with
+    /// no `protocol = "h2c"` — in which case the first client can never produce an h2 connection and
+    /// a second one would be a pool that is never used.
+    switch_client: Option<Client<connect::Connector, B>>,
     idle_timeout: Duration,
 }
 
@@ -103,6 +155,7 @@ impl<B> Clone for UpstreamClient<B> {
         Self {
             origin: self.origin.clone(),
             client: self.client.clone(),
+            switch_client: self.switch_client.clone(),
             idle_timeout: self.idle_timeout,
         }
     }
@@ -154,9 +207,37 @@ where
             }
         }
         let client = builder.build::<connect::Connector, B>(connector);
+        // **A hop that can be HTTP/2 needs a second, HTTP/1.1-only client for a switch.** `Some`
+        // exactly when ALPN (or `protocol = "h2c"`) could hand this client an h2 connection, which
+        // is the only case a switch would have to avoid one. See the field's own note.
+        //
+        // The connector is rebuilt rather than cloned so its **handshake** differs too: offering
+        // `h2` in ALPN and then speaking HTTP/1.1 over it is a protocol violation RFC 9113 §3.1
+        // lets an origin answer with a connection error, so the switch client must not offer `h2`
+        // at all. See `Connector::http1_only`.
+        let can_negotiate_h2 = origin.speaks_h2() || origin.tls().is_some_and(|tls| tls.http2());
+        let switch_client = match can_negotiate_h2 {
+            true => {
+                let pinned = connect::Connector::http1_only(&origin)?;
+                let mut builder = Client::builder(TokioExecutor::new());
+                builder.pool_timer(hyper_util::rt::TokioTimer::new());
+                builder.set_host(false);
+                match idle_timeout {
+                    Some(idle_timeout) => {
+                        builder.pool_idle_timeout(idle_timeout);
+                    }
+                    None => {
+                        builder.pool_max_idle_per_host(0);
+                    }
+                }
+                Some(builder.build::<connect::Connector, B>(pinned))
+            }
+            false => None,
+        };
         Ok(Self {
             origin: Arc::new(origin),
             client,
+            switch_client,
             idle_timeout: idle_timeout.unwrap_or(Duration::ZERO),
         })
     }
@@ -184,6 +265,7 @@ where
     /// The body of the answer is **not** read here: a caller that streams hands the `Incoming` on,
     /// and one that buffers collects it itself. Reading it here would decide that for both.
     pub async fn request(&self, request: UpstreamRequest<B>) -> Result<UpstreamResponse> {
+        let switching = request.switches_protocol();
         let host = request.headers.get(hyper::header::HOST).cloned();
         let uri = destination(&self.origin, &request.uri, host.as_ref())?;
         let mut outgoing = Request::builder()
@@ -195,19 +277,72 @@ where
         if let Some(headers) = outgoing.headers_mut() {
             *headers = request.headers;
         }
-        let outgoing = outgoing
+        let mut outgoing = outgoing
             .body(request.body)
             .map_err(|source| UpstreamError::BadRequest(source.to_string()))?;
+        // **Moved rather than rebuilt**, and this is what makes an upgrade reachable at all.
+        // `hyper`'s client reads `ext::Protocol` from here to emit an extended `CONNECT`'s
+        // `:protocol` pseudo-header, and a `Request::builder()` produces an empty map — so without
+        // this line every extension a caller set is silently dropped, which is the bug the field on
+        // `UpstreamRequest` exists to avoid.
+        *outgoing.extensions_mut() = request.extensions;
 
-        let response = self.client.request(outgoing).await?;
+        // **A protocol switch never goes through the h2 state machine**, whatever ALPN agreed.
+        //
+        // This client writes one kind of switch: HTTP/1.1's `Connection: upgrade`. RFC 8441's
+        // extended `CONNECT` — the only switch an h2 hop allows — is not implemented towards an
+        // origin, and sending the HTTP/1.1 form down an h2 connection cannot work: `hyper`'s h2
+        // client strips `Upgrade` and `Connection` (`CONNECTION_HEADERS` in `proto/h2/mod.rs`) and
+        // an origin cannot answer `101` in HTTP/2, so the request arrives as an ordinary `GET` and
+        // the answer is a `200` page or a `400`.
+        //
+        // So a switch takes the HTTP/1.1-pinned client, which is the only way `client-legacy` lets
+        // a caller choose a state machine.
+        let answer = match (switching, &self.switch_client) {
+            // Every ordinary request, and a switch over a transport that can only be HTTP/1.1.
+            (false, _) | (true, None) => self.send(&self.client, outgoing).await?,
+            (true, Some(client)) => match self.send(client, outgoing).await {
+                Ok(answer) => answer,
+                // This hop offers nothing but `h2`, so an HTTP/1.1 switch has no connection to
+                // travel on. Named as the hop's limitation rather than as an unreachable origin:
+                // the certificate verified and nothing was sent.
+                Err(UpstreamError::NoSharedAlpn { .. }) => {
+                    return Err(UpstreamError::UpgradeOverHttp2 {
+                        origin: self
+                            .origin
+                            .host_port()
+                            .unwrap_or_else(|| "the origin".to_string()),
+                    });
+                }
+                Err(other) => return Err(other),
+            },
+        };
+        Ok(answer)
+    }
+
+    /// Send one already-built request through one client.
+    ///
+    /// Split out so a switch and an ordinary request differ in *which client* and in nothing else:
+    /// both take a `101`'s extensions back out of the response and both box the body the same way.
+    async fn send(
+        &self,
+        client: &Client<connect::Connector, B>,
+        outgoing: Request<B>,
+    ) -> Result<UpstreamResponse> {
+        let mut response = client.request(outgoing).await?;
         let status = response.status();
         let version = response.version();
         let headers = response.headers().clone();
+        // **Taken before `into_body` consumes the response.** `OnUpgrade` for a `101` lives here,
+        // and a `101` has no body to speak of — so the extensions are the *only* place the second
+        // half of the connection is available.
+        let extensions = std::mem::take(response.extensions_mut());
         Ok(UpstreamResponse {
             status,
             headers,
             body: box_body(response.into_body()),
             version,
+            extensions,
         })
     }
 }
@@ -319,6 +454,11 @@ pub async fn collect(body: UpstreamBody) -> Result<Bytes> {
 /// section calls hop-by-hop in practice. `Host` is deliberately absent: it is the vhost identity the
 /// origin needs. `Content-Length` and `Transfer-Encoding` are absent too — `hyper` re-derives
 /// framing from the body, and forwarding a stale length is how a proxy desynchronises a connection.
+///
+/// **`upgrade` is in the set and stays there.** The exception is a protocol switch, which is one
+/// message in each direction rather than a mode of the connection: [`crate::upgrade`] constructs the
+/// two headers that switch needs, and every other message still has them removed. Loosening this
+/// function would relay `Upgrade` on requests that never asked to switch.
 pub fn is_hop_by_hop(name: &str) -> bool {
     const HOP_BY_HOP: [&str; 9] = [
         "connection",

@@ -100,6 +100,7 @@ mod exchange;
 mod handshake;
 mod request;
 mod response;
+pub(crate) mod websocket;
 /// The worker protocol over `AsyncRead`/`AsyncWrite`, for a slot whose transport can be awaited.
 ///
 /// Separate from [`exchange`] rather than a mode of it because the difference is the *shape*: an
@@ -675,6 +676,14 @@ pub struct WorkerPool {
     /// capability — the conservative direction, which the comment on [`Self::streams_request_bodies`]
     /// already required.
     all_slots_stream_bodies: AtomicBool,
+    /// Whether **every** slot advertised `websocket`, cached beside the streaming flag.
+    ///
+    /// Cached for the same reason and with the same conservative direction: a caller that got `true`
+    /// here and then landed on a slot that never advertised it would hand a connection's event to a
+    /// worker that cannot answer it. Maintained by [`Self::refresh_stream_capability`], which is
+    /// called from every path that boots a replacement, so the two answers cannot drift apart ?
+    /// one sweep, two flags.
+    all_slots_serve_websockets: AtomicBool,
 
     /// Each slot's last *observed* `stream_request_body`, one flag per slot.
     ///
@@ -997,6 +1006,15 @@ impl WorkerPool {
                     .hello
                     .stream_request_body
             });
+        // The same sweep, for the same reason: a pool serves a WebSocket connection only when every
+        // worker in it can, so one worker on an SDK that predates the capability vetoes the pool.
+        let all_slots_serve_websockets = !slots.is_empty()
+            && slots.iter().all(|slot| {
+                slot.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .hello
+                    .websocket
+            });
 
         // Per slot, read from the same handshakes, because a later refresh that cannot lock a busy
         // slot has to fall back to something: this slot's own last observation rather than a guess.
@@ -1077,6 +1095,7 @@ impl WorkerPool {
             // re-derived afterwards because there is no `&self` to derive it from until `pool`
             // exists.
             all_slots_stream_bodies: AtomicBool::new(all_slots_stream_bodies),
+            all_slots_serve_websockets: AtomicBool::new(all_slots_serve_websockets),
             // Seeded from the same handshakes the pool-wide cache was computed from, so the two
             // cannot start out disagreeing. One flag per slot, always: unlike the keepalive's
             // bookkeeping this one is read by a refresh that may have been triggered by any slot, so
@@ -1533,6 +1552,42 @@ impl WorkerPool {
             .collect();
         let all = fold_stream_capability(&self.stream_capable, &observed);
         self.all_slots_stream_bodies.store(all, Ordering::Relaxed);
+
+        // **The WebSocket capability is swept in the same pass**, and the reason is the one the
+        // streaming flag's own note gives: a second sweep would be a second place to remember, and the
+        // two would drift the first time a replacement path was added. The difference is only the
+        // direction of the fold ? a slot that cannot stream costs a buffered `Vec`, while a slot that
+        // cannot serve a WebSocket would be handed a connection's event it cannot answer, so the same
+        // conservative `false` is the safe answer for both.
+        let observed: Vec<Option<bool>> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| match slot {
+                Some((held, held_slot)) if held == index => Some(held_slot.hello.websocket),
+                _ => match candidate.try_lock() {
+                    Ok(guard) => Some(guard.hello.websocket),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        Some(poisoned.into_inner().hello.websocket)
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                },
+            })
+            .collect();
+        let all = fold_stream_capability(&self.stream_capable, &observed);
+        self.all_slots_serve_websockets
+            .store(all, Ordering::Relaxed);
+    }
+
+    /// Whether this pool can serve a WebSocket connection's events.
+    ///
+    /// `true` only when **every** slot advertised `websocket`, for the reason
+    /// [`Self::streams_request_bodies`] states about its own flag: the caller that got `true` and then
+    /// landed on a slot that never advertised it would hand a connection's event to a worker that
+    /// cannot answer. The conservative answer refuses the upgrade at the handshake, which is a client
+    /// that retries rather than a client that believes it is connected.
+    pub fn serves_websockets(&self) -> bool {
+        self.all_slots_serve_websockets.load(Ordering::Relaxed)
     }
 
     /// Start the thread that keeps idle workers from timing themselves out.

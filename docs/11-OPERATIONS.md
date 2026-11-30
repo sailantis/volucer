@@ -1033,6 +1033,41 @@ Two things cap a single process long before the cores do, and both are configura
   for 12 → 24 → 48 → 96 children, and 144 gave 101.2k. Sizing children at roughly one per core
   gets most of it; the last few percent needs two or three per core.
 
+#### WebSocket connection and file-descriptor limits
+
+Each open WebSocket holds one `max_connections` slot until it closes. Idle sockets use no worker or
+child. The two forms differ in file-descriptor use:
+
+| Form | Fds per connection | What it consumes |
+| --- | --- | --- |
+| server-owned (`worker`/`attach`) | 1 — the client's | a socket and a registry entry; **no** worker slot |
+| proxied (`upstream`) | 2 — client and origin | both sockets and a splice task |
+
+For 10,000 concurrent sockets, allow enough file descriptors and set the listener and site limits:
+
+```ini
+# the unit file
+LimitNOFILE=65536          # sockets plus the pool's other connections
+```
+
+```toml
+[server]
+max_connections = 12000    # listener-wide cap
+
+[sites.example.websockets]
+path            = "/ws"
+backend         = "app"
+max_connections = 10000    # site cap, checked at handshake
+```
+
+Size the worker pool for concurrent message handlers, not open sockets. With server-owned sockets,
+idle connections use no worker slots.
+
+The listener's own counters — `websocket_open`, `websocket_upgrades` and
+`websocket_upgrade_failures` — are reported at shutdown beside the request and TLS totals, so a run
+that ended with sockets still open says so. A non-zero `websocket_upgrade_failures` is a real defect
+rather than a client's bad luck: the client was promised a switch that never completed.
+
 If a single process on the largest host available is still short, run more _hosts_. Several
 processes on one host only help in the shape described above — each confined to a few cores — and
 unpinned they are no better than one process, which is the measurement the earlier version of this

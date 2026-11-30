@@ -168,6 +168,20 @@ pub struct SiteConfig {
     #[serde(default)]
     pub acme: Option<SiteAcmeConfig>,
 
+    /// A WebSocket endpoint on this site: a path, a backend, and the bounds a connection is held to.
+    ///
+    /// **Absent means no WebSocket route, and that is the shape that makes the feature opt-in.** A
+    /// deployment that says nothing here never claims an upgrade, never creates a connection registry,
+    /// and never installs the `websocket` call namespace ? so the cost of the feature existing is a
+    /// branch in the request path that is not taken.
+    ///
+    /// The backend must be a kind that has a worker channel to send an event down: `worker` or
+    /// `attach`. The other three are refused by name rather than accepted and left to fail on the
+    /// first message, because an endpoint that accepts a connection and then has nothing to ask is
+    /// worse than a configuration error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websockets: Option<WebSocketConfig>,
+
     /// A rate limit for every request to this site, in addition to `[server.rate_limit]`.
     ///
     /// **Additive, never a replacement.** The process-wide limit is consulted before the site is

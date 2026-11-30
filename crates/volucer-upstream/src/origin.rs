@@ -355,6 +355,7 @@ mod tests {
             Some(UpstreamTls {
                 ca: None,
                 sni: Some("node.internal".to_string()),
+                http2: true,
             }),
         )
         .expect("builds");
@@ -373,6 +374,7 @@ mod tests {
             Some(UpstreamTls {
                 ca: Some(PathBuf::from("/etc/ssl/internal-ca.pem")),
                 sni: None,
+                http2: true,
             }),
         )
         .expect("builds");

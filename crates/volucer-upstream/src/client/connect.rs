@@ -65,26 +65,57 @@ struct Inner {
     origin: Origin,
     /// Resolved once, at startup: a CA path typo must not become a 502 on the first request.
     tls: Option<Arc<ClientConfig>>,
+    /// Whether this connector's connections may report themselves as HTTP/2.
+    ///
+    /// `false` for the one connector a protocol switch uses. It is what stops a plaintext
+    /// `protocol = "h2c"` origin from being spoken to in HTTP/2 by a switch: ALPN cannot fix that
+    /// case (there is no handshake), so the answer has to reach [`dial`], which is where the IO
+    /// type — and therefore the `Connected` value — is chosen.
+    offer_h2: bool,
 }
 
 impl Connector {
     /// Prepare a connector for an origin, loading a CA if one was named.
     pub fn new(origin: &Origin) -> Result<Self> {
+        Self::with_alpn(origin, true)
+    }
+
+    /// A connector that offers **`http/1.1` alone**, on both transports.
+    ///
+    /// The one thing a protocol switch needs. Through `https:` it is ALPN that has to change: it is
+    /// not enough to ask `client-legacy` for the HTTP/1.1 state machine, because ALPN has already
+    /// agreed `h2` by then and RFC 9113 §3.1 makes speaking HTTP/1.1 over a connection that
+    /// negotiated `h2` a protocol violation the origin is entitled to answer with a connection
+    /// error. So the handshake must not offer `h2`, which means a second `ClientConfig` and
+    /// therefore a second connector.
+    ///
+    /// A plaintext `protocol = "h2c"` origin has no handshake to narrow, so the same fact reaches
+    /// [`dial`] instead: it gives a bare `TcpStream`, whose `Connected` impl is the empty one, so
+    /// the h2 state machine is never selected.
+    pub fn http1_only(origin: &Origin) -> Result<Self> {
+        Self::with_alpn(origin, false)
+    }
+
+    fn with_alpn(origin: &Origin, offer_h2: bool) -> Result<Self> {
         let tls = match origin.tls() {
-            Some(tls) => Some(client_config(origin, tls)?),
+            Some(tls) => Some(client_config(origin, tls, offer_h2)?),
             None => None,
         };
         Ok(Self {
             inner: Arc::new(Inner {
                 origin: origin.clone(),
                 tls,
+                offer_h2,
             }),
         })
     }
 }
 
 /// The rustls client configuration an `https:` origin is verified with.
-fn client_config(origin: &Origin, tls: &UpstreamTls) -> Result<Arc<ClientConfig>> {
+///
+/// `offer_h2` is `false` for the one connector a protocol switch uses — see
+/// [`Connector::http1_only`] for why the handshake rather than the request has to change.
+fn client_config(origin: &Origin, tls: &UpstreamTls, offer_h2: bool) -> Result<Arc<ClientConfig>> {
     // The provider must be installed before a `ClientConfig` exists. `volucer-http` does this for
     // the serving path, but this crate has to work when it is the only one linked — a unit test,
     // for instance. The install is idempotent and "already installed" is the state we want.
@@ -120,7 +151,18 @@ fn client_config(origin: &Origin, tls: &UpstreamTls) -> Result<Arc<ClientConfig>
     // `h2` first: an origin that can multiplex should, and one that cannot picks `http/1.1`. Both
     // are offered, because offering only `h2` makes an HTTP/1.1-only origin fail the handshake
     // instead of downgrading.
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    //
+    // **`http2 = false` offers `http/1.1` alone**, and that is the one lever a deployment proxying
+    // WebSockets has. A protocol switch cannot be carried over HTTP/2 by this client (see
+    // `UpstreamError::UpgradeOverHttp2`), so an origin that would negotiate `h2` has to be spoken to
+    // in HTTP/1.1 deliberately rather than by chance — which means not offering `h2` in the first
+    // place, because RFC 9113 §3.1 makes speaking HTTP/1.1 over an `h2` connection a protocol
+    // violation. `offer_h2` is the switch client's own override of the same decision.
+    config.alpn_protocols = if offer_h2 && tls.http2() {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
     // There is no `dangerous()` path here and no way to reach one: no verifier is ever installed,
     // so a chain that does not reach `roots` fails the handshake. Deliberate — see the crate docs.
     //
@@ -228,15 +270,16 @@ impl tower_service::Service<Uri> for Connector {
             // `timeout` rather than `select!`: the same bound, without needing `tokio`'s `macros`
             // feature for a join of exactly two futures.
             match tokio::time::timeout(CONNECT_TIMEOUT, dial(&inner)).await {
-                Ok(connected) => connected.map(TokioIo::new),
+                Ok(connected) => connected.map(|io| TokioIo::new(ConnIo(io))),
                 Err(_) => Err(UpstreamError::Timeout),
             }
         })
     }
 }
 
-/// Dial the origin, handshaking when it is `https:`.
-async fn dial(inner: &Inner) -> Result<ConnIo> {
+/// Dial the origin, handshaking when it is `https:`. The result is the IO itself rather than a
+/// [`ConnIo`], so the caller decides what the connection reports about its protocol.
+async fn dial(inner: &Inner) -> Result<Box<dyn Io>> {
     match &inner.origin {
         Origin::Network { tls: None, .. } => {
             let stream = TcpStream::connect(host_port(&inner.origin)).await?;
@@ -245,11 +288,13 @@ async fn dial(inner: &Inner) -> Result<ConnIo> {
             let _ = stream.set_nodelay(true);
             // A plaintext origin's protocol is the configuration's whole answer: there is no
             // handshake to negotiate one and no upgrade a gRPC client would perform, so a claimed
-            // h2c origin is spoken to in HTTP/2 `hyper` never even asks about.
-            if inner.origin.speaks_h2() {
-                return Ok(ConnIo(Box::new(PlainH2Io(stream))));
+            // h2c origin is spoken to in HTTP/2 `hyper` never even asks about — **except on the
+            // connector a protocol switch uses**, where `offer_h2` is `false` and the bare stream's
+            // empty `Connected` is exactly what a `101` needs.
+            if inner.origin.speaks_h2() && inner.offer_h2 {
+                return Ok(Box::new(PlainH2Io(stream)));
             }
-            Ok(ConnIo(Box::new(stream)))
+            Ok(Box::new(stream))
         }
         Origin::Network { tls: Some(_), .. } => {
             let config = inner
@@ -272,18 +317,18 @@ async fn dial(inner: &Inner) -> Result<ConnIo> {
                 let (_, session) = stream.get_ref();
                 session.alpn_protocol() == Some(b"h2".as_ref())
             };
-            Ok(ConnIo(Box::new(TlsIo {
+            Ok(Box::new(TlsIo {
                 stream,
                 negotiated_h2,
-            })))
+            }))
         }
         #[cfg(unix)]
         Origin::Socket { path, .. } => {
             let stream = tokio::net::UnixStream::connect(path).await?;
-            Ok(ConnIo(Box::new(UnixIo {
+            Ok(Box::new(UnixIo {
                 stream,
                 h2c: inner.origin.speaks_h2(),
-            })))
+            }))
         }
     }
 }

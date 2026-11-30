@@ -53,6 +53,44 @@ pub struct Request {
     pub body: Vec<u8>,
     /// Ask the backend to keep the connection open after responding.
     pub keep_conn: bool,
+    /// The WebSocket event this request reports, for a backend that answers over the worker protocol.
+    ///
+    /// `None` on every ordinary request, including every FastCGI one: a FastCGI exchange has no
+    /// upgraded socket behind it, so there is no event to report. A WebSocket endpoint naming such a
+    /// backend is refused by name at validation.
+    ///
+    /// The type is declared here rather than reused from the server crates because `volucer-fcgi` is
+    /// the leaf every front-end is built on, and the bottom of a dependency graph importing its middle
+    /// is the direction this workspace is arranged to prevent.
+    pub websocket: Option<WebSocketEvent>,
+}
+
+/// The WebSocket event a request reports, in the leaf crate's own terms.
+///
+/// The two fields that are not a connection id are the wire form the pool translates to its own
+/// types; keeping them as plain numbers here is what lets this crate stay a leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebSocketEvent {
+    /// The connection's registry id, the same number a `websocket.*` call addresses.
+    pub connection: u64,
+    /// Which event. One of [`WebSocketEvent::OPEN`], [`WebSocketEvent::MESSAGE`] or
+    /// [`WebSocketEvent::CLOSE`].
+    pub kind: u8,
+    /// Whether a `message` arrived as a binary frame.
+    pub binary: bool,
+}
+
+impl WebSocketEvent {
+    pub const OPEN: u8 = 0;
+    pub const MESSAGE: u8 = 1;
+    pub const CLOSE: u8 = 2;
+}
+
+impl Request {
+    /// The WebSocket event this request reports, if it is one.
+    pub fn websocket(&self) -> Option<&WebSocketEvent> {
+        self.websocket.as_ref()
+    }
 }
 
 /// What a backend sent back.
@@ -1081,6 +1119,7 @@ mod tests {
             params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         }
     }
 
@@ -1485,6 +1524,7 @@ mod tests {
             params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
             body: b"payload".to_vec(),
             keep_conn: true,
+            websocket: None,
         };
         let response = client.request(&request).unwrap();
         assert_eq!(response.stdout, b"ok");

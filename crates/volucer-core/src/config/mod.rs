@@ -43,6 +43,8 @@ mod validate_backend;
 mod validate_http3;
 mod validate_sites;
 mod validate_tls;
+mod validate_websockets;
+mod websockets;
 mod worker;
 
 pub use attach::*;
@@ -64,6 +66,7 @@ pub use static_files::*;
 pub use tls::*;
 pub use top::*;
 pub use upstream::*;
+pub use websockets::*;
 pub use worker::*;
 
 const DEFAULT_WORKERS: u32 = 0; // 0 = number of logical CPUs

@@ -45,13 +45,14 @@ use std::sync::Arc;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use hyper::Response;
+use std::future::Future;
 use volucer_core::config::Http3Config;
 use volucer_server::Dispatcher;
 
 use crate::error::{HttpError, Result};
 use crate::listener::{
-    error_response, handle_http3, request_host, FrontEnd, HttpLimits, HttpShutdown, HttpStats,
-    ListenerSettings, Payload, ReloadHandles, ResponseBody,
+    error_response, handle_http3, request_host, serve_websocket, FrontEnd, HttpLimits,
+    HttpShutdown, HttpStats, ListenerSettings, Payload, ReloadHandles, ResponseBody, Tunnel3,
 };
 
 /// The ALPN identifier HTTP/3 is negotiated with.
@@ -145,6 +146,12 @@ fn transport_config(http3: &Http3Config) -> Result<quinn::TransportConfig> {
 fn connection_builder(http3: &Http3Config) -> h3::server::Builder {
     let mut builder = h3::server::builder();
     builder.max_field_section_size(u64::from(http3.max_field_section_size));
+    // **RFC 8441 over HTTP/3.** `h3` advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` when this is set,
+    // which is what tells a client the extended `CONNECT` is on offer. The handshake itself needs
+    // nothing else: `h3` hands the application the request stream for *every* request, so a `CONNECT`
+    // that Volucer grants is served by the same frame loop an HTTP/1.1 upgrade is ? see
+    // `handle_http3`'s switch branch.
+    builder.enable_extended_connect(true);
     // Grease is left at the crate's default (`true`): it is the mechanism that keeps a future
     // extension from being assumed absent because nobody ever sent one, and turning it off is a
     // debugging aid rather than a deployment option.
@@ -610,35 +617,206 @@ async fn serve_request(
         .h3_requests
         .fetch_add(1, Ordering::Relaxed);
 
+    // **A protocol switch has no body to read, and reading one would hang.** RFC 8441's extended
+    // `CONNECT` *is* the tunnel: the client keeps its send half open for the connection's life and
+    // never finishes it, so a `read_body` that waited for the stream to end would wait for ever ?
+    // which is what it did until this branch existed, and what a 30-second client timeout reported
+    // as "the server did not answer".
+    //
+    // What a switch sends is *request headers*, which `resolve_request` has already delivered, so the
+    // body is empty rather than unknown.
+    let switching = request.method() == hyper::Method::CONNECT
+        && request.version() == hyper::Version::HTTP_3
+        && request
+            .extensions()
+            .get::<hyper::ext::Protocol>()
+            .is_some_and(|protocol| protocol.as_str().eq_ignore_ascii_case("websocket"));
+
     // **The body is buffered here, not streamed.** A QUIC request stream belongs to `h3`, and
     // holding one across the `spawn_blocking` the CGI path needs is not possible. The cap is
     // applied as the bytes arrive, so an oversized upload is refused without being buffered first.
-    let body = match read_body(&mut stream, max_body_bytes).await {
-        Ok(body) => Payload::Buffered(body),
-        Err(refusal @ HttpError::BodyTooLarge { .. }) => {
-            // **Answered through the same renderer every other error uses**, so a deployment that
-            // wrote a `413` page gets it here too. The site is resolved from the headers alone —
-            // `handle` has not run — because which brand a client reached must not change what a
-            // refusal for its own oversized upload looks like.
-            let host = request_host(request.headers(), request.uri());
-            let state = front_end.state();
-            let resolved =
-                state.resolve_request(host, local, volucer_core::config::SiteProtocol::Https);
-            let page = state
-                .error_page(&resolved.site.name, refusal.status())
-                .map(std::path::PathBuf::from);
-            respond(&mut stream, error_response(&refusal, page.as_deref())).await;
-            return;
-        }
-        Err(err) => {
-            tracing::debug!(%err, "http3 request body failed");
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-            return;
+    let body = if switching {
+        Payload::Buffered(Bytes::new())
+    } else {
+        match read_body(&mut stream, max_body_bytes).await {
+            Ok(body) => Payload::Buffered(body),
+            Err(refusal @ HttpError::BodyTooLarge { .. }) => {
+                // **Answered through the same renderer every other error uses**, so a deployment that
+                // wrote a `413` page gets it here too. The site is resolved from the headers alone —
+                // `handle` has not run — because which brand a client reached must not change what a
+                // refusal for its own oversized upload looks like.
+                let host = request_host(request.headers(), request.uri());
+                let state = front_end.state();
+                let resolved =
+                    state.resolve_request(host, local, volucer_core::config::SiteProtocol::Https);
+                let page = state
+                    .error_page(&resolved.site.name, refusal.status())
+                    .map(std::path::PathBuf::from);
+                respond(&mut stream, error_response(&refusal, page.as_deref())).await;
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(%err, "http3 request body failed");
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return;
+            }
         }
     };
 
-    let response = handle_http3(request.map(|()| body), front_end, peer, local).await;
+    let response = handle_http3(request.map(|()| body), Arc::clone(&front_end), peer, local).await;
+
+    // **A granted switch takes the stream instead of a response.** RFC 8441 over HTTP/3 is a
+    // `CONNECT` whose request stream *is* the tunnel, so `h3` has already given this function the
+    // stream for every request ? there is no `OnUpgrade` to await, and the frame loop is handed the
+    // bytes directly through [`H3Stream`].
+    //
+    // The head is still written first: an extended `CONNECT` is granted with a `200` and no body,
+    // and `serve_websocket` cannot start until `hyper`'s equivalent of "the head has been flushed"
+    // ? here, `send_response` ? has happened.
+    if let Some(Tunnel3 { route, owned }) = response.extensions().get::<Tunnel3>().cloned() {
+        respond(
+            &mut stream,
+            Response::builder()
+                .status(hyper::StatusCode::OK)
+                .body(ResponseBody::default())
+                .expect("an empty granted switch is a valid response"),
+        )
+        .await;
+
+        let socket = H3Stream::new(stream);
+        let stop = front_end.shutdown_token();
+        let stats = front_end.stats();
+        serve_websocket(
+            socket,
+            route,
+            owned,
+            stop,
+            stats,
+            None,
+            "websocket".to_string(),
+        )
+        .await;
+        return;
+    }
+
     respond(&mut stream, response).await;
+}
+
+/// An [`h3`] request stream as the `AsyncRead`/`AsyncWrite` pair the frame loop needs.
+///
+/// # Why an adapter is the whole of the HTTP/3 cost
+///
+/// `h3`'s stream is `send_data`/`recv_data`/`split` rather than `AsyncRead`/`AsyncWrite`, because QUIC
+/// frames are discrete. Everything above it ? the RFC 6455 parser, the registry, the worker dispatch ?
+/// is written against the byte-stream traits, which is what lets one frame loop serve HTTP/1.1, HTTP/2
+/// and HTTP/3 with no branch of its own.
+///
+/// So this is the branch, in one place: a read polls `recv_data` and copies what is left of the buffer,
+/// and a write hands the bytes to `send_data`. The subtlety worth stating is the **read-ahead**: `h3`
+/// returns a buffer that may become ready in pieces, so a partial read has to be remembered rather than
+/// dropped ? a frame parser that lost a byte would desynchronise the stream permanently.
+pub(crate) struct H3Stream {
+    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    /// Bytes received but not yet handed to the parser.
+    pending: Option<Bytes>,
+}
+
+impl H3Stream {
+    fn new(stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) -> Self {
+        Self {
+            stream,
+            pending: None,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for H3Stream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+
+        // Serve what is already buffered before asking the transport for more, so a frame split across
+        // two QUIC datagrams is delivered in order rather than reordered.
+        if let Some(pending) = self.pending.take() {
+            let take = pending.len().min(buf.remaining());
+            buf.put_slice(&pending[..take]);
+            if take < pending.len() {
+                self.pending = Some(pending.slice(take..));
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        let this = self.get_mut();
+        let mut recv = Box::pin(this.stream.recv_data());
+        match recv.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                err.to_string(),
+            ))),
+            Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(Some(mut chunk))) => {
+                use bytes::Buf;
+                let take = chunk.remaining().min(buf.remaining());
+                let mut taken = vec![0u8; take];
+                chunk.copy_to_slice(&mut taken);
+                buf.put_slice(&taken);
+                if chunk.has_remaining() {
+                    this.pending = Some(chunk.copy_to_bytes(chunk.remaining()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for H3Stream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        let mut send = Box::pin(this.stream.send_data(Bytes::copy_from_slice(data)));
+        match send.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                err.to_string(),
+            ))),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(data.len())),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // `send_data` resolves when the bytes are handed to QUIC, which is the flush point that
+        // matters: there is no userspace buffer here to drain.
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        let mut finish = Box::pin(this.stream.finish());
+        match finish.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                err.to_string(),
+            ))),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+        }
+    }
 }
 
 /// Read a request body into memory, refusing anything over the limit.

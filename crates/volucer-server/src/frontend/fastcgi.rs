@@ -37,6 +37,13 @@ pub struct IncomingRequest {
     pub keep_conn: bool,
     /// Whether the client aborted the request in flight.
     pub aborted: bool,
+    /// Always `None`: a FastCGI exchange has no upgraded socket behind it.
+    ///
+    /// The field exists so that [`IncomingRequest::into_backend_request`] can carry it rather than
+    /// hard-code the absence. A WebSocket endpoint names a `worker` or `attach` backend — the
+    /// configuration refuses the others by name — so this is a statement of that rule in the type
+    /// rather than a value any caller sets.
+    pub websocket: Option<volucer_fcgi::WebSocketEvent>,
 }
 
 impl IncomingRequest {
@@ -57,11 +64,17 @@ impl IncomingRequest {
     }
 
     /// Convert into what a backend client expects.
+    ///
+    /// The event is carried over rather than dropped: although a FastCGI connection has no socket
+    /// behind it to report an event about, a translation that silently discarded the field is the
+    /// same class of bug this field was added to fix — one place that forgets, and no test that says
+    /// so.
     pub fn into_backend_request(self) -> Request {
         Request {
             params: self.params,
             body: self.body,
             keep_conn: self.keep_conn,
+            websocket: self.websocket,
         }
     }
 }
@@ -181,6 +194,7 @@ pub fn read_next<R: Read>(reader: &mut R, max_body_bytes: usize) -> Result<Optio
                     body,
                     keep_conn: false,
                     aborted: true,
+                    websocket: None,
                 })));
             }
             other => {
@@ -196,6 +210,7 @@ pub fn read_next<R: Read>(reader: &mut R, max_body_bytes: usize) -> Result<Optio
         body,
         keep_conn: begin_request.keep_conn,
         aborted: false,
+        websocket: None,
     })))
 }
 

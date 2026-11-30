@@ -9,186 +9,95 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **`[server.compression]` now covers an `upstream` origin's answer, when the origin measured it.**
-  Compression needs the whole body, and a proxied response does not have one: `Content-Encoding` has
-  to be chosen before the first byte and `Content-Length` is then whatever the compressed body
-  measures. So the shape decides rather than a second setting. An answer carrying a `Content-Length`
-  at or under `stream_threshold_bytes` is read, compressed, and sent with the encoding and the
-  compressed length — `Vary: accept-encoding` included. A **chunked** answer is passed through
-  untouched whatever its size, and that row is the decision rather than a limitation: an origin's
-  stream has no length to stop at, so "buffer it and see" would mean reading a server-sent-events
-  feed or a 1 GB download into memory. An answer with its own `Content-Encoding` or `Content-Range`,
-  a non-2xx status and an already-compressed media type are all passed through, exactly as on the
-  CGI path. A body whose declared length does not match what arrives (a `HEAD`, or an origin that
-  lied) is passed through too, rather than turned into a truncated response this server created.
-  The budget is the same `stream_threshold_bytes` the CGI relay uses, so one deployment's page and
-  its large download are served by the same two keys; `stream_threshold_bytes = 0` buffers every
-  *measured* answer, which is what that key already meant on the other paths. `volucer check`
-  prints the settings and which answers they cover.
-- **`strip_prefix` on a route.** `path_prefix = "/analytics"` with `strip_prefix = true` forwards
-  `/analytics/api/send` to the backend as `/api/send`, so a service that owns its own paths at the
-  root — an analytics collector mounted under a namespace, a metrics endpoint behind a name — is
-  served from a subpath without the application knowing. The query is preserved, the prefix alone
-  becomes `/` rather than the empty string, and the match is on a segment boundary so `/analyticsX`
-  is untouched rather than becoming `X`. It is a boolean rather than a `from`/`to` pair for the same
-  reason `redirect` is not a rewrite engine: a deployment that must map `/a` onto `/b` names the
-  prefix and has the backend mount `/b`, which is where routing belongs. Applied on **both**
-  front-ends — on FastCGI it rewrites `REQUEST_URI` and `PATH_INFO` together, so an application that
-  builds a link from one and routes on the other cannot disagree — and **only** for a backend that
-  reads the path as a URL. Refused at startup beside `spawn_cgi` or `external` (which turn the path
-  into a `SCRIPT_FILENAME` through the document root, so a stripped prefix would look for a file the
-  client never named), beside `policy = "static"`, beside a `redirect`, and without a `path_prefix`.
-  Everything else keeps seeing the client's path: the static layer, a redirect's `{path}`, the route
-  match and the rate limiter's bucket. `volucer check` prints the rewrite as a worked example.
-
-- **`[server.proxy] forwarded_for = "append" | "replace"`.** `append` (the default, and unchanged)
-  keeps the client's `X-Forwarded-For` and adds this server's address after it, which is the rule a
-  correct origin follows. `replace` discards the client's value and writes only the resolved address,
-  and it is the answer for an origin that reads the **first** element — an application with no
-  trusted-proxy setting, which is what PHP's `$_SERVER['HTTP_X_FORWARDED_FOR'][0]` and Umami's
-  collector are. Under the default such an origin believes whatever a client sends, so a single
-  header chooses its own geolocation and evades an IP allow-list. `replace` drops the whole
-  `X-Forwarded-*` family rather than only `-For`: `-Host` and `-Proto` are claims about the hop in the
-  same way, and keeping one would move the problem to another name. `volucer check` prints the mode,
-  and `preflight` warns about an upstream that has neither this nor a `strip_headers` entry — the
-  configuration where a client-supplied address reaches an origin that will believe it.
-- **Per-backend `strip_headers`.** Names request headers no client may set as far as this backend is
-  concerned: `CF-Connecting-IP`, `True-Client-IP`, `Fastly-Client-IP`, or anything else. Volucer
-  cannot decide this one alone — such a header is correct behind the edge that sets it and forged
-  from anywhere else, and only the operator knows which they run — so naming one is a statement that
-  the origin must never believe it from a client. Applied on **both front-ends and every backend
-  kind**, because a worker sees the same header as `HTTP_CF_CONNECTING_IP` and a rule that held on
-  one protocol would be a hole that opens the day the deployment gains the other. Applied before
-  Volucer writes its own `X-Forwarded-*`, so naming `X-Forwarded-For` yields the resolved address
-  rather than nothing. A blank name, a repeat, or one this server must send (`Host`, `Content-Type`,
-  `Content-Length`, `Connection`) is refused at startup: a removal list that matches nothing fails
-  silently in the dangerous direction.
-- **The FastCGI front-end resolves the client address, and both front-ends now agree on it.** It held
-  a rate-limit cell and an access list but *no* client-address policy, so `[server.proxy]` was never
-  consulted on that path. Two consequences followed, and neither was visible from a test that
-  exercised one front-end: a `worker` behind nginx was told a different client than an `upstream`
-  behind the same nginx, and the parameter reached the backend with no `X-Forwarded-For` written at
-  all. The address is now resolved **once** per request and read by four things that cannot disagree
-  — the access log's peer, a `key = "ip"` bucket, `[server.access]`, and the `REMOTE_ADDR` plus
-  `X-Forwarded-For` a backend receives. The `REMOTE_ADDR` param wins when the front-end set one
-  (nginx fills it from `$remote_addr`, so it is already the client, and an HTTP client cannot set
-  that param), and `[server.proxy]` decides when it did not.
-
-### Fixed
-
-- **`request_timeout_ms` and `stream_idle_timeout_ms` for `upstream` backends.** The four other
-  backend kinds all bounded a request; an origin did not, so one that accepted a connection and
-  never answered held it — and the pooled connection — for as long as it liked. `request_timeout_ms`
-  bounds the wait for the response **head**, which is the failure a wedged application server
-  actually has: it is a 504, the same answer the other kinds' deadline produces. It deliberately does
-  **not** bound the body, because an origin streams server-sent events and large downloads and a
-  whole-exchange deadline would kill both; `stream_idle_timeout_ms` is the opt-in second half, and it
-  measures the gap *between* frames rather than a body's total lifetime. Both default to absent — no
-  deadline — so an upgrading deployment behaves exactly as it did, and both refuse `0` for the reason
-  the other kinds do. `volucer check` prints what each one is doing.
+- **Server-owned WebSockets.** The new `volucer-websocket` crate supports WebSocket
+  endpoints on `worker` and `attach` backends without using a worker slot per idle
+  connection. Each event — `open`, every `message`, and `close` — becomes an ordinary
+  worker request whose head carries the event, so an application authenticates at `open`
+  and cleans up at `close`; a handler's reply is sent as a frame, and its `Status:` line
+  and headers are stripped. Applications can also publish, close, join channels, and
+  inspect connections through the `websocket.*` namespace over worker channels or `[rpc]`.
+  The handshake advertises the capability, validates endpoint settings, and supports
+  HTTP/1.1, RFC 8441 over HTTP/2, and extended CONNECT over HTTP/3. Volucer handles
+  protocol pings and close handshakes; per-connection queues are bounded (32 frames by
+  default), and slow clients close with `1011`. See the
+  [backend guide](docs/02-BACKENDS.md#server-owned-websockets) and
+  [operations guide](docs/11-OPERATIONS.md#websocket-connection-and-file-descriptor-limits).
+- **WebSocket proxying to `upstream` origins.** Volucer forwards the upgrade handshake,
+  then relays both directions without parsing frames. A tunnel holds an accept-loop slot —
+  one `max_connections` unit and two file descriptors — for its whole life, and the
+  listener records its duration and both directions' byte counts when it closes. HTTP/2
+  clients can switch in, while the origin is reached over HTTP/1.1 on a connection of its
+  own; an origin that speaks nothing but HTTP/2 is refused by name, and
+  `[backends.<n>.tls] http2 = false` disables HTTP/2 negotiation for a hop that must never
+  use it. RFC 8441 toward an origin is not yet supported.
+- **Compression for measured `upstream` responses.** Responses with `Content-Length` at or
+  below `stream_threshold_bytes` can be buffered and compressed. Chunked, encoded, ranged,
+  non-2xx, already-compressed, or length-mismatched responses pass through unchanged.
+- **Route `strip_prefix`.** Removes a matched `path_prefix` before forwarding, preserving
+  the query and mapping an exact prefix to `/`. It matches segment boundaries and is
+  refused for static, redirect, `spawn_cgi`, and `external` routes.
+- **`[server.proxy] forwarded_for = "append" | "replace"`.** `append` remains the default;
+  `replace` discards client-supplied `X-Forwarded-*` values and writes the resolved address.
+  `volucer check` reports the mode, and preflight warns when an upstream may trust a
+  client-supplied address.
+- **Per-backend `strip_headers`.** Removes configured client headers before forwarding on
+  either front-end and any backend kind. Validation rejects blank, repeated, and
+  server-required header names; stripping `X-Forwarded-For` happens before Volucer writes
+  its resolved value.
+- **`[backends.<n>.tls] http2`.** HTTP/2 is enabled by default for HTTPS origins; set it to
+  `false` to offer only HTTP/1.1.
+- **Consistent FastCGI client-address resolution.** The address is resolved once and used
+  by access logs, IP rate limits, access rules, `REMOTE_ADDR`, and `X-Forwarded-For`.
+  A supplied `REMOTE_ADDR` takes precedence; otherwise `[server.proxy]` determines it.
+- **Timeouts for `upstream` backends.** `request_timeout_ms` bounds response-head time and
+  returns 504 on expiry. Optional `stream_idle_timeout_ms` limits gaps between body frames,
+  not total stream duration. Both default to no timeout; zero is invalid.
 
 ### Changed
 
-- **The `docs/02-BACKENDS.md` note that `[server.proxy]` is deliberately not applied on the FastCGI
-  path is gone, because the conclusion was wrong.** Half of the reasoning was right — nginx does set
-  `REMOTE_ADDR = $remote_addr`, so the param is already the client — but that is a fact about the
-  stock `fastcgi_params`, not about this server. Volucer's own `worker` backend takes the parameter
-  from whatever this listener wrote, and this listener wrote the socket peer; a front-end forwarding
-  raw FastCGI without the parameter left it absent. The trust table now applies, and the resolution
-  is stated in one place per front-end.
-
-- **Per-site and per-route rate limits.** `[sites.<n>.rate_limit]` and a route's `rate_limit` add a
-  second gate beside `[server.rate_limit]`, and each policy keeps its own buckets — so two limits
-  over one client are two buckets rather than one shared counter. **Additive on purpose:** the
-  process limit is consulted before the site is resolved, so a refused request costs a map lookup
-  rather than the `stat` and the body it meant to spend; moving it after routing to let a route
-  replace it would give every request a `stat` it never needed. A route or site limit can therefore
-  narrow the allowance and never loosen it, and a route's limit replaces its site's for the requests
-  it selects. Both carry every tracked caller's tokens across a `SIGHUP`, and both are refused at
-  startup by name when they cannot be built.
-- **`volucer workers list`.** The same document `GET /workers` answers, printed as a table
-  (`--wide` adds the global index a `workers.reset` takes, `--json` prints the route's bytes), so
-  the two worker indexes are readable without a shell and a `jq` — which is what a `scratch` image
-  does not have. It decodes the answer into the server's own `WorkerStatus` rather than walking the
-  JSON by field name, so the route and the rendering cannot drift apart silently, and it needs
-  `[status] allow = ["workers.list"]`, which `workers.restart` does not imply. This closes the
-  `workers` namespace's own note that `list` was the obvious next verb.
-- **A `spawn_cgi` roll is graceful, and the master is replaced.** A sweep used to stop the slot's
-  process and bind the same address again, so for as long as the application took to boot the
-  address had no listener — up to the ten-second startup timeout — and a request admitted in that
-  window was a `502`. It now boots a **successor** on a versioned address (`cgi.0.sock` becomes
-  `cgi.0.g1.sock`, a pipe gains `.g1`, a TCP pool takes a free port above its range), swaps the pool's
-  dial target under the slot's lock, and stops the old master once the requests it already accepted
-  have finished. That is the OPcache segment gone, which is what a deploy means. `php-cgi` binds its
-  own listener and has no inherited-socket path and no `SO_REUSEPORT`, so the two masters must overlap
-  — bounded by **`overlap_slots`** (default `1`: one extra slot's process tree, not a doubled pool) and
-  **`drain_timeout_ms`** (default `request_timeout_ms`). A successor that cannot boot leaves the
-  current generation serving and is reported `failed`. A pool nobody watches still reaps its drained
-  generation on the next admission or sweep, and a janitor thread closes the gap on a quiet host.
-- **`SIGUSR2` and a service-control roll reach every backend kind.** `Roller` held the pool
-  directory, which contains `worker`/`attach` pools only, so a signal rolled those and silently
-  ignored `spawn_cgi`, `external` and supervised `upstream` — while `POST /workers/restart`, which
-  goes through the dispatcher, rolled all of them. A `spawn_cgi`-only deployment answered `SIGUSR2`
-  with "no worker pool". It now holds the dispatcher, like the status listener does.
-- **A sweep can be targeted.** `volucer workers restart app`, `app.3`, `app.*`, `fpm,app` — and
-  `POST /workers/restart?target=app&target=fpm` — replace one backend or one slot instead of the whole
-  deployment, which is what keeps a targeted in-place deploy from recycling every other application's
-  OPcache. A target naming no backend is refused before the request is sent; an unknown query
-  parameter is a `400`. Slots outside the selection are not reported as skipped, so `complete` is a
-  statement about the target.
-- **`spawn_cgi` pools are listable and resettable.** `GET /workers` shows their slots (master pid,
-  address, requests served, idle) and `workers.reset` can address one, through a new `ManagedPool`
-  trait behind `PoolDirectory`. A grant of `workers.reset` on a `spawn_cgi` backend is no longer
-  refused, because the method exists now.
-- **`external` backends take a `reload` command.** `reload = "systemctl reload php8.3-fpm"` (plus
-  `reload_timeout_ms`) makes a roll of a `php-fpm` pool run that command instead of reporting the
-  backend `unmanaged`. php-fpm's own `SIGUSR2` is the same hand-over; the key is how a deployment says
-  it once. Run through the same spawn path as a slot, with drained output and a deadline.
-
-### Changed
-
-- **The worker grant is `[status] allow`, not `[status.workers] allow`.** The three routes are still
-  granted per method, but the list is now a key on the listener because it was the only setting that
-  table had — `[status.metrics]` is a table because it holds `path`, `prefix` and `collect`, and a
-  table whose whole content is its own `allow` is a level that says nothing. It also made
-  `[status.workers]` the one `[status.*]` table whose presence was not the switch: a bare table
-  failed to parse and an empty list was refused, so the presence-is-enablement rule the rest of the
-  listener follows was only nominally true there. `[status.workers]` is now refused **by name**,
-  with the line to write instead. One consequence: a key must precede the first `[status.*]`
-  header, or TOML puts it inside that table — the example config spells the ordering out.
-- **A `spawn_cgi` slot is never handed a request while it has no listener.** An in-place replacement
-  marks the slot for the stop-and-boot window, and `next_slot_index` skips it — instead of admitting a
-  request that would be answered by the application's absence.
-- A supervised `upstream` rolled by a signal now logs that its in-flight requests will be lost. An
-  HTTP origin has no idle state, so this was always true; a signal that used to do nothing there makes
-  it worth saying at the moment it happens.
-- `RespawnReport` gained `skipped_replacing` for a slot another pass is mid-way through, and
-  `is_complete`/`hand_over_is_settled`/`is_noop` account for it.
-
-- **Volucer hosts itself as a Windows service.** `volucer service run` is the SCM entry point;
-  `install`, `uninstall` and `control` manage the registration and send the three verbs. The service
-  maps `STOP`/`PRESHUTDOWN` → stop, `PARAMCHANGE` → reload and user-defined control `128` → roll, so
-  for the first time a Windows deployment can reload and roll without a console — the SCM control
-  vocabulary has no reload and no code-roll, and a console-less process receives no console events
-  at all. `volucer service control <name> roll` is the Windows `kill -USR2`.
-- **`STOP_PENDING` reporting while a service drains.** `WaitToKillServiceTimeout` defaults to 5000 ms
-  while `shutdown_timeout_ms` defaults to 30 000: a service that blocked in its stop handler was
-  killed at a sixth of its drain budget, truncating in-flight requests. It now reports
-  `STOP_PENDING` with an advancing checkpoint and a wait hint, which is what makes the SCM wait up
-  to 125 s instead. Found by reading the registry value on the target machine rather than assuming.
-- **`Supervised attach` deployments.** `[backends.<n>].command` lets volucer start an attached
-  pool's master; a sweep can transfer idle slots to a successor and drain the predecessor.
-  `working_dir`, `env`, `ready_timeout_ms`, `restart_limit` and `restart_backoff_ms` configure
-  that process and require `command`. See
+- **Large integration suites are split into selectable modules.** The serve suite retains
+  its 55 tests and the HTTP front-end suite its 93 tests; test names and bodies are
+  unchanged. Use filters such as `--test serve -- reloads` and
+  `--test frontend -- worker`.
+- **Per-site and per-route rate limits.** `[sites.<n>.rate_limit]` and route `rate_limit`
+  add independent buckets alongside the process limit. They can narrow, but not loosen,
+  the allowance; a route limit replaces its site's limit. Tracked tokens survive `SIGHUP`.
+- **`volucer workers list`.** Displays `GET /workers` status; `--wide` includes global
+  indexes and `--json` returns the response. It requires `[status] allow = ["workers.list"]`.
+- **Graceful `spawn_cgi` rolls.** A successor starts on a versioned address before the pool
+  switches over; the old master drains accepted requests before stopping. `overlap_slots`
+  (default `1`) bounds extra processes, and `drain_timeout_ms` defaults to
+  `request_timeout_ms`. A failed successor leaves the current generation running.
+- **Rolls cover every backend kind.** `SIGUSR2` and service-control rolls now use the
+  dispatcher, including `spawn_cgi`, `external`, and supervised `upstream` backends.
+- **Targeted rolls.** `volucer workers restart app`, `app.3`, `app.*`, or `fpm,app` and
+  repeated `target` query parameters select backends or slots. Unknown targets are refused;
+  slots outside the selection are not counted as skipped.
+- **`spawn_cgi` pools support listing and reset.** `GET /workers` reports their slots, and
+  `workers.reset` can target them.
+- **`external` backends support `reload` and `reload_timeout_ms`** to run a configured
+  service reload command during a roll.
+- **Worker grants use `[status] allow`.** The old `[status.workers] allow` setting is
+  refused by name; see the upgrade note below.
+- **Roll and status reporting is more precise.** Requests skip `spawn_cgi` slots while
+  they have no listener; supervised `upstream` rolls warn that in-flight requests may be
+  lost. `RespawnReport` adds `skipped_replacing`, reflected by its completion checks.
+- **Windows service support.** `volucer service run`, `install`, `uninstall`, and `control`
+  manage the service. SCM stop and preshutdown stop it, parameter changes reload it, and
+  user control 128 rolls it. During shutdown, `STOP_PENDING` checkpoints let the SCM wait
+  for the configured drain period.
+- **Supervised `attach` deployments.** `[backends.<n>].command` lets Volucer start and roll
+  an attached pool's master. `working_dir`, `env`, `ready_timeout_ms`, `restart_limit`,
+  and `restart_backoff_ms` configure it. See
   [Deploying an attached pool](docs/14-DEPLOYING.md#deploying-an-attached-pool).
-- **Worker boot IDs.** Workers report the master's Unix-millisecond `boot_id` in the handshake
-  and `GET /workers`, allowing sweeps to identify which master serves each slot. Older SDKs report
-  `0`, shown as unknown. See [the worker protocol](docs/worker-protocol.md#boot_id-and-how-a-deploy-becomes-observable).
-- **`request_timeout_ms` for `attach` backends** is now configurable.
+- **Worker boot IDs.** Workers report the master's Unix-millisecond `boot_id` in the
+  handshake and `GET /workers`; older SDKs report `0` (unknown).
+- **`request_timeout_ms` is configurable for `attach` backends.**
 
 ### Upgrade notes
 
-- **`[status.workers] allow` becomes `[status] allow`.** Move the list up one level:
+- **Move `[status.workers] allow` to `[status] allow`.** Place the key before the first
+  `[status.*]` table, for example:
 
   ```toml
   [status]
@@ -196,32 +105,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   allow = ["workers.list", "workers.restart"]
   ```
 
-  It must sit **above** the first `[status.*]` header — `[status.health]`, `[status.metrics]` — or
-  TOML puts it inside that table and the file is refused for an unknown field. A file still
-  carrying `[status.workers]` is refused by name; nothing is silently left ungranted. The three
-  method names, and what each route does, are unchanged.
+  The old table is refused by name; the permission names and route behavior are unchanged.
 
 ### Fixed
 
-- **A sweep whose successor master could not start no longer reports success.** The successor is
-  started before any slot is touched, so a failure there reaches no slot: `replaced`, `stale`,
-  `skipped_busy` and `failed` were all empty, `is_complete()` was true, the route answered `200` and
-  `volucer workers restart` **exited 0** — a deploy that failed before it began while every signal
-  said it had landed. `is_complete()` now also reads `reason`, so this reports `1`, and the error's
-  advice no longer says "run it again" for a cause no retry can fix.
-- **`attach` is documented as Unix-only for the hand-over, and the relay forms are stated per
-  platform.** The backend table claimed "Unix, or a named pipe on Windows", and a named pipe is not
-  parsed for `relay` at all — it is a listener address, so `\\.\pipe\name` is a configuration error,
-  and a `unix:` relay is refused at connect on Windows. `host:port` is the form that works there.
-- **Sweeps report `stale`** when a re-dialed slot still connects to the previous master.
-  `is_complete()` returns false and `volucer workers restart` exits with status 1.
-- **Attached-pool shutdown closes worker connections directly**, avoiding per-slot waits for a
-  liveness signal. See `Link::is_waitable`.
-- **Sweeps wait up to 30 seconds for busy slots** before reporting them, allowing more slots to
-  migrate during hand-over.
-- **Attached pools are recognized by the `[status]` worker grant in preflight checks.**
-- **Hand-over state is reset when the predecessor retires.** Subsequent sweeps reuse an existing
-  successor instead of replacing it, preserving connections for slots that have not migrated yet.
+- **WebSocket upgrades to HTTPS origins use a dedicated HTTP/1.1 connection.** This avoids
+  sending an HTTP/1.1 upgrade over an HTTP/2 connection. Origins that support only HTTP/2
+  now return a clear 502; the equivalent `h2c` negotiation is also handled correctly.
+- **The HTTP front-end origin fixture now sends `Connection: close`** when closing after a
+  response, preventing the pool from reusing a socket the fixture has already closed.
+- **Failed successor startup no longer reports a successful roll.** Completion and command
+  exit status now reflect the failure, and retry advice is omitted when retry cannot help.
+- **Attached-pool hand-over documentation now states platform-specific relay forms.**
+- **Rolls report stale slots** that still connect to a predecessor; completion returns false
+  and `volucer workers restart` exits with status 1.
+- **Attached-pool shutdown closes worker connections directly**, avoiding per-slot waits
+  for liveness signals.
+- **Rolls wait up to 30 seconds for busy slots** before reporting them, allowing additional
+  slots to migrate during hand-over.
+- **Preflight recognizes attached pools** granted through `[status] allow`.
+- **Hand-over state resets when a predecessor retires.** Later rolls reuse the existing
+  successor so slots that have not migrated can keep their connections.
 
 ## [0.7.0] - 2026-11-19
 

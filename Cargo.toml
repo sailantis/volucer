@@ -15,6 +15,7 @@ members = [
     "crates/volucer-otlp",
     "crates/volucer-acme",
     "crates/volucer-upstream",
+    "crates/volucer-websocket",
     "crates/volucer",
     # Test-only: the skip gate and the environment probes every integration suite shares. A member
     # rather than a `tests/common` module because the suites live in nine crates, and the gate is the
@@ -115,6 +116,12 @@ amqp_serde = "0.4"
 async-trait = "0.1"
 volucer-acme = { version = "0.7.0", path = "crates/volucer-acme" }
 volucer-upstream = { version = "0.7.0", path = "crates/volucer-upstream" }
+# The WebSocket protocol itself: the opening handshake, RFC 6455 framing and the registry of live
+# connections. A crate of its own for the reason `volucer-upstream` is one — it is a *protocol*
+# rather than a policy, and its rules are checkable against a specification with no socket at all.
+# It is also the half of the design that has to be shared: the front-end owns the socket and the
+# worker pool asks this crate what came down it.
+volucer-websocket = { version = "0.7.0", path = "crates/volucer-websocket" }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"

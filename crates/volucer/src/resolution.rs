@@ -360,6 +360,24 @@ pub(crate) fn report_tls(stats: &volucer_http::HttpStats) {
     }
 }
 
+/// Print the WebSocket counters, when the listener served any.
+///
+/// Silent on a deployment that never switched a connection, and never silent otherwise — which is the
+/// difference between this and a line printed unconditionally. The two numbers that matter are ones
+/// the client cannot report: a socket still open when the process stops is a client that believes it
+/// is connected, and a failed upgrade is a switch that was promised and never completed, so its own
+/// debug line is the only trace and this is the only total.
+pub(crate) fn report_websockets(stats: &volucer_http::HttpStats) {
+    let counters = stats.websocket_snapshot();
+    if counters.open == 0 && counters.upgrades == 0 && counters.upgrade_failures == 0 {
+        return;
+    }
+    println!(
+        "websocket: {} upgrade(s), {} open at stop, {} failed after the switch",
+        counters.upgrades, counters.open, counters.upgrade_failures
+    );
+}
+
 /// The one line of slot-contention report, as a string.
 ///
 /// Its own function because it is a format, not a side effect: the numbers are what a

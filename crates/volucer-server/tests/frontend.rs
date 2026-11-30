@@ -323,6 +323,7 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
         ],
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     };
 
     let err = dispatcher
@@ -647,6 +648,7 @@ fn the_frame_codec_works_over_a_real_socket() {
             ],
             body: b"data".to_vec(),
             keep_conn: true,
+            websocket: None,
         })
         .expect("the front-end answered");
 

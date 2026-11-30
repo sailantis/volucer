@@ -626,6 +626,16 @@ pub(crate) fn check(
                      HTTP/2 hop; `Host` already does on HTTP/1.1)"
                 );
             }
+            // The one hop fact that decides whether a proxied WebSocket can exist at all, printed
+            // only when it was turned off: `true` is the default and saying nothing about it is the
+            // ordinary report. An operator who set `http2 = false` is looking for this line — it is
+            // the answer to "did my key reach the handshake".
+            if upstream.tls.as_ref().is_some_and(|tls| !tls.http2()) {
+                println!(
+                    "      http/2:            no (ALPN offers `http/1.1` alone, and every \
+                     ordinary request to this origin is HTTP/1.1 too)"
+                );
+            }
         }
         // Concurrency, because it is the first thing an operator tunes and the one place where
         // the answer differs between kinds for a reason that is invisible in the configuration.

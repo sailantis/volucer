@@ -232,6 +232,7 @@ fn serves_a_script_over_fastcgi() {
             params: params_for(&script, "GET", 0),
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         })
         .expect("php-cgi answered");
 
@@ -278,6 +279,7 @@ fn passes_the_request_body_through_as_stdin() {
             params: params_for(&script, "POST", body.len()),
             body,
             keep_conn: true,
+            websocket: None,
         })
         .expect("php-cgi answered");
 
@@ -313,6 +315,7 @@ fn a_status_header_from_the_script_is_preserved() {
             params: params_for(&script, "GET", 0),
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         })
         .expect("php-cgi answered");
 
@@ -340,6 +343,7 @@ fn a_missing_script_is_reported_by_the_backend_not_hung_on() {
             params: params_for(&missing, "GET", 0),
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         })
         .expect("php-cgi still answers with an error document");
 
@@ -429,6 +433,7 @@ echo "INPUT=", file_get_contents('php://input');
             params,
             body,
             keep_conn: true,
+            websocket: None,
         })
         .expect("php-cgi answered");
 
@@ -475,6 +480,7 @@ fn serves_a_script_over_a_named_pipe() {
             params: params_for(&script, "GET", 0),
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         })
         .expect("php-cgi answered over the pipe");
 

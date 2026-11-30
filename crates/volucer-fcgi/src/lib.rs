@@ -28,7 +28,7 @@ pub use cgi::{
 };
 pub use client::{
     parse_response, parse_response_headers, split_response_body, Client, Delivery, ParsedHeaders,
-    Relay, Request, Response, ResponseStream, MANAGEMENT_REQUEST_ID, REQUEST_ID,
+    Relay, Request, Response, ResponseStream, WebSocketEvent, MANAGEMENT_REQUEST_ID, REQUEST_ID,
 };
 pub use error::{FcgiError, Result};
 pub use message::{BeginRequest, EndRequest};

@@ -202,6 +202,12 @@ pub fn prepare_request<B>(
     forwarded_for: ForwardedFor,
     stripped: &[String],
 ) -> UpstreamRequest<B> {
+    // **Read before the filter loop, which removes the headers it needs.** A protocol switch is the
+    // one message allowed to carry `Connection: upgrade` and `Upgrade` across this hop; everywhere
+    // else they stay on the hop-by-hop list. See [`crate::upgrade`] for why the exception is one
+    // message rather than a mode.
+    let upgrade_token = crate::upgrade::requested_upgrade(&headers).map(str::to_owned);
+
     // Read before filtering: `Connection: X-Private` says `X-Private` is hop-local *for this
     // message*, so it has to be dropped along with the names above. Skipping this rule is how a
     // proxy leaks hop-local headers into the next hop.
@@ -249,6 +255,15 @@ pub fn prepare_request<B>(
     }
     drop(headers);
 
+    // **Constructed, not relayed.** The client's `Connection` may be `keep-alive, Upgrade`, and
+    // `keep-alive` is hop-local — forwarding it is the bug RFC 9110 §7.6.1 describes. Only the two
+    // headers the switch itself needs are written, and only for a request that asked for one.
+    if let Some(token) = upgrade_token.as_deref() {
+        for (name, value) in crate::upgrade::upgrade_request_headers(token) {
+            outgoing.insert(name, value);
+        }
+    }
+
     if let Some(address) = forwarded_for_value {
         // Appended under the default, so a client-supplied value survives *before* ours rather than
         // instead of it. Under `Replace` the loop above already discarded the client's, so this is
@@ -291,6 +306,10 @@ pub fn prepare_request<B>(
         version,
         headers: outgoing,
         body,
+        // Empty here: a request extension is carried by the caller, not derived from headers.
+        // `UpstreamClient::request` moves it onto the outgoing request, which is what keeps
+        // `hyper::ext::Protocol` alive for an extended `CONNECT` (RFC 8441).
+        extensions: hyper::http::Extensions::new(),
     }
 }
 
@@ -308,7 +327,16 @@ pub fn translate_response(response: UpstreamResponse) -> UpstreamResponse {
         mut headers,
         body,
         version,
+        extensions,
     } = response;
+
+    // **A granted switch is the one answer allowed to keep `Connection` and `Upgrade`.** Every
+    // other message has them removed, because they describe the hop and not the payload. Both are
+    // read before the filter loop, which would otherwise delete the very headers the client
+    // validates the handshake echo against — a `101` whose `Upgrade` was stripped is a
+    // browser-level failure with no server-side symptom.
+    let upgrade_pairs = crate::upgrade::upgrade_response_headers(&headers);
+    let granted = crate::upgrade::is_granted(&headers);
 
     let mut outgoing = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers.iter() {
@@ -321,11 +349,21 @@ pub fn translate_response(response: UpstreamResponse) -> UpstreamResponse {
     }
     headers = outgoing;
 
+    if granted {
+        for (name, value) in upgrade_pairs {
+            headers.insert(name, value);
+        }
+    }
+
     UpstreamResponse {
         status,
         headers,
         body,
         version,
+        // **Carried across, never rebuilt.** This is where a `101`'s `OnUpgrade` is, so a
+        // translation that produced a fresh map would strip the connection the caller needs to
+        // complete the handshake.
+        extensions,
     }
 }
 
@@ -1229,6 +1267,7 @@ mod tests {
                 .map_err(|never: std::convert::Infallible| match never {})
                 .boxed_unsync(),
             version: Version::HTTP_11,
+            extensions: hyper::http::Extensions::new(),
         })
     }
 
@@ -1549,5 +1588,78 @@ mod tests {
             // and looping here would turn that into a hang instead of a failure.
             Poll::Pending => panic!("these bodies never return Pending"),
         }
+    }
+
+    #[test]
+    fn a_switching_request_carries_only_the_two_headers_the_switch_needs() {
+        // The client's own `Connection: keep-alive, Upgrade` must not be relayed — `keep-alive` is
+        // hop-local — and the `Sec-WebSocket-*` headers must survive untouched, because they are
+        // ordinary end-to-end headers and this hop does not reimplement the handshake.
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive, Upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            "sec-websocket-key",
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
+
+        let outgoing = request(headers).headers;
+
+        assert_eq!(values(&outgoing, "connection"), vec!["upgrade"]);
+        assert_eq!(values(&outgoing, "upgrade"), vec!["websocket"]);
+        assert_eq!(
+            values(&outgoing, "sec-websocket-key"),
+            vec!["dGhlIHNhbXBsZSBub25jZQ=="],
+            "the key is end-to-end and must reach the origin unchanged"
+        );
+        assert_eq!(values(&outgoing, "sec-websocket-version"), vec!["13"]);
+    }
+
+    #[test]
+    fn a_granted_switch_keeps_the_headers_the_client_validates() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(
+            "sec-websocket-accept",
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        let outgoing = response(headers).headers;
+
+        assert_eq!(values(&outgoing, "connection"), vec!["Upgrade"]);
+        assert_eq!(values(&outgoing, "upgrade"), vec!["websocket"]);
+        assert_eq!(
+            values(&outgoing, "sec-websocket-accept"),
+            vec!["s3pPLMBiTxaQ9kYGzzhZRbK+xOo="],
+            "the accept value is computed by the origin and must not be rewritten here"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_response_still_has_no_upgrade_headers() {
+        // The regression this pins: the exception must be scoped to a `101`. An origin that echoes
+        // a stray `Upgrade` on a `200` must not have it relayed, because a browser reading one on a
+        // normal response is a connection the client may try to switch.
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        let outgoing = response(headers).headers;
+
+        assert!(!outgoing.contains_key("upgrade"));
+        assert!(!outgoing.contains_key("connection"));
+    }
+
+    #[test]
+    fn an_ordinary_request_still_has_no_upgrade_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(UPGRADE, HeaderValue::from_static("h2c"));
+        headers.insert("host", HeaderValue::from_static("example.test"));
+        let outgoing = request(headers).headers;
+
+        assert!(
+            !outgoing.contains_key("upgrade"),
+            "an `Upgrade` without `Connection: upgrade` is not a switch and must not cross the hop"
+        );
     }
 }

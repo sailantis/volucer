@@ -13,7 +13,7 @@ use crate::runtime::{
 
 use crate::resolution::{
     absolute_document_root, acme_authority, acme_cache, contention_line, endpoint, report_tls,
-    resolve_document_root, resolve_error_pages, resolve_sendfile,
+    report_websockets, resolve_document_root, resolve_error_pages, resolve_sendfile,
 };
 use crate::*;
 
@@ -78,13 +78,34 @@ pub(crate) fn serve(
     // reported before a port is occupied. One dispatcher serves both front-ends,
     // shared without a lock because each backend slot synchronises internally —
     // so two requests to two workers run at the same time.
-    let dispatcher = Dispatcher::from_config_in(
+    // **The connection registry is created here, before the dispatcher, because both need it.**
+    // The front-end accepts the sockets and fills it; the `websocket` call namespace publishes into it.
+    // `None` when no site configured an endpoint, which is what keeps the feature free for a
+    // deployment that does not use it ? no registry, no namespace, no branch taken.
+    //
+    // The bounds are taken from the **first** endpoint that configured one. A deployment with several
+    // endpoints on several sites gets one registry, so one set of bounds: the registry's cap is a
+    // process-wide socket budget rather than a per-endpoint one, which is the honest shape for the
+    // thing being bounded. Per-endpoint caps are enforced at the handshake, against each site's own
+    // `max_connections`, which is where they belong.
+    let connections = config
+        .sites
+        .values()
+        .find_map(|site| site.websockets.as_ref())
+        .map(|websocket| {
+            Arc::new(volucer_websocket::ConnectionRegistry::new(
+                websocket.registry_limits(),
+            ))
+        });
+
+    let dispatcher = Dispatcher::from_config_with_connections(
         &config,
         // The default site's routing, taken from the table rather than rebuilt: a widened
         // `[server]` list has to reach the dispatch path, and rebuilding the value here is how
         // one of the two would quietly get the default list instead.
         routing_of(sites.default_site()),
         &source.dir(),
+        connections.clone(),
     )?;
     for name in dispatcher.backend_names() {
         tracing::info!(backend = %name, "backend ready");
@@ -890,6 +911,7 @@ pub(crate) fn serve(
         let (_, requests, _, failed) = stats.snapshot();
         println!("http: {requests} request(s), {failed} failed");
         report_tls(&stats);
+        report_websockets(&stats);
     }
     if let Some(https) = https {
         let stats = Arc::clone(&https.stats());
@@ -897,6 +919,7 @@ pub(crate) fn serve(
         let (_, requests, _, failed) = stats.snapshot();
         println!("https: {requests} request(s), {failed} failed");
         report_tls(&stats);
+        report_websockets(&stats);
     }
 
     // The HTTP/3 listener, stopped after the TCP ones: a client that learned the UDP endpoint from

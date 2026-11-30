@@ -150,6 +150,21 @@ pub const METHODS: &[Method] = &[
     flat("jobs.push_batch", "jobs", "push_batch", true),
     flat("jobs.size", "jobs", "size", false),
     flat("jobs.pipelines", "jobs", "pipelines", false),
+    // WebSockets. `connections` and `channels` answer; the other three change something. Listed
+    // after `jobs` because that is the order a deployment's capabilities are described in, and
+    // because these are the only methods that reach something outside the process's configuration
+    // — a client on the other end of a socket.
+    flat("websocket.send", "websocket", "send", true),
+    flat("websocket.publish", "websocket", "publish", true),
+    flat("websocket.close", "websocket", "close", true),
+    flat("websocket.connections", "websocket", "connections", false),
+    flat("websocket.channels", "websocket", "channels", false),
+    flat("websocket.channelsOf", "websocket", "channelsOf", false),
+    // Membership. These are the one pair in this namespace that a *handler* uses rather than a
+    // producer: a connection joins a room because the application decided who this client is, and the
+    // registry has to learn it so that another connection's `publish` can reach it.
+    flat("websocket.join", "websocket", "join", true),
+    flat("websocket.leave", "websocket", "leave", true),
 ];
 
 impl Method {

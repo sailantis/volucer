@@ -35,6 +35,10 @@ volucer-observe.workspace = true
 volucer-metrics.workspace = true
 volucer-acme.workspace = true
 volucer-worker.workspace = true
+# The WebSocket protocol and the registry of live connections. The front-end owns the socket and this
+# crate says what came down it; the registry is shared with `volucer-server`'s `websocket` namespace,
+# which is why the type lives in a leaf crate neither of them owns.
+volucer-websocket.workspace = true
 # The worker-control routes answer JSON, which is the same document `workers.list` returns over the
 # worker channel — one encoder for both, so a field added to `WorkerStatus` appears in neither
 # answer twice. Already in the graph through `volucer-server`; naming it adds no crate.

@@ -191,6 +191,13 @@ pub struct ResolvedSite {
     /// and the site is what names them. `None` is the ordinary case and means only the deployment's
     /// limit applies.
     pub rate_limit: Option<crate::config::RateLimitConfig>,
+    /// This site's WebSocket endpoint, if it configured one.
+    ///
+    /// Carried on the resolved site for the reason every other field is: the request path must not
+    /// reach back into a `SiteConfig` a reload may have replaced, and the endpoint a handshake is
+    /// accepted under has to be the one the *same snapshot* declared. `None` is the ordinary case
+    /// and means the upgrade is not this site's to claim.
+    pub websockets: Option<crate::config::WebSocketConfig>,
 }
 
 /// The site table, with the `[server]` values it falls back to.
@@ -290,6 +297,9 @@ impl Sites {
             // here: it is consulted before the site is resolved, and a second copy of it would be a
             // second bucket for every client.
             rate_limit: None,
+            // The default site is `[server]`, which has no WebSocket table: an endpoint belongs to a
+            // named site with its own document root and backend.
+            websockets: None,
         };
         suppress_unused_static_layer(
             &mut default,
@@ -740,6 +750,10 @@ fn resolve_site(
         // make the site's own bucket a copy of the process-wide one, and a site that states nothing
         // would pay a second identical gate for no protection at all.
         rate_limit: site.rate_limit.clone(),
+        // Not inherited, like the rate limit above and for a related reason: an endpoint names a
+        // *path and a backend*, so a site that stated none cannot borrow another's and still mean
+        // the same thing ? its document root and its backend are its own.
+        websockets: site.websockets.clone(),
     }
 }
 

@@ -301,6 +301,7 @@ pub async fn compress_upstream(
     let UpstreamResponse {
         status,
         mut headers,
+        extensions,
         body,
         version,
     } = answer;
@@ -319,6 +320,7 @@ pub async fn compress_upstream(
         return Ok(UpstreamResponse {
             status,
             headers,
+            extensions,
             body: http_body_util::BodyExt::boxed_unsync(http_body_util::BodyExt::map_err(
                 collected,
                 std::io::Error::other,
@@ -347,6 +349,7 @@ pub async fn compress_upstream(
             Ok(UpstreamResponse {
                 status,
                 headers,
+                extensions,
                 body: crate::listener::body_of(compressed),
                 version,
             })
@@ -354,6 +357,7 @@ pub async fn compress_upstream(
         Outcome::Unchanged => Ok(UpstreamResponse {
             status,
             headers,
+            extensions,
             body: crate::listener::body_of(body),
             version,
         }),
@@ -954,6 +958,7 @@ mod tests {
         volucer_upstream::UpstreamResponse {
             status: hyper::StatusCode::OK,
             headers,
+            extensions: hyper::http::Extensions::new(),
             body: crate::listener::body_of(body),
             version: hyper::Version::HTTP_11,
         }

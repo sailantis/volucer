@@ -12,6 +12,11 @@ serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
+# The framing bounds a `[sites.*.websockets]` table names, as the types that enforce them. A *leaf*
+# crate with two dependencies and no runtime, taken here rather than duplicated because a bound the
+# configuration states and a bound the reader enforces must be one number: a second copy is a route
+# whose `max_frame_bytes` means one thing to the parser and another to the connection.
+volucer-websocket.workspace = true
 
 [features]
 default = []

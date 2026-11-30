@@ -31,6 +31,10 @@ volucer-lock.workspace = true
 # The queue trait and the in-memory driver, for the `jobs` namespace. A leaf crate like the other two:
 # the producer side of a queue is a registry entry, and the consumer side is the pool's own exchange.
 volucer-jobs.workspace = true
+# The WebSocket protocol and the registry of live connections, for the `websocket` namespace. A leaf
+# crate like the three above, and it has to be *the* leaf for the same reason: the front-end creates the
+# registry and this namespace publishes into it, so the type they share is the type neither owns.
+volucer-websocket.workspace = true
 # The fourth backend kind. This crate already held hyper's *server* types indirectly through
 # `volucer-http`, but the client is what a pooled origin connection needs, and a backend is the
 # thing that owns a connection pool — so it belongs here rather than in the listener, which only

@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use volucer_fcgi::{NameValuePairs, Request};
+use volucer_worker::message::WsKind;
 use volucer_worker::{BorrowedHeaders, Codec, Json, RequestHeader, RequestHeaderJson};
 
 #[cfg(test)]
@@ -43,6 +44,17 @@ pub struct BorrowedRequest<'a> {
     script_filename: Cow<'a, str>,
     https: bool,
     headers: RequestHeaderParams<'a>,
+    /// The WebSocket event this request reports, or `None` on every ordinary request.
+    ///
+    /// **Owned while everything else borrows**, and that asymmetry is deliberate. The other fields are
+    /// slices of the CGI environment because they are in it; this one is *not*, because it is not a
+    /// header — it is the event the front-end decided to ask about, and the environment has nowhere to
+    /// put it. So it travels in the `Request`'s own extensions and is copied here.
+    ///
+    /// It has to reach this struct at all: [`Self::draft`] is what the pool actually serializes, so a
+    /// field only on [`request_header`] would never be sent — which is what happened, and why every
+    /// event arrived at a worker as an ordinary HTTP request until a test read the worker's answer.
+    websocket: Option<volucer_worker::message::WebSocketEvent>,
 }
 
 impl<'a> BorrowedRequest<'a> {
@@ -65,6 +77,9 @@ impl<'a> BorrowedRequest<'a> {
             body_len,
             script_filename: &self.script_filename,
             https: self.https,
+            // Borrowed for the same reason the headers are: the JSON encoder only reads it, and the
+            // head is encoded before this struct is dropped.
+            websocket: self.websocket.as_ref(),
         }
     }
 }
@@ -113,6 +128,23 @@ pub fn borrowed_request(request: &Request) -> BorrowedRequest<'_> {
             None => false,
         },
         headers: RequestHeaderParams::new(params),
+        // An ordinary request carries no event, which is the answer for every request the two HTTP
+        // front-ends produce. Only the dispatcher's WebSocket path sets one, through
+        // [`Request::with_websocket`], because only it has a socket behind the request.
+        websocket: request.websocket().map(|event| {
+            let kind = match event.kind {
+                volucer_fcgi::WebSocketEvent::OPEN => WsKind::Open,
+                volucer_fcgi::WebSocketEvent::CLOSE => WsKind::Close,
+                // Three values, so this is the message rather than a guess: a fourth kind in the leaf
+                // crate without one here would be the only way to reach the fallthrough.
+                _ => WsKind::Message,
+            };
+            volucer_worker::message::WebSocketEvent {
+                connection: event.connection,
+                kind,
+                binary: event.binary,
+            }
+        }),
     }
 }
 
@@ -290,6 +322,10 @@ pub fn request_header(request: &Request) -> RequestHeader {
             Some((_, value)) => !value.eq_ignore_ascii_case(b"off") && !value.is_empty(),
             None => false,
         },
+        // This translation describes an HTTP request, so there is no event to describe. A WebSocket
+        // request is built by the dispatcher directly, from the registry and the socket, rather than
+        // through the CGI environment — which is what keeps "one request, one socket" true.
+        websocket: None,
     }
 }
 
@@ -428,6 +464,7 @@ mod tests {
             ]),
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         };
 
         let header = request_header(&request);
@@ -507,6 +544,7 @@ mod tests {
                 params: environment,
                 body: b"a body".to_vec(),
                 keep_conn: true,
+                websocket: None,
             };
 
             // `body_len` is absent on both: the channel stamps it in from the body it frames.

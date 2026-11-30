@@ -54,6 +54,7 @@ fn request_for(root: &Path, script_name: &str, marker: &str) -> Request {
         params: build_params(&info, &routing).expect("params build"),
         body,
         keep_conn: true,
+        websocket: None,
     }
 }
 

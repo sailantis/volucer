@@ -576,6 +576,7 @@ fn the_request_builder_reuses_its_buffers_across_requests() {
                 .collect(),
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         };
 
         let (count, _) = allocations(|| {
@@ -659,6 +660,7 @@ fn reading_a_response_does_not_spend_a_syscall_per_record_field() {
         params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     };
 
     let _ = READS.try_with(|count| count.set(0));
@@ -718,6 +720,7 @@ fn the_fastcgi_read_count_does_not_grow_with_the_number_of_records() {
             params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         };
 
         let _ = READS.try_with(|count| count.set(0));

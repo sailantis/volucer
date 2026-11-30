@@ -444,6 +444,7 @@ async fn send(origin: &Origin, settings: &Settings, body: String) -> Result<(), 
         version: hyper::Version::HTTP_11,
         headers,
         body: Full::new(Bytes::from(body)),
+        extensions: hyper::http::Extensions::new(),
     };
 
     let answered = tokio::time::timeout(settings.timeout, client.request(request))
