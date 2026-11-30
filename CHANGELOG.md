@@ -350,6 +350,10 @@ Read _Changed_ before upgrading. Two defaults flipped and one public field is go
 ### Security
 
 - **Dependency advisories.** Adds `cargo-deny` and resolves three vulnerabilities in the dependency graph.
+- **RUSTSEC-2026-0592 (`url`).** `url` 2.5.8 reached through `redis` overflowed the stack in
+  `Url::origin()` on a `blob:` URL nested deeply enough, which aborts rather than unwinds. Raised
+  to 2.5.9, where a `blob:` origin is opaque unless its inner scheme is `http`, `https` or `file`,
+  and the recursion is gone.
 - **HTTP/3 header limits.** Header-section size is bounded to mitigate the unpatched `h3` amplification issue (hyperium/h3#379).
 - **PEM parser advisory.** RUSTSEC-2025-0134 (unmaintained PEM parser) is recorded in `deny.toml`. Migration to `rustls-pki-types` is tracked separately.
 

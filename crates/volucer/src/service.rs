@@ -4,20 +4,20 @@
 //!
 //! Windows has no signals. A service is a process the Service Control Manager started, and the only
 //! way to speak to it is the handler it registers with `RegisterServiceCtrlHandlerExW`: the SCM
-//! calls that function with a `SERVICE_CONTROL_*` code. The vocabulary is small ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â five standard
-//! codes plus custom codes 128ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“255 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and none of them means "reload a file" or "replace your
+//! calls that function with a `SERVICE_CONTROL_*` code. The vocabulary is small — five standard
+//! codes plus custom codes 128–255 — and none of them means "reload a file" or "replace your
 //! workers", so this module maps them onto volucer's three verbs explicitly:
 //!
 //! | Control | Verb | Why that one |
 //! |---|---|---|
 //! | `STOP` (1) | [`Verb::Stop`] | what `sc stop`, `net stop` and the services console send |
 //! | `PRESHUTDOWN` (4) | [`Verb::Stop`] | the machine is going down; drain rather than vanish |
-//! | `PARAMCHANGE` (6) | [`Verb::Reload`] | the file changed ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â this *is* `SIGHUP`, and the one control that is genuinely a reload |
+//! | `PARAMCHANGE` (6) | [`Verb::Reload`] | the file changed — this *is* `SIGHUP`, and the one control that is genuinely a reload |
 //! | `INTERROGATE` (7) | answered directly | the SCM polling for health; must always succeed |
 //! | `UserEvent(128)` | [`Verb::Roll`] | the `SIGUSR2` equivalent: `sc control volucer 128` |
 //!
 //! **`PRESHUTDOWN` is deliberately not the roll.** It is only ever sent while the machine is
-//! shutting down ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the worst possible moment to replace the processes serving traffic ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and never
+//! shutting down — the worst possible moment to replace the processes serving traffic — and never
 //! when an operator wants to deploy. Custom code 128 is reachable on demand and keeps the documented
 //! rule that each verb has exactly one meaning.
 //!
@@ -28,12 +28,12 @@
 //! # The trap: the SCM kills a stop after 5 seconds unless told not to
 //!
 //! `WaitToKillServiceTimeout` is the registry value the SCM uses as its patience when a service is
-//! stopped through the services console, and it is 5000 ms by default ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â measured on the development
+//! stopped through the services console, and it is 5000 ms by default — measured on the development
 //! machine, and not a value this code may assume. Volucer's own `DEFAULT_SHUTDOWN_TIMEOUT_MS` is
 //! 30 000 ms.
 //!
 //! A handler that simply blocks until the drain finishes is therefore killed at five seconds, six
-//! times before its own budget expires, and the requests it was draining are truncated ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the exact
+//! times before its own budget expires, and the requests it was draining are truncated — the exact
 //! failure the budget exists to prevent, appearing only under load. The fix is the documented
 //! protocol: while the drain runs, report `STOP_PENDING` with an advancing `checkpoint` and a
 //! `wait_hint`, and the SCM waits up to **125 s** instead. [`Report::begin_stopping`] is that thread.
@@ -49,7 +49,7 @@
 //! # No console means no console events, and no stderr
 //!
 //! Control events are never delivered to a process without a console, so the console handler must
-//! not be installed here or two paths race for the stop flag ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that is what [`is_service_process`]
+//! not be installed here or two paths race for the stop flag — that is what [`is_service_process`]
 //! is for. A service's `stderr` also has nowhere to go, which is why the log sink is a configuration
 //! key rather than an assumption; see `docs/11-OPERATIONS.md`.
 
@@ -90,7 +90,7 @@ const STOP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 ///
 /// The drain budget rather than a small number: the hint is what the services console shows a human
 /// and what the SCM uses to judge a service stuck, so claiming the whole budget is the honest
-/// answer ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â that is how long volucer may legitimately take.
+/// answer — that is how long volucer may legitimately take.
 const STOP_WAIT_HINT: Duration = Duration::from_secs(30);
 
 define_windows_service!(ffi_service_main, service_main);
@@ -167,7 +167,7 @@ fn service_main(_arguments: Vec<OsString>) {
 ///
 /// One value rather than a handle passed around, because the same three facts are reported from
 /// three places: the boot reports `START_PENDING` then `RUNNING`, the stop starts the reporter
-/// thread, and the exit reports `STOPPED`. Sharing them also keeps the checkpoint monotonic ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â two
+/// thread, and the exit reports `STOPPED`. Sharing them also keeps the checkpoint monotonic — two
 /// independent counters would each start at 1, and the SCM treats a repeated checkpoint as stuck.
 ///
 /// `Clone` because the handler closure and the boot both hold one; every field is already shared.
@@ -248,7 +248,7 @@ impl Report {
     /// blocking to report would stall the very work being reported on.
     ///
     /// **This is the whole reason the drain survives.** Without an advancing `STOP_PENDING` the SCM
-    /// gives up after `WaitToKillServiceTimeout` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â 5 s by default ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and kills the process, truncating
+    /// gives up after `WaitToKillServiceTimeout` — 5 s by default — and kills the process, truncating
     /// requests that had a 30 s budget.
     fn begin_stopping(&self) {
         if self.draining.swap(true, Ordering::SeqCst) {
@@ -292,7 +292,7 @@ fn serve_as_service(report: &Report, config: Option<&Path>) -> ServiceResult<()>
         | ServiceControlAccept::PARAM_CHANGE;
 
     // **Registered before anything slow happens.** The SCM allows 30 s for this, and a service that
-    // has not registered a handler cannot be asked what it is doing ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â or told to stop.
+    // has not registered a handler cannot be asked what it is doing — or told to stop.
     //
     // The name is the one the service was installed with, taken from what `run` stored rather than
     // from this module's default: the SCM matches the registered handler to the service's entry, so a
@@ -310,8 +310,8 @@ fn serve_as_service(report: &Report, config: Option<&Path>) -> ServiceResult<()>
     );
 
     // **`RUNNING` is reported from `serve`'s own startup line**, through this cell, and not from
-    // here. Everything between this point and that line can fail ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the ports, the pools, the call
-    // plane ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and a service reported `RUNNING` while a backend is still starting would make
+    // here. Everything between this point and that line can fail — the ports, the pools, the call
+    // plane — and a service reported `RUNNING` while a backend is still starting would make
     // `sc start` return success for a server that is about to exit. The cell is what lets the one
     // process that knows when it is serving say so.
     let ready = report.clone();
@@ -366,7 +366,7 @@ fn name_for_registration() -> String {
 /// Answer one control from the SCM.
 ///
 /// **`NoError` means "understood and handled."** Returning it for something unimplemented tells the
-/// SCM the service accepts a control it does not ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â which is how `sc pause` starts appearing to work.
+/// SCM the service accepts a control it does not — which is how `sc pause` starts appearing to work.
 fn handle_control(report: &Report, control: ServiceControl) -> ServiceControlHandlerResult {
     match control {
         // The SCM polling for health. Mandatory: a service that refuses it is shown as "not
@@ -412,7 +412,7 @@ fn handle_control(report: &Report, control: ServiceControl) -> ServiceControlHan
 /// Hand a verb to the running server.
 ///
 /// Through [`try_verb`] rather than a captured value, because the handler is registered before
-/// `serve` has built the verbs ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the SCM allows 30 s for the registration, which is less than an
+/// `serve` has built the verbs — the SCM allows 30 s for the registration, which is less than an
 /// application boot. A verb that arrives before they exist cannot be delivered; the stop case is the
 /// one that matters and [`Report::begin_stopping`] has already told the SCM it is in progress, so the
 /// server's own shutdown flag is the only thing left to set.
@@ -431,8 +431,8 @@ fn deliver(verb: Verb) {
 
 /// `volucer service install`: register this binary with the SCM.
 ///
-/// The SCM API rather than `sc create`, which avoids the `binPath=` quoting rules ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a space in
-/// `C:\Program Files\ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦` is where a hand-written install line usually breaks ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and turns a failure
+/// The SCM API rather than `sc create`, which avoids the `binPath=` quoting rules — a space in
+/// `C:\Program Files\…` is where a hand-written install line usually breaks — and turns a failure
 /// into an `io::Error` with a real code rather than parsed English.
 pub fn install(
     name: &str,
@@ -520,7 +520,7 @@ fn create_service(
 ///
 /// `-c` is made **absolute**, because a service's working directory is `C:\Windows\System32`: a
 /// relative `-c volucer.toml` would resolve against that and the service would start with the wrong
-/// configuration ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â or none, which looks like a broken service rather than a bad path.
+/// configuration — or none, which looks like a broken service rather than a bad path.
 fn launch_arguments(name: &str, config: Option<&Path>) -> Result<Vec<OsString>, String> {
     let mut args: Vec<OsString> = vec!["service".into(), "run".into()];
     if name != DEFAULT_SERVICE_NAME {
@@ -555,7 +555,7 @@ pub fn uninstall(name: &str) -> Result<(), String> {
         .map_err(|err| open_hint(err, name))?;
 
     // A service whose process is still running cannot be removed, and stopping it is what an
-    // operator means by "uninstall" ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â so it happens here rather than as a separate step, and the
+    // operator means by "uninstall" — so it happens here rather than as a separate step, and the
     // command is then correct from either state.
     if service
         .query_status()
@@ -606,7 +606,7 @@ pub fn control(name: &str, verb: Verb) -> Result<(), String> {
                 .map_err(|err| open_hint(err, name))?;
             // `PARAMCHANGE` is a *standard* control, and `ControlService` delivers both standard and
             // user codes through the same call. `windows-service` has no dedicated method for it, so
-            // it goes through `notify` with the standard code ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â documented below, because using a
+            // it goes through `notify` with the standard code — documented below, because using a
             // user-code type for a standard code is exactly the sort of thing that needs saying.
             service
                 .notify(param_change())
@@ -636,7 +636,7 @@ pub fn control(name: &str, verb: Verb) -> Result<(), String> {
 /// The roll, as the crate's `UserEventCode`.
 ///
 /// `from_unchecked` because the range cannot be checked in a `const`, and 128 is documented as legal
-/// (128ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“255) ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â pinned by a test below, so a typo cannot reach the SCM.
+/// (128–255) — pinned by a test below, so a typo cannot reach the SCM.
 fn roll() -> UserEventCode {
     // SAFETY: 128 is inside the documented 128..=255 user-defined range.
     unsafe { UserEventCode::from_unchecked(ROLL_CONTROL) }
@@ -753,7 +753,7 @@ mod tests {
     ///
     /// Checked against the constant rather than trusted: `UserEventCode::from_unchecked` accepts
     /// anything, so a wrong number here would be delivered to the handler as an unknown *user* code
-    /// and be refused ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a reload that silently does nothing.
+    /// and be refused — a reload that silently does nothing.
     #[test]
     fn param_change_is_the_standard_code() {
         assert_eq!(6, param_change().to_raw());
@@ -762,7 +762,7 @@ mod tests {
     /// The config path is given to the SCM as an absolute path.
     ///
     /// A service's working directory is `C:\Windows\System32`, so a relative `-c volucer.toml` would
-    /// resolve against that and the service would start with the wrong configuration ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â or none.
+    /// resolve against that and the service would start with the wrong configuration — or none.
     #[test]
     fn the_config_path_is_made_absolute() {
         let args = launch_arguments("volucer", Some(Path::new("volucer.toml"))).unwrap();
@@ -782,7 +782,7 @@ mod tests {
     /// A service installed under another name is told its name.
     ///
     /// The SCM matches the registered handler to the service's name, so a mismatch means every
-    /// control is refused ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the service starts and then cannot be stopped.
+    /// control is refused — the service starts and then cannot be stopped.
     #[test]
     fn a_custom_name_reaches_the_command_line() {
         let args = launch_arguments("volucer-site", None).unwrap();
@@ -801,7 +801,7 @@ mod tests {
     ///
     /// The boot window: the handler is registered first because the SCM allows only 30 s, while the
     /// verbs need `serve` to have built the pools. A service that *dropped* `STOP` during a slow boot
-    /// could not be stopped at all ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the one moment an operator needs it to work.
+    /// could not be stopped at all — the one moment an operator needs it to work.
     #[test]
     fn a_stop_during_the_boot_is_not_dropped() {
         let report = report();
@@ -821,7 +821,7 @@ mod tests {
 
     /// The `volucer` binary this test binary sits beside.
     ///
-    /// `CARGO_BIN_EXE_volucer` is only defined for *integration* tests Ã¢â‚¬â€ a unit test inside the
+    /// `CARGO_BIN_EXE_volucer` is only defined for *integration* tests — a unit test inside the
     /// binary's own crate is compiled into that binary, so it cannot name itself. The test executable
     /// lives at `target/<profile>/deps/<name>-<hash>.exe`, and cargo puts the binary next to `deps`,
     /// so two `..` steps is the binary. Returned rather than panicking so a layout change is one
@@ -844,7 +844,7 @@ mod tests {
     ///
     /// This is the path a person reaches by typo, and the only half of the service that can be
     /// verified without elevation: creating any service is a write to the SCM's database, which needs
-    /// an administrator's token Ã¢â‚¬â€ measured, `service install --user` is refused with
+    /// an administrator's token — measured, `service install --user` is refused with
     /// `ERROR_ACCESS_DENIED` exactly as the system-account path is. A test that skipped on a
     /// non-elevated runner would never run on CI either, which is worse than not having one.
     ///

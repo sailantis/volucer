@@ -14,11 +14,17 @@
 // The SDK is a checkout of its own, either named by the test or found beside this repository. The
 // Rust side has the same rule in `volucer_testkit::sdk_dir`, and one env var for both means a test
 // that finds the SDK and a worker that loads it cannot disagree about which one.
+//
+// **The checked-in `autoload.php`, not `vendor/autoload.php`.** The SDK ships its own PSR-4 loader
+// so that `php example/worker.php` works on a fresh clone with no `composer install`, and CI never
+// runs one: the checkout step fetches the repository, which has no `vendor/` at all. A fixture that
+// required the composer file was therefore a hard failure in CI and a pass only on a machine that
+// had happened to install dependencies.
 $sdk = getenv('VOLUCER_SDK_DIR');
 if ($sdk === false || $sdk === '') {
     $sdk = __DIR__ . '/../../../../../volucer-php-sdk';
 }
-require rtrim($sdk, '/\\') . '/vendor/autoload.php';
+require rtrim($sdk, '/\\') . '/autoload.php';
 
 $log = getenv('VOLUCER_EVENT_LOG');
 if ($log === false || $log === '') {

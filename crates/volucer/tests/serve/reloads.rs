@@ -1,33 +1,26 @@
 //! Reloading, ACME and the TLS surface.
 //!
-//! Everything that needs `SIGHUP`, and therefore everything that is `#[cfg(unix)]`. The signal is
-//! declared through a local `extern "C"` block rather than a dependency's re-export — see
-//! `signal`'s comment — and the TLS client reads which certificate a handshake was actually
-//! presented with, which is the only way to assert that a reload installed the right one.
-
-/// Send a signal to a running server, on a platform that has that signal.
-///
-/// `None` on Windows, where the test is skipped with a reason rather than failing: there is no
-/// `SIGHUP` and no equivalent, so "reload by signal" is not something a Windows build can be
-/// asked to do. The skip is *stated* for the same reason the restart-only list is — a capability
-/// that is absent should say so rather than look untested.
-#[cfg(unix)]
-fn signal(child: &Child, signal: i32) -> Option<()> {
-    // `child.id()` is a `u32` in Rust but a `pid_t` (`i32`) to the kernel, and a pid above
-    // `i32::MAX` is not a thing Linux produces.
-    let pid = i32::try_from(child.id()).ok()?;
-    let rc = unsafe { libc_kill(pid, signal) };
-    (rc == 0).then_some(())
-}
+//! Everything that needs `SIGHUP`, and therefore everything that is `#[cfg(unix)]`. The TLS client
+//! reads which certificate a handshake was actually presented with, which is the only way to assert
+//! that a reload installed the right one.
+//!
+//! The signal helpers live in `harness` rather than here, because `cli` needs them too: a
+//! `SIGHUP` reload is a subject of this module, but `serve_and_reload_follow_includes` is a
+//! `conf.d` test that happens to reload. Both reach the same one definition.
 
 #[cfg(unix)]
-extern "C" {
-    /// `kill(2)`, declared here rather than reaching through another crate's re-export of `libc`.
-    /// `libc` is in the dependency graph transitively but is not a direct dependency of this crate,
-    /// and a test that borrowed another crate's re-export would break when that crate changed.
-    #[link_name = "kill"]
-    fn libc_kill(pid: i32, signal: i32) -> i32;
-}
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::net::TcpStream;
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use crate::harness::*;
 
 /// Wait until at least `want` ACME account files exist, and return the distinct names.
 ///
@@ -178,8 +171,6 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
 #[cfg(unix)]
 #[test]
 fn a_fileless_deployment_survives_a_reload_unchanged() {
-    const SIGHUP: i32 = 1;
-
     require_binary!(binary);
 
     let root = std::env::temp_dir().join(format!("volucer-fileless-reload-{}", std::process::id()));
@@ -243,8 +234,6 @@ fn a_fileless_deployment_survives_a_reload_unchanged() {
 #[cfg(unix)]
 #[test]
 fn sighup_reloads_the_running_configuration_and_a_bad_file_changes_nothing() {
-    const SIGHUP: i32 = 1;
-
     require_binary!(binary);
 
     let root = std::env::temp_dir().join(format!("volucer-reload-{}", std::process::id()));
@@ -370,8 +359,6 @@ fn sighup_reloads_the_running_configuration_and_a_bad_file_changes_nothing() {
 #[cfg(unix)]
 #[test]
 fn one_sighup_reloads_a_certificate_and_a_site_together() {
-    const SIGHUP: i32 = 1;
-
     require_binary!(binary);
 
     let root = std::env::temp_dir().join(format!("volucer-cert-site-{}", std::process::id()));
@@ -511,8 +498,6 @@ fn one_sighup_reloads_a_certificate_and_a_site_together() {
 #[test]
 fn a_reload_keeps_the_certificate_that_was_issued() {
     use rustls_acme::CertCache;
-
-    const SIGHUP: i32 = 1;
 
     require_binary!(binary);
 
@@ -654,8 +639,6 @@ fn a_reload_keeps_the_certificate_that_was_issued() {
 #[test]
 fn a_reload_picks_up_a_renewed_named_certificate_while_issuance_stays() {
     use rustls_acme::CertCache;
-
-    const SIGHUP: i32 = 1;
 
     require_binary!(binary);
 
@@ -1105,8 +1088,6 @@ fn an_acme_configured_server_serves_its_cached_certificate() {
 #[cfg(unix)]
 #[test]
 fn sighup_reopens_the_access_log_after_a_rotation() {
-    const SIGHUP: i32 = 1;
-
     require_binary!(binary);
     let root = std::env::temp_dir().join(format!("volucer-logrotate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

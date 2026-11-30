@@ -1811,9 +1811,16 @@ origin = "unix:{}"
         );
         let config = Config::from_toml(&text).expect("parses");
         let warnings = inspect(&config, root.path());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Counted by subject rather than by `warnings.len()`: this configuration is also handed
+        // the client's own `X-Forwarded-For`, so it carries a warning of its own. What this test
+        // is about is that the missing socket is reported *once*.
+        let missing: Vec<_> = warnings
+            .iter()
+            .filter(|warning| warning.message.contains("nothing is listening"))
+            .collect();
+        assert_eq!(missing.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0].message.contains("nothing is listening"),
+            missing[0].message.contains("nothing-here.sock"),
             "{warnings:?}"
         );
     }

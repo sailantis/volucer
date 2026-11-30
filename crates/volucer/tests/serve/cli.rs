@@ -4,7 +4,11 @@
 //! These are the tests that run the binary and read what it printed, which is the only way to
 //! assert on a command-line surface at all.
 
+#[cfg(unix)]
+use std::path::Path;
 use std::process::Command;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use crate::harness::*;
 
@@ -608,8 +612,6 @@ fn check_refuses_an_include_cycle() {
 #[cfg(unix)]
 #[test]
 fn serve_and_reload_follow_includes() {
-    const SIGHUP: i32 = 1;
-
     require_binary!(binary);
     let root = std::env::temp_dir().join(format!("volucer-serve-includes-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

@@ -38,17 +38,18 @@ fn fixture_worker() -> PathBuf {
 
 /// Why this test cannot run here, if it cannot.
 ///
-/// Stricter than [`harness::skip_reason`] in one respect that matters: the fixture needs the SDK's
-/// **autoloader**, not merely `example/worker.php`, so a checkout that was never `composer install`ed
-/// is reported as a skip rather than as a worker that exits during the handshake.
+/// The SDK ships a checked-in `autoload.php`, so a bare checkout is enough to load it — CI checks the
+/// repository out and never runs `composer install`. The check below is therefore for the checkout
+/// *itself* being absent, which is a skip, rather than for a missing `vendor/` directory, which CI
+/// would never produce.
 fn skip_reason() -> Option<String> {
     if let Some(reason) = harness::skip_reason() {
         return Some(reason);
     }
-    let autoload = harness::sdk_dir().join("vendor").join("autoload.php");
+    let autoload = harness::sdk_dir().join("autoload.php");
     if !autoload.is_file() {
         return Some(format!(
-            "the SDK's autoloader is not at {} — run `composer install` in the SDK checkout",
+            "the SDK is not at {} — set VOLUCER_SDK_DIR to a checkout",
             autoload.display()
         ));
     }

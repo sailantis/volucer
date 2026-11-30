@@ -3406,6 +3406,7 @@ mod tests {
                 params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
                 body: Vec::new(),
                 keep_conn: true,
+                websocket: None,
             }
         }
 
@@ -3552,6 +3553,7 @@ mod tests {
             params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
             body: Vec::new(),
             keep_conn: true,
+            websocket: None,
         };
 
         let started = Instant::now();

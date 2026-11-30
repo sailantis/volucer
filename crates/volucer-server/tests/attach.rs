@@ -412,6 +412,7 @@ fn get(uri: &str) -> Request {
         params: build_params(&info, &routing).expect("params build"),
         body: Vec::new(),
         keep_conn: true,
+        websocket: None,
     }
 }
 
@@ -459,6 +460,7 @@ fn attach_config(relay: String, workers: u32, max_requests: Option<u64>) -> Atta
         ready_timeout_ms: None,
         restart_limit: None,
         restart_backoff_ms: None,
+        strip_headers: Vec::new(),
     }
 }
 

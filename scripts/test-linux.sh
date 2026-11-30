@@ -8,11 +8,11 @@
 #
 #  - `tests/attach.rs` is `#![cfg(unix)]`. `AF_UNIX` sockets and `pcntl_fork` are the mechanisms the
 #    feature is made of, so the file does not compile on Windows at all. An editing mistake inside it
-#    is therefore not a failing test â€” it is a file the Windows build silently never reads. That
+#    is therefore not a failing test — it is a file the Windows build silently never reads. That
 #    happened: a stale `AttachConfig` literal and a moved binding lived in it for a whole change,
 #    and only showed up here.
 #  - The PHP SDK's fork tests skip themselves without `ext-pcntl`, which does not exist on Windows.
-#    Those are the tests for the hand-over rules â€” `rename()` publication, inode ownership,
+#    Those are the tests for the hand-over rules — `rename()` publication, inode ownership,
 #    successor detection.
 #
 # WSL2 is a real Linux kernel, so it fixes both. It is not a substitute for CI on Linux; it is what

@@ -181,6 +181,7 @@ fn a_pool_bound_to_unix_sockets_serves_the_same_bytes() {
         services: Vec::new(),
         overlap_slots: None,
         drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
 
     let mut pool = CgiPool::start("unix-test", &config).expect("a unix-socket pool starts");
@@ -321,6 +322,7 @@ fn a_dead_unix_socket_slot_is_replaced_on_the_same_path() {
         services: Vec::new(),
         overlap_slots: None,
         drain_timeout_ms: None,
+        strip_headers: Vec::new(),
     };
 
     let mut pool = CgiPool::start("unix-restart", &config).expect("pool starts");

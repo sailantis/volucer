@@ -8,10 +8,14 @@ use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use volucer_fcgi::{message::BeginRequest, nvpair, protocol::RecordType, record};
 
 use crate::harness::*;
+#[cfg(unix)]
+use crate::origins::TestOrigin;
 
 #[test]
 fn serve_answers_an_http_request_and_a_fastcgi_request_at_once() {

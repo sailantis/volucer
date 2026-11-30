@@ -481,6 +481,35 @@ pub(crate) fn io_err(err: volucer_fcgi::FcgiError) -> std::io::Error {
     }
 }
 
+/// `SIGHUP`, by number rather than through a constant: `[cfg(unix)]` code only, like `signal`.
+#[cfg(unix)]
+pub(crate) const SIGHUP: i32 = 1;
+
+/// Send a signal to a running server, on a platform that has that signal.
+///
+/// `None` on Windows, where the test is skipped with a reason rather than failing: there is no
+/// `SIGHUP` and no equivalent, so "reload by signal" is not something a Windows build can be
+/// asked to do. The skip is *stated* for the same reason the restart-only list is — a capability
+/// that is absent should say so rather than look untested.
+#[cfg(unix)]
+pub(crate) fn signal(child: &Child, signal: i32) -> Option<()> {
+    // `child.id()` is a `u32` in Rust but a `pid_t` (`i32`) to the kernel, and a pid above
+    // `i32::MAX` is not a thing Linux produces.
+    let pid = i32::try_from(child.id()).ok()?;
+    let rc = unsafe { libc_kill(pid, signal) };
+    (rc == 0).then_some(())
+}
+
+#[cfg(unix)]
+extern "C" {
+    /// `kill(2)`, declared here rather than reaching through another crate's re-export of `libc`.
+    /// `libc` is a direct dev-dependency of this crate, so the other suites call `libc::kill`
+    /// directly; this declaration stays because it is what the `SIGHUP` helpers above need and it
+    /// keeps `harness` free of a module import for one call.
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, signal: i32) -> i32;
+}
+
 /// A decoded response: status, headers and body.
 pub(crate) type Decoded = (u16, Vec<(String, String)>, String);
 

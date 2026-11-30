@@ -208,7 +208,7 @@ pub struct CertificateSet {
 ///
 /// A name and a key rather than a whole [`TlsConfig`], because everything else in that struct
 /// is a property of the [`rustls::ServerConfig`] rather than of the certificate — and those are
-/// **restart-only** (Â§ `tls.rs`'s module doc). Storing them here would invite a reload that
+/// **restart-only** (§ `tls.rs`'s module doc). Storing them here would invite a reload that
 /// appeared to apply them.
 #[derive(Debug, Clone)]
 pub struct ServerCertificate {

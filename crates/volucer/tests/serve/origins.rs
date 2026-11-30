@@ -18,7 +18,7 @@ use crate::harness::*;
 /// headers with one name, and to misbehave on demand — and it must need no interpreter on the host,
 /// which is the same reasoning that put the packaging into scripts so it could be tested without a
 /// tag. It also means this test runs on a machine with no PHP at all.
-struct TestOrigin {
+pub(crate) struct TestOrigin {
     address: String,
     received: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -29,7 +29,7 @@ impl TestOrigin {
     ///
     /// `response` is written verbatim after the request is read, so a test controls the status,
     /// the headers — including two with the same name — and the body.
-    fn start(response: &'static str) -> Self {
+    pub(crate) fn start(response: &'static str) -> Self {
         TestOrigin::start_after(response, Duration::ZERO)
     }
 
@@ -38,7 +38,7 @@ impl TestOrigin {
     /// That delay is what makes a *drain* observable: a response that is still on the origin when
     /// the stop signal arrives is a request in flight, and whether the client receives it whole is
     /// the difference between draining and cancelling.
-    fn start_after(response: &'static str, delay: Duration) -> Self {
+    pub(crate) fn start_after(response: &'static str, delay: Duration) -> Self {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind an origin on a free port");
         let address = listener.local_addr().expect("address").to_string();
@@ -79,12 +79,12 @@ impl TestOrigin {
         }
     }
 
-    fn origin_url(&self) -> String {
+    pub(crate) fn origin_url(&self) -> String {
         format!("http://{}", self.address)
     }
 
     /// Everything the origin received, as one blob per request.
-    fn requests(&self) -> Vec<String> {
+    pub(crate) fn requests(&self) -> Vec<String> {
         self.received
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -94,7 +94,7 @@ impl TestOrigin {
     }
 
     /// The first request, as text.
-    fn first_request(&self) -> String {
+    pub(crate) fn first_request(&self) -> String {
         self.requests()
             .into_iter()
             .next()

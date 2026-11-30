@@ -1,7 +1,7 @@
 //! Hosting volucer as a Windows service.
 //!
 //! This platform has no Service Control Manager, so there is nothing to host. The module still
-//! exists â€” and [`is_service_process`] still answers â€” because the signal path consults it on every
+//! exists — and [`is_service_process`] still answers — because the signal path consults it on every
 //! platform to decide whether a console handler belongs, and because `#[cfg]`-ing the *call sites*
 //! rather than this module would put the platform difference in a dozen places instead of two.
 //!
@@ -18,7 +18,7 @@ pub const DEFAULT_SERVICE_NAME: &str = "volucer";
 
 /// Whether this process was started by the Service Control Manager.
 ///
-/// Always `false` here â€” there is no SCM to be started by â€” which is what makes the signal path
+/// Always `false` here — there is no SCM to be started by — which is what makes the signal path
 /// install its console handler unconditionally on this platform.
 pub fn is_service_process() -> bool {
     false
