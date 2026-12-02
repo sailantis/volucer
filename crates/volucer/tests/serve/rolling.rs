@@ -364,20 +364,33 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
     });
     std::thread::sleep(Duration::from_millis(300));
 
-    // SAFETY: `kill` on a pid this test owns.
-    let sent = unsafe { libc::kill(server.child.id() as libc::pid_t, libc::SIGUSR2) };
-    assert_eq!(
-        sent,
-        0,
-        "SIGUSR2 could not be delivered: {}",
-        std::io::Error::last_os_error()
-    );
+    // A sweep is **one pass**, not a roll to completion: a slot holding a request is skipped and
+    // reported as `skipped_busy`, and the next sweep closes that gap. With load running, the first
+    // pass therefore replaces one slot and stops — so the test has to sweep again, which is what an
+    // operator or a supervisor does. Sending only one signal made this assert a roll that the
+    // design never promised, and it only passed when the second slot happened to be idle at the
+    // instant the sweep reached it.
+    let roll = |server: &mut Server| {
+        // SAFETY: `kill` on a pid this test owns.
+        let sent = unsafe { libc::kill(server.child.id() as libc::pid_t, libc::SIGUSR2) };
+        assert_eq!(
+            sent,
+            0,
+            "SIGUSR2 could not be delivered: {}",
+            std::io::Error::last_os_error()
+        );
+    };
 
-    // The roll is serial: two slots, `overlap_slots = 1`, and each successor has to boot a PHP
-    // tree before the previous one is retired. On a shared runner that is tens of seconds, so the
-    // bound is a liveness guard — a roll that never finishes — rather than a performance claim.
-    // Measured at 33-37 s on macOS CI, where the pre-existing 30 s failed intermittently.
+    roll(&mut server);
+
+    // A liveness bound, not a performance claim: a roll that never finishes is the bug, and a
+    // shared runner is entitled to be slow. Each pass is serial (`overlap_slots = 1`) and every
+    // successor boots a PHP tree before its predecessor retires.
     let deadline = Instant::now() + Duration::from_secs(120);
+    // Long enough that the previous pass has finished before the next signal, so this is a second
+    // *sweep* and not a second trigger: a signal arriving mid-pass marks the slot mid-replacement
+    // and the pass skips it, which is correct behaviour and no progress here.
+    let mut next_sweep = Instant::now() + Duration::from_secs(2);
     loop {
         let now = masters(&mut server);
         if now.len() == 2 && now.iter().all(|pid| !before.contains(pid)) {
@@ -388,6 +401,10 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
             "the roll did not replace both masters within 120 s: {before:?} -> {now:?}; stderr:\n{}",
             server.diagnostics()
         );
+        if Instant::now() >= next_sweep {
+            roll(&mut server);
+            next_sweep = Instant::now() + Duration::from_secs(2);
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 
