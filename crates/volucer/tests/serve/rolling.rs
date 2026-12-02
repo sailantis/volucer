@@ -292,12 +292,17 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
     )
     .expect("write the script");
 
+    // `drain_timeout_ms` is bounded so the wait below and the server's own worst case cannot be
+    // the same number. It defaults to `request_timeout_ms` (30 s), which is exactly this test's
+    // deadline, so a roll that legitimately spent its whole drain budget failed the assertion
+    // instead of the roll. Two seconds is far more than the 50 ms script needs to finish.
     let document_root = toml_string(&root.display().to_string());
     let config = format!(
         "[server]\ndefault_backend = \"cgi\"\nhttp = \"127.0.0.1:0\"\ndocument_root = {document_root}\n\
          \n[status]\nlisten = \"127.0.0.1:0\"\nallow = [\"workers.list\", \"workers.restart\"]\n\
          \n[backends.cgi]\nkind = \"spawn_cgi\"\nbinary = {binary:?}\nworkers = 2\n\
-         \nbind_host = \"127.0.0.1\"\nbase_port = {base_port}\n",
+         \nbind_host = \"127.0.0.1\"\nbase_port = {base_port}\n\
+         \ndrain_timeout_ms = 2000\n",
         binary = php_cgi.display().to_string(),
     );
     let config_path = root.join("volucer.toml");
