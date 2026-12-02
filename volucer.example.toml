@@ -477,6 +477,38 @@ fastcgi = "127.0.0.1:9080"
 # dotfiles = "deny"            # or "allow"; a denied dotfile answers 404
 # cache_control = "public, max-age=3600"
 # max_multirange_bytes = 1048576   # a multi-range answer is buffered, so it is capped
+#
+# Which extensions this layer answers for. A file named by NONE of them is served
+# exactly as before, so `deny` alone is strictly subtractive.
+#
+# [server.static_files.extensions]
+# deny = [".sql", ".env", ".bak"]  # 403 and no-store; the backend is not consulted
+# skip = [".php"]                  # handed to the backend, with no status from this layer
+# only = [".css", ".js", ".html"]  # serve these; hand everything else on
+#
+# `deny` refuses at the door, unlike RoadRunner's `forbid`, which forwards to PHP and
+# so protects nothing. `forbid` and `allow` are accepted as aliases with a warning.
+# `deny` beside `only` is refused (one extension cannot be both served and refused);
+# `skip` composes with either. See docs/04-STATIC-FILES.md.
+
+# ---------------------------------------------------------------------------
+# Re-run the workers when source files change: a development convenience.
+#
+# Present means on. `on_change = "roll"` is exactly SIGUSR2; "reload" is exactly
+# SIGHUP; "both" does one then the other; "log" only prints what matched, which is
+# how you confirm the patterns and directories actually fire.
+#
+# [server.reload]
+# dirs = ["app", "config", "views"]   # required; relative to this file's directory
+# interval_ms = 1000                  # 0 is refused (it would poll without sleeping)
+# patterns = [".php"]                 # extensions, not globs
+# recursive = true                    # RoadRunner defaults to false
+# ignore = ["vendor"]                 # directory NAMES, matched on a path component
+# on_change = "roll"
+# backends = ["app"]                  # default: the backends this site's routes name
+#
+# `[sites.<name>.reload]` overrides this key by key, and its roll reaches only the
+# backends it names. See docs/11-OPERATIONS.md, "Reloading on file changes".
 
 # ---------------------------------------------------------------------------
 # The access log: one line per completed request, written to its own file.

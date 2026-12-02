@@ -47,6 +47,7 @@ use hyper::{HeaderMap, Method, Response, StatusCode};
 
 use crate::error::HttpError;
 use crate::listener::{body_of, ResponseBody};
+use volucer_core::ExtensionVerdict;
 /// The boundary a multi-range answer declares its parts with.
 ///
 /// Fixed rather than random: a boundary only has to be something the parts do not
@@ -310,6 +311,19 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
         Resolution::Outside => return Plan::Forbidden,
     };
 
+    // **`deny` is decided first, before even the script guard**, because it is the only list that
+    // can only ever *refuse*. Putting it first is what makes `deny = [".php"]` answer `403` rather
+    // than the guard's quiet hand-over to the backend — the promise that a denied extension is
+    // never the application's business. No list can make a script be *served*: `skip` and `only`
+    // are decided after the guard, so they can only add to its refusal, never replace it.
+    //
+    // Checked on the *request* path (`owned.path`), matching the guard: a route root strips its
+    // prefix before joining, and what must be judged is the name the client asked for rather than
+    // the one the mount happens to hold. A directory index is the exception — see below.
+    if files.extensions.decide(owned.path.as_str()) == ExtensionVerdict::Deny {
+        return Plan::Forbidden;
+    }
+
     // A file a backend is meant to execute is never served from disk: sending
     // `index.php` as a file discloses its source, and `<?php …` is a valid
     // response body, so nothing downstream would notice. It goes to the
@@ -329,10 +343,36 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
         return Plan::NotAFile;
     }
 
+    // `skip` and `only`, after the guard so they cannot un-refuse a script. The directory index is
+    // the one exception and the reason this is not simply `return`: `/assets/` has no extension at
+    // all, so an allowlist would hand every directory to the application and stop `index.html`
+    // being served. The index is judged below, against its own name, as the file it is.
+    match files.extensions.decide(owned.path.as_str()) {
+        // `deny` already answered above, so this arm is unreachable — kept exhaustive rather than
+        // wildcarded so a future variant cannot be silently treated as "serve it".
+        ExtensionVerdict::Deny => return Plan::Forbidden,
+        // Skipped and outside-an-allowlist both hand the request on. They differ only in *why*,
+        // which is what a log line needs and a response does not.
+        ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => {
+            if !(files.config.directory_index && path.ends_with('/')) {
+                return Plan::NotAFile;
+            }
+        }
+        ExtensionVerdict::NotListed => {}
+    }
+
     // A directory URL is answered before anything else is stat-ed, because the
     // only file it can name is its own index.
     if files.config.directory_index && path.ends_with('/') {
         let index = resolved.join("index.html");
+        // The index is a file with its own extension, so it is judged by that extension rather
+        // than by the directory's (absent) one. `only = [".css"]` therefore does not serve
+        // `index.html`, which is the predictable answer, and `deny = [".html"]` refuses it.
+        match files.extensions.decide("index.html") {
+            ExtensionVerdict::Deny => return Plan::Forbidden,
+            ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => return Plan::NotAFile,
+            ExtensionVerdict::NotListed => {}
+        }
         return match measure(&index, owned.wanted.revalidating()) {
             Some((file, metadata)) => describe(index, metadata, file, owned, files),
             // A directory with no index is not a file, so PHP gets it — an
@@ -1378,6 +1418,7 @@ mod tests {
             document_root: root.to_path_buf(),
             server_port: Some(8080),
             script_extensions: volucer_core::ScriptExtensions::default(),
+            extensions: volucer_core::ExtensionPolicy::default(),
         }
     }
 
@@ -1577,6 +1618,7 @@ mod tests {
                 document_root: root.clone(),
                 server_port: Some(8080),
                 script_extensions: volucer_core::ScriptExtensions::default(),
+                extensions: volucer_core::ExtensionPolicy::default(),
             };
 
             let mut headers = HeaderMap::new();
@@ -2115,6 +2157,7 @@ mod tests {
             document_root: root.clone(),
             server_port: Some(8080),
             script_extensions: volucer_core::ScriptExtensions::default(),
+            extensions: volucer_core::ExtensionPolicy::default(),
         };
         let headers = no_headers();
 
@@ -2269,6 +2312,7 @@ mod tests {
                 document_root: root.clone(),
                 server_port: Some(8080),
                 script_extensions: volucer_core::ScriptExtensions::default(),
+                extensions: volucer_core::ExtensionPolicy::default(),
             };
             let plain = layer(&root, true);
 
@@ -2332,6 +2376,7 @@ mod tests {
                 document_root: root.clone(),
                 server_port: Some(8080),
                 script_extensions: volucer_core::ScriptExtensions::default(),
+                extensions: volucer_core::ExtensionPolicy::default(),
             };
 
             let mut headers = HeaderMap::new();

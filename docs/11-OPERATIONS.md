@@ -1,12 +1,11 @@
 # Operations
 
-This guide covers configuration reloads, reverse-proxy deployments, systemd, containers,
+This guide covers configuration reloads, reverse proxies, service and container deployment,
 and release operations.
 
 ## Reloading, deploying, and stopping
 
-Three distinct operations, three distinct verbs. They are separated because they mean
-different things and a deployment that conflates them either does not deploy or drops requests.
+These operations have different effects:
 
 | Verb                  | Signal               | What it does                                             | Drops a request? |
 | --------------------- | -------------------- | -------------------------------------------------------- | ---------------- |
@@ -14,9 +13,8 @@ different things and a deployment that conflates them either does not deploy or 
 | Roll application code | `SIGUSR2`            | Replaces the worker processes, keeping every address     | No               |
 | Stop                  | `SIGTERM` / `SIGINT` | Stops accepting, finishes in-flight requests, then exits | No               |
 
-**The signal column is Unix only.** Windows has no `SIGHUP`, `SIGUSR2` or `SIGTERM`, so nothing is
-delivered that way there. Every verb still exists, through a trigger that runs the same code — a
-console control event, an SCM control code, or the CLI:
+Signals apply only on Unix. Windows uses console events, Service Control Manager (SCM) control
+codes, or the CLI to run the same operations:
 
 | Verb                  | Windows console                 | Windows service                        |
 | --------------------- | ------------------------------- | -------------------------------------- |
@@ -25,31 +23,22 @@ console control event, an SCM control code, or the CLI:
 | Inspect the pools      | `volucer workers list`, or `GET /workers` | `volucer workers list` |
 | Stop                  | Ctrl-C / Ctrl-Break / console close | `sc stop`, `volucer service control … stop`, or machine shutdown |
 
-Two things in that table are worth stating plainly, because they are easy to get wrong:
+On Windows:
 
-- **Ctrl-C, Ctrl-Break and closing the console window are one trigger, not three.** `ctrlc` collapses
-  all five console control events into a single callback without inspecting the event type, so all
-  three do exactly the same thing. There is no distinct "Ctrl-Break" behaviour to document.
-- **A Windows *service* has no console**, so control events are never delivered to it. It is hosted
-  by the SCM instead, which delivers its own codes — see
-  [Running as a Windows service](#running-as-a-windows-service). That is why the two columns differ
-  rather than one being a subset of the other.
+- Ctrl-C, Ctrl-Break, and closing the console all invoke the same handler.
+- Services have no console; the SCM sends control codes instead. See
+  [Running as a Windows service](#running-as-a-windows-service).
 
-The roll's CLI and HTTP triggers are not a fallback for Windows: they are the documented way to roll
-from a script on any platform, and the reason the sweep is an HTTP route rather than a signal handler
-in the first place. What Windows cannot do with a signal is roll *without a caller* — there is no
-`kill` to send, so something has to run the command or the control.
+The CLI and HTTP roll triggers work on every platform. On Windows, a caller must invoke one;
+there is no signal that can trigger a roll.
 
-`SIGUSR1` is deliberately ignored with a warning. It means "reopen the log" in nginx, so a
-`logrotate` script written for nginx sends it; volucer reopens its access log on `SIGHUP` instead.
-Ignoring it explicitly is not cosmetic — an unregistered signal keeps its default action, which for
-`SIGUSR1` is to terminate the process.
+Volucer ignores `SIGUSR1` with a warning. Although nginx uses it to reopen logs, Volucer
+reopens its access log on `SIGHUP`. Explicitly ignoring `SIGUSR1` prevents its default
+termination behavior.
 
-**`SIGHUP` does not deploy application code.** It swaps configuration tables — sites,
-certificates, the rate limit, gRPC grants, which worker-control routes exist — and it leaves
-every PHP process exactly as it was. A `worker` or `spawn_cgi` slot keeps the code it loaded
-when it booted, which is the whole point of a persistent worker. Deploying new PHP means
-replacing those processes, and that is `SIGUSR2`.
+**`SIGHUP` reloads configuration, not application code.** It updates settings such as sites,
+certificates, rate limits, gRPC grants, and worker-control routes, but does not replace PHP
+processes. Use `SIGUSR2` to replace workers with processes running the new code.
 
 ### Reloading configuration
 
@@ -59,29 +48,24 @@ On Unix, send `SIGHUP`. Windows has no `SIGHUP` equivalent, so restart the serve
 kill -HUP $(pidof volucer)      # or: systemctl reload volucer
 ```
 
-Reloadable configuration is replaced as a single snapshot. New requests use the updated
-configuration; in-flight requests continue with the snapshot they started with. HTTP and
-FastCGI front ends share the same site configuration, so a reload applies to both.
+Configuration is replaced as one snapshot. New requests use it; in-flight requests keep
+their original snapshot. HTTP and FastCGI front ends share the site configuration.
 
 ### Rolling application code
 
-`SIGUSR2` replaces the application processes with whatever is now on disk, **without
-closing a listener and without dropping a request**:
+`SIGUSR2` replaces application processes with the code on disk without closing listeners or
+dropping in-flight requests:
 
 ```sh
 kill -USR2 $(pidof volucer)
 ```
 
-It sweeps every slot and replaces the ones that are **not serving a request**. A slot that is
-mid-request is left alone and reported, so:
+The sweep replaces idle slots and reports slots that are still handling requests:
 
-> **A sweep may not finish the roll in one pass.** Each sweep replaces the idle slots; the
-> busy ones are left for the next one. For a deployment under continuous load, run the sweep
-> again until it reports that nothing was skipped — or accept that the roll completes on the
-> next idle moment, which for a busy slot means the next deploy.
+> A sweep may not complete the roll in one pass. Repeat it until no busy slots are skipped,
+> or let those slots be replaced when they next become idle.
 
-Three triggers, one implementation. Every one of them runs the same sweep, so they cannot
-disagree about what an idle slot is:
+All three triggers run the same sweep:
 
 ```sh
 # 1. The signal, for a systemd unit or a supervisor.
@@ -95,12 +79,10 @@ volucer workers restart --config /etc/volucer/volucer.toml
 curl -f -XPOST http://127.0.0.1:2114/workers/restart
 ```
 
-`volucer workers restart` exits **non-zero when the sweep was accepted but is incomplete**, so
-a pipeline can loop on it; `--json` prints the per-backend report, which names the slots that
-were replaced, skipped as busy, or failed.
+`volucer workers restart` exits non-zero if the accepted sweep is incomplete. Use `--json` for
+the per-backend report of replaced, busy, or failed slots.
 
-**A sweep can be targeted**, which is what makes an in-place deploy cheap — recycling one pool
-instead of every application on the host leaves the others' OPcache warm:
+Target a backend or slot to roll only the required processes:
 
 ```sh
 volucer workers restart fpm          # one backend
@@ -109,10 +91,9 @@ volucer workers restart app.*        # every slot of app — the same as `app`
 volucer workers restart fpm,app      # two backends
 ```
 
-The slot number is the **pool-local** one `GET /workers` prints. Over HTTP the same selection is a
-repeatable query parameter: `POST /workers/restart?target=app&target=fpm`. A target that names no
-backend is refused before the request is sent, so a typo cannot look like a completed deploy; an
-unknown query parameter is a `400` for the same reason.
+Slot numbers are local to each pool, as shown by `GET /workers`. HTTP accepts repeated
+`target` parameters, for example `POST /workers/restart?target=app&target=fpm`. Unknown
+backends are rejected before sending the request; unknown query parameters return `400`.
 
 To see the numbers a targeted roll and a reset take, ask the same listener:
 
@@ -122,12 +103,10 @@ volucer workers list --wide                                     # adds the globa
 volucer workers list --json                                     # the route's own bytes, untouched
 ```
 
-The two indexes are different numbers on a deployment with more than one backend, and `--wide` is
-the table that prints both: **`workers restart app.3` takes the pool-local `slot`, `workers.reset 3`
-takes the global `index`**. The command exists rather than a documented `curl | jq` line because the
-images this server ships into are `scratch` and `distroless`, where there is no shell to pipe in and
-no `jq` to read the answer with. It needs `[status] allow = ["workers.list"]`, which is **not**
-implied by `workers.restart`.
+With multiple backends, `--wide` shows both indexes: `workers restart app.3` uses the
+pool-local `slot`, while `workers.reset 3` uses the global `index`. The command works in
+minimal images without a shell or `jq`. It requires `[status] allow = ["workers.list"]`;
+`workers.restart` does not grant list access.
 
 What each backend kind does:
 
@@ -140,33 +119,26 @@ What each backend kind does:
 | `external` (php-fpm) | runs the backend's `reload` command if the file names one; otherwise nothing — reported as *unmanaged* |
 | `upstream`           | restarts the origin **if** volucer supervises it; in-flight requests are lost |
 
-**A `spawn_cgi` sweep has no window in which a slot's address has no listener.** `php-cgi` binds its
-own socket and cannot share an address, so the successor is given a *versioned* one — `cgi.0.sock`
-becomes `cgi.0.g1.sock`, a pipe gains `.g1`, a TCP pool takes a free port above its range — and the
-old master keeps serving the requests it already accepted until its in-flight count reaches zero or
-`drain_timeout_ms` expires. That overlap doubles the processes of the slots it touches, so at most
-`overlap_slots` (default **1**) are handed over at a time: peak extra memory is one slot's tree, not
-the pool's. A slot whose successor cannot boot keeps serving its current generation and is reported
-`failed`.
+**`spawn_cgi` keeps the slot address available during a roll.** Because `php-cgi` cannot share
+a socket, its successor gets a versioned address (for example, `cgi.0.g1.sock`). The old
+master drains accepted requests until they finish or `drain_timeout_ms` expires. At most
+`overlap_slots` (default **1**) slots are replaced at once. If a successor fails to start, the
+current generation keeps serving and the slot is reported as `failed`.
 
-An **unsupervised** `attach` pool, and an `external` backend with no `reload`, are reported as
-_unmanaged_ with the reason, rather than counted as success; a supervised `attach` pool is rolled, and
-reports each slot it re-dialled as `replaced` (a new master answered) or `stale` (the same master
-did). See [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool). An `upstream`
-origin is the one kind that cannot be rolled without losing requests: it serves many at once and has
-no idle
-state, so the restart is announced and the origin's readiness gate is waited out before the sweep
-reports success.
+An unsupervised `attach` pool or an `external` backend without a `reload` command is reported
+as _unmanaged_. A supervised `attach` pool reports each re-dialed slot as `replaced` or
+`stale`. See [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
+Restarting an `upstream` origin can interrupt requests; Volucer announces the restart and
+waits for the origin's readiness check before reporting success.
 
 ### Stopping
 
-On `SIGTERM` (or Ctrl-C), Volucer stops accepting connections immediately, then lets the
-requests that are already in flight finish, up to `[server] shutdown_timeout_ms` (default
-30 s). Requests still running when that expires are abandoned and the count is logged at
-`warn`, so a truncated request can be traced to a deadline rather than to the application.
+On `SIGTERM` or Ctrl-C, Volucer stops accepting connections and lets in-flight requests
+finish for up to `[server] shutdown_timeout_ms` (default 30 s). It abandons remaining
+requests when the timeout expires and logs their count at `warn`.
 
-Give your supervisor a longer grace period than that deadline, or it will `SIGKILL` mid-drain
-and produce exactly the truncation the drain exists to avoid:
+Set the supervisor's grace period longer than this timeout to prevent it from sending
+`SIGKILL` before the drain completes:
 
 | Supervisor | Setting to check                                              |
 | ---------- | ------------------------------------------------------------- |
@@ -176,7 +148,7 @@ and produce exactly the truncation the drain exists to avoid:
 
 ### What a reload changes
 
-The following settings can be reloaded:
+These settings can be reloaded:
 
 - `[server.tls]` and `[sites.*.tls]` certificates and keys
 - `[sites.*]` `hosts`, `document_root`, `front_controller`, `script_extensions`,
@@ -193,7 +165,7 @@ The following settings can be reloaded:
   `header` are unchanged
 - `[status] allow`, in both directions
 
-The following settings require a restart. Volucer reports them during reload:
+These settings require a restart; Volucer reports them during reload:
 
 | Setting                                                 | Why it cannot be reloaded                                                                                                      |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -207,16 +179,15 @@ The following settings require a restart. Volucer reports them during reload:
 
 ### A reload is whole-or-nothing
 
-If configuration parsing or validation fails, Volucer logs the reason and continues serving
-with the previous configuration. It does not apply a partially valid configuration.
+If parsing or validation fails, Volucer logs the reason and keeps serving with the previous
+configuration. It never applies a partial configuration.
 
-Files named by `grpc_proto` are read as part of configuration loading. An unreadable file or
-a set of files that resolves to no services also causes the reload to fail.
+Configuration loading reads files named by `grpc_proto`. An unreadable file or a set of files
+that defines no services causes reload to fail.
 
-Files named by `include` are reread on every reload, so
-a drop-in edited in place takes effect on the next `SIGHUP` without touching the main
-configuration file. A missing file, an unreadable directory, or a cycle fails the reload and
-leaves the previous configuration serving — the same whole-or-nothing rule.
+Files named by `include` are reread on each reload, so edits take effect on the next `SIGHUP`.
+A missing file, unreadable directory, or include cycle fails the reload and leaves the previous
+configuration active.
 
 The site table and certificate table are applied independently, with sites applied first.
 If a certificate cannot be read, valid site changes can still take effect.
@@ -226,6 +197,143 @@ certificate table is rebuilt from configuration, then certificates issued by ACM
 registered again. This allows newly configured PEM files to load while keeping issued
 certificates active. If a name is no longer configured, its existing certificate remains
 registered. To migrate away from ACME, remove `[server.acme]` and restart the server.
+
+## Reloading on file changes
+
+`[server.reload]` watches source files and runs the configured action when they change. It is
+disabled unless configured, and is useful for development.
+
+```toml
+[server.reload]
+dirs     = ["app", "config", "views"]   # required; relative to the config file's directory
+on_change = "roll"                       # default: the same thing as SIGUSR2
+```
+
+This watches recursively every second for `.php` changes and rolls the backends used by the
+site's routes.
+
+### What a change does
+
+`on_change` selects an existing operation:
+
+| `on_change` | Runs | The same as |
+|---|---|---|
+| `"roll"` *(default)* | replace idle workers | `SIGUSR2`, `volucer workers restart` |
+| `"reload"` | re-read the configuration | `SIGHUP` |
+| `"both"` | reload, then roll | a config edit and a code edit in one save |
+| `"log"` | nothing; prints what matched | — |
+
+Use `"log"` to confirm that the watcher detects changes without taking action.
+
+`"reload"` rereads configuration for all sites. `"roll"` applies only to the selected site's
+backends.
+
+### Per site, and which backends
+
+`[server.reload]` provides defaults for the unnamed site.
+`[sites.<name>.reload]` overrides individual keys. By default, a site's roll targets the
+backends used by its routes and `default_backend`, leaving unrelated site pools untouched.
+
+```toml
+[sites.api.reload]
+dirs     = ["apps/api/src"]
+backends = ["api"]                # replaces the derived backend set
+```
+
+`volucer check` lists each site's target backends. Sites may share a backend; if both watchers
+roll it, the later sweep finds its slots already current.
+
+### Options
+
+| Key | Default | What it does |
+|---|---|---|
+| `dirs` | *(required)* | Directories to watch, relative to the config file |
+| `interval_ms` | `1000` | Poll interval; zero is invalid |
+| `patterns` | `[".php"]` | File extensions to watch |
+| `recursive` | `true` | Include subdirectories |
+| `ignore` | *(none)* | Directory names to skip |
+| `on_change` | `"roll"` | Action for detected changes |
+| `backends` | *(derived)* | `RespawnSelector` targets, e.g. `"app"`, `"app.3"`, `"fpm,app"` |
+
+Missing directories produce a warning but remain watched, so they work if created later.
+Unknown `backends` entries cause a startup error listing valid names.
+
+### How changes are detected
+
+The watcher polls `dirs` at each interval and compares file size and modification time. It
+does not depend on platform-specific event APIs.
+
+Each matching file requires one `stat` per tick, about 1.3 µs on the hardware in
+[Benchmarks](12-BENCHMARKS.md):
+
+```text
+   500 files   ≈  0.65 ms/tick     0.07% of a core at a 1 s interval
+ 2,000 files   ≈  2.6  ms/tick     0.26%
+10,000 files   ≈ 13    ms/tick     1.3%
+```
+
+Use `ignore` to exclude large directories such as `vendor`. In one measured tree, this reduced
+the watched files from 40,000 to 2,000. Windows has lower per-file cost because directory
+enumeration provides the metadata.
+
+Polling also works across network filesystems, NFS, macOS Docker bind mounts, and WSL, where
+event-driven notifications may be unreliable.
+
+Keep in mind:
+
+- Changes are detected by file size and modification time. An edit preserving both may be
+  missed on filesystems with coarse timestamps.
+- Changes found in one interval trigger one action, even if many files changed.
+
+### Reloading after a deploy, rather than after a save
+
+`[server.reload]` detects file changes by polling. A deployment hook can trigger a roll
+directly instead.
+
+The `post-merge` hook runs after a pull or merge updates the working tree; Git ignores its
+exit status. It runs for fast-forward, `--no-rebase`, `--rebase`, and squash pulls, but not
+for `git fetch`, pulls with no changes, or `git commit`. Use `post-checkout` for branch
+switches (`$3 = 1`; file restores use `$3 = 0`).
+
+Grant the route in the status configuration:
+
+```toml
+[status]
+listen = "127.0.0.1:2114"
+allow  = ["workers.restart"]
+```
+
+```sh
+# .git/hooks/post-merge (make executable; Git does not install hooks)
+#!/bin/sh
+curl -fsS -XPOST http://127.0.0.1:2114/workers/restart >/dev/null || true
+```
+
+This triggers a roll after a Git deployment without polling at idle.
+
+Before relying on the hook:
+
+- Git does not install hooks. Provision the hook through the image, setup script, or deploy
+  pipeline.
+- `core.hooksPath` overrides `.git/hooks`. Check with `git config --get core.hooksPath` and
+  install the hook in the configured directory.
+- The hook runs only for Git operations, not `rsync`, file copies, or image swaps.
+
+For non-Git deployments or repositories without hooks, use `[server.reload]` with
+`on_change = "roll"` and suitable `dirs`. Watching `.git` is not a substitute: `logs/HEAD`
+changes before `post-merge` runs, so deployment steps in the hook could complete after the
+watcher has already rolled the workers.
+
+### OPcache
+
+For `worker` and `attach` backends, replacement processes load the current code at startup.
+
+For `spawn_cgi` and php-fpm, a roll does not guarantee an OPcache flush because processes
+share a segment that remains active during the restart. With `opcache.validate_timestamps = 0`,
+stale bytecode may persist. In development, keep timestamp validation enabled (the default)
+and use a low `opcache.revalidate_freq`.
+
+Volucer cannot re-exec to clear OPcache without dropping its listeners.
 
 ## Behind nginx
 
@@ -238,8 +346,7 @@ fastcgi = "127.0.0.1:9080"
 document_root = "/srv/app/public"
 ```
 
-A unix socket works in the same place and saves a loopback round trip — `fastcgi_pass` and
-`proxy_pass` both take one:
+A Unix socket can be used instead:
 
 ```toml
 [server]
@@ -247,13 +354,11 @@ fastcgi = "unix:/run/volucer/fcgi.sock"
 document_root = "/srv/app/public"
 ```
 
-Two things differ on a socket, and both are properties of the transport rather than settings: the
-socket has no client address, so `REMOTE_ADDR` on the **HTTP** front-end is absent (on the FastCGI
-front-end the parameter is nginx's to set and is relayed verbatim), and it has no port, so
-`redirect_to_https` is refused for a socket-only listener. See
-[Configuration](01-CONFIGURATION.md#unix-socket-listeners). Both front-ends remove a stale socket
-path before binding and remove it again on a clean stop, so an unclean shutdown does not need
-manual cleanup.
+Unix sockets have no client address or port. Therefore, `REMOTE_ADDR` is absent on the HTTP
+front end, and `redirect_to_https` is unavailable when only a socket listener is configured.
+On the FastCGI front end, nginx supplies `REMOTE_ADDR` and Volucer relays it unchanged. See
+[Configuration](01-CONFIGURATION.md#unix-socket-listeners). Volucer removes stale socket paths
+before binding and removes them on a clean stop.
 
 ```nginx
 server {
@@ -276,19 +381,17 @@ server {
 }
 ```
 
-In nginx, `try_files` treats every argument except the last as a file test. This means that
-the following front-controller configuration is unsafe:
-
-The obvious spelling of a front controller is:
+In nginx, `try_files` treats every argument except the last as a file test. Avoid this
+front-controller configuration:
 
 ```nginx
 location / { try_files /index.php =404; }
 location = /index.php { fastcgi_pass ...; }
 ```
 
-In this configuration, `/index.php` is tested as a file and may be served as static content,
-exposing the PHP source. The last `try_files` argument is the fallback, not the first. The
-example above instead uses the script as the fallback and routes it to the FastCGI location.
+Here, `/index.php` is tested as a file and may be served as static content, exposing the PHP
+source. The last `try_files` argument is the fallback. The earlier configuration uses it to
+route the script to the FastCGI location.
 
 To have Volucer use the original client address for access logs and rate limiting, configure
 nginx's trusted address range and forwarded header:
@@ -301,46 +404,38 @@ trusted_headers = ["X-Forwarded-For"]
 
 ## HTTP/3: UDP reachability and MTU
 
-HTTP/3 is served on the UDP address in `[server.http3] listen`, and browsers only learn about
-it from the `Alt-Svc` header Volucer sends on TLS responses. Three things therefore have to be
-true at once, and each fails in a different way.
+HTTP/3 uses the UDP address in `[server.http3] listen`. Browsers discover it through the
+`Alt-Svc` header on TLS responses. Check UDP reachability, path MTU, and the cached `Alt-Svc`
+lifetime when diagnosing connection issues.
 
-**The UDP port must be reachable.** This is the common one, and it fails silently: the TCP
-listener answers normally, `Alt-Svc` advertises the QUIC endpoint, the browser attempts QUIC,
-its datagrams are dropped, and it falls back to TCP after a retry delay. Nothing errors, and
-the only symptom is a site that feels slow on the first request.
+**UDP must be reachable.** If the port is blocked, TCP still works and browsers fall back
+after a delay when QUIC datagrams are dropped.
 
 ```bash
-# Check the container or host publishes UDP, not only TCP:
+# Publish UDP as well as TCP:
 docker run -p 443:443/tcp -p 443:443/udp ...
 
 # Check the firewall:
 sudo ufw allow 443/tcp
 sudo ufw allow 443/udp        # the line that is easy to forget
 
-# From outside, with a client that speaks HTTP/3:
+# Test externally with an HTTP/3-capable client:
 curl --http3-only -sI https://example.com
 ```
 
-If `curl` needs `--http2` to succeed, that is the signature of exactly this problem.
+If HTTP/3 fails while HTTP/2 succeeds, check UDP reachability.
 
-**The path MTU must not black-hole large datagrams.** QUIC sends most of its traffic in
-datagrams near the path MTU, and a link that drops ICMP "fragmentation needed" will carry the
-handshake and then stall. Volucer's `max_body_bytes` is not the relevant limit — the failure
-is in the network. `quinn` does path MTU discovery, so a modern path recovers; a path behind a
-tunnel or a middlebox that filters ICMP does not. Symptoms are HTTP/3 connections that
-complete their handshake and then hang on the first large response.
+**Check the path MTU.** A network that drops ICMP "fragmentation needed" messages may allow
+the QUIC handshake but stall on larger datagrams. `max_body_bytes` is unrelated; this is a
+network-path issue. Tunnels or middleboxes that filter ICMP can prevent path MTU discovery.
 
-**`Alt-Svc` has a lifetime.** `alt_svc_ma_seconds` (default one day) is how long a browser
-caches the endpoint. Removing `[server.http3]` from a running deployment therefore does not
-take effect immediately for returning visitors: they will keep attempting the UDP endpoint
-until their cached value expires, and fall back. That is the reason not to lower the default
-carelessly, and the reason a rollback of HTTP/3 is a one-day event rather than an instant one.
+**`Alt-Svc` is cached.** `alt_svc_ma_seconds` defaults to one day. After removing
+`[server.http3]`, returning browsers may keep trying the UDP endpoint until their cached
+value expires, then fall back.
 
-`volucer check` prints the `[server.http3]` block, and the listener's shutdown line reports
-requests, connections, handshake failures and oversized header sections — a non-zero
-`handshake failure` count on a port that should be idle is the signal that something between
-the client and the server is interfering with UDP.
+`volucer check` prints the `[server.http3]` settings. Shutdown logs include request,
+connection, handshake-failure, and oversized-header counts. Unexpected handshake failures
+may indicate UDP interference.
 
 ## `systemd`
 
@@ -367,11 +462,9 @@ Group=volucer
 StateDirectory=volucer
 WorkingDirectory=/var/lib/volucer
 
-# Two file descriptors per client connection are needed as soon as TLS or the backend pool
-# is in play, and systemd's default of 1024 is the same wall a shell's `ulimit -n` is: past
-# it, connections fail to accept and the log says "Too many open files". This has to exceed
-# `[server] max_connections` — see [Scaling a single process](#scaling-a-single-process) for
-# why that key, not the core count, is usually what limits a large host.
+# Allow enough file descriptors for client connections and backend sockets. The default 1024
+# may be insufficient; set this above `[server] max_connections`. See
+# [Scaling a single process](#scaling-a-single-process).
 LimitNOFILE=65536
 
 NoNewPrivileges=true
@@ -387,9 +480,8 @@ WantedBy=multi-user.target
 `ExecReload` sends `SIGHUP` to reload configuration. If the new configuration is invalid,
 the server continues using the previous one.
 
-**It does not deploy application code.** To put new PHP in front of the same addresses, send
-`SIGUSR2` — there is no `ExecReload=` verb for it because `systemd` maps a unit's reload to one
-signal, and the two operations are different:
+`ExecReload` does not deploy application code. Send `SIGUSR2` to roll workers while keeping
+the listeners open:
 
 ```sh
 # Roll the workers with the code that is now on disk. Keeps both listeners open and
@@ -397,9 +489,7 @@ signal, and the two operations are different:
 systemctl kill -s SIGUSR2 volucer
 ```
 
-A deploy therefore looks like: copy the new code into place, `systemctl kill -s SIGUSR2 volucer`,
-then (only if the configuration also changed) `systemctl reload volucer`. Reversing the order
-would deploy the old code under the new configuration.
+For a deployment, copy the new code, roll the workers, then reload configuration if needed.
 
 You can also provide configuration through command-line arguments instead of a
 configuration file:
@@ -414,23 +504,20 @@ ExecStart=/usr/local/bin/volucer serve \
     -o backends.app.workers=0
 ```
 
-On `SIGHUP`, Volucer reapplies the same command-line overrides. Without a configuration
-file, there are no file changes to read. Changes to `ExecStart` take effect only after the
-service restarts.
+On `SIGHUP`, Volucer reapplies command-line overrides. Without a configuration file, there
+are no file changes to read. `ExecStart` changes take effect after a service restart.
 
-On `SIGTERM`, Volucer stops accepting connections immediately, then lets the requests that are
-already running finish before exiting. Worker processes are stopped with the server.
+On `SIGTERM`, Volucer stops accepting connections, drains in-flight requests, and then exits.
+Worker processes stop with the server.
 
 ## Running as a Windows service
 
-The Windows counterpart of the unit above. Windows has neither signals nor `systemd`: a background
-process is a **service**, which the Service Control Manager (SCM) starts and speaks to through
-control codes. Volucer hosts itself, so no wrapper such as WinSW or NSSM is needed — and one is not
-sufficient either, because a wrapper cannot ask volucer to roll its workers.
+On Windows, the Service Control Manager (SCM) runs background processes as services and
+sends them control codes instead of signals. Volucer hosts itself and can roll its workers
+directly, so a wrapper such as WinSW or NSSM is unnecessary.
 
 ```powershell
-# Once, from an elevated shell. Creating a service is a write to the SCM database and needs an
-# administrator's token whatever account it will later run as.
+# Run once from an elevated shell; service installation requires administrator privileges.
 volucer service install --config C:\volucer\volucer.toml
 sc start volucer
 ```
@@ -449,37 +536,30 @@ volucer service control volucer stop     # SIGTERM: drain, then report STOPPED
 | reload | `PARAMCHANGE` (6)            | `volucer service control … reload`  |
 | stop   | `STOP` (1)                   | `sc stop volucer`                   |
 
-A deploy is therefore: put the new code on disk, then `volucer service control volucer roll`. Repeat
-the roll if it reports busy slots — exactly as `SIGUSR2` behaves on Unix.
+Deploy by copying the new code and running `volucer service control volucer roll`. Repeat if
+the command reports busy slots.
 
 ### What the SCM delivers, and what it does not
 
-`PRESHUTDOWN` and machine shutdown also stop the service. `PRESHUTDOWN` is accepted in preference to
-`SHUTDOWN` (the two are mutually exclusive) because it arrives earlier, leaving more time to drain.
+`PRESHUTDOWN` and machine shutdown stop the service. Volucer handles `PRESHUTDOWN` rather than
+`SHUTDOWN`; these controls are mutually exclusive, and `PRESHUTDOWN` allows more time to drain.
 
-**`PRESHUTDOWN` is not the roll, deliberately.** It is only ever sent while the machine is shutting
-down — the worst possible moment to replace the processes serving traffic — and never when an
-operator wants to deploy. That is why the roll is a custom code rather than an overloaded standard
-one.
+`PRESHUTDOWN` is reserved for machine shutdown, not deployments. Worker rolls use a separate
+custom control code.
 
-### The 5-second limit, and why it does not affect a drain
+### Service stop timeout
 
-`WaitToKillServiceTimeout` is the registry value the SCM uses as its patience for a stopping
-service, and it is 5000 ms by default — a sixth of volucer's own `shutdown_timeout_ms` of 30 000. A
-service that simply blocked in its stop handler would be killed at five seconds, truncating exactly
-the requests the drain budget exists to protect.
+`WaitToKillServiceTimeout` defaults to 5000 ms. Volucer reports `STOP_PENDING` with an
+advancing checkpoint and wait hint while draining, so the SCM can wait up to **125 seconds**.
 
-Volucer reports `STOP_PENDING` with an advancing checkpoint and a wait hint for as long as the drain
-runs, which is the documented protocol: the SCM then waits up to **125 seconds**, and the drain
-finishes. Nothing needs tuning — but if you raise `shutdown_timeout_ms` past 125 s, a stop will be
-cut short, and the service's exit code says so.
+If `shutdown_timeout_ms` exceeds 125 seconds, the SCM may stop waiting before the drain
+finishes; the service exit code indicates this.
 
 ### Logs: a service has no console
 
-`stderr` from a service goes nowhere. Send the access log to a file as usual, and note that the
-diagnostics a console deployment prints are only visible in the Event Log or in a redirect configured
-on the service. `volucer check --config <file>` run from a console is the way to diagnose a service
-that will not start: it validates the same file with the same code the service uses.
+Service `stderr` is not shown in a console. Send access logs to a file; diagnostics are
+available in the Event Log or through a configured redirect. To diagnose startup failures,
+run `volucer check --config <file>` from a console.
 
 ### Uninstalling
 
@@ -487,18 +567,14 @@ that will not start: it validates the same file with the same code the service u
 volucer service uninstall
 ```
 
-A running service is stopped first, so this is correct from either state. It needs elevation, like
-`install`.
+A running service is stopped first. Uninstalling requires administrator privileges.
 
-That grace period has a budget: [`server.shutdown_timeout_ms`](01-CONFIGURATION.md#server), thirty
-seconds by default. When it expires, whatever is still in flight is abandoned and the count is
-logged at `warn`, so a truncated response is visible rather than indistinguishable from a fast one.
+The drain is limited by [`server.shutdown_timeout_ms`](01-CONFIGURATION.md#server), which
+defaults to 30 seconds. Remaining requests are abandoned at the deadline and counted in a
+`warn` log.
 
-**The budget must be shorter than whatever waits before killing the process.** `systemd`'s
-`TimeoutStopSec` and a container's `stop_grace_period` both default to thirty seconds, which is why
-the default budget matches them — an operator who has changed neither gets a drain that completes.
-If you raise `shutdown_timeout_ms`, raise the supervisor's timeout above it as well, or `SIGKILL`
-will land mid-drain and truncate exactly what the setting exists to protect.
+Set the supervisor's stop timeout longer than `shutdown_timeout_ms`. If you increase the
+Volucer timeout, increase the supervisor timeout as well to avoid a premature `SIGKILL`.
 
 ```toml
 [server]
@@ -557,8 +633,8 @@ volucer health --url http://127.0.0.1:2114/health   # is the process running?
 volucer health --url http://127.0.0.1:2114/ready    # should traffic be sent here?
 ```
 
-`curl -sf` can query these endpoints as well. The `volucer health` command is useful in
-minimal containers that do not include curl; see [Health checks in the image](#health-checks-in-the-image).
+Use `curl -sf` or `volucer health`; the latter also works in minimal containers without curl.
+See [Health checks in the image](#health-checks-in-the-image).
 
 `/health` returns 200 while the process is running, even if its services are not ready. Use
 it as a liveness check to decide whether the process should be restarted.
@@ -569,9 +645,9 @@ services report ready. Use it to determine whether the instance should receive t
 Both endpoints return 404 for other paths. Bind the status listener to loopback or a private
 interface and restrict access through the deployment network.
 
-`[status] allow` adds worker-control routes to the same listener. See
-[Observability](06-OBSERVABILITY.md#the-worker-control-routes) before turning it on — there
-is no authentication for those routes, and naming `workers.list` alone grants only the read.
+`[status] allow` adds unauthenticated worker-control routes to the listener.
+`workers.list` grants read access only. See
+[Observability](06-OBSERVABILITY.md#the-worker-control-routes).
 
 ## Docker
 
@@ -599,21 +675,21 @@ The `latest` tag changes only for final releases. A pre-release such as `v0.5.0-
 publishes the `0.5.0` and `0.5` tags without moving `latest`. Pin a version such as `0.5.0`
 for deployments that must not change when a new release is published.
 
-The package must be made public after the first release publishes it. See
-[Publishing](#publishing); once public, pulling the image does not require `docker login`.
+After the first release, make the package public so pulls do not require `docker login`.
+See [Publishing](#publishing).
 
 ### Building it yourself
 
-`packaging/docker/Dockerfile` builds both images from the same crate. On a 4-vCPU machine
-with a cold Cargo cache, builds take approximately 3m45s for musl and 1m40s for glibc:
+`packaging/docker/Dockerfile` builds both images. With a cold Cargo cache on 4 vCPUs,
+musl builds take about 3m45s and glibc builds about 1m40s:
 
 ```sh
 docker build -f packaging/docker/Dockerfile --target musl -t volucer .           # the host's architecture
 docker build -f packaging/docker/Dockerfile --target glibc -t volucer:glibc .
 ```
 
-The `-f` option is required because the Dockerfile is in `packaging/docker/`. Use the
-repository root as the build context because `COPY . .` needs the full Cargo workspace.
+Use `-f` because the Dockerfile is in `packaging/docker/`, and use the repository root as the
+build context for `COPY . .`.
 
 `--target musl` selects the Rust target based on `--platform`. For example,
 `docker build -f packaging/docker/Dockerfile --platform linux/arm64 --target musl` produces
@@ -622,15 +698,12 @@ falling back to another architecture.
 
 The two images are 23 MB (`musl`, `scratch`) and 149 MB (`glibc`, `debian:bookworm-slim`).
 
-The binary is built into the image, so there is no archive to download or verify separately.
-`.dockerignore` excludes `target/` and `.git/` from the build context. Without this, the
-repository's potentially large `target/` directory would be uploaded and copied into a layer
-before the build begins.
+The binary is built into the image. `.dockerignore` excludes `target/` and `.git/` from the
+build context, avoiding unnecessary uploads and image layers.
 
 ### Running it
 
-Both images use the same runtime contract. Replace the local image name with a published
-image to use a release build:
+Both images use the same runtime contract. Use a published image for a release build:
 
 ```sh
 docker run --rm \
@@ -640,8 +713,7 @@ docker run --rm \
     ghcr.io/sailantis/volucer:latest
 ```
 
-You can run the image without mounting a configuration file by providing settings on the
-command line:
+To run without a configuration file, provide settings on the command line:
 
 ```sh
 docker run --rm -p 8080:8080 -p 9080:9080 -v "$PWD/public:/srv/public:ro" \
@@ -653,16 +725,15 @@ docker run --rm -p 8080:8080 -p 9080:9080 -v "$PWD/public:/srv/public:ro" \
         -o status.listen=0.0.0.0:9080
 ```
 
-The image's `ENTRYPOINT` is the Volucer binary. Arguments after the image name replace the
-default `serve --config /etc/volucer/volucer.toml`, so include the `serve` subcommand.
+The image's `ENTRYPOINT` is Volucer. Arguments after the image name replace the default
+`serve --config /etc/volucer/volucer.toml`; include the `serve` subcommand.
 
 The image's `HEALTHCHECK` normally reads `[status]` from a configuration file. For a
 fileless container, configure the check with a URL such as
 `HEALTHCHECK CMD ["/volucer", "health", "--url", "http://127.0.0.1:9080/health"]`. See
 [Health checks in the image](#health-checks-in-the-image).
 
-In a container, configure both listeners to bind to addresses reachable from outside the
-container:
+Bind both listeners to addresses reachable from outside the container:
 
 ```toml
 [server]
@@ -673,12 +744,13 @@ document_root = "/srv/public"
 listen = "0.0.0.0:9080"        # what `docker exec ... health` probes, and what EXPOSE names
 ```
 
-Listeners bound to `127.0.0.1` are reachable only within the container's network namespace.
-Publishing such a port with `-p` does not make the listener externally reachable.
+Listeners bound to `127.0.0.1` are container-local; publishing them with `-p` does not make
+them externally reachable.
 
 ### Adding PHP to the image
 
-The published images contain only Volucer: the `musl` image is `scratch` and the `glibc` image has no PHP runtime. A worker such as `command = "php worker.php"` therefore needs an application image with PHP.
+The published images contain Volucer but no PHP runtime. A worker such as
+`command = "php worker.php"` needs an application image with PHP.
 
 Use the CI-built and verified recipes:
 [`Dockerfile.ubuntu`](../examples/docker/Dockerfile.ubuntu) or
@@ -693,10 +765,12 @@ docker build -f examples/docker/Dockerfile.ubuntu -t app .
 docker build -f examples/docker/Dockerfile.alpine -t app:alpine .
 ```
 
-The Ubuntu recipe uses distribution PHP packages instead of the compiler toolchain retained by
-the official `php` image for `docker-php-ext-install`.
+The Ubuntu recipe uses distribution PHP packages and does not include the compiler toolchain
+used by the official `php` image for `docker-php-ext-install`.
 
-The official PHP image is about 800 MB; its extra size is largely its compiler toolchain (~330 MB) and PHP build headers (~170 MB); Ubuntu is much smaller, about 230 MB for the base PHP 8.5 image. Ubuntu 26.04 provides PHP 8.5 directly; Ubuntu 24.04 stops at 8.3 and needs `packages.sury.org/php`.
+The official PHP image is about 800 MB, including a ~330 MB compiler toolchain and ~170 MB of
+PHP build headers. The Ubuntu PHP 8.5 base image is about 230 MB. Ubuntu 26.04 provides PHP
+8.5; Ubuntu 24.04 provides up to 8.3 and requires `packages.sury.org/php` for newer versions.
 
 ```dockerfile
 # See the CI-verified Dockerfile above for the full recipe. Ubuntu's `php8.5-cli`
@@ -729,8 +803,8 @@ ENTRYPOINT ["/usr/local/bin/volucer"]
 CMD ["serve", "--config", "/etc/volucer/volucer.toml"]
 ```
 
-The configuration then refers to `php` by name. Both binaries are already on `PATH`
-(`/usr/bin/php` and `/usr/bin/php-cgi`), so no path needs to be written into it:
+The binaries are on `PATH` (`/usr/bin/php` and `/usr/bin/php-cgi`), so configuration can
+refer to `php` by name:
 
 ```toml
 [server]
@@ -756,8 +830,8 @@ docker run --rm -p 8080:8080 -p 9080:9080 \
     my-app
 ```
 
-The app and document root are in the image; mount only the config. Config edits take effect
-after `docker restart`.
+The app and document root are in the image; mount only the config. Restart the container
+after editing it.
 
 Key differences from the official `php` image:
 
@@ -774,10 +848,10 @@ Key differences from the official `php` image:
 - The recipe includes `ca-certificates` for TLS and runs as `www-data`. Ensure application
   directories such as Azera's `writable/` are writable by that user.
 
-Ubuntu defines no `HEALTHCHECK`, so the recipe adds the Volucer health check described in
+Ubuntu does not define a `HEALTHCHECK`, so the recipe adds the Volucer check described in
 [Health checks in the image](#health-checks-in-the-image).
 
-Ubuntu has no `ENTRYPOINT`; arguments run through Volucer. To run PHP, specify it explicitly:
+Ubuntu has no `ENTRYPOINT`, so specify PHP explicitly to run it:
 
 ```sh
 docker run --rm --entrypoint php my-app -m
@@ -808,11 +882,10 @@ Both images define a `HEALTHCHECK` that runs the Volucer binary directly:
 HEALTHCHECK CMD ["/usr/local/bin/volucer", "health"]
 ```
 
-The musl image uses `FROM scratch`, which contains neither a shell nor curl. A shell-based
-health check would therefore fail to run. The `volucer health` command is self-contained and
-returns an exit code suitable for Docker. It reads the listener address from `[status]`. It
-exits successfully only for a 2xx response; other statuses, including 404, fail the check.
-Diagnostic details are written to stderr and appear in Docker's health log:
+The musl image uses `FROM scratch` and has no shell or curl. The self-contained
+`volucer health` command reads the listener from `[status]` and exits successfully only for
+2xx responses. Other statuses, including 404, fail the check. Diagnostics appear in Docker's
+health log:
 
 ```sh
 $ docker inspect --format '{{json .State.Health}}' volucer | jq -r '.Log[].Output'
@@ -823,16 +896,14 @@ The command chooses its probe target using these settings, in order of increasin
 
 | Setting                 | Effect                                                                                                                                             |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| the default file        | `volucer.toml`, then `.volucer.toml`, in the working directory.                                                                                    |
-| `VOLUCER_CONFIG`        | The configuration file to read, shared with `serve`.                                                                                               |
-| `VOLUCER_HEALTH_CONFIG` | The configuration file to read, for this probe only. The image defaults to `/etc/volucer/volucer.toml`; set this if the file is mounted elsewhere. |
-| `VOLUCER_HEALTH_URL`    | A URL to probe instead of reading the configuration.                                                                                               |
-| `--url` / `--config`    | The flags, which win over all of them — so a variable someone forgot does not fight a probe typed by hand.                                         |
+| the default file        | `volucer.toml`, then `.volucer.toml`, in the working directory |
+| `VOLUCER_CONFIG`        | Config file used by `serve` |
+| `VOLUCER_HEALTH_CONFIG` | Config file for this probe; defaults to `/etc/volucer/volucer.toml` in the image |
+| `VOLUCER_HEALTH_URL`    | URL to probe instead of reading config |
+| `--url` / `--config`    | Flags that override the environment and default file |
 
-The image's built-in health check uses `/health`, not `/ready`. A failed Docker health check
-may lead to a container restart, so a server should not fail it merely because its worker
-pool is still starting. Use `/ready` separately for a load balancer or another component
-that decides whether to send traffic:
+The built-in image check uses `/health`, which reports process liveness. Use `/ready` for a
+load balancer or other component that should wait for the worker pool:
 
 ```sh
 docker exec volucer volucer health --ready
@@ -840,7 +911,7 @@ docker exec volucer volucer health --ready
 
 ### Compose
 
-Use a published image, or build from the checkout:
+Use a published image or build from the checkout:
 
 ```yaml
 services:
@@ -865,19 +936,17 @@ services:
       start_period: 20s
 ```
 
-The Compose `healthcheck:` block replaces the image's default health check. Use `/ready`
-there when the check is used to decide whether the application should receive traffic.
-Choose a `start_period` long enough for the worker pool to start; otherwise, a slow but
-successful startup may fail the health check.
+Compose's `healthcheck:` replaces the image default. Use `/ready` when the check controls
+traffic, and set `start_period` long enough for the worker pool to start.
 
-Use environment variables and `${...}` expansion to provide configuration values, for
-example `http = "0.0.0.0:${PORT:-8080}"`. Compose's `env_file:` and Docker's
-`--env-file` provide the variables; Volucer does not load `.env` files itself.
+Provide configuration values through environment variables and `${...}` expansion, such as
+`http = "0.0.0.0:${PORT:-8080}"`. Use Compose's `env_file:` or Docker's `--env-file`;
+Volucer does not load `.env` files.
 
 ## The access log and logrotate
 
-On `SIGHUP`, Volucer closes and reopens the access-log file. Configure `logrotate` to signal
-the server after rotating the file:
+On `SIGHUP`, Volucer reopens the access log. Configure `logrotate` to send the signal after
+rotation:
 
 ```text
 /var/log/volucer/access.log {
@@ -895,26 +964,21 @@ see [Observability](06-OBSERVABILITY.md#the-access-log).
 
 ## Installing the binary
 
-Use the install scripts to install the binary. See
-[Getting Started](00-GETTING-STARTED.md#install).
-
-Each release includes a target-specific archive and a corresponding `.sha256` checksum file.
-
-Each archive contains the binary, README, license, and systemd unit.
+Use the [install scripts](00-GETTING-STARTED.md#install). Each release provides a
+target-specific archive with a `.sha256` checksum, binary, README, license, and systemd unit.
 
 ## Sizing the runtime
 
-**Volucer creates a Tokio runtime per async listener.** HTTP, HTTPS, and HTTP/3 each have one;
-the status listener has a fixed two-thread runtime. Each `attach` or socket-transport pool also
-has a 2–4-thread runtime based on its slot count. These fixed sizes ignore
-`TOKIO_WORKER_THREADS`, which applies to request-facing listeners and multiplies across them.
-For example, `http` and `https` with `TOKIO_WORKER_THREADS=4` use eight front-end threads.
+Volucer creates a Tokio runtime for each async listener. HTTP, HTTPS, and HTTP/3 each have one;
+the status listener has two threads. Each `attach` or socket-transport pool has a 2–4-thread
+runtime based on its slot count. `TOKIO_WORKER_THREADS` applies to request-facing listeners
+and multiplies across them: HTTP and HTTPS with a value of 4 use eight front-end threads.
 
-By default, each listener runtime uses one worker thread per core. This suits CPU-bound work;
-when a front-end waits on a backend, extra threads can contend without improving throughput.
+By default, each listener runtime uses one thread per core. This can suit CPU-bound work, but
+extra threads may add contention when the front end waits on a backend.
 
-On a 12-core host with an `external` backend and 96 `php-fpm` children, varying only
-`TOKIO_WORKER_THREADS`:
+This test varied only `TOKIO_WORKER_THREADS` on a 12-core host with an `external` backend and
+96 `php-fpm` children:
 
 | concurrency | 12 threads (default) |      4 threads | throughput | front-end CPU |
 | ----------: | -------------------: | -------------: | ---------: | ------------: |
@@ -922,13 +986,13 @@ On a 12-core host with an `external` backend and 96 `php-fpm` children, varying 
 |         100 |           54,229 rps | **55,740 rps** |      +2.8% |        −10.0% |
 |         400 |           62,920 rps | **64,103 rps** |      +1.9% |        −10.5% |
 
-Four threads matched or beat the default in this test and used about 10% less CPU per request.
-Two threads reduced throughput to 38,280 rps at concurrency 100.
+Four threads matched or exceeded the default and used about 10% less CPU per request. At
+concurrency 100, two threads reduced throughput to 38,280 rps.
 
 ### The same sweep, on an `upstream` front-end
 
-The result differs when the front-end does more of the work. This sweep used an `upstream` HTTP
-origin and a static-file arm on a separate 12-core Windows host:
+This test used an `upstream` HTTP origin and a static-file arm on a separate 12-core Windows
+host:
 
 | concurrency | arm        | 12 threads (default) |        8 threads |        4 threads |    2 threads |
 | ----------: | ---------- | -------------------: | ---------------: | ---------------: | -----------: |
@@ -939,11 +1003,11 @@ origin and a static-file arm on a separate 12-core Windows host:
 |         100 | `static`   |   9,868 rps · 365 µs |     10,187 · 362 | **10,531 · 298** |  8,050 · 232 |
 |         400 | `static`   |  10,023 rps · 357 µs |     10,100 · 362 | **10,397 · 302** |  7,887 · 235 |
 
-The best setting depends on workload: eight threads led for `upstream`, while four led for
-static files at higher concurrency. Two threads sharply reduced throughput across these tests.
-The default stayed unchanged because it was within 8% of the best result across both arms, while
-lower counts traded throughput for CPU savings that varied by workload. For example, `upstream`
-at c=100 lost 17% throughput with four threads; static-file CPU savings were 15–18%.
+Results varied by workload: eight threads performed best for `upstream`, and four for static
+files at higher concurrency. Two threads substantially reduced throughput. The default
+remained unchanged because it was within 8% of the best result across both workloads. At
+concurrency 100, four threads reduced `upstream` throughput by 17%; static-file CPU savings
+were 15–18%.
 
 The `external` and `upstream` sweeps used different hosts (12-core Linux and 12-logical-core,
 6-physical-core Windows, respectively). Compare workload trends, not absolute throughput.
@@ -962,9 +1026,9 @@ Environment=TOKIO_WORKER_THREADS=4
 ExecStart=/usr/local/bin/volucer serve --config /etc/volucer/volucer.toml
 ```
 
-Choose based on concurrency and backend, not core count. Four threads performed best for the
-slow `external` backend in this test; fast `upstream`, static, and `attach` workloads may need
-more. If unsure, keep the default and benchmark before changing it.
+Choose a setting based on concurrency and backend. Four threads performed best for the
+`external` backend in this test; `upstream`, static, and `attach` workloads may need more.
+If unsure, keep the default and benchmark before changing it.
 
 Measure actual process threads as well as `TOKIO_WORKER_THREADS`: runtime counts add across
 listeners. Use `ps -o nlwp` or `Get-Process | Select-Object Threads`. On a 12-core host with
@@ -973,7 +1037,9 @@ only HTTP, the process used 18 threads by default and 10 with `TOKIO_WORKER_THRE
 
 ## Scaling a single process
 
-Throughput is **linear in cores up to the point where the cores run out**, and a single process uses all of them. Measured on the 12-core reference host with an `attach` backend and 96 children, pinning the front-end and the supervisor to N cores, at concurrency 400:
+Throughput scales with cores until CPU capacity is exhausted. This test used an `attach`
+backend with 96 children on the 12-core reference host, pinning the front end and supervisor
+to N cores at concurrency 400:
 
 | cores |  throughput | rps per core | front-end CPU per request |
 | ----: | ----------: | -----------: | ------------------------: |
@@ -983,17 +1049,20 @@ Throughput is **linear in cores up to the point where the cores run out**, and a
 |     4 |  39,114 rps |        9,778 |                   48.0 µs |
 |     2 |  19,250 rps |        9,625 |                   49.6 µs |
 
-Per-request cost is flat to within 6% across the whole range, and from 2 to 8 cores throughput tracks the core count at ~10,000 rps per core. **The last row is not linear and is not a ceiling:** 8 → 12 cores is 1.26× throughput for 1.50× cores, because at 12 the box is full — front-end 4.67 + PHP 4.90 + load generator 1.93 = 11.50 of 12 cores, 96% busy. The cell measures how much of the machine the whole arrangement needs, not how far the front-end can scale, and the generator is on the same cores it is measuring. Read the table as "one process consumes ~0.8 cores per 10,000 rps", not as a per-core rate that holds at every count.
+Per-request cost varied by less than 6%; throughput tracked core count from 2 to 8 cores at
+about 10,000 rps per core. At 12 cores, throughput rose by 1.26× for 1.5× the cores because
+the host was 96% busy: the front end used 4.67 cores, PHP 4.90, and the load generator 1.93.
+The generator shared the measured host, so the 12-core result reflects total host capacity,
+not the front end's maximum. The figures indicate about 0.8 cores per 10,000 rps, not a
+constant per-core rate at every scale.
 
-That the 12-core point is CPU-bound rather than serialised is confirmed from the other side: at a fixed 96 children, concurrency 100 → 200 → 400 gives 101.5k → 102.1k → 102.2k with the box at 98–100% busy. Throughput stops because the CPU is gone; nothing is waiting on a lock.
+At 96 children, increasing concurrency from 100 to 400 raised throughput only from 101.5k to
+102.2k rps while CPU use remained 98–100%, indicating CPU saturation rather than lock
+contention.
 
-So there is no per-process serialisation to work around, and **one process on a bigger host is the right answer before several processes on the same host** — running two front-ends against one pool was measured _slower_ than one (91–95k against 97k) because the same work is then done less efficiently.
-
-**Correction (measured later, on the same host): that conclusion was about thread
-oversubscription, not about process count.** The test behind it ran two processes with twelve
-runtime threads _each_ — 24 threads on 12 cores, neither pinned — which is measurably no better
-than one process (54.7k against 53.9k). What actually matters is **how many cores the front-end's
-threads are spread over**, and a single process is spread across all of them:
+Further tests showed that thread placement, not process count alone, affected throughput. With
+12 threads per process on 12 cores, four unpinned processes performed similarly to one; pinning
+the four processes to four cores increased throughput:
 
 | layout (one pool, 96 children, c=100)             |        rps |         p50 | front-end CPU/req |
 | ------------------------------------------------- | ---------: | ----------: | ----------------: |
@@ -1001,49 +1070,42 @@ threads are spread over**, and a single process is spread across all of them:
 | 4 processes × 12 threads, **pinned to 4 cores**   | **67,807** | **1.24 ms** |       **42.2 µs** |
 | 4 processes × 12 threads, **unpinned** (12 cores) |     54,692 |           — |           58.6 µs |
 
-Pinning is the whole effect: the same four processes on four cores gain 27%, and released onto
-twelve lose all of it. A single process on fewer cores shows the same thing (54.1 µs of
-front-end CPU per request on twelve cores, 47.4 µs on two, at concurrency 100). The per-request
-cost is a cache-locality property — a request's data polled by threads on more cores is fetched
-from more places — so **the more cores a front-end's threads span, the more each request costs**,
-even though more cores raise the ceiling. `nginx` and Node's `cluster` get this for free by
-running one event loop per process.
+The pinned layout improved throughput by 27%; the unpinned layout did not. At concurrency 100,
+one process used 54.1 µs of front-end CPU per request on 12 cores and 47.4 µs on two. This
+suggests per-request cost can increase as threads span more cores, while additional cores can
+raise the throughput ceiling.
 
-There is no configuration key for this yet: it needs several processes behind one address
-(`SO_REUSEPORT`, not implemented) or an external load balancer, with each front-end confined
-(`CPUAffinity=` under systemd) to a couple of cores. Measured against nginx in front of the same
-pool, that layout is **68,796 rps against nginx's 63,763** at concurrency 100 (four rotated
-rounds) and **76,545 against 70,829** at concurrency 200.
+This layout currently requires an external load balancer and CPU affinity (for example,
+`CPUAffinity=` in systemd); Volucer does not support `SO_REUSEPORT`. Against nginx in front of
+the same pool, it measured 68,796 vs. 63,763 rps at concurrency 100 and 76,545 vs. 70,829 at
+concurrency 200.
 
-If a single process on the largest host available is still short, prefer **more processes confined
-to few cores each** over one process spread across all of them, and more _hosts_ after that.
+If one process on the available host is insufficient, test multiple processes pinned to fewer
+cores, then consider adding hosts.
 
-Two things cap a single process long before the cores do, and both are configuration:
+Two configuration settings can limit throughput before CPU capacity:
 
-- **`[server] max_connections`, default 512.** It refuses a connection beyond the ceiling by
-  closing it: no status code, no `Retry-After`, nothing but a reset at the TCP layer — so a client
-  pool that keeps more connections open than this sees errors rather than backpressure. At
-  concurrency 600 the default ceiling served 78.5k rps where the same configuration uncapped
-  served 101.0k. Raise it to at least the number of connections your clients hold open, and raise
-  the file-descriptor limit to match: the default `ulimit -n` of 1024 is the next wall after 512.
-  Under `systemd` that is `LimitNOFILE=65536` in the unit (the [unit above](#systemd) has it);
-  in a container it is the runtime's `--ulimit nofile=` or the orchestrator's equivalent.
-- **The child count.** Children are what the pool draws from; past the knee they are memory and
-  context switches for no requests. On this host throughput went 61.1k → 84.1k → 96.5k → 101.7k
-  for 12 → 24 → 48 → 96 children, and 144 gave 101.2k. Sizing children at roughly one per core
-  gets most of it; the last few percent needs two or three per core.
+- **`[server] max_connections` (default 512).** Connections above the limit are closed, so
+  clients receive a TCP reset rather than backpressure. At concurrency 600, the default limit
+  served 78.5k rps versus 101.0k uncapped. Set the limit to cover clients' open connections
+  and raise the file-descriptor limit accordingly. The default `ulimit -n` of 1024 may be the
+  next limit; use `LimitNOFILE` in systemd or the container runtime's `--ulimit nofile=`.
+- **Child count.** More children increase throughput until the pool is saturated, then add
+  memory use and context switching. On this host, throughput rose from 61.1k to 101.7k rps
+  with 12 to 96 children; 144 children measured 101.2k. Roughly one child per core captured
+  most of the throughput in this test.
 
 #### WebSocket connection and file-descriptor limits
 
-Each open WebSocket holds one `max_connections` slot until it closes. Idle sockets use no worker or
-child. The two forms differ in file-descriptor use:
+Each WebSocket holds a `max_connections` slot until it closes. Idle sockets use no worker or
+child. File-descriptor use depends on the connection type:
 
 | Form | Fds per connection | What it consumes |
 | --- | --- | --- |
 | server-owned (`worker`/`attach`) | 1 — the client's | a socket and a registry entry; **no** worker slot |
 | proxied (`upstream`) | 2 — client and origin | both sockets and a splice task |
 
-For 10,000 concurrent sockets, allow enough file descriptors and set the listener and site limits:
+For 10,000 concurrent sockets, set the file-descriptor and connection limits:
 
 ```ini
 # the unit file
@@ -1060,56 +1122,44 @@ backend         = "app"
 max_connections = 10000    # site cap, checked at handshake
 ```
 
-Size the worker pool for concurrent message handlers, not open sockets. With server-owned sockets,
-idle connections use no worker slots.
+Size the worker pool for concurrent message handlers, not open sockets. Idle server-owned
+sockets use no worker slots.
 
-The listener's own counters — `websocket_open`, `websocket_upgrades` and
-`websocket_upgrade_failures` — are reported at shutdown beside the request and TLS totals, so a run
-that ended with sockets still open says so. A non-zero `websocket_upgrade_failures` is a real defect
-rather than a client's bad luck: the client was promised a switch that never completed.
+Shutdown logs include `websocket_open`, `websocket_upgrades`, and
+`websocket_upgrade_failures` alongside request and TLS totals. A non-zero upgrade-failure
+count indicates that an accepted upgrade did not complete.
 
-If a single process on the largest host available is still short, run more _hosts_. Several
-processes on one host only help in the shape described above — each confined to a few cores — and
-unpinned they are no better than one process, which is the measurement the earlier version of this
-section mistook for a statement about process count.
+If one process is insufficient, add hosts or use the pinned multi-process layout described
+above.
 
-Whatever the layout, **do not count the same address twice.** `max_connections` is per listener, so
-N processes on N ports give N times the ceiling, and the same is true of the connection registry,
-the counters, the rate limit and the access log — every one of those is per process because volucer
-has nothing shared between processes. Three processes are three independent servers that happen to
-run the same configuration, and everything an operator reads from one of them is a third of the
-truth.
+Each process maintains its own listener limit, connection registry, counters, rate limit, and
+access log. Multiple processes on separate ports therefore have separate limits and state;
+monitor each process to see the full deployment.
 
-One host-level note, since it is free: check `cat /sys/devices/system/clocksource/clocksource0/current_clocksource`.
-Under a hypervisor it could be `xen`, which is not vDSO-eligible, so every `clock_gettime` is a
-real syscall — about 16 per request on the reference host. Switching to `tsc` (available there
-with `constant_tsc`) removed 2.7 µs of front-end CPU per request, worth +2.8% throughput. This
-is a host setting, not a volucer one, and it is worth checking before buying capacity.
+On Linux, check the clock source with
+`cat /sys/devices/system/clocksource/clocksource0/current_clocksource`. On the reference host,
+`xen` required a syscall for each `clock_gettime()`; switching to vDSO-eligible `tsc` reduced
+front-end CPU by 2.7 µs per request and increased throughput by 2.8%. This is a host setting.
 
-Re-measured on the same host against the current build, `GET /items`, `attach`, 32 workers, c=96,
-alternating the clocksource every round so drift lands on both equally:
+On the same host with the current build (`GET /items`, `attach`, 32 workers, concurrency 96),
+the clock source was alternated each round:
 
 | clocksource |             throughput |           front-end CPU |
 | ----------- | ---------------------: | ----------------------: |
 | `xen`       |             37,385 rps |             60.6 µs/req |
 | `tsc`       | **38,309 rps (+2.5%)** | **57.8 µs/req (−4.6%)** |
 
-The syscall cost is the whole of it: `time.monotonic_ns()` is **245 ns** under `xen` and **104 ns**
-under `tsc`, and PHP's `hrtime()` is **191 ns** against **57 ns**. That is why the figure keeps
-reproducing across builds and backends — it is a property of the host, not of the code, and it is
-paid by every PHP process as well as by volucer. Two related costs are _not_ worth chasing:
-`opcache.huge_code_pages` measured inside the noise, and the jemalloc allocation that a `perf`
-profile shows at 1.4% of the front-end is cheaper than the code that would remove it.
+`time.monotonic_ns()` measured 245 ns on `xen` and 104 ns on `tsc`; PHP's `hrtime()` measured
+191 ns and 57 ns, respectively. This host-level cost affects Volucer and PHP processes.
+`opcache.huge_code_pages` was within measurement noise; a jemalloc allocation accounted for
+1.4% of front-end CPU in `perf`.
 
 ## Running as a different user
 
-Volucer needs read access to the document root and write access to the ACME cache. It does
-not need write access to its binary, configuration, or document root. The systemd unit's
-`ProtectSystem=strict` and `ReadWritePaths` settings reflect these requirements.
-
-When running Volucer as a non-root user, grant that user read access to the document root
-and write access to the ACME cache. PHP-CGI and worker processes run as the same user and
-need the corresponding access.
+Volucer needs read access to the document root and write access to the ACME cache, but does
+not need write access to its binary, configuration, or document root. Grant the same access
+to its PHP-CGI and worker processes. The systemd unit's `ProtectSystem=strict` and
+`ReadWritePaths` settings follow these requirements.
 
 ## Upgrading
 
@@ -1118,6 +1168,5 @@ need the corresponding access.
 3. Run `volucer check --config volucer.toml` with the new binary to verify the configuration.
 4. Restart the service.
 
-Configuration is strict. If the new version no longer accepts a setting, `volucer check`
-reports the problem and the server refuses to start rather than silently ignoring or
-reinterpreting the setting.
+Configuration is strict: if a setting is no longer supported, `volucer check` reports it and
+the server refuses to start.

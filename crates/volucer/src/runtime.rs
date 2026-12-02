@@ -384,8 +384,93 @@ pub(crate) fn start_consumers(
     Ok(Some(Arc::new(consumers)))
 }
 
-/// Wait until the shutdown flag is set.
+/// Start one watcher thread per resolved `[reload]` plan.
 ///
+/// Returns the join handles so `serve` can wait for them: a detached thread holding a `Controls`
+/// clone would outlive the teardown it is meant to observe, which is the same rule the ACME and
+/// jobs threads follow.
+///
+/// Each thread gets its **own** plan, interval and selector, so one site's watcher cannot roll
+/// another's pool. There is one thread per site that configured a table rather than one shared
+/// poller, because a shared one would need a minimum interval and a per-site filter step, and the
+/// common single-site deployment gets exactly one thread either way.
+///
+/// The action is a [`Verb`], which is what makes this add no new mechanism: `"roll"` is the same
+/// `Roller` that `SIGUSR2` and `workers.restart` reach, and `"reload"` is the same `Reloader` that
+/// `SIGHUP` reaches.
+pub(crate) fn start_reloaders(
+    controls: Controls,
+    plans: Vec<crate::resolution::ReloadPlan>,
+) -> std::io::Result<Vec<std::thread::JoinHandle<()>>> {
+    let mut handles = Vec::with_capacity(plans.len());
+    for resolved in plans {
+        let site = resolved.site.clone();
+        let interval = resolved.interval;
+        let on_change = resolved.on_change;
+        let selector = resolved.selector.clone();
+        let backends = resolved.backends.clone();
+        let watching = resolved.plan.dirs.len();
+        let controls = controls.clone();
+
+        // The selector is resolved once, here, rather than per change: it is a startup decision,
+        // and re-parsing it on every tick would be string work on a path that must stay cheap.
+        let roll: Roller = Roller {
+            dispatcher: Arc::clone(&controls.roll.dispatcher),
+        };
+
+        let handle = std::thread::Builder::new()
+            .name(format!("reload.{site}"))
+            .spawn(move || {
+                // A clone for the banner, because the closure below takes ownership of `site` and a
+                // capture cannot be borrowed twice.
+                let banner_site = site.clone();
+                let poller = volucer_reload::Poller::new(
+                    resolved.plan,
+                    interval,
+                    shutdown_requested,
+                    move |changes| {
+                        let Some(summary) = changes.describe() else {
+                            return;
+                        };
+                        tracing::info!(
+                            site = %site,
+                            on_change = on_change.as_str(),
+                            "{}",
+                            summary
+                        );
+                        // `"log"` is the whole action: it exists so a developer can see whether the
+                        // patterns and directories actually fire, which is the first thing to
+                        // debug and the one thing RoadRunner gives no way to ask.
+                        if on_change.reloads() {
+                            controls.reload.reload();
+                        }
+                        if on_change.rolls() {
+                            match &selector {
+                                Some(selector) => roll.roll_selected(selector),
+                                // No backend this site can name: fall back to everything, which is
+                                // exactly what `SIGUSR2` does. Reachable for a files-only site or
+                                // one whose routes all redirect, where there is nothing narrower to
+                                // mean.
+                                None => roll.roll(),
+                            }
+                        }
+                    },
+                );
+                tracing::info!(
+                    site = %banner_site,
+                    dirs = watching,
+                    backends = %backends.join(", "),
+                    interval_ms = interval.as_millis() as u64,
+                    "watching for changes"
+                );
+                poller.run();
+            })?;
+        handles.push(handle);
+    }
+    Ok(handles)
+}
+
+/// Wait until the shutdown flag is set.///
 /// Used when only the HTTP listener is configured: its thread owns the listener,
 /// so this thread has nothing to drive and blocks on the same flag the Ctrl-C
 /// handler sets.

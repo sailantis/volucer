@@ -335,6 +335,14 @@ pub struct StaticFiles {
     /// The same value the router uses. See `volucer_core::script` for why this is one list
     /// rather than two.
     pub script_extensions: volucer_core::ScriptExtensions,
+    /// `[server.static_files.extensions]`, resolved once for this generation.
+    ///
+    /// Carried as a decision rather than as the configuration that produced it, because the
+    /// request path must not re-parse a list per request — and because the *order* of the decision
+    /// (deny, then skip, then only) belongs in one place, `ExtensionPolicy::decide`, rather than in
+    /// an `if` chain inside a `stat` planner. Inert when nothing was configured, so an ordinary
+    /// deployment pays one `is_empty` check.
+    pub extensions: volucer_core::ExtensionPolicy,
 }
 
 /// Everything a front-end derives from the shared site table, as one replaceable value.
@@ -484,6 +492,7 @@ impl Reloaded {
                     document_root: site.document_root.clone(),
                     server_port,
                     script_extensions: site.script_extensions.clone(),
+                    extensions: site.static_files.extension_policy(),
                 },
             );
             compression.insert(site.name.clone(), site.compression.clone());

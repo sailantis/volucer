@@ -1,12 +1,12 @@
 # Routing and Sites
 
-Routes direct requests to backends, while sites let one Volucer process serve multiple
-applications with separate document roots and host, address, or protocol constraints.
+Routes select backends for requests. Sites let one Volucer process serve applications with
+separate document roots and host, address, or protocol constraints.
 
 ## Routes
 
-A route selects the backend for a matching request. For example, one Volucer process can
-serve an API through a worker and send legacy PHP requests to `php-cgi`.
+A route selects a backend based on request properties. For example, an API can use a worker
+while PHP scripts go to `php-cgi`.
 
 ```toml
 [server]
@@ -14,7 +14,7 @@ http = "127.0.0.1:8080"
 default_backend = "app"
 
 [[server.routes]]
-path_prefix = "/api"        # a textual prefix, like nginx's `location`
+path_prefix = "/api"        # a segment prefix: /api, /api/x — not /apix
 backend = "app"
 
 [[server.routes]]
@@ -29,42 +29,40 @@ backend = "fpm"
 
 | Key | What it matches |
 |---|---|
-| `path_prefix` | Matches paths that start with this value. |
+| `path_prefix` | Matches paths that start with this value, **on a segment boundary**. |
 | `path_suffix` | Matches paths that end with this value. |
 | `host` | Matches the request's `Host` header. |
 | `policy` | Selects `"all"`, `"backend"`, or `"static"` behavior. Defaults to `"all"`. |
 | `backend` | Selects the backend for matching requests. Required unless `policy = "static"`. |
 
-`[server]` is the default, unnamed site. Its `default_backend` is the fallback when no route
-selects a backend, including when a matching `policy = "static"` route leaves backend selection
-to the fallback. Routes can still select other backends, so the default site can use multiple
-backends. If there is only one backend, `default_backend` may be omitted and Volucer uses that
-backend; with multiple backends, it is required. `volucer check` reports the inferred default
-or names the backends when one must be specified. The value is a backend name, not a kind.
+`path_prefix` matches on a **segment boundary**, not as a substring: `path_prefix = "/private"`
+matches `/private`, `/private/a` and `/private?a=1`, but not `/privatex`. A trailing slash on
+the prefix is equivalent, and `strip_prefix` uses the same boundary rule.
+
+`[server]` is the default, unnamed site. Its `default_backend` handles requests without a
+selected backend, including requests unmatched by a `policy = "static"` route. Routes may
+select other backends. If only one backend is configured, Volucer infers it; with multiple
+backends, set `default_backend`. `volucer check` reports the inferred value or lists the
+available backends. Use a backend name, not a backend kind.
 
 ### Which route wins
 
-The most specific matching route wins. Specificity is determined by these rules, in
-order:
+The most specific matching route wins:
 
-1. A route with more matching constraints takes precedence over one with fewer.
-2. If both have the same number of constraints, an exact `host` takes precedence over a
-   `*.` wildcard.
-3. If they are still tied, the route declared first wins.
+1. More matching constraints take precedence.
+2. With the same number of constraints, an exact `host` beats a `*.` wildcard.
+3. If still tied, the first declared route wins.
 
 ### `path_suffix`
 
-Suffix matching is case-insensitive, consistent with script resolution. For example,
-`/upload.PHP` matches a route with `path_suffix = ".php"`.
-
-The value must start with `.` or `/`. A value such as `"php"` would also match paths like
-`/notphp`, so Volucer rejects it.
+Suffix matching is case-insensitive, like script resolution: `/upload.PHP` matches
+`path_suffix = ".php"`. Values must start with `.` or `/`; Volucer rejects `"php"` because it
+could match unrelated paths such as `/notphp`.
 
 ### Several PHP entry points
 
-Volucer resolves `.php` files to real scripts. A route using `path_suffix = ".php"`
-therefore sends all PHP entry points to one backend, which is useful when an application
-has multiple front controllers:
+Volucer resolves `.php` files to scripts. A `path_suffix = ".php"` route sends all PHP entry
+points to one backend, useful for applications with multiple front controllers:
 
 ```toml
 [[server.routes]]
@@ -76,40 +74,32 @@ path_suffix = ".php"                # each real script on the CGI pool
 backend = "cgi"
 ```
 
-A `worker` backend receives each request's `script_filename`, but it does not use that
-value to select a script; it dispatches using `REQUEST_URI`. The worker can inspect the
-resolved path in `$_SERVER` and let its own bootstrap decide what to run. This works well
-for one application per site, but not for independent scripts that each require their own
-bootstrap. Use `spawn_cgi` for that arrangement.
+A `worker` receives `script_filename` but dispatches by `REQUEST_URI`; its bootstrap can
+inspect the resolved path in `$_SERVER`. This suits one application per site, not independent
+scripts with separate bootstraps. Use `spawn_cgi` for those.
 
 ### The `stat` a route can skip
 
-When a route's `path_suffix` establishes that a request targets a script, Volucer skips
-its own filesystem `stat`. The backend, such as `php-cgi`, checks that the script exists
-and reports `No input file specified` if it does not.
-
-Routes that do not establish a script extension keep the check. For example, a
-`path_prefix` could match `config.json`, and `php-cgi` does not verify that a target file
-is PHP; it may return a non-PHP file as a successful response.
-
-`volucer check` reports which routes skip the `stat`.
+When `path_suffix` identifies a script route, Volucer skips its filesystem `stat`; the
+backend checks whether the script exists. Other routes keep the check. For example,
+`path_prefix` could match `config.json`, which `php-cgi` may return because it does not verify
+that the target is PHP. `volucer check` identifies routes that skip `stat`.
 
 ### `policy`
 
 | Value | Behaviour |
 |---|---|
-| `"all"` | Try static files first, then use the route's backend. This is the default. |
+| `"all"` | Try static files, then use the route's backend (default). |
 | `"backend"` | Use only the route's backend; matching files are dispatched like any other path. |
 | `"static"` | Serve files only. Return 404 when no file matches, without consulting a backend. |
 
-Volucer rejects `policy = "static"` if the route has no backend and the site has no
-`default_backend`. In that configuration, there is no backend to handle requests outside
-the route, including a missing file such as `/assets/missing.png`.
+Volucer rejects `policy = "static"` when the route has no backend and the site has no
+`default_backend`. Requests outside the route, including a missing `/assets/missing.png`,
+would otherwise have no backend.
 
 ## Sites
 
-Sites allow one process to serve multiple hosts, each with its own document root and
-settings.
+Sites let one process serve multiple hosts with separate document roots and settings.
 
 ```toml
 [server]
@@ -142,14 +132,12 @@ static_files     = { precompressed = true }
   ]
 ```
 
-Route host matching happens after script resolution. A route can select a backend, but
-cannot select the document root used to resolve the script. Volucer selects a site first,
-so each host can use a separate document root.
+Volucer selects a site and resolves the script before matching routes. Routes can choose a
+backend but cannot change the document root; each site can have its own root.
 
-A route **can** name its own root for *files*. `root` replaces the site's `document_root` for
-that subtree, with the route's own `path_prefix` as the mount point — so `/downloads/x`
-resolves from `<root>/x`. Scripts still resolve against the site's root; a route root answers
-`GET`/`HEAD`/`OPTIONS` from disk and nothing else. See
+For files, a route can set `root`, replacing the site's `document_root` under its
+`path_prefix`. For example, `/downloads/x` resolves as `<root>/x`. Scripts still use the
+site's root; a route root serves only `GET`, `HEAD`, and `OPTIONS`. See
 [Routes](01-CONFIGURATION.md#root).
 
 ```toml
@@ -161,18 +149,16 @@ policy = "static"            # a mount serves files and has no backend
 
 ### How a host is matched
 
-- `hosts` accepts exact names, matched case-insensitively with any `:port` ignored, or
-  names beginning with `*.`.
+- `hosts` accepts exact names (case-insensitive; ports are ignored) or `*.` wildcards.
 - `*.example.com` matches `a.example.com` and `a.b.example.com`, but not `example.com`.
   The wildcard matches subdomains only.
-- Volucer prefers an exact name, then the longest matching wildcard, then `[server]`.
-  Requests for an unclaimed host use the default site.
+- Selection prefers an exact name, then the longest matching wildcard, then `[server]`.
+  Unclaimed hosts use the default site.
 
 ### Binding a site to addresses and protocols
 
-Host matching uses the request's `Host` header, which a client can choose. For example,
-any client that can reach the listener can send `Host: internal.corp`. `addresses` and
-`protocols` add constraints based on the connection itself.
+Clients can choose the `Host` header. `addresses` and `protocols` add constraints based on
+the connection itself:
 
 ```toml
 [server]
@@ -194,43 +180,36 @@ document_root = "/srv/admin"
 
 | Key | What it does |
 |---|---|
-| `addresses` | Local destination addresses on which the site can serve requests. If absent, any address is allowed. |
-| `protocols` | Allowed front-end protocols: `"http"`, `"https"`, or `"fastcgi"`. If absent, all are allowed. |
+| `addresses` | Allowed local destination addresses; any address if omitted. |
+| `protocols` | Allowed front-end protocols (`"http"`, `"https"`, `"fastcgi"`); all if omitted. |
 
-`addresses` refers to the connection's destination address, not the client's address. It
-is the local address on which the connection was accepted and cannot be changed by the
-client. For example, a request sent to `135.181.172.123` cannot select a site restricted
-to `192.168.9.123`, regardless of its `Host` header.
+`addresses` matches the local destination address on which the connection was accepted, not
+the client address. A client cannot change it with the `Host` header.
 
-Values can be individual addresses or CIDR ranges. They use the same parsing rules as
+Values can be addresses or CIDR ranges, using the same parsing rules as
 `[server.proxy].trusted_subnets`:
 
 - `192.168.9.123` matches one address.
 - `192.168.9.0/24` matches the range.
-- `::1` and `fd00::/8` are IPv6 examples. A v4-mapped IPv6 address is not treated as an
-  IPv4 address. For example, a listener on `[::]` that accepts
-  `::ffff:192.168.9.123` does not match a site restricted to `192.168.9.123`. Bind the
-  listener to `0.0.0.0`, or configure the mapped address range explicitly.
+- `::1` and `fd00::/8` are IPv6 examples. IPv4-mapped IPv6 addresses are not treated as IPv4:
+  `::ffff:192.168.9.123` does not match `192.168.9.123`. Bind to `0.0.0.0` or configure the
+  mapped range explicitly.
 
-`protocols` refers to the front-end protocol that received the request, not
-`X-Forwarded-Proto`. `https` means the request arrived through a TLS listener. Thus, a
-site restricted to `https` does not handle the cleartext side of a listener configured
-with `[server.tls] plain = true`. For FastCGI requests, the proxy's `HTTPS` setting
-determines the protocol.
+`protocols` matches the front-end protocol, not `X-Forwarded-Proto`. `https` means the
+request arrived through a TLS listener; it does not match the cleartext side of
+`[server.tls] plain = true`. For FastCGI, the proxy's `HTTPS` setting determines the protocol.
 
 ### Which site wins
 
-Site selection applies connection constraints before host matching:
+Site selection first filters by connection constraints, then matches the host:
 
-1. A site that specifies `protocols` must allow the protocol used by the request.
-2. A site that specifies `addresses` must allow the local destination address.
-3. Host matching then selects the exact match, or the longest matching wildcard, among
-   the eligible sites. If a host matches only an ineligible site, selection falls through
-   to a less specific eligible host pattern, then an address-only site, and finally
-   `[server]`.
-4. An address-only site (one with `addresses` but no `hosts`) is a fallback. If multiple
-   address-only sites match, the narrowest matching range wins. This supports a default
-   application for a specific internal address without requiring a hostname.
+1. Sites with `protocols` or `addresses` must allow the request's protocol and local
+   destination address.
+2. Among eligible sites, an exact host wins, followed by the longest matching wildcard.
+   If only an ineligible site matches, selection falls through to a less specific eligible
+   host, then an address-only site, then `[server]`.
+3. An address-only site (with `addresses` but no `hosts`) is a fallback. If several match,
+   the narrowest range wins.
 
 ```toml
 [sites.internal]
@@ -238,33 +217,26 @@ addresses     = ["192.168.9.123"]    # no `hosts` at all
 document_root = "/srv/internal"
 ```
 
-An address-only site handles every request received on that address, including requests
-with an unconfigured `Host` value. This is intentional: the client cannot choose the
-local address on which its connection is received.
+An address-only site handles all requests received on its address, including unconfigured
+`Host` values. Clients cannot choose the connection's local address.
 
-Two address-only sites cannot claim the same address. Otherwise, the selected site would
-depend on declaration order.
+Two address-only sites cannot claim the same address, avoiding declaration-order selection.
 
 ### A note on `check`
 
-`volucer check` displays each site's `hosts`, `addresses`, and `protocols`. It also shows
-the resolved HSTS policy in the form of the response header a client receives, including
-values inherited from `[server]`.
+`volucer check` displays each site's `hosts`, `addresses`, and `protocols`, plus the effective
+HSTS response header, including inherited values.
 
 ### What a site inherits
 
-Every site setting except `hosts` and `document_root` falls back to its `[server]` value.
-A site can therefore specify only its host list and document root while inheriting the
-remaining settings.
+Every site setting except `hosts` and `document_root` inherits its `[server]` value.
 
-`static_files` inherits per key. For example, a site can set `precompressed` and inherit
-the server's `cache_control`. The same per-key behavior applies to `compression`, `acme`,
-`hsts` and `error_pages`.
+`static_files`, `compression`, `acme`, `hsts`, and `error_pages` inherit per key. For example,
+a site can set `precompressed` while inheriting the server's `cache_control`.
 
-`error_pages` is an **overlay**: a site states the codes it wants to differ and inherits every
-other page from `[server.error_pages]`. The merge happens before the wildcard keys expand, so a
-deployment's `"404"` still wins over a site that only broadened with `"4xx"` — the more specific
-key is the one that survives.
+`error_pages` is an overlay: a site can override selected codes and inherit the rest. The
+merge precedes wildcard expansion, so a server's specific `"404"` takes precedence over a
+site's broader `"4xx"` entry.
 
 ```toml
 [server.error_pages]
@@ -274,22 +246,20 @@ key is the one that survives.
 "404" = "shop/404.html"
 ```
 
-A site's `routes` replaces `[server.routes]`; the two route lists are not merged. Once a
-site defines routes, it does not inherit any routes from `[server]`.
+A site's `routes` replaces `[server.routes]`; route lists are not merged.
 
-`default_backend` inherits from `[server]` unless the site sets its own. It handles requests
-not assigned a backend by a `policy = "static"` route.
+`default_backend` inherits from `[server]` unless overridden. It handles requests not
+assigned a backend by a `policy = "static"` route.
 
-`redirect_to_https` is inherited as well. A site bound to an internal address may be
-intended to serve cleartext, so it can disable a redirect inherited from `[server]`. See
+`redirect_to_https` is also inherited. A site on an internal address can disable a server-level
+redirect to allow cleartext. See
 [TLS and ACME](05-TLS-AND-ACME.md).
 
 ### `front_controller = false`
 
-This setting makes a site serve only real `.php` files, without a front controller. The
-global setting cannot use this value: an empty TOML string is treated like an absent key.
-For the default site, use `--front-controller ''`; individual sites can set
-`front_controller = false` directly.
+`front_controller = false` makes a site serve only real `.php` files, without a front
+controller. For the default site, use `--front-controller ''`; an empty TOML string is
+treated as an absent key. Individual sites can set `front_controller = false`.
 
 ### `serve_only`
 
@@ -301,15 +271,13 @@ Controls whether the site serves static files, backend responses, or both:
 | `"backend"` | Skip static-file handling and use a backend. |
 | `"static"` | Serve files only; return 404 if no file matches, without consulting a backend. |
 
-`static_files = false` has the same effect as `serve_only = "backend"`.
+`static_files = false` is equivalent to `serve_only = "backend"`.
 
 ### A note on the command-line flags
 
-`--document-root` and `--front-controller` apply to the default site. Volucer rejects
-these flags when `[sites]` is configured, avoiding ambiguity about which site they
-should affect.
+`--document-root` and `--front-controller` apply to the default site and are rejected when
+`[sites]` is configured.
 
 ### Checking it
 
-`volucer check` displays the configured sites, their effective settings, and which
-routes skip the filesystem `stat`.
+`volucer check` displays sites, effective settings, and routes that skip filesystem `stat`.

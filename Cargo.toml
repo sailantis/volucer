@@ -7,6 +7,7 @@ members = [
     "crates/volucer-server",
     "crates/volucer-http",
     "crates/volucer-watch",
+    "crates/volucer-reload",
     "crates/volucer-observe",
     "crates/volucer-metrics",
     "crates/volucer-kv",
@@ -25,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 # Not 1.85, which is what this said until CI checked it. `cargo check` on 1.85 refuses the
 # workspace: `time` 0.3.55 and `time-core` 0.1.9 declare `rust-version = 1.88.0`, and they reach
@@ -42,7 +43,7 @@ repository = "https://github.com/sailantis/volucer"
 # works. Keep every entry here on the same version as `[workspace.package] version`:
 # a published crate cannot depend on a version that does not exist, so these move together.
 [workspace.dependencies]
-volucer-core = { version = "0.7.0", path = "crates/volucer-core" }
+volucer-core = { version = "0.8.0", path = "crates/volucer-core" }
 arc-swap = "1"
 # The server binary's global allocator. Measured on the `attach` arm — the one that
 # allocates a whole CGI environment per request — rotated over three rounds on a 12-core
@@ -51,8 +52,8 @@ arc-swap = "1"
 # build linked with `LD_PRELOAD` reproduces it, so the gain is the allocator and not the
 # build. Only the binary takes it: a library must not pick an allocator for its embedder.
 tikv-jemallocator = "0.6"
-volucer-worker = { version = "0.7.0", path = "crates/volucer-worker" }
-volucer-fcgi = { version = "0.7.0", path = "crates/volucer-fcgi", features = ["async"] }
+volucer-worker = { version = "0.8.0", path = "crates/volucer-worker" }
+volucer-fcgi = { version = "0.8.0", path = "crates/volucer-fcgi", features = ["async"] }
 # Test-only. Not a `[workspace.dependencies]` entry used by any crate's `[dependencies]`: every
 # consumer below puts it in `[dev-dependencies]`, and `publish = false` keeps it off crates.io.
 #
@@ -64,19 +65,25 @@ volucer-fcgi = { version = "0.7.0", path = "crates/volucer-fcgi", features = ["a
 # registry. Measured — adding a version, a `publish = false` here, or one on the `dev-dependency`
 # itself all reproduce the failure.
 volucer-testkit = { path = "crates/volucer-testkit" }
-volucer-server = { version = "0.7.0", path = "crates/volucer-server" }
-volucer-http = { version = "0.7.0", path = "crates/volucer-http" }
-volucer-watch = { version = "0.7.0", path = "crates/volucer-watch" }
-volucer-observe = { version = "0.7.0", path = "crates/volucer-observe" }
-volucer-metrics = { version = "0.7.0", path = "crates/volucer-metrics" }
-volucer-kv = { version = "0.7.0", path = "crates/volucer-kv" }
-volucer-lock = { version = "0.7.0", path = "crates/volucer-lock" }
-volucer-jobs = { version = "0.7.0", path = "crates/volucer-jobs" }
+volucer-server = { version = "0.8.0", path = "crates/volucer-server" }
+volucer-http = { version = "0.8.0", path = "crates/volucer-http" }
+volucer-watch = { version = "0.8.0", path = "crates/volucer-watch" }
+# The polling file watcher behind `[server.reload]`. A crate of its own for the same reason
+# `volucer-watch` is one: the walk and the diff are pure, so they are testable with a temporary
+# directory and no sockets, and a deployment that never writes a `[reload]` table links only the
+# type. **No new third-party dependency** — `notify` would add inotify/kqueue/FSEvents bindings and
+# still need a polling fallback, which is what RoadRunner chose as well.
+volucer-reload = { version = "0.8.0", path = "crates/volucer-reload" }
+volucer-observe = { version = "0.8.0", path = "crates/volucer-observe" }
+volucer-metrics = { version = "0.8.0", path = "crates/volucer-metrics" }
+volucer-kv = { version = "0.8.0", path = "crates/volucer-kv" }
+volucer-lock = { version = "0.8.0", path = "crates/volucer-lock" }
+volucer-jobs = { version = "0.8.0", path = "crates/volucer-jobs" }
 # The OTLP/HTTP trace exporter. A crate of its own for the same reason `volucer-upstream` is: it is
 # the second user of the *client* half of `hyper`, and a deployment with no `[telemetry]` table must
 # not link it. It depends on `volucer-upstream` rather than re-implementing a connector, which is
 # also why it adds **no new package** to this workspace's lockfile.
-volucer-otlp = { version = "0.7.0", path = "crates/volucer-otlp" }
+volucer-otlp = { version = "0.8.0", path = "crates/volucer-otlp" }
 # The Redis client, **optional** and behind a feature. A deployment using the in-memory store must not
 # link a Redis to get it, which is the rule for every driver: features are grouped per driver, so a
 # build without one carries no code for it. Default
@@ -114,14 +121,14 @@ amqprs = { version = "2", default-features = false }
 amqp_serde = "0.4"
 # `ChannelCallback` is an `async_trait`, so the trait macro has to be nameable to implement one.
 async-trait = "0.1"
-volucer-acme = { version = "0.7.0", path = "crates/volucer-acme" }
-volucer-upstream = { version = "0.7.0", path = "crates/volucer-upstream" }
+volucer-acme = { version = "0.8.0", path = "crates/volucer-acme" }
+volucer-upstream = { version = "0.8.0", path = "crates/volucer-upstream" }
 # The WebSocket protocol itself: the opening handshake, RFC 6455 framing and the registry of live
 # connections. A crate of its own for the reason `volucer-upstream` is one — it is a *protocol*
 # rather than a policy, and its rules are checkable against a specification with no socket at all.
 # It is also the half of the design that has to be shared: the front-end owns the socket and the
 # worker pool asks this crate what came down it.
-volucer-websocket = { version = "0.7.0", path = "crates/volucer-websocket" }
+volucer-websocket = { version = "0.8.0", path = "crates/volucer-websocket" }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"

@@ -21,10 +21,20 @@
 //!
 //! Lives in `volucer-core` because `volucer-fcgi` and `volucer-watch` both
 //! depend on it, and putting it anywhere else would be a dependency cycle.
+//!
+//! # Why this is a wrapper
+//!
+//! The byte-suffix comparison lives in [`crate::extensions::Extensions`], because
+//! `[server.static_files.extensions]` needs the same comparison over lists that are
+//! *allowed* to be empty. This type keeps its own meaning — a script list with no entries
+//! would send `/index.php` to the front controller as `PATH_INFO`, so emptiness is refused
+//! here — and its established public API, so the three call sites above keep reading one
+//! type.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::extensions::Extensions;
 
 /// The extensions PHP executes when nothing is configured.
 ///
@@ -43,16 +53,20 @@ pub const DEFAULT_SCRIPT_EXTENSIONS: [&str; 3] = ["php", "php3", "phtml"];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ScriptExtensions {
-    extensions: Vec<String>,
+    extensions: Extensions,
 }
 
 impl Default for ScriptExtensions {
     fn default() -> Self {
         ScriptExtensions {
-            extensions: DEFAULT_SCRIPT_EXTENSIONS
-                .iter()
-                .map(|extension| (*extension).to_string())
-                .collect(),
+            extensions: Extensions::from_config(
+                &DEFAULT_SCRIPT_EXTENSIONS
+                    .iter()
+                    .map(|extension| (*extension).to_string())
+                    .collect::<Vec<_>>(),
+                "the default script extensions",
+            )
+            .expect("the default list is valid by construction"),
         }
     }
 }
@@ -85,35 +99,8 @@ impl ScriptExtensions {
             )));
         }
 
-        let mut normalised = Vec::with_capacity(extensions.len());
-        for extension in extensions {
-            let trimmed = extension.trim();
-            let bare = trimmed.strip_prefix('.').unwrap_or(trimmed);
-
-            // A dot *inside* the extension is legal (`php3` has none, but a
-            // deployment could serve `tar.gz`-style double extensions from a
-            // worker), so the check is on the ends rather than on the whole.
-            // What is refused is an extension that could never be the end of a
-            // path: empty, or carrying a separator.
-            if bare.is_empty() {
-                return Err(crate::error::Error::Config(format!(
-                    "{where_} contains an empty extension"
-                )));
-            }
-            if bare.contains(['/', '\\']) {
-                return Err(crate::error::Error::Config(format!(
-                    "{where_} contains {trimmed:?}, which names a path rather than an extension"
-                )));
-            }
-
-            let lower = bare.to_ascii_lowercase();
-            if !normalised.contains(&lower) {
-                normalised.push(lower);
-            }
-        }
-
         Ok(ScriptExtensions {
-            extensions: normalised,
+            extensions: Extensions::from_config(extensions, where_)?,
         })
     }
 
@@ -123,7 +110,7 @@ impl ScriptExtensions {
     /// operator can see that a site widened it, and the router's error messages
     /// name it.
     pub fn as_slice(&self) -> &[String] {
-        &self.extensions
+        self.extensions.as_slice()
     }
 
     /// Whether this list is the default one.
@@ -131,10 +118,13 @@ impl ScriptExtensions {
     /// Used by `check` to say nothing when nothing was configured, rather than
     /// printing a line for a setting nobody wrote.
     pub fn is_default(&self) -> bool {
-        self.extensions.len() == DEFAULT_SCRIPT_EXTENSIONS.len()
-            && DEFAULT_SCRIPT_EXTENSIONS
-                .iter()
-                .all(|default| self.extensions.iter().any(|known| known == default))
+        self.extensions.as_slice().len() == DEFAULT_SCRIPT_EXTENSIONS.len()
+            && DEFAULT_SCRIPT_EXTENSIONS.iter().all(|default| {
+                self.extensions
+                    .as_slice()
+                    .iter()
+                    .any(|known| known == default)
+            })
     }
 
     /// The suffixes the static layer and the router compare against, with the
@@ -145,25 +135,12 @@ impl ScriptExtensions {
     /// a caller that only needs to know "is this a script" calls
     /// [`ScriptExtensions::matches`].
     pub fn suffixes(&self) -> Vec<String> {
-        self.extensions
-            .iter()
-            .map(|extension| format!(".{extension}"))
-            .collect()
+        self.extensions.suffixes()
     }
 
     /// Whether a path ends with one of these extensions, case-insensitively.
-    ///
-    /// Byte-wise rather than through `to_ascii_lowercase()` of the whole path:
-    /// the previous implementation allocated a copy of the path per request to
-    /// answer a question about its last few bytes, which is the defect that made
-    /// this a predicate on bytes in the first place.
-    ///
-    /// Compared on bytes rather than on a `&str` suffix because a byte offset
-    /// taken from the end of a `&str` can land inside a multi-byte character, and
-    /// slicing there panics. A path with non-ASCII bytes in it must still be
-    /// answerable.
     pub fn matches(&self, path: &str) -> bool {
-        self.matches_bytes(path.as_bytes())
+        self.extensions.matches(path)
     }
 
     /// [`ScriptExtensions::matches`], on the bytes of a path.
@@ -171,12 +148,7 @@ impl ScriptExtensions {
     /// Exposed for `split_at_script`, which walks the boundaries of a path it
     /// already has as bytes and must not allocate a `&str` per candidate.
     pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
-        self.extensions.iter().any(|extension| {
-            let length = extension.len() + 1;
-            bytes.len() >= length
-                && bytes[bytes.len() - length] == b'.'
-                && bytes[bytes.len() - length + 1..].eq_ignore_ascii_case(extension.as_bytes())
-        })
+        self.extensions.matches_bytes(bytes)
     }
 }
 

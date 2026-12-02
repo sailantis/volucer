@@ -173,6 +173,15 @@ impl Config {
                 let resolved = statics.applied_to(&self.server.statics());
                 validate_statics(&resolved, &format!("sites.{name}.static_files"))?;
             }
+            // A site's reload table is resolved over the server's before it is checked, because a
+            // site may legitimately state only its own `dirs` and inherit the rest — and the
+            // resolved value is what the watcher will actually run with.
+            if let Some(reload) = &site.reload {
+                let base = self.server.reload.apply(&ReloadConfig::default());
+                reload
+                    .apply(&base)
+                    .validate(&format!("sites.{name}.reload"))?;
+            }
             // `static_files = false` and `serve_only = "static"` are both a way of
             // saying "files only", so writing them together is a contradiction and
             // writing `false` beside `"backend"` is a double negative. Rejecting is

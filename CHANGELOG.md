@@ -7,97 +7,126 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-02
+
+Install from the release archive or with the published container image. This **minor**
+release adds the reload watcher, static-file extension controls, server-owned
+WebSockets and upstream compression, and turns rolling restarts into a first-class
+operation for every backend kind.
+
+**One configuration change is required.** `[status.workers] allow` is now
+`[status] allow`, and the old table is rejected by name. Move the key before the first
+`[status.*]` table; permission names and route behaviour are unchanged.
+
+Two behaviour changes are worth reading before upgrading. Route `path_prefix` matching
+now respects segment boundaries, so `/private` no longer matches `/privatex` — define
+separate routes if you relied on the prefix matching. And static-file extension
+serving is now explicit: `[server.static_files.extensions]` decides what `deny`,
+`skip` and `only` mean, and the `.php` guard still takes precedence.
+
 ### Added
 
-- **Server-owned WebSockets.** The new `volucer-websocket` crate supports WebSocket
-  endpoints on `worker` and `attach` backends without using a worker slot per idle
-  connection. Each event — `open`, every `message`, and `close` — becomes an ordinary
-  worker request whose head carries the event, so an application authenticates at `open`
-  and cleans up at `close`; a handler's reply is sent as a frame, and its `Status:` line
-  and headers are stripped. Applications can also publish, close, join channels, and
-  inspect connections through the `websocket.*` namespace over worker channels or `[rpc]`.
-  The handshake advertises the capability, validates endpoint settings, and supports
-  HTTP/1.1, RFC 8441 over HTTP/2, and extended CONNECT over HTTP/3. Volucer handles
-  protocol pings and close handshakes; per-connection queues are bounded (32 frames by
-  default), and slow clients close with `1011`. See the
+- **`[server.static_files.extensions]`** controls which extensions the static layer serves:
+  `deny` returns `403` with `Cache-Control: no-store` without contacting the backend; `skip`
+  passes requests to the backend; `only` serves listed extensions and passes others through
+  rather than returning `404`. Unlisted extensions retain existing behavior. `deny` and `only`
+  cannot overlap; `skip` combines with either. The `.php` guard takes precedence. RoadRunner's
+  `forbid` and `allow` names are accepted as warned aliases; lists may also be placed directly
+  on `[server.static_files]`. `php` and `.php` normalize to the same entry. See the
+  [static-file guide](docs/04-STATIC-FILES.md#which-extensions-may-be-served).
+- **`[server.reload]` / `[sites.<name>.reload]`** poll for file changes; `on_change` selects
+  `"roll"` (default, `SIGUSR2`), `"reload"` (`SIGHUP`), `"both"`, or `"log"`.
+  No table means no watcher. Site watchers roll only their selected backends; `backends`
+  uses `RespawnSelector` syntax and replaces the derived set. Directories resolve relative to
+  the config file; missing directories are warned about but still watched. `ignore` matches
+  path components. Polling needs no filesystem-event dependencies and works on network
+  filesystems. `volucer check` reports each site's watcher and selected backends. See the
+  [operations guide](docs/11-OPERATIONS.md#reloading-on-file-changes).
+
+- **Server-owned WebSockets.** The `volucer-websocket` crate adds endpoints for `worker`
+  and `attach` backends without reserving a worker slot per idle connection. `open`,
+  `message`, and `close` events are delivered as worker requests; handler replies become
+  frames, with status lines and headers removed. Applications can publish, close, join
+  channels, and inspect connections through `websocket.*` over worker channels or `[rpc]`.
+  The handshake validates endpoint settings and advertises capability. Supports HTTP/1.1,
+  RFC 8441 over HTTP/2, and extended CONNECT over HTTP/3. Volucer handles protocol pings
+  and close handshakes; queues default to 32 frames, and slow clients close with `1011`. See the
   [backend guide](docs/02-BACKENDS.md#server-owned-websockets) and
   [operations guide](docs/11-OPERATIONS.md#websocket-connection-and-file-descriptor-limits).
-- **WebSocket proxying to `upstream` origins.** Volucer forwards the upgrade handshake,
-  then relays both directions without parsing frames. A tunnel holds an accept-loop slot —
-  one `max_connections` unit and two file descriptors — for its whole life, and the
-  listener records its duration and both directions' byte counts when it closes. HTTP/2
-  clients can switch in, while the origin is reached over HTTP/1.1 on a connection of its
-  own; an origin that speaks nothing but HTTP/2 is refused by name, and
-  `[backends.<n>.tls] http2 = false` disables HTTP/2 negotiation for a hop that must never
-  use it. RFC 8441 toward an origin is not yet supported.
-- **Compression for measured `upstream` responses.** Responses with `Content-Length` at or
+- **WebSocket proxying to `upstream` origins.** Volucer forwards the handshake and relays
+  frames without parsing them. Each tunnel uses one `max_connections` slot and two file
+  descriptors for its lifetime; the listener records duration and transferred bytes.
+  HTTP/2 clients are supported, but origins use a separate HTTP/1.1 connection. HTTP/2-only
+  origins are rejected; set `[backends.<n>.tls] http2 = false` to disable negotiation.
+  RFC 8441 to origins is not supported.
+- **Compression for eligible `upstream` responses.** Responses with `Content-Length` at or
   below `stream_threshold_bytes` can be buffered and compressed. Chunked, encoded, ranged,
   non-2xx, already-compressed, or length-mismatched responses pass through unchanged.
-- **Route `strip_prefix`.** Removes a matched `path_prefix` before forwarding, preserving
-  the query and mapping an exact prefix to `/`. It matches segment boundaries and is
-  refused for static, redirect, `spawn_cgi`, and `external` routes.
+- **Route `strip_prefix`.** Removes a matched `path_prefix` before forwarding, preserves
+  the query, and maps an exact match to `/`. It matches segment boundaries and is
+  refused on static, redirect, `spawn_cgi`, and `external` routes.
 - **`[server.proxy] forwarded_for = "append" | "replace"`.** `append` remains the default;
   `replace` discards client-supplied `X-Forwarded-*` values and writes the resolved address.
   `volucer check` reports the mode, and preflight warns when an upstream may trust a
   client-supplied address.
-- **Per-backend `strip_headers`.** Removes configured client headers before forwarding on
-  either front-end and any backend kind. Validation rejects blank, repeated, and
-  server-required header names; stripping `X-Forwarded-For` happens before Volucer writes
-  its resolved value.
+- **Per-backend `strip_headers`.** Removes configured client headers before forwarding,
+  for either front end and any backend kind. Blank, repeated, and server-required names
+  are rejected. Stripping `X-Forwarded-For` occurs before Volucer writes its resolved value.
 - **`[backends.<n>.tls] http2`.** HTTP/2 is enabled by default for HTTPS origins; set it to
   `false` to offer only HTTP/1.1.
-- **Consistent FastCGI client-address resolution.** The address is resolved once and used
-  by access logs, IP rate limits, access rules, `REMOTE_ADDR`, and `X-Forwarded-For`.
-  A supplied `REMOTE_ADDR` takes precedence; otherwise `[server.proxy]` determines it.
-- **Timeouts for `upstream` backends.** `request_timeout_ms` bounds response-head time and
-  returns 504 on expiry. Optional `stream_idle_timeout_ms` limits gaps between body frames,
-  not total stream duration. Both default to no timeout; zero is invalid.
+- **Consistent FastCGI client-address resolution.** One resolved address is used by logs,
+  IP rate limits, access rules, `REMOTE_ADDR`, and `X-Forwarded-For`. A supplied
+  `REMOTE_ADDR` takes precedence; otherwise `[server.proxy]` determines the address.
+- **`upstream` timeouts.** `request_timeout_ms` limits response-head time (504 on expiry);
+  optional `stream_idle_timeout_ms` limits gaps between body frames, not total duration.
+  Both default to no timeout; zero is invalid.
 
 ### Changed
 
+- **Route `path_prefix` matching now respects segment boundaries.** `/private` no longer
+  matches `/privatex`, consistent with `strip_prefix`. To retain the old behavior, define
+  separate routes or specify the longer prefix.
 - **Large integration suites are split into selectable modules.** The serve suite retains
-  its 55 tests and the HTTP front-end suite its 93 tests; test names and bodies are
-  unchanged. Use filters such as `--test serve -- reloads` and
-  `--test frontend -- worker`.
+  its 55 tests and the HTTP front-end suite its 93, with test names and bodies unchanged.
+  Select tests with filters such as `--test serve -- reloads` or `--test frontend -- worker`.
 - **Per-site and per-route rate limits.** `[sites.<n>.rate_limit]` and route `rate_limit`
-  add independent buckets alongside the process limit. They can narrow, but not loosen,
-  the allowance; a route limit replaces its site's limit. Tracked tokens survive `SIGHUP`.
+  add independent buckets alongside the process limit. They can narrow, not loosen, the
+  allowance; route limits replace site limits. Tracked tokens survive `SIGHUP`.
 - **`volucer workers list`.** Displays `GET /workers` status; `--wide` includes global
-  indexes and `--json` returns the response. It requires `[status] allow = ["workers.list"]`.
+  indexes and `--json` returns the response. Requires `[status] allow = ["workers.list"]`.
 - **Graceful `spawn_cgi` rolls.** A successor starts on a versioned address before the pool
-  switches over; the old master drains accepted requests before stopping. `overlap_slots`
-  (default `1`) bounds extra processes, and `drain_timeout_ms` defaults to
-  `request_timeout_ms`. A failed successor leaves the current generation running.
+  switches over; the old master drains accepted requests before stopping.
+  `overlap_slots` (default `1`) limits extra processes, and `drain_timeout_ms` defaults
+  to `request_timeout_ms`. A failed successor leaves the current generation running.
 - **Rolls cover every backend kind.** `SIGUSR2` and service-control rolls now use the
   dispatcher, including `spawn_cgi`, `external`, and supervised `upstream` backends.
-- **Targeted rolls.** `volucer workers restart app`, `app.3`, `app.*`, or `fpm,app` and
-  repeated `target` query parameters select backends or slots. Unknown targets are refused;
-  slots outside the selection are not counted as skipped.
+- **Targeted rolls.** `volucer workers restart` accepts backend or slot selectors
+  (`app`, `app.3`, `app.*`, `fpm,app`) and repeated `target` query parameters. Unknown
+  targets are rejected; unselected slots are not counted as skipped.
 - **`spawn_cgi` pools support listing and reset.** `GET /workers` reports their slots, and
   `workers.reset` can target them.
 - **`external` backends support `reload` and `reload_timeout_ms`** to run a configured
   service reload command during a roll.
-- **Worker grants use `[status] allow`.** The old `[status.workers] allow` setting is
-  refused by name; see the upgrade note below.
+- **Worker grants use `[status] allow`.** The old `[status.workers] allow` is rejected;
+  see the upgrade note below.
 - **Roll and status reporting is more precise.** Requests skip `spawn_cgi` slots while
   they have no listener; supervised `upstream` rolls warn that in-flight requests may be
-  lost. `RespawnReport` adds `skipped_replacing`, reflected by its completion checks.
+  lost. `RespawnReport` adds `skipped_replacing` for completion checks.
 - **Windows service support.** `volucer service run`, `install`, `uninstall`, and `control`
-  manage the service. SCM stop and preshutdown stop it, parameter changes reload it, and
-  user control 128 rolls it. During shutdown, `STOP_PENDING` checkpoints let the SCM wait
-  for the configured drain period.
+  manage the service. SCM stop and preshutdown stop it; parameter changes reload it, and
+  user control 128 rolls it. `STOP_PENDING` checkpoints let SCM wait through the drain period.
 - **Supervised `attach` deployments.** `[backends.<n>].command` lets Volucer start and roll
-  an attached pool's master. `working_dir`, `env`, `ready_timeout_ms`, `restart_limit`,
-  and `restart_backoff_ms` configure it. See
+  an attached pool's master, configured with `working_dir`, `env`, `ready_timeout_ms`,
+  `restart_limit`, and `restart_backoff_ms`. See
   [Deploying an attached pool](docs/14-DEPLOYING.md#deploying-an-attached-pool).
 - **Worker boot IDs.** Workers report the master's Unix-millisecond `boot_id` in the
-  handshake and `GET /workers`; older SDKs report `0` (unknown).
+  handshake and `GET /workers`; older SDKs use `0` (unknown).
 - **`request_timeout_ms` is configurable for `attach` backends.**
 
 ### Upgrade notes
 
 - **Move `[status.workers] allow` to `[status] allow`.** Place the key before the first
-  `[status.*]` table, for example:
+  `[status.*]` table:
 
   ```toml
   [status]
@@ -105,27 +134,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   allow = ["workers.list", "workers.restart"]
   ```
 
-  The old table is refused by name; the permission names and route behavior are unchanged.
+  The old table is rejected by name; permission names and route behavior are unchanged.
 
 ### Fixed
 
-- **WebSocket upgrades to HTTPS origins use a dedicated HTTP/1.1 connection.** This avoids
-  sending an HTTP/1.1 upgrade over an HTTP/2 connection. Origins that support only HTTP/2
-  now return a clear 502; the equivalent `h2c` negotiation is also handled correctly.
-- **The HTTP front-end origin fixture now sends `Connection: close`** when closing after a
-  response, preventing the pool from reusing a socket the fixture has already closed.
-- **Failed successor startup no longer reports a successful roll.** Completion and command
-  exit status now reflect the failure, and retry advice is omitted when retry cannot help.
-- **Attached-pool hand-over documentation now states platform-specific relay forms.**
-- **Rolls report stale slots** that still connect to a predecessor; completion returns false
-  and `volucer workers restart` exits with status 1.
-- **Attached-pool shutdown closes worker connections directly**, avoiding per-slot waits
+- **WebSocket upgrades to HTTPS origins use a dedicated HTTP/1.1 connection.** HTTP/2-only
+  origins return a clear 502; `h2c` negotiation is also handled correctly.
+- **The HTTP front-end origin fixture sends `Connection: close`** after its response,
+  preventing reuse of a closed socket.
+- **Failed successor startup is reflected in roll completion and exit status;** retry
+  advice is omitted when retry cannot help.
+- **Attached-pool hand-over documentation specifies platform-specific relay forms.**
+- **Rolls report stale slots still connected to a predecessor.** Completion is false and
+  `volucer workers restart` exits with status 1.
+- **Attached-pool shutdown closes worker connections directly,** without per-slot waits
   for liveness signals.
-- **Rolls wait up to 30 seconds for busy slots** before reporting them, allowing additional
+- **Rolls wait up to 30 seconds for busy slots** before reporting them, allowing more
   slots to migrate during hand-over.
 - **Preflight recognizes attached pools** granted through `[status] allow`.
-- **Hand-over state resets when a predecessor retires.** Later rolls reuse the existing
-  successor so slots that have not migrated can keep their connections.
+- **Hand-over state resets when a predecessor retires.** Later rolls reuse the successor,
+  preserving connections for slots that have not migrated.
 
 ## [0.7.0] - 2026-11-19
 
@@ -561,7 +589,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/sailantis/volucer/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sailantis/volucer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sailantis/volucer/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sailantis/volucer/compare/v0.4.0...v0.5.0

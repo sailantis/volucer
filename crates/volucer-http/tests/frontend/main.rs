@@ -30,6 +30,7 @@
 
 mod harness;
 
+mod extension_lists;
 mod rate_limits;
 mod redirects;
 mod sendfile;

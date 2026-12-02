@@ -1148,6 +1148,90 @@ pub(crate) fn check(
         );
     }
 
+    // The extension lists, with the decision each one makes. Printed only when a deployment wrote
+    // one: an unconfigured layer has nothing to report, and a line per site saying "none" is the
+    // noise `check` exists to avoid.
+    //
+    // The *deny*/*skip*/*only* words are the ones the request path uses, so `check` and a log line
+    // cannot name the same policy differently.
+    for site in sites.every() {
+        let policy = site.static_files.extension_policy();
+        if policy.is_inert() {
+            continue;
+        }
+        println!("    {}: extensions", site.name);
+        if !policy.deny.is_empty() {
+            println!(
+                "      deny:            {} (403, the backend is not consulted)",
+                names(&policy.deny)
+            );
+        }
+        if !policy.skip.is_empty() {
+            println!(
+                "      skip:            {} (handed to the backend)",
+                names(&policy.skip)
+            );
+        }
+        if let Some(only) = &policy.only {
+            if !only.is_empty() {
+                println!(
+                    "      only:            {} (everything else goes to the backend)",
+                    names(only)
+                );
+            }
+        }
+    }
+
+    // `[reload]`, per site, with **exactly which backends its roll would reach** — including a
+    // backend two sites share, which is legal and would otherwise be a surprise the first time a
+    // save in one tree rolled a pool the other was serving.
+    //
+    // Resolved here rather than only in `serve`, so an unknown name in `backends` is reported by the
+    // command whose job is to answer "would this file work" — a `serve` that refused alone would
+    // leave `check` claiming a deployment was fine.
+    match crate::resolution::resolve_reloads(
+        &sites,
+        &config_dir,
+        &config
+            .backends
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    ) {
+        Ok(plans) if plans.is_empty() => {}
+        Ok(plans) => {
+            println!("  reload on change:");
+            for plan in plans {
+                println!(
+                    "    {}: every {}ms, {}",
+                    plan.site,
+                    plan.interval.as_millis(),
+                    plan.on_change.as_str()
+                );
+                for dir in &plan.plan.dirs {
+                    let state = if dir.is_dir() {
+                        ""
+                    } else {
+                        "  (does not exist yet)"
+                    };
+                    println!("      dir:             {}{state}", dir.display());
+                }
+                println!("      patterns:        {}", names(&plan.plan.patterns));
+                if !plan.plan.recursive {
+                    println!("      recursive:       no (this directory only)");
+                }
+                if !plan.plan.ignore.is_empty() {
+                    println!("      ignore:          {}", plan.plan.ignore.join(", "));
+                }
+                println!("      rolls:           {}", plan.backends.join(", "));
+            }
+        }
+        // A refusal, not a printed note: `backends` is checked against the deployment's real names
+        // and a typo has to fail the command that answers "would this file work", exactly as an
+        // unknown backend in a route does.
+        Err(reason) => return Err(ServerError::Listener { reason }),
+    }
+
     // The error pages, per site, with the wildcard keys already expanded to the statuses they
     // answer — a missing file called out, because a page that does not exist falls back to the
     // plain-text body at request time, which is a deployment answering a bare status where it had
@@ -1469,6 +1553,15 @@ pub(crate) fn check(
 
     println!("configuration OK");
     Ok(())
+}
+
+/// One extension list as a comma-separated string, with the leading dots restored.
+///
+/// A free function because both the static-layer block and the `[reload]` block print one, and a
+/// diagnostic that rendered the same list two ways would be the drift this whole file exists to
+/// prevent.
+fn names(list: &volucer_core::Extensions) -> String {
+    list.suffixes().join(", ")
 }
 
 /// One backend's `services` list, whichever kind it is.

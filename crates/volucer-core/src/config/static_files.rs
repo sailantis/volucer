@@ -48,6 +48,99 @@ pub struct StaticConfig {
     /// bytes=0-` are unaffected: they are answered by streaming.
     #[serde(default = "default_max_multirange")]
     pub max_multirange_bytes: u64,
+
+    /// Which extensions this layer may answer for.
+    ///
+    /// ```toml
+    /// [server.static_files.extensions]
+    /// skip = [".php"]                      # hand to the backend, with no status
+    /// deny = [".sql", ".env", ".bak"]      # 403, and the backend is not consulted
+    /// only = [".css", ".js", ".html"]      # serve these, and hand the rest on
+    /// ```
+    ///
+    /// The keys are also accepted **flat**, directly on `[server.static_files]`, because that is
+    /// the shape a migration from RoadRunner's `static.allow`/`static.forbid` produces. Both
+    /// spellings normalise into one value, so nothing downstream sees two answers.
+    #[serde(default)]
+    pub extensions: ExtensionOverrides,
+
+    /// The pre-0.8 spelling of [`StaticConfig::extensions`]' `deny` list.
+    ///
+    /// Accepted and treated as `deny`, with a startup warning rather than silently: RoadRunner's
+    /// `forbid` *forwards to PHP* instead of refusing, so honouring it quietly would give a
+    /// migrating operator a 403 where the old server handed the file to the application — a
+    /// behavioural change disguised as a rename.
+    #[serde(default)]
+    pub forbid: Option<Vec<String>>,
+
+    /// The pre-0.8 spelling of [`StaticConfig::extensions`]' `only` list.
+    ///
+    /// Accepted for the same reason, and renamed because `[server.access] default = "allow"`
+    /// means *admit* while this list means *serve only these*.
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+
+    /// The pre-0.8 spelling of [`StaticConfig::extensions`]' `skip` list.
+    #[serde(default)]
+    pub skip: Option<Vec<String>>,
+}
+
+impl StaticConfig {
+    /// The extension lists as one decision, for the request path.
+    ///
+    /// Reads **both** spellings — the `extensions` table and the flat keys beside it — so a
+    /// configuration written either way behaves identically without validation having to mutate the
+    /// parsed file. Built here rather than in the front-end because the HTTP listener must not be
+    /// the only thing that can answer "what does this site's policy say": a reload applies while no
+    /// HTTP listener may exist at all.
+    ///
+    /// A list that validation would have refused falls back to the empty set, which is only the
+    /// shape a caller sees if it skipped validation — and the empty set serves everything, so the
+    /// failure direction is "the layer still works" rather than "the layer refuses everything".
+    pub fn extension_policy(&self) -> crate::extensions::ExtensionPolicy {
+        crate::extensions::ExtensionPolicy {
+            deny: self.deny_extensions(),
+            skip: self.skip_extensions(),
+            only: self.only_extensions(),
+        }
+    }
+
+    /// The refused extensions, whichever spelling stated them.
+    ///
+    /// `forbid` and `deny` are one list under two names, which [`StaticConfig::validate_extensions`]
+    /// refuses when both are written; either reaching here alone is the migration path.
+    pub fn deny_extensions(&self) -> crate::extensions::Extensions {
+        self.extensions
+            .deny
+            .as_ref()
+            .or(self.forbid.as_ref())
+            .or(self.extensions.forbid.as_ref())
+            .and_then(|list| crate::extensions::Extensions::from_config(list, "deny").ok())
+            .unwrap_or_default()
+    }
+
+    /// The extensions this layer hands on, or an empty set.
+    pub fn skip_extensions(&self) -> crate::extensions::Extensions {
+        self.extensions
+            .skip
+            .as_ref()
+            .or(self.skip.as_ref())
+            .and_then(|list| crate::extensions::Extensions::from_config(list, "skip").ok())
+            .unwrap_or_default()
+    }
+
+    /// The allowlist, or `None` for "no allowlist".
+    ///
+    /// `None` and `Some(empty)` mean the same thing at request time — both are "no allowlist" — but
+    /// the distinction is kept because `only = []` in a *file* is an operator writing an empty list
+    /// on purpose, and a diagnostic should be able to say so.
+    pub fn only_extensions(&self) -> Option<crate::extensions::Extensions> {
+        self.extensions
+            .only
+            .as_ref()
+            .or(self.allow.as_ref())
+            .and_then(|list| crate::extensions::Extensions::from_config(list, "only").ok())
+    }
 }
 
 impl Default for StaticConfig {
@@ -59,7 +152,107 @@ impl Default for StaticConfig {
             dotfiles: Dotfiles::Deny,
             cache_control: default_cache_control(),
             max_multirange_bytes: default_max_multirange(),
+            extensions: ExtensionOverrides::default(),
+            forbid: None,
+            allow: None,
+            skip: None,
         }
+    }
+}
+
+/// The keys a `static_files` `extensions` table states, each optional.
+///
+/// `Option` per key rather than a resolved value, so "did not mention it" and "mentioned it and
+/// chose the empty list" stay distinguishable in an override — the rule
+/// [`StaticOverrides`] already follows. The three flat spellings on `[server.static_files]`
+/// arrive here too, so one type holds every way of writing this.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionOverrides {
+    /// Extensions this layer refuses with a `403`.
+    #[serde(default)]
+    pub deny: Option<Vec<String>>,
+    /// Extensions this layer does not answer: the request goes to the backend.
+    #[serde(default)]
+    pub skip: Option<Vec<String>>,
+    /// The extensions this layer serves at all; absent or empty means no allowlist.
+    #[serde(default, alias = "allow")]
+    pub only: Option<Vec<String>>,
+    /// The pre-0.8 spelling of [`ExtensionOverrides::deny`], accepted inside the table too.
+    #[serde(default, skip_serializing)]
+    pub forbid: Option<Vec<String>>,
+}
+
+impl ExtensionOverrides {
+    /// Whether nothing was written at all, in either spelling.
+    pub fn is_empty(&self) -> bool {
+        self.deny.is_none() && self.skip.is_none() && self.only.is_none() && self.forbid.is_none()
+    }
+
+    /// The `deny` list, whichever spelling stated it.
+    ///
+    /// `forbid` and `deny` are one list: a file naming both is contradictory and refused by
+    /// [`ExtensionOverrides::fold_legacy`].
+    pub fn deny_list(&self) -> Option<&[String]> {
+        self.deny.as_deref().or(self.forbid.as_deref())
+    }
+
+    /// Whether a legacy spelling was used, so the caller can warn.
+    ///
+    /// `forbid` and `allow` are the RoadRunner names; they are accepted so a `.rr.yaml` migrates,
+    /// and reported so an operator learns the volucer spelling rather than keeping the alias.
+    pub fn legacy_key(&self, flat_forbid: bool, flat_allow: bool) -> Option<&'static str> {
+        if flat_forbid || self.forbid.is_some() {
+            Some("forbid (renamed `deny`)")
+        } else if flat_allow {
+            Some("allow (renamed `only`)")
+        } else {
+            None
+        }
+    }
+
+    /// Fill this table from the flat keys on `[server.static_files]`.
+    ///
+    /// The flat spelling exists so a RoadRunner configuration migrates without a rewrite. One key
+    /// written in *two* ways is refused rather than ordered, because two answers to one question is
+    /// exactly the ambiguity this table exists to remove.
+    pub fn fold_legacy(
+        &mut self,
+        forbid: Option<&Vec<String>>,
+        allow: Option<&Vec<String>>,
+        skip: Option<&Vec<String>>,
+        where_: &str,
+    ) -> Result<()> {
+        for (flat, inside, names) in [
+            (
+                forbid,
+                &self.deny,
+                "`forbid` and `deny`, which are one list",
+            ),
+            (
+                forbid,
+                &self.forbid,
+                "`forbid` as a key and inside the table",
+            ),
+            (skip, &self.skip, "`skip` as a key and inside the table"),
+            (allow, &self.only, "`only` as a key and inside the table"),
+        ] {
+            if flat.is_some() && inside.is_some() {
+                return Err(Error::Config(format!(
+                    "{where_} states {names}; write it once"
+                )));
+            }
+        }
+        if let Some(values) = forbid {
+            self.deny = Some(values.clone());
+        }
+        if let Some(values) = allow {
+            self.only = Some(values.clone());
+        }
+        if let Some(values) = skip {
+            self.skip = Some(values.clone());
+        }
+        Ok(())
     }
 }
 

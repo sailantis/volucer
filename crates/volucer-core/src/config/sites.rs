@@ -127,6 +127,13 @@ pub struct SiteConfig {
     #[serde(default)]
     pub static_files: Option<StaticsSetting>,
 
+    /// This site's reload table. Absent inherits `[server.reload]`, key by key.
+    ///
+    /// Key by key rather than wholesale, because a site naming its own `dirs` must keep the
+    /// deployment's `interval_ms` — the rule [`SiteConfig::static_files`] follows.
+    #[serde(default)]
+    pub reload: Option<ReloadOverrides>,
+
     /// This site's compression overrides. Absent inherits `[server.compression]`.
     #[serde(default)]
     pub compression: Option<CompressionOverrides>,
@@ -415,6 +422,17 @@ pub struct StaticOverrides {
     pub cache_control: Option<String>,
     #[serde(default)]
     pub max_multirange_bytes: Option<u64>,
+    /// A site's own extension policy, overlaid on the server's.
+    ///
+    /// **Overlaid, not replaced**, unlike `[sites.x.routes]`: a site that narrows `only` must not
+    /// silently start denying nothing, and a site that adds `deny` must keep the deployment's
+    /// `skip`. Each of the three keys is inherited independently, which is what makes "this host
+    /// additionally refuses `.bak`" expressible without restating the whole policy.
+    ///
+    /// This is also why the `deny`-beside-`only` check runs on the table as *written*: after
+    /// inheritance a site's `skip` can legitimately land beside the server's `deny`.
+    #[serde(default)]
+    pub extensions: Option<ExtensionOverrides>,
 }
 
 impl StaticOverrides {
@@ -437,6 +455,16 @@ impl StaticOverrides {
             max_multirange_bytes: self
                 .max_multirange_bytes
                 .unwrap_or(base.max_multirange_bytes),
+            extensions: self
+                .extensions
+                .clone()
+                .unwrap_or_else(|| base.extensions.clone()),
+            // The legacy aliases have already been folded into `extensions` by validation, so a
+            // resolved value never carries them — and carrying them forward would let a stale
+            // `forbid` outlive the table it was written in.
+            forbid: None,
+            allow: None,
+            skip: None,
         }
     }
 }
@@ -966,7 +994,21 @@ impl RouteConfig {
     /// Whether this route's constraints all match the given host and path.
     pub fn matches(&self, host: Option<&str>, path: &str) -> bool {
         if let Some(wanted) = &self.path_prefix {
-            if !path.starts_with(wanted.as_str()) {
+            // **A segment boundary, not a substring.** `/private` must not match `/privatex`,
+            // which is the whole difference between a route that hides a directory and one that
+            // hides a directory plus everything whose name happens to start the same way. The
+            // rule is `path_after_prefix`'s — the same one `strip_prefix` follows — so a route
+            // that matches is a route whose prefix is actually a prefix of the path *segments*.
+            let prefix = wanted.strip_suffix('/').unwrap_or(wanted.as_str());
+            let path_only = &path[..path.find('?').unwrap_or(path.len())];
+            let matched = match path_only.strip_prefix(prefix) {
+                // The prefix is the whole path, or is followed by a separator. `/api/` and `/api`
+                // both match `prefix = "/api"`, and a query string continues a path rather than a
+                // segment.
+                Some(after) => after.is_empty() || after.starts_with('/') || after.starts_with('?'),
+                None => false,
+            };
+            if !matched {
                 return false;
             }
         }

@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 
 use crate::clientip::Cidr;
 use crate::config::{
-    Config, RouteConfig, ServeOnly, SiteConfig, SiteProtocol, StaticConfig, StaticsSetting,
+    Config, ReloadConfig, RouteConfig, ServeOnly, SiteConfig, SiteProtocol, StaticConfig,
+    StaticsSetting,
 };
 use crate::hostmap::HostMap;
 
@@ -141,6 +142,12 @@ pub struct ResolvedSite {
     pub serve_only: ServeOnly,
     /// The static layer, with inheritance already applied.
     pub static_files: StaticConfig,
+    /// The reload table this site resolved, or `None` for no watcher.
+    ///
+    /// `None` rather than a defaulted value, because "no `[reload]` table" has to be distinguishable
+    /// from "a table that happens to name nothing" — the first starts no thread at all, which is what
+    /// every deployment that does not want this feature gets.
+    pub reload: Option<ReloadConfig>,
     /// Whether [`ResolvedSite::static_files`] was turned off because there is nothing to serve.
     ///
     /// The alternative — warning about it and leaving the layer on — was measured at 18–26% of
@@ -231,6 +238,33 @@ pub struct Sites {
 }
 
 impl Sites {
+    /// The backends one site can reach, by name, for the default `[reload].backends`.
+    ///
+    /// The union of the site's `default_backend` and every route's `backend`, in declaration order
+    /// with duplicates dropped. This is the default a watcher rolls when the table named no
+    /// `backends`, and it is derived rather than invented: "the backends this site's requests can
+    /// reach" is exactly the set whose code a change in this site's tree would invalidate.
+    ///
+    /// Empty is a real answer — a site whose routes all redirect, or a files-only site — and the
+    /// caller turns it into `RespawnSelector::all()`, which is what `SIGUSR2` does today.
+    pub fn reachable_backends(&self, site: &ResolvedSite) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |name: &str| {
+            if !names.iter().any(|known| known == name) {
+                names.push(name.to_string());
+            }
+        };
+        if let Some(backend) = &site.default_backend {
+            push(backend);
+        }
+        for route in &site.routes {
+            if let Some(backend) = &route.backend {
+                push(backend);
+            }
+        }
+        names
+    }
+
     /// Resolve the site table, applying inheritance from `[server]`.
     ///
     /// `document_root` is the root the command line resolved, since the CLI
@@ -273,6 +307,9 @@ impl Sites {
             serve_only: config.server.serve_only,
             static_files: default_statics.clone(),
             static_files_suppressed: false,
+            // `None` when the deployment wrote no table at all, which is what starts no thread.
+            reload: (!config.server.reload.is_empty())
+                .then(|| config.server.reload.apply(&ReloadConfig::default())),
             compression: default_compression.clone(),
             error_pages: config.server.error_pages.clone(),
             routes: config.server.routes.clone(),
@@ -319,6 +356,7 @@ impl Sites {
                 &default_extensions,
                 config.server.serve_only,
                 &default_statics,
+                default.reload.as_ref(),
                 &default_compression,
                 &config.server.routes,
                 &config.server.error_pages,
@@ -377,6 +415,15 @@ impl Sites {
     /// The default site: what `[server]` describes.
     pub fn default_site(&self) -> &ResolvedSite {
         &self.default
+    }
+
+    /// Every site by name, the unnamed one included under `"<default>"`.
+    ///
+    /// The iterator a watcher walks to start one thread per site that configured a `[reload]` table:
+    /// the unnamed site is a site like any other here, and leaving it out would silently drop the
+    /// single-site deployment, which is the common case.
+    pub fn every(&self) -> impl Iterator<Item = &ResolvedSite> {
+        std::iter::once(&self.default).chain(self.named.values())
     }
 
     /// Every configured site by name, excluding the default.
@@ -652,6 +699,7 @@ fn resolve_site(
     default_extensions: &crate::script::ScriptExtensions,
     default_serve_only: ServeOnly,
     default_statics: &StaticConfig,
+    default_reload: Option<&ReloadConfig>,
     default_compression: &crate::config::CompressionSetting,
     default_routes: &[RouteConfig],
     default_error_pages: &crate::config::ErrorPages,
@@ -681,6 +729,16 @@ fn resolve_site(
         // one key must keep the root's other settings.
         Some(setting) => setting.applied_to(default_statics),
         None => default_statics.clone(),
+    };
+
+    // Key by key over the server's table, so a site that names only `dirs` keeps the deployment's
+    // interval. `None` in both places is still `None`: a site cannot opt itself into a watcher the
+    // deployment did not declare, because there would be no interval or pattern list to inherit —
+    // and, more to the point, a `[sites.x.reload]` table *is* a declaration, so it stands alone.
+    let reload = match (&site.reload, default_reload) {
+        (Some(overrides), Some(base)) => Some(overrides.apply(base)),
+        (Some(overrides), None) => Some(overrides.apply(&ReloadConfig::default())),
+        (None, base) => base.cloned(),
     };
 
     let compression = match &site.compression {
@@ -717,6 +775,7 @@ fn resolve_site(
         script_extensions,
         serve_only: site.serve_only.unwrap_or(default_serve_only),
         static_files,
+        reload,
         // Decided by `suppress_unused_static_layer`, against this site's own root: whether a
         // site can use the layer is a property of its document root, not of the server's.
         static_files_suppressed: false,

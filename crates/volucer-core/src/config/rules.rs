@@ -622,6 +622,11 @@ pub(super) fn validate_front_controller(controller: &FrontController, where_: &s
 }
 
 /// Validate the resolvable parts of a static-file setting.
+///
+/// The flat `forbid`/`allow`/`skip` keys are folded into a *copy* of the `extensions` table here,
+/// which is what makes "written in two places" a startup error. The copy is discarded: resolution
+/// reads both spellings through [`StaticConfig::extension_policy`], so a validation that must not
+/// mutate the parsed configuration still leaves one code path answering the question.
 pub(super) fn validate_statics(statics: &StaticConfig, where_: &str) -> Result<()> {
     if statics.cache_control.trim().is_empty() {
         return Err(Error::Config(format!(
@@ -634,5 +639,43 @@ pub(super) fn validate_statics(statics: &StaticConfig, where_: &str) -> Result<(
              set a value or remove the key"
         )));
     }
-    Ok(())
+    statics.validate_extensions(where_)
+}
+
+impl StaticConfig {
+    /// Validate the extension lists wherever they were written.
+    ///
+    /// Two rules, and both must be enforced here rather than at request time: a list that names a
+    /// path is a typo, and `deny` beside `only` is a self-contradicting definition. The second is
+    /// checked on the table as *written*, because after inheritance a site's `skip` can land beside
+    /// a `deny` it inherited — which is legal and must stay legal.
+    pub(crate) fn validate_extensions(&self, where_: &str) -> Result<()> {
+        let mut written = self.extensions.clone();
+        written.fold_legacy(
+            self.forbid.as_ref(),
+            self.allow.as_ref(),
+            self.skip.as_ref(),
+            where_,
+        )?;
+
+        let table = format!("{where_}.extensions");
+        let deny = written
+            .deny_list()
+            .map(|list| crate::extensions::Extensions::from_config(list, &format!("{table}.deny")))
+            .transpose()?
+            .unwrap_or_default();
+        let skip = written
+            .skip
+            .as_ref()
+            .map(|list| crate::extensions::Extensions::from_config(list, &format!("{table}.skip")))
+            .transpose()?
+            .unwrap_or_default();
+        let only = written
+            .only
+            .as_ref()
+            .map(|list| crate::extensions::Extensions::from_config(list, &format!("{table}.only")))
+            .transpose()?;
+
+        crate::extensions::ExtensionPolicy { deny, skip, only }.validate(&table)
+    }
 }

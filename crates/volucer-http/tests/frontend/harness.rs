@@ -492,6 +492,9 @@ pub(crate) fn unreachable_config() -> Config {
 pub(crate) fn sites_for(routing: &Routing, statics: volucer_core::config::StaticConfig) -> Sites {
     let config = volucer_core::config::Config::from_toml(&toml_for(routing, &statics))
         .expect("the test's own configuration parses");
+    config
+        .validate()
+        .expect("the test's own configuration validates");
     Sites::from_config(&config, &routing.document_root)
 }
 
@@ -512,10 +515,36 @@ pub(crate) fn toml_for(routing: &Routing, statics: &volucer_core::config::Static
              document_root = {root:?}\nfront_controller = false\n"
         ),
     };
+    // The extension lists, when a test set any. Written as a table header rather than an inline
+    // table, because TOML is **closed in the text that writes** an inline table: a
+    // `static_files = { … }` cannot be extended by a later `[server.static_files.extensions]`
+    // header, which the parser reports as "cannot extend value of type inline table".
+    let lists = |name: &str, list: &Option<Vec<String>>| match list {
+        Some(values) => format!(
+            "{name} = [{}]\n",
+            values
+                .iter()
+                .map(|value| format!("{value:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => String::new(),
+    };
+    let extensions = format!(
+        "{}{}{}",
+        lists("deny", &statics.extensions.deny),
+        lists("skip", &statics.extensions.skip),
+        lists("only", &statics.extensions.only),
+    );
+    let extensions = if extensions.is_empty() {
+        String::new()
+    } else {
+        format!("\n[server.static_files.extensions]\n{extensions}")
+    };
     let text = format!(
         "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n{files_only}\
-         static_files = {{ enabled = {enabled}, precompressed = {precompressed}, \
-         directory_index = {directory_index} }}\n{site}",
+         \n[server.static_files]\nenabled = {enabled}\nprecompressed = {precompressed}\n\
+         directory_index = {directory_index}\n{extensions}{site}",
         enabled = statics.enabled,
         precompressed = statics.precompressed,
         directory_index = statics.directory_index,
@@ -1379,6 +1408,32 @@ pub(crate) fn access_controlled_server(policy: volucer_core::AccessPolicy) -> Op
     )))
     .with_access(Arc::new(volucer_http::AccessCell::new(Some(policy))));
 
+    Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
+}
+
+/// Start a listener from a TOML document a test wrote, for fixtures whose shape is the subject.
+///
+/// The document root comes from the same place the dispatcher's routing does, so a test that states
+/// its own `[server.routes]` still gets a listener that can reach them.
+pub(crate) fn start_from_toml(text: &str) -> Option<Server> {
+    let config = Config::from_toml(text).expect("the fixture parses");
+    config.validate().expect("the fixture validates");
+    let root = config
+        .server
+        .document_root
+        .clone()
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let routing = Routing {
+        document_root: root.clone(),
+        front_controller: config.server.resolve_front_controller(None),
+        ..Routing::default()
+    };
+    let dispatcher = Dispatcher::from_config(&config, routing.clone())
+        .expect("a dispatcher that starts no process");
+    let sites = Arc::new(Sites::from_config(&config, &root));
+    let handles = volucer_http::ReloadHandles::new(Arc::new(volucer_http::Registry::new(
+        volucer_http::SharedState::new((*sites).clone()),
+    )));
     Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
 }
 

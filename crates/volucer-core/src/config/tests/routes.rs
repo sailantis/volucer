@@ -35,8 +35,33 @@ fn a_route_selects_a_backend_by_path_prefix() {
     let config = routed_config();
     assert_eq!(config.route_backend(None, "/api/users"), Some("legacy"));
     assert_eq!(config.route_backend(None, "/other"), None);
-    // A prefix match is textual, matching how nginx `location` behaves.
-    assert_eq!(config.route_backend(None, "/apix"), Some("legacy"));
+    assert_eq!(config.route_backend(None, "/api"), Some("legacy"));
+    assert_eq!(
+        config.route_backend(None, "/api?page=2"),
+        Some("legacy"),
+        "a query continues a path rather than a segment"
+    );
+    // **A segment boundary, not a substring.** `/apix` is a different directory from `/api`, and
+    // treating it as a match is what made a route unusable for hiding one. This is the rule
+    // `strip_prefix` already follows.
+    assert_eq!(config.route_backend(None, "/apix"), None);
+    assert_eq!(config.route_backend(None, "/apix/users"), None);
+    // A trailing slash on the prefix is the same prefix.
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+[backends.legacy]
+kind = "worker"
+command = "php legacy.php"
+[[server.routes]]
+path_prefix = "/private/"
+backend = "legacy"
+"#;
+    let config = Config::from_toml(text).expect("config parses");
+    config.validate().expect("config validates");
+    assert_eq!(config.route_backend(None, "/private/a"), Some("legacy"));
+    assert_eq!(config.route_backend(None, "/private"), Some("legacy"));
+    assert_eq!(config.route_backend(None, "/privates"), None);
 }
 
 #[test]

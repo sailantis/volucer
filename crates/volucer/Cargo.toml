@@ -31,6 +31,9 @@ volucer-observe.workspace = true
 volucer-metrics.workspace = true
 volucer-server.workspace = true
 volucer-otlp.workspace = true
+# The polling watcher behind `[server.reload]`. Its own crate so the walk and diff are testable
+# without a socket, and so a deployment with no `[reload]` table links only the type.
+volucer-reload.workspace = true
 # The ACME engine, so a configured `[server.acme]` actually issues rather than merely validating.
 volucer-acme.workspace = true
 clap.workspace = true

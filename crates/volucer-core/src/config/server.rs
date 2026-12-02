@@ -220,6 +220,14 @@ pub struct ServerConfig {
     #[serde(default)]
     pub static_files: StaticsSetting,
 
+    /// Re-run the workers when source files change.
+    ///
+    /// Present means on, following `[server.tls]` / `[status]` / `[rpc]` rather than RoadRunner's
+    /// `reload: {}` sentinel: the table's presence *is* the statement. A `[sites.x.reload]` table
+    /// overrides this one key by key, because `[server]` is the unnamed site.
+    #[serde(default)]
+    pub reload: ReloadOverrides,
+
     /// What this deployment serves; see [`ServeOnly`]. Defaults to everything.
     #[serde(default)]
     pub serve_only: ServeOnly,

@@ -1,0 +1,18 @@
+[package]
+name = "volucer-reload"
+description = "Polling file watcher: notice that a source tree changed, so a pool can be rolled"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The pattern list, so "which files count" is the same type the static layer uses rather than a
+# second implementation of "does this path end with .php".
+volucer-core.workspace = true
+
+[dev-dependencies]
+# A temporary tree per test, and nothing else: the walk is pure, so it is testable with directories
+# and no sockets — the reason this is a crate rather than a module inside the CLI.
+volucer-testkit.workspace = true

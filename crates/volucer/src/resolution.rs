@@ -344,6 +344,138 @@ pub(crate) fn resolve_sendfile(
     volucer_core::SendfilePolicy::new(config.server.sendfile.as_ref(), config_dir)
 }
 
+/// One site's watcher, resolved: the tree to poll and the backends to roll.
+pub(crate) struct ReloadPlan {
+    /// The site this plan belongs to, for a log line.
+    pub site: String,
+    /// The tree to watch.
+    pub plan: volucer_reload::Plan,
+    /// How often to walk it.
+    pub interval: std::time::Duration,
+    /// What a change makes the process do.
+    pub on_change: volucer_core::config::OnChange,
+    /// The selector a `"roll"` sweeps, or `None` for everything.
+    ///
+    /// Resolved here rather than in the core crate because it needs the deployment's backend names,
+    /// which only this layer has — and because `RespawnSelector::parse` is the one place that
+    /// reports an unknown name with the list of the real ones.
+    pub selector: Option<volucer_server::RespawnSelector>,
+    /// The backends it will reach, for `check` and the startup banner.
+    pub backends: Vec<String>,
+}
+
+impl std::fmt::Debug for ReloadPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadPlan")
+            .field("site", &self.site)
+            .field("dirs", &self.plan.dirs)
+            .field("interval", &self.interval)
+            .field("on_change", &self.on_change.as_str())
+            .field("backends", &self.backends)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolve every `[reload]` table into the plans that start watchers.
+///
+/// `dirs` are resolved against the configuration file's directory, the rule `[server.tls]
+/// certificate`, `[server.acme] cache`, `[server.access_log] path` and `[server.sendfile] roots`
+/// all follow — so a watcher looks where the rest of the file does rather than where the process
+/// happened to be started.
+///
+/// A directory that does not exist is **warned about and kept**, not refused: a developer who has
+/// not created `views/` yet must still be able to start the server, and the warning plus
+/// `volucer check` is what makes the typo visible. The walk skips a missing directory anyway, so
+/// the only cost of keeping it is one failed `read_dir` per tick until it appears — and then the
+/// watcher starts working without a restart.
+pub(crate) fn resolve_reloads(
+    sites: &Sites,
+    config_dir: &Path,
+    known_backends: &[&str],
+) -> std::result::Result<Vec<ReloadPlan>, String> {
+    let mut plans = Vec::new();
+    for site in sites.every() {
+        let Some(reload) = &site.reload else {
+            continue;
+        };
+
+        let dirs: Vec<PathBuf> = reload
+            .dirs
+            .iter()
+            .map(|dir| {
+                let resolved = if dir.is_absolute() {
+                    dir.clone()
+                } else {
+                    config_dir.join(dir)
+                };
+                if !resolved.is_dir() {
+                    tracing::warn!(
+                        site = %site.name,
+                        dir = %resolved.display(),
+                        "a [reload] directory does not exist yet; it will be watched once it appears"
+                    );
+                }
+                resolved
+            })
+            .collect();
+
+        // `backends` replaces the derived set rather than extending it, following the rule
+        // `[sites.x.routes]` already uses: narrowing is the whole point of the key, so adding to
+        // the derived set instead would make it impossible.
+        let (selector, backends) = match &reload.backends {
+            Some(written) => {
+                let selector = volucer_server::RespawnSelector::parse(
+                    written.iter().map(String::as_str),
+                    known_backends,
+                )
+                .map_err(|reason| format!("sites.{}.reload.backends: {reason}", site.name))?;
+                let names = selector
+                    .targets()
+                    .iter()
+                    .map(|target| match target {
+                        volucer_server::RespawnTarget::All => "<all>".to_string(),
+                        volucer_server::RespawnTarget::Backend(name) => name.clone(),
+                        volucer_server::RespawnTarget::Slot { backend, .. } => {
+                            format!("{backend}.*")
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                (Some(selector), names)
+            }
+            // Derived: the backends this site's own routes and `default_backend` name, which is
+            // exactly the set whose code a change in this site's tree would invalidate.
+            None => {
+                let names = sites.reachable_backends(site);
+                if names.is_empty() {
+                    (None, vec!["<all>".to_string()])
+                } else {
+                    let selector = volucer_server::RespawnSelector::parse(
+                        names.iter().map(String::as_str),
+                        known_backends,
+                    )
+                    .map_err(|reason| format!("sites.{}.reload.backends: {reason}", site.name))?;
+                    (Some(selector), names)
+                }
+            }
+        };
+
+        plans.push(ReloadPlan {
+            site: site.name.clone(),
+            plan: volucer_reload::Plan {
+                dirs,
+                patterns: reload.patterns.clone(),
+                recursive: reload.recursive,
+                ignore: reload.ignore.clone(),
+            },
+            interval: reload.interval,
+            on_change: reload.on_change,
+            selector,
+            backends,
+        });
+    }
+    Ok(plans)
+}
+
 /// Print the TLS counters, when the listener had TLS at all.
 ///
 /// Printed rather than traced for the same reason the request counts are: a failed handshake is

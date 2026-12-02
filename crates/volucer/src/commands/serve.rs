@@ -8,12 +8,13 @@
 
 use crate::runtime::{
     build_observability_with_exporter, dispatch_controls, install_shutdown_handler,
-    start_consumers, start_status, wait_for_shutdown, worker_grant,
+    start_consumers, start_reloaders, start_status, wait_for_shutdown, worker_grant,
 };
 
 use crate::resolution::{
     absolute_document_root, acme_authority, acme_cache, contention_line, endpoint, report_tls,
-    report_websockets, resolve_document_root, resolve_error_pages, resolve_sendfile,
+    report_websockets, resolve_document_root, resolve_error_pages, resolve_reloads,
+    resolve_sendfile,
 };
 use crate::*;
 
@@ -764,6 +765,24 @@ pub(crate) fn serve(
         (None, _) => None,
     };
 
+    // **`[reload]`, resolved before the banner** so an operator sees it alongside every other
+    // resolved value rather than after "press Ctrl-C", and validated here so an unknown backend in
+    // `backends` is a startup failure rather than a watcher that silently rolls nothing.
+    let reload_plans = match resolve_reloads(&sites, &source.dir(), &dispatcher.backend_names()) {
+        Ok(plans) => plans,
+        Err(reason) => return Err(ServerError::Listener { reason }),
+    };
+    for plan in &reload_plans {
+        println!(
+            "  reload:           {} ({} dir(s), {}ms, {}, backends: {})",
+            plan.site,
+            plan.plan.dirs.len(),
+            plan.interval.as_millis(),
+            plan.on_change.as_str(),
+            plan.backends.join(", ")
+        );
+    }
+
     println!("press Ctrl-C to stop");
 
     // **The service reports `RUNNING` here, and nowhere earlier.** Everything above can fail: the
@@ -858,8 +877,21 @@ pub(crate) fn serve(
     // events are never delivered to it — installing `ctrlc` there would be a second stop path racing
     // the SCM's for the same flag, and on Windows the two paths are mutually exclusive by design.
     if !crate::service::is_service_process() {
-        dispatch_controls(controls);
+        dispatch_controls(controls.clone());
     }
+
+    // **`[reload]` watchers, one thread per site that configured a table.** Started from the verbs
+    // above rather than from a mechanism of their own: `"roll"` reaches the same `Roller` that
+    // `SIGUSR2` does and `"reload"` the same `Reloader` that `SIGHUP` does, so there is one
+    // implementation of each and the watcher cannot disagree with a signal about what an idle slot
+    // is. Joined below, never detached — a thread holding a `Controls` clone must not outlive the
+    // teardown it observes, the same rule the ACME and jobs threads follow.
+    // Resolved above, before the banner; started here so the watchers outlive the listeners being
+    // bound and are joined below.
+    let reloaders =
+        start_reloaders(controls, reload_plans).map_err(|err| ServerError::Listener {
+            reason: format!("a [reload] watcher could not be started: {err}"),
+        })?;
 
     // The poller, on its own thread: the pool is synchronous by construction, and the shutdown flag this
     // checks between jobs is the same flag the signal handler sets, so Ctrl-C stops the reserving before
@@ -900,6 +932,14 @@ pub(crate) fn serve(
             "rpc: {} call(s), {} refused, {} connection(s)",
             stats.calls, stats.refused, stats.connections
         );
+    }
+
+    // The `[reload]` watchers, joined before the listeners stop: each holds a `Controls` clone, and
+    // a watcher that outlived the teardown could fire a roll against a dispatcher already being
+    // shut down. They exit on the same shutdown flag the signal handler sets, so this is a join
+    // rather than a stop — within one sleep slice, which is why the poller slices its sleep.
+    for handle in reloaders {
+        let _ = handle.join();
     }
 
     // Stopping the HTTP listener joins its thread, which drops the dispatcher on

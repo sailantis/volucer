@@ -1,25 +1,21 @@
 # Configuration
 
-**Configuration options, types, and defaults for Volucer.**
-
-Use this page as a reference for configuration keys and their defaults. The other
-documentation pages explain how the features work.
+This reference lists configuration options, types, and defaults. Other pages explain
+individual features.
 
 ## The file
 
 Volucer reads TOML configuration from `volucer.toml` by default. Use
 `volucer serve --config <path>` to select another file.
 
-**The name and extension are not inspected.** Every file is parsed as TOML, so a file called
-`config.yaml` or `volucer.conf` works when it is named with `--config` — the extension is a
-convention, not a format switch. What is written inside has to be TOML either way; there is no
-YAML or JSON reader.
+Every file is parsed as TOML regardless of its name or extension. For example,
+`--config config.yaml` reads TOML, not YAML. Volucer does not read YAML or JSON.
 
-**Nothing is read when nothing is named.** A default name is used only when that file exists.
+Volucer uses a default filename only if it exists.
 
 ### Which file is read
 
-Four sources, in this order — the first one that answers wins:
+Volucer checks these sources in order, using the first configured one:
 
 1. **`-c` / `--config <path>`.** Always means what it says.
 2. **`VOLUCER_HEALTH_CONFIG` or `VOLUCER_STATUS_CONFIG`**, for `volucer health` and
@@ -35,36 +31,28 @@ VOLUCER_CONFIG=/etc/volucer/app.toml volucer serve
 volucer serve --config /etc/volucer/app.toml   # the flag wins over the variable
 ```
 
-An **empty** variable is the same as an unset one, so `VOLUCER_CONFIG=""` does not become the path
-`""`.
+An empty variable is treated as unset; `VOLUCER_CONFIG=""` is not a path.
 
-**`.volucer.toml` exists so a configuration can live inside the document root.** With
-`document_root = "."`, a `volucer.toml` beside the application is a file the static layer would
-answer for; `.volucer.toml` is a dotfile, and `dotfiles = "deny"` — the default — answers `404` for
-it. The dotted name is the fallback, not the first choice: a directory holding both reads
-`volucer.toml`, so an existing deployment is not switched to a different file.
+`.volucer.toml` can store configuration inside the document root, where the default
+`dotfiles = "deny"` setting prevents it from being served. `volucer.toml` is checked first,
+so deployments containing both keep using the existing file.
 
-**A configuration file is optional.** If you do not pass `--config`, neither variable is set, and
-neither default name exists in the working directory, configure the server with command-line
-overrides (`-o key=value`, `--listen`, and `--fastcgi`). These options produce the same configuration
-table as a file. See [Getting Started](00-GETTING-STARTED.md#run-without-a-configuration-file)
-for syntax and limitations.
+Configuration files are optional. If no file is selected or found, configure the server with
+command-line overrides such as `-o key=value`, `--listen`, and `--fastcgi`. See
+[Getting Started](00-GETTING-STARTED.md#run-without-a-configuration-file) for syntax and
+limitations.
 
-The two are different statements, and the difference is deliberate:
+No file and an unreadable named file have different outcomes:
 
-- **No file anywhere** — the command line is the whole configuration.
-- **A file named by `--config` or by a variable that cannot be read** — an error. An operator who
-  named a file has said "read this one", so falling back to the defaults would hide a typo behind a
-  server that started anyway.
+- No file is selected or found: command-line options provide the configuration.
+- A file explicitly named by a flag or variable cannot be read: startup fails rather than
+  silently falling back.
 
-**Unknown keys are errors.** Volucer validates configuration strictly, so a typo stops
-startup instead of being silently ignored.
+Unknown keys are errors; a typo prevents startup.
 
-Any exceptions to this rule are called out in the relevant sections below.
+Exceptions are noted below.
 
-**The file is TOML 1.1.** The one 1.1 feature this matters for is that an inline table may
-span several lines and end with a trailing comma, so a table of application metrics reads as
-one block:
+Volucer accepts TOML 1.1, including multiline inline tables with trailing commas:
 
 ```toml
 [status]
@@ -82,53 +70,43 @@ collect = {
 }
 ```
 
-rather than one `[status.metrics.collect.<name>]` header per metric. Both spellings mean the same
-thing, and are freely mixed across files.
+This is equivalent to using a `[status.metrics.collect.<name>]` header for each metric; the
+forms can be mixed across files.
 
-**An inline table is closed in the text that writes it.** A `collect = { … }` cannot be
-continued in the same file — neither by a later `[status.metrics.collect.x]` header nor by a dotted
-key — and the parser says so: "cannot extend value of type inline table". An `-o` override is
-*not* affected: it is laid onto the parsed table, where nothing is inline any more, so
-`-o status.metrics.collect.x.type=counter` adds an entry either way. Use headers when the file
-itself has to grow the table in more than one place.
+An inline table cannot be extended later in the same file with a table header or dotted key;
+the TOML parser reports `cannot extend value of type inline table`. Command-line `-o`
+overrides are applied after parsing, so they can add entries to either form. Use table headers
+if the file needs to define a table in multiple places.
 
-**Editor tooling has to be told the version.** Taplo — which backs the *Even Better TOML*
-extension, `taplo lint` and `taplo fmt` — implements TOML 1.0 and reports a multi-line inline
-table as three errors (`newline is not allowed in an inline table`, twice, plus the trailing
-comma). It has no plan to add 1.1: the request is [taplo#839](https://github.com/tamasfe/taplo/issues/839),
-closed pointing at the maintainer's [handover issue](https://github.com/tamasfe/taplo/issues/715).
-Tombi (`tombi-toml.github.io`, and its own VS Code extension) is maintained, tests against
-`toml-test`, and understands 1.1 once its configuration file says so:
+Some TOML editors and tools support only 1.0. Tombi supports 1.1 when configured in
+`tombi.toml` at the repository root:
 
 ```toml
 # tombi.toml at the repository root
 toml-version = "v1.1.0"
 ```
 
-That file is for the editor — Volucer does not read it. `volucer check` remains the authority
-on whether a configuration is valid.
+Volucer does not read `tombi.toml`; use `volucer check` to validate configuration.
 
 ## The command line as a source
 
-Each `-o section.key=value` override adds a value to the configuration table, whether it
-came from a file or started empty. Overrides are applied **before** deserialization. This
-determines how their values are interpreted:
+Each `-o section.key=value` adds or replaces a value before deserialization, whether the
+configuration came from a file or started empty:
 
 | Rule | Why |
 |---|---|
-| Values use TOML literal syntax. | `-o workers=8` sets a number. `127.0.0.1:8080` is not a valid TOML literal, so it is read as a string. Quote a value when it might otherwise be read as a number or boolean. |
+| Values use TOML literal syntax. | `-o workers=8` sets a number. `127.0.0.1:8080` is read as a string. Quote values that could be interpreted as numbers or booleans. |
 | Unknown keys are rejected. | Overrides use the same strict validation as files, so `-o server.htpp=…` fails at startup and identifies the invalid key. |
 | Environment variables are expanded first. | Overrides use the same expansion as the file, so `-o 'server.http=${HOST:-127.0.0.1}:8080'` works. |
 
-`--listen` and `--fastcgi` are shorthand for `-o server.http=…` and
-`-o server.fastcgi=…`. Volucer applies them **before** all `-o` pairs, so an explicit
-override such as `-o server.http=…` takes precedence over `--listen …`.
+`--listen` and `--fastcgi` abbreviate `-o server.http=…` and `-o server.fastcgi=…`.
+They are applied before `-o` pairs, so an explicit override takes precedence.
 
-Use dotted keys to override values in maps, which are ordinary TOML tables. For example,
-`-o backends.app.workers=8` sets a worker count. If a key itself contains a dot, quote it:
+Use dotted keys to override table values, such as `-o backends.app.workers=8`. Quote a key
+that contains a dot:
 `-o 'server.env."APP.NAME"=x'`.
 
-Address entries in an **array of tables** by their zero-based index:
+Use zero-based indexes to address array-of-table entries:
 
 | Form | Effect |
 |---|---|
@@ -136,32 +114,26 @@ Address entries in an **array of tables** by their zero-based index:
 | `-o server.routes[2].path_prefix=/x` | Appends an element if the array currently has two entries. Indices beyond the next available position are rejected, not padded. |
 | `-o 'server.routes=[{ path_prefix = "/api" }]'` | Replaces the entire array with the supplied inline TOML value. |
 
-Override values use TOML syntax. PHP array syntax (`['k' => 'v']`) and JSON are not accepted;
-in an inline array of tables, separate each key from its value with `=`.
+Values must use TOML syntax, not PHP array syntax or JSON. Inline table keys use `=`.
 
-**`server.front_controller` cannot be set with `-o`.** Its empty string means “serve only
-real files,” but TOML treats an empty string as a missing value for this key. Use
-`volucer serve --front-controller ''` instead.
+`server.front_controller` cannot be set with `-o`: its empty string means “serve only real
+files,” but is treated as a missing value for this key. Use
+`volucer serve --front-controller ''`.
 
-**Relative paths.** `include` resolves relative to the directory of the file that names it.
-`server.tls.certificate`, `server.tls.key`, `[server.acme].cache`, a file KV store's `path`, and
-`[server.access_log].path` resolve relative to the **main** configuration file's directory — the one
-named on the command line, even when the key itself was written in a drop-in. Without a file, all of
-them resolve relative to the working directory.
+`include` paths are relative to the file that names them. Paths for
+`server.tls.certificate`, `server.tls.key`, `server.acme.cache`, file KV storage, and
+`server.access_log.path` are relative to the main configuration file, even when specified in
+a drop-in. Without a file, these paths are relative to the working directory.
 
-`document_root` follows neither rule: it is relative to the process's **working directory**, always.
-That is deliberate — `SCRIPT_FILENAME` is built from it, and a persistent `php-cgi` pool `chdir`s
-between requests, so a root that moved with a config file would break on the second request. Start
-the server from the directory you mean, or write an absolute path.
+`document_root` is always relative to the process's working directory. Start Volucer from the
+intended directory or use an absolute path.
 
-`volucer check` prints each resolved path.
+`volucer check` displays resolved paths.
 
 ### Paths on Windows
 
-**Forward slashes work everywhere** — `document_root = "C:/srv/app/public"`,
-`include = ["conf.d"]`, `include = ["conf.d/base.toml"]`, `access_log.path = "logs/access.log"`.
-Every path is split by the standard library, which accepts `/` as a separator on Windows, so a
-configuration written for Linux usually needs no change beyond the drive.
+Forward slashes work as path separators on Windows, so Linux-style paths usually need only a
+drive letter added.
 
 Four things are Windows-specific and worth knowing:
 
@@ -172,19 +144,15 @@ Four things are Windows-specific and worth knowing:
 | `"C:/srv/app"` | `C:\srv\app` | Absolute. Forward slashes are fine. |
 | `"C:\srv\app"` | **a parse error** | In a TOML basic string `\s` is an escape and `\U` starts a Unicode escape. |
 
-So on Windows, **write forward slashes** — `document_root = "C:/srv/app/public"` — or use a TOML
-*literal* string, which has no escapes: `document_root = 'C:\srv\app\public'`. A backslash path in
-double quotes fails at parse with a message about a Unicode escape, which says nothing about the
-path.
+On Windows, use forward slashes (`"C:/srv/app/public"`) or a TOML literal string
+(`'C:\srv\app\public'`). Backslashes in double-quoted TOML strings may be parsed as escapes.
 
-`volucer check` reports which of these happened: a missing root written without a drive is reported
-as *drive-relative*, and a missing root written relatively is reported as resolved against the
-working directory.
+`volucer check` identifies drive-relative paths and shows how relative paths resolve.
 
 ## Splitting the file with `include`
 
-One deployment's configuration is often several files: a base everybody shares, a drop-in per
-site, a TLS block that only the production image has. One top-level key reads the rest of it.
+Use `include` to split configuration across shared defaults, site-specific drop-ins, and
+environment-specific settings.
 
 ```toml
 # /etc/volucer/volucer.toml
@@ -299,21 +267,16 @@ workers = ${WORKERS:-0}
 | `${NAME:-default}` | The value, or `default` when the variable is unset **or empty** — bash's `:-`. |
 | `$$` | One literal `$`, so `$${NAME}` is the text `${NAME}`. |
 
-**Only braced variables are expanded.** A bare `$NAME` is left unchanged. This allows
-values such as passwords, DSNs, and log settings to contain `$` without accidental
-substitution.
+Only braced variables are expanded; bare `$NAME` remains unchanged. This avoids
+substituting dollar signs in passwords, DSNs, and log settings.
 
-Important behavior to keep in mind:
+Note:
 
-- **Variables in comments are expanded too.** Expansion is textual and does not distinguish
-  comments from values.
-- **An unset variable without a default is an error.** It does not become an empty string.
-- **Values cannot contain a newline or NUL byte.** Expansion produces TOML text, so a
-  newline could add configuration that is not present in the file. Volucer rejects these
-  values and identifies the variable.
+- Variables in comments are expanded because expansion is textual.
+- An unset variable without a default is an error, not an empty string.
+- Newline and NUL values are rejected to prevent injected TOML or invalid configuration.
 
-`volucer check` uses the same configuration-loading path as `serve`, including variable
-expansion, so it reports the configuration Volucer would actually use.
+`volucer check` uses the same loading and expansion as `serve`.
 
 ## Top level
 
@@ -331,8 +294,7 @@ expansion, so it reports the configuration Volucer would actually use.
 
 ## Sections enabled by their presence
 
-Some features are enabled by the presence of their table. They do not need an
-`enabled = true` setting, and an empty table still enables the feature:
+Some features are enabled by declaring their table, even when it is empty:
 
 | Section | What its presence turns on |
 |---|---|
@@ -351,9 +313,8 @@ Some features are enabled by the presence of their table. They do not need an
 | `[jobs]` | Queues |
 | `[kv.<name>]` | That key-value storage |
 
-This is especially important for TLS and ACME: the configuration table itself expresses
-that the feature is intended to be active, avoiding a separate flag that could contradict
-its certificate or ACME settings.
+For TLS and ACME, table presence enables the feature without a separate, potentially
+conflicting flag.
 
 ## `[server]`
 
@@ -400,9 +361,7 @@ These values correspond to nginx's `otel_trace_context` setting:
 
 ### Unix-socket listeners
 
-`http` and `fastcgi` accept `unix:/path/to.sock` as well as `host:port`. This is the shape a
-deployment behind nginx wants — `proxy_pass http://unix:/run/volucer/http.sock:/;` and
-`fastcgi_pass unix:/run/volucer/fcgi.sock;` — and it avoids a loopback round trip.
+`http` and `fastcgi` accept Unix sockets as well as `host:port`. For example:
 
 ```toml
 [server]
@@ -410,8 +369,7 @@ http = "unix:/run/volucer/http.sock"
 fastcgi = "unix:/run/volucer/fcgi.sock"
 ```
 
-A socket is a listener like any other, but it has three properties a TCP port does not, and each is
-a consequence rather than a limitation to work around:
+A Unix socket differs from TCP in these ways:
 
 | | On a TCP listener | On a unix socket |
 |---|---|---|
@@ -422,84 +380,60 @@ a consequence rather than a limitation to work around:
 | `redirect_to_https` | works | **refused at `check`**, because there is no port to name |
 | `sites.*.protocols` / `addresses` binding | matched against the local IP | an address binding cannot match |
 
-Two operational notes:
+Notes:
 
-- **A stale path is replaced, not fatal.** A socket path is a file, and one left by a `SIGKILL`ed
-  process would make the next `bind` fail with `EADDRINUSE`. Volucer unlinks the path before binding
-  and removes it again once the listener has stopped and its connections are drained — so a restart
-  after a crash comes up, and a clean stop leaves nothing behind.
-- **`https` and `[server.http3].listen` refuse `unix:` by name.** A TLS listener exists partly to
-  name the port an `http` redirect points at, and QUIC is UDP with no socket path at all. Both are
-  reported by `volucer check` rather than failing at bind.
+- Volucer removes stale socket paths before binding and removes them after a clean stop.
+- `https` and `[server.http3].listen` do not accept `unix:`. `volucer check` reports this.
 
-Because a socket has no client address, a deployment that needs per-client identity on one should
-put the socket behind nginx and let nginx set `REMOTE_ADDR` (FastCGI) or `X-Forwarded-For` with a
-`[server.proxy]` trust list (HTTP). That is the same rule a TCP listener behind a proxy follows.
+To preserve client addresses, put the socket behind nginx. For FastCGI, nginx sets
+`REMOTE_ADDR`; for HTTP, use `X-Forwarded-For` with a `[server.proxy]` trust list.
 
-With `"extract"`, the client header reaches the backend unchanged; this is the default and
-matches the server's previous behavior. `"inject"` sends Volucer's context without reading
-the client's header. `"propagate"` reads the client context, then replaces the header sent
-to the backend with Volucer's own context. The backend's spans are therefore children of
-Volucer's span, rather than siblings. Because it changes the context the backend receives,
-`"propagate"` is opt-in.
+`"extract"` (default) reads and forwards the client's context unchanged. `"inject"` sends
+Volucer's context without reading the client's. `"propagate"` reads the client context and
+replaces it with Volucer's context, making backend spans children of Volucer's span.
+`"propagate"` is opt-in because it changes the forwarded context.
 
-This key does not need a `[telemetry]` table. It is about what a *backend* is told, which
-matters most in the deployment that exports nothing from here.
+This setting controls context sent to backends and does not require `[telemetry]`.
 
 ### `max_body_bytes`
 
-**The value is in bytes.** This differs from RoadRunner's `http.max_request_size`, which
-uses megabytes; do not copy that setting's unit.
+The value is in bytes, unlike RoadRunner's `http.max_request_size`, which uses megabytes.
 
-The limit applies to both HTTP and FastCGI front-ends. It does not apply to an
-`upstream` backend, where the request body streams to the origin. Set the body limit on
-the origin instead.
+The limit applies to HTTP and FastCGI, not `upstream` requests, whose bodies stream to the
+origin. Set that limit on the origin.
 
-Zero is rejected rather than treated as “unlimited”; it would reject every request with a
-body.
+Zero is rejected because it would reject every request with a body.
 
 ### `stream_threshold_bytes`
 
-**The number that decides whether a large response is possible at all.** Below the threshold a
-backend's answer is buffered whole, which is what makes it compressible and length-declaring.
-Above it the header block is answered immediately and the body is relayed in chunks as the
-backend produces them, so a 1 GB download costs a few kilobytes of memory here rather than two
-gigabytes.
+Below the threshold, the backend response is buffered whole and can be compressed. Above it,
+Volucer sends the headers immediately and relays the body in chunks, reducing memory use for
+large downloads.
 
-Three things follow from relaying, and they are consequences rather than omissions:
+Relaying has these effects:
 
-- **A relayed response is not compressed.** `Content-Encoding` has to be chosen before the first
-  byte, and compression needs the whole body to be smaller.
-- **A relayed response declares no `Content-Length`.** It does not exist yet, so `hyper` frames
-  it with `Transfer-Encoding: chunked`. That is the same trade every other server makes for a
-  streamed response.
-- **A truncation is a protocol error, not an end.** If the backend stops before `END_REQUEST` the
-  connection is closed without the terminating chunk, so a client can tell a complete download
-  from a short one.
+- Responses are not compressed; compression requires the full body.
+- Responses have no `Content-Length` and use `Transfer-Encoding: chunked`.
+- If the backend stops before `END_REQUEST`, Volucer closes the connection without the
+  terminating chunk, so clients can detect truncation.
 
-The three things that never take this path, each because the alternative is worse:
+These responses are not relayed:
 
 | Not relayed | Why |
 |---|---|
-| A response stating `Content-Length` | The backend measured it. Re-framing a measured response throws that measurement away. |
-| A non-2xx response | An error page has to be answered whole: `error_pages` reads its body, and a status already on the wire cannot be rewritten. |
-| An `X-Sendfile` / `X-Accel-Redirect` answer | It is an *instruction*. The static layer answers it, with ranges, `ETag` and `Last-Modified`. See [Static Files](04-STATIC-FILES.md#x-sendfile). |
+| A response with `Content-Length` | Preserve the length provided by the backend. |
+| A non-2xx response | Error pages require the full body, and a sent status cannot be changed. |
+| An `X-Sendfile` / `X-Accel-Redirect` answer | The static layer handles this instruction, including ranges and validators. See [Static Files](04-STATIC-FILES.md#x-sendfile). |
 
-`0` disables relaying: every CGI response is buffered, exactly as before this key existed. That is
-the honest spelling of "I would rather have compression and a declared length than unbounded
-downloads". On an `upstream` it is a budget rather than a relay trigger — an origin's answer with no
-declared length still streams, because it has no length to stop at — so `0` means every *measured*
-origin answer is buffered however large it is.
+`0` disables relaying for CGI responses, which are then buffered. For `upstream`, it means
+buffer all responses with a declared length; responses without one still stream.
 
-**PHP buffers by default.** Volucer stops holding bytes, but it cannot make an application emit
-them early: a response only arrives incrementally if the application calls `flush()` (and its
-output buffers are configured to allow it). A `.php` that builds a 200 MB string and echoes it once
-has already paid for the memory, in PHP, before volucer sees a byte.
+Volucer cannot make an application stream its output. PHP must flush incrementally; an
+application that builds a large string before echoing it has already used that memory.
 
-This applies to both FastCGI backends — `spawn_cgi` and `external` — and to `[server.http]`. On an
-`upstream` it applies to the *answer only*, and only when the origin declared a `Content-Length`:
-an origin's body has no length to stop at, so a chunked response of any size is passed through
-rather than read. See [Backends](02-BACKENDS.md#compression-of-an-origins-answer).
+This applies to `spawn_cgi`, `external`, and `[server.http]`. For `upstream`, it applies only
+to responses with a declared `Content-Length`; chunked responses are passed through. See
+[Backends](02-BACKENDS.md#compression-of-an-origins-answer).
 
 ### `serve_only`
 
@@ -511,8 +445,8 @@ rather than read. See [Backends](02-BACKENDS.md#compression-of-an-origins-answer
 
 ### `[server.env]`
 
-These variables are inherited by **every process started by this deployment**, including
-workers, job consumers, `php-cgi` slots, and supervised `upstream` origins.
+These variables are inherited by every process Volucer starts, including workers, job
+consumers, `php-cgi` slots, and supervised `upstream` origins.
 
 ```toml
 [server.env]
@@ -520,25 +454,20 @@ APP_ENV = "production"
 DATABASE_URL = "postgres://app@db/app"
 ```
 
-Environment values are applied in this order:
+Values are applied in this order:
 `inherited environment → [server.env] → backend-specific env`. A backend's `env` takes
-precedence, so shared settings can live in one place while a particular backend can
-override them.
+precedence over `[server.env]`.
 
-`attach` workers do not receive these settings because Volucer does not start their
-processes.
+`attach` workers do not receive these settings because Volucer does not start them.
 
-Variable names are passed **exactly as written**; Volucer does not change their case.
-Names containing `=` or a NUL byte are rejected at startup because they cannot be passed
-to the process environment.
+Variable names retain their spelling and case. Names containing `=` or NUL are rejected
+because they cannot be passed to the process environment.
 
-**Values are treated as secrets by `config.describe`.** It reports variable names but
-omits values, including values supplied through expansion such as `${DATABASE_PASSWORD}`.
+`config.describe` lists variable names but omits values, including expanded values.
 
 ### The server's own variables
 
-Volucer sets these variables **after** applying configured environment values, so they
-cannot be overridden:
+Volucer sets these variables after configured values, so they cannot be overridden:
 
 | Variable | Value |
 |---|---|
@@ -546,23 +475,19 @@ cannot be overridden:
 | `VOLUCER_WORKER_SOCKET` | Where a `socket`-transport worker connects back — see [Worker Applications](07-WORKER-APPLICATIONS.md). |
 | `VOLUCER_FCGI_ADDRESS` | The address a `spawn_cgi` slot must bind. Only read by a `command` deployment; `php-cgi` takes it as `-b`. |
 
-`VOLUCER_VERSION` lets a `php-cgi` process or supervised origin identify the Volucer
-version that started it. Worker SDKs do not need this variable because the worker
-handshake reports the worker's version.
+`VOLUCER_VERSION` identifies the Volucer version that started a `php-cgi` process or
+supervised origin. Worker SDKs report their version during the handshake.
 
-`VOLUCER_FCGI_ADDRESS` contains the same address as the `{address}` placeholder. A
-`spawn_cgi` command can use either the command-line argument or the environment variable
-to learn where to bind. Volucer sets this variable after backend-specific `env` values so
-the process cannot be directed to an address the pool does not use.
+`VOLUCER_FCGI_ADDRESS` matches the `{address}` placeholder and tells `spawn_cgi` where to
+bind. It is set after backend-specific environment values.
 
 ### `front_controller`
 
-Requests for paths that do not name a file are passed to this script with `PATH_INFO` set.
-For example, `/users/42` can be handled by `index.php` instead of returning 404.
+Paths that do not name a file are passed to this script with `PATH_INFO` set. For example,
+`index.php` can handle `/users/42`.
 
-Set it to an empty string with `--front-controller ''` to disable the front controller
-and serve only existing files. An empty value cannot be set in the TOML file because it
-is treated as though the key were absent.
+Use `--front-controller ''` to disable it and serve only existing files. An empty TOML value
+is treated as if the key were absent.
 
 ## `[server.static_files]`
 
@@ -576,6 +501,7 @@ This section can also be set to a plain `true` or `false`, as shorthand for `ena
 | `dotfiles` | string | `"deny"` | `"deny"` or `"allow"`. |
 | `cache_control` | string | `"public, max-age=3600"` | The `Cache-Control` header on served files. |
 | `max_multirange_bytes` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
+| `extensions` | table | *(none)* | `deny`, `skip` and `only` lists. See [Static files](04-STATIC-FILES.md#which-extensions-may-be-served). |
 
 **Static-file serving is enabled by default.** You do not need to add this section to
 serve files.
@@ -600,6 +526,40 @@ serving while retaining the other inherited settings.
 
 With `dotfiles = "deny"`, requests for hidden files return **404**, not 403. This avoids
 revealing whether a hidden file exists.
+
+## `[server.reload]`
+
+Re-runs the workers when source files change. **Present means on**: a deployment with no
+table starts no watcher and no thread.
+
+```toml
+[server.reload]
+dirs     = ["app", "config", "views"]
+on_change = "roll"            # = SIGUSR2; "reload" = SIGHUP, "both", or "log"
+```
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `dirs` | array of paths | *(required)* | Directories to watch, relative to the configuration file's directory. |
+| `interval_ms` | integer | `1000` | How often the tree is walked. Zero is refused. |
+| `patterns` | array of strings | `[".php"]` | Extensions a file must have to count. |
+| `recursive` | bool | `true` | Descend into subdirectories. |
+| `ignore` | array of strings | *(none)* | Directory names to skip, matched on a path component. |
+| `on_change` | string | `"roll"` | `"roll"`, `"reload"`, `"both"` or `"log"`. |
+| `backends` | array of strings | *(derived)* | Which backends a roll reaches; the `RespawnSelector` grammar. |
+
+**`[server]` is the unnamed site**, so a named site overrides this table key by key:
+
+```toml
+[sites.api.reload]
+dirs     = ["apps/api/src"]
+backends = ["api"]
+```
+
+A site's roll reaches only the backends it names, so one application's watcher leaves a
+co-tenant's pool alone. Omitting `backends` uses the backends that site's own routes name.
+See [Reloading on file changes](11-OPERATIONS.md#reloading-on-file-changes) for how changes
+are detected, what it costs, and the opcache caveat.
 
 ## `[server.compression]`
 
@@ -696,56 +656,47 @@ adopting one from a request header.
 | `trusted_headers` | array of strings | empty | The headers to read, in order. |
 | `forwarded_for` | string | `"append"` | `"append"` or `"replace"` — whether a client's address headers survive. |
 
-Configure trusted proxies when Volucer runs behind a reverse proxy. Otherwise, requests
-appear to come from the proxy itself, so a per-client rate limit would apply to the proxy
-rather than to individual clients.
+Configure trusted proxies when Volucer is behind a reverse proxy. Otherwise, requests appear
+to come from the proxy, so per-client rate limits cannot distinguish clients.
 
 ### One address, on both front-ends
 
-The resolved address is **one value**, read by four things that must not disagree:
+The resolved client address is used consistently for:
 
 - the access log's peer field,
 - a `key = "ip"` rate-limit bucket,
 - `[server.access]`,
 - the `REMOTE_ADDR` and `X-Forwarded-For` a backend receives.
 
-On the HTTP front-end the peer is the socket's. On the **FastCGI** front-end the
-`REMOTE_ADDR` param wins whenever the front-end set one: nginx fills it from
-`$remote_addr`, so it is already the client as nginx resolved it, and an HTTP client cannot
-set that param at all. `[server.proxy]` is consulted when the param is absent — a front-end
-forwarding raw FastCGI without it — and then the rules below apply.
+On HTTP, the socket peer is the initial address. On FastCGI, an existing `REMOTE_ADDR`
+parameter takes precedence; nginx sets it from `$remote_addr`, and HTTP clients cannot set
+the parameter. If it is absent, `[server.proxy]` resolves the address.
 
-Before 0.9 the FastCGI path resolved nothing, which had two consequences: a `worker` backend
-behind nginx was told a different client than an `upstream` behind the same nginx, and
-`[server.proxy]` was inert there. Both are fixed; `volucer check` reports the resolved table.
+`volucer check` reports the resolved proxy settings.
 
 ### `forwarded_for = "append"` (the default)
 
-The client's `X-Forwarded-For` is kept and this server's own address is added after it, so the
-true client is the **last** element. That is the rule a correct origin follows — walk right to
-left, skip known hops, take the first you do not — and it never destroys information.
+The client's `X-Forwarded-For` is retained, with the resolved address appended. The true
+client is therefore the last element; trusted-proxy-aware origins should scan from right to
+left, skipping known proxies.
 
 ### `forwarded_for = "replace"`
 
-The client's value is discarded and only the resolved address is written. Use it when the
-origin reads the **first** element, which is what an application with no trusted-proxy setting
-does — PHP's `$_SERVER['HTTP_X_FORWARDED_FOR'][0]` and Umami's collector are two. Under the
-default such an origin believes whatever a client sends, so
-`curl -H 'X-Forwarded-For: 1.2.3.4'` chooses its own geolocation and evades an IP allow-list.
+The client's value is replaced by the resolved address. Use this when the origin trusts the
+first element but has no trusted-proxy configuration. Otherwise, a client could supply a
+forged first value and affect address-based decisions.
 
-`replace` drops the whole `X-Forwarded-*` family a client sent, not only `X-Forwarded-For`:
-`-Host` and `-Proto` are claims about the hop in the same way, and keeping one would move the
-problem to another header name.
+`replace` also removes the client's other `X-Forwarded-*` headers, including `X-Forwarded-Host`
+and `X-Forwarded-Proto`.
 
-It makes an origin that reads left-most correct. It does **not** make a header Volucer never
-resolved safe: `CF-Connecting-IP` and its siblings are correct behind the CDN that sets them
-and forged from anywhere else, so each backend states which it has with `strip_headers`.
+This protects origins that read the first element, but does not validate unrelated headers.
+Headers such as `CF-Connecting-IP` are trustworthy only behind the proxy that sets them; use
+each backend's `strip_headers` to remove untrusted values.
 
-### Restart-only
+### Restart required
 
-`[server.proxy]` is not reloadable. A `SIGHUP` re-reads sites, routes, rate limits, error pages
-and the access list; which peer may assert an address is a statement about this deployment's
-topology, so changing it needs a restart. `forwarded_for` inherits that.
+`[server.proxy]` and `forwarded_for` require a restart. Trusted peers define deployment
+topology and cannot be changed with `SIGHUP`.
 
 ## `[server.rate_limit]`
 | Key | Type | Default | What it does |
@@ -757,21 +708,17 @@ topology, so changing it needs a restart. `forwarded_for` inherits that.
 | `burst` | integer | `rate` | How many may be spent at once. |
 | `max_entries` | integer | `10000` | Identities tracked before new ones are refused. |
 
-With `key = "ip"`, rate-limit buckets use the client address resolved by
-`[server.proxy]`. This preserves per-client limits behind nginx or another trusted proxy.
+With `key = "ip"`, buckets use the address resolved by `[server.proxy]`, preserving
+per-client limits behind trusted proxies.
 
-`key = "header"` does **not** authenticate a client. Clients can choose their own header
-values and evade limits by changing them. Use a value set by a trusted proxy, such as a
-verified API key or tenant identifier.
+`key = "header"` does not authenticate clients; they can change the header to evade limits.
+Use a value set by a trusted proxy, such as a verified API key or tenant identifier.
 
-**Reloadable.** On `SIGHUP`, Volucer replaces the policy in place. It preserves each
-caller's bucket when the identity definition is unchanged—that is, when `key` and
-`header` stay the same. Tightening `rate` therefore applies to callers' existing usage
-rather than granting each a fresh burst.
+On `SIGHUP`, Volucer replaces the policy. It preserves buckets when `key` and `header` are
+unchanged, so a changed `rate` applies to existing usage rather than granting a new burst.
 
-Changing `key` or `header` changes the identity definition, so Volucer starts new buckets
-and reports this in the log. Adding or removing the entire table also starts with empty
-buckets.
+Changing `key` or `header`, or adding or removing the table, starts new buckets and is
+reported in the log.
 
 ### Per-site and per-route limits
 
@@ -789,20 +736,15 @@ backend = "app"
 rate_limit = { rate = 20, interval_ms = 60000 }
 ```
 
-Each policy owns its own bucket table, so two limits over one client are two buckets rather
-than one shared counter. The consequence worth knowing: **a route or site limit can narrow the
-allowance but never loosen it.** `[server.rate_limit]` is consulted before the site is resolved —
-before the static `stat` and before the body is read — so a refused request costs a map lookup
-rather than the work it meant to spend. Moving it after routing to let a route *replace* it would
-give every request a `stat` it did not need.
+Each policy has a separate bucket table. A route or site limit can therefore narrow, but
+not increase, the allowance. `[server.rate_limit]` runs before site resolution, static-file
+checks, and body reads, so rejected requests avoid that work.
 
-A request matching a route that states a limit is judged by **that** limit rather than by its
-site's, which is the route table's own rule that the more specific answer applies. Neither spends
-the other's tokens.
+A route-level limit replaces the site's limit for matching requests. Neither policy uses the
+other's bucket.
 
-Both are **reloadable** and carry buckets across a reload exactly as the process limit does. A
-limit that cannot be built — `rate = 0`, `burst = 0`, a `header` key with no name — is refused at
-startup by name, so a typo cannot become a limit that silently throttles nobody.
+Both are reloadable and preserve buckets across reloads. Invalid settings, such as `rate = 0`,
+`burst = 0`, or `key = "header"` without a header name, are rejected at startup.
 
 ### Serving a service from a subpath
 
@@ -815,31 +757,27 @@ backend = "umami"
 strip_prefix = true
 ```
 
-`/analytics/api/send` reaches the backend as `/api/send`. That is the whole feature: a service
-that owns its own paths at the root is served from a subpath without the application knowing.
-The prefix alone becomes `/`, never the empty string.
+`/analytics/api/send` reaches the backend as `/api/send`. If the request is exactly the
+prefix, the rewritten path is `/`, not an empty string.
 
-It is a boolean rather than a `from`/`to` pair for the same reason `redirect` is not a rewrite
-engine — a deployment that needs to map `/a` onto `/b` names `path_prefix = "/a"` with
-`strip_prefix = true` and has the backend mount `/b`, which is where routing belongs.
+`strip_prefix` removes the matched prefix; it does not rewrite one path to another. To map
+`/a` to `/b`, strip `/a` and mount `/b` in the backend.
 
 **The query is preserved** (`/analytics/x?y=1` becomes `/x?y=1`) and the match is on a segment
 boundary, so `/analyticsX` is untouched rather than becoming `X`.
 
-Refused at startup in four cases, each of which would otherwise be a line that looks like it
-works:
+The following combinations are rejected at startup:
 
 | Refused because | Why |
 |---|---|
 | no `path_prefix` | there is nothing to strip |
 | `policy = "static"` | the static layer serves a file before any backend is consulted |
 | a `redirect` | it answers the request and forwards no path |
-| a backend that resolves scripts (`spawn_cgi`, `external`) | the path becomes a `SCRIPT_FILENAME` through the document root, so a stripped prefix would look for a file the client never named |
+| a script-resolving backend (`spawn_cgi`, `external`) | The stripped path would resolve to a different `SCRIPT_FILENAME`. |
 
-It applies on both front-ends: on FastCGI it rewrites `REQUEST_URI` and `PATH_INFO` together, so
-an application that builds a link from one and routes on the other cannot disagree. Everything
-else keeps seeing the client's path — the static layer, a redirect's `{path}`, the route match and
-a `key = "header"` rate limit's bucket. `volucer check` prints the rewrite as a worked example.
+On FastCGI, both `REQUEST_URI` and `PATH_INFO` are rewritten. The static layer, redirect
+`{path}`, route matching, and `key = "header"` rate-limit bucket continue to use the original
+request path. `volucer check` shows the rewrite.
 
 ## `[server.access]`
 
@@ -848,14 +786,12 @@ a `key = "header"` rate limit's bucket. `volucer check` prints the rewrite as a 
 | `default` | string | `"allow"` | What an address matching no rule gets: `"allow"` or `"deny"`. |
 | `rules` | array of tables | empty | `{ action = "allow" \| "deny", range = "10.0.0.0/8" }`, evaluated top to bottom. |
 
-This list decides whether a request may be served **before anything else happens** — above
-the rate limit, the HTTPS redirect, the site table, the static `stat` and the body read. It
-is therefore not a filter on the remaining work; it is the boundary.
+This list decides whether a request is allowed before rate limiting, redirects, site selection,
+static-file checks, or body reads.
 
 ### The order is the security property
 
-**The first matching rule decides**, and the list is evaluated exactly as written. An
-exception must go *above* the range it excepts from:
+The first matching rule decides, so put exceptions before broader ranges:
 
 ```toml
 [server.access]
@@ -865,44 +801,33 @@ rules = [
 ]
 ```
 
-Reversing those two lines blocks `192.0.2.7` as well, because a broad rule listed first
-claims every address inside it. Volucer uses first-match rather than most-specific-wins
-for that reason: most-specific-wins cannot express "block this range except that host".
-`volucer check` prints the list in evaluation order with its numbers, so the order is
-readable rather than discoverable.
+Reversing the rules also blocks `192.0.2.7`. First-match ordering allows a range to be
+denied except for explicitly allowed addresses. `volucer check` displays the numbered
+evaluation order.
 
 ### The default admits
 
-`default = "allow"` is the default so that a half-written list cannot take a deployment
-offline — the same choice nginx makes with its implicit `allow all`. A closed door is
-written as `default = "deny"` plus the ranges to admit, which cannot happen by accident.
+`default = "allow"` prevents an incomplete rules list from blocking all traffic. To deny by
+default, set `default = "deny"` and list allowed ranges.
 
-`default = "deny"` is **refused beside a `unix:` listener**. A socket has no client
-address, so no rule can ever match one and every request would be refused; that reads as a
-broken rule rather than as a listener that cannot be filtered, so `check` names it instead.
+`default = "deny"` is rejected with a `unix:` listener because a socket has no client
+address to match against the rules.
 
 ### Which address is tested
 
-The address `[server.proxy]` resolves, which is the same one the rate limiter keys on and
-the access log records. **That makes a trusted `X-Forwarded-For` an admission decision**:
-the two tables are a pair. Behind nginx you need `[server.proxy].trusted_subnets` naming
-nginx, or every request is judged by nginx's own address. Conversely, trusting a subnet you
-do not control lets a client claim an allowed address. With no `[server.proxy]` table the
-list sees the socket peer, which behind a proxy is the proxy.
+Rules use the same resolved address as the rate limiter and access log. Behind nginx, add
+nginx to `[server.proxy].trusted_subnets`; otherwise rules see nginx's address. Trust only
+proxies you control, since trusted proxies can supply the client address. Without
+`[server.proxy]`, the rules see the socket peer.
 
 ### Reloadable
 
-`SIGHUP` replaces the list in place; the next request is judged by the new one. Unlike the
-rate limit there is nothing to carry across a replacement, because an address list is not a
-running total.
+`SIGHUP` replaces the list; subsequent requests use the new rules.
 
 ### gRPC
 
-A refused gRPC call is answered `PERMISSION_DENIED` (code 7) in the trailers with an HTTP
-`200`, not a `403`. A gRPC client reads its outcome from the trailer section, so an HTTP
-error status reaches it as "unexpected HTTP status" and the refusal is invisible. Code 7 is
-explicitly non-retryable, which is what distinguishes it from the rate limit's
-`RESOURCE_EXHAUSTED` beside it.
+A refused gRPC call returns `PERMISSION_DENIED` (code 7) in the trailers with HTTP `200`.
+The code is non-retryable, unlike the rate limiter's `RESOURCE_EXHAUSTED`.
 
 ## `[server.sendfile]`
 
@@ -918,48 +843,34 @@ header('X-Sendfile: /srv/app/storage/exports/report.zip');
 exit;
 ```
 
-`X-Accel-Redirect` is accepted too, because both spellings are already in use and an application
-should not have to know which server it is running behind. Volucer then serves the file itself,
-through the same path a static file takes: **64 KiB reads, ranges, `ETag`, `Last-Modified`,
-`If-Range`, `304` and `HEAD` all work**, so a 1 GB download costs 64 KiB of memory instead of the
-whole file twice. `upstream` is unaffected (it already streams); this is for the `worker`,
-`spawn_cgi` and `external` backends.
+Volucer also accepts `X-Accel-Redirect` and serves the file like a static asset, with 64 KiB
+reads, ranges, validators, `304`, and `HEAD` support. This limits memory use for large files.
+It applies to `worker`, `spawn_cgi`, and `external`; `upstream` already streams responses.
 
-A `spawn_cgi`/`external` answer that names a file is **never relayed** even above
-[`stream_threshold_bytes`](#stream_threshold_bytes): it is an instruction rather than a body, and the
-static layer answers it with validators a relayed stream could not carry. The relayed path is for a
-body the *application generates* — an export, a media file it reads itself — not for one it delegates.
+A file named by `X-Sendfile` or `X-Accel-Redirect` is not relayed, even above
+[`stream_threshold_bytes`](#stream_threshold_bytes). It is an instruction handled by the
+static layer. Relaying applies to response bodies generated by the application.
 
-### The allow-list is the security boundary
+### Allow-listed roots
 
-**Absent is the default and means the feature is off.** The header names a filesystem path, so
-honouring it means the application can ask this server to read any file the process can read —
-`/etc/passwd`, another site's `.env`, a TLS key. A backend is trusted code, but a backend is often the
-thing that was exploited, and "the application can name any file and the server will stream it to an
-unauthenticated client" turns one bug into a disclosure primitive.
+The feature is off unless `roots` is configured. Since the header names a filesystem path,
+allowing arbitrary paths could expose files readable by the Volucer process.
 
-So `roots` is a separate list from `document_root`, deliberately. `document_root` is where *request
-paths* resolve and it is where the application's own sources live; serving from it would make
-`X-Sendfile: /srv/app/.env` work, which is exactly what a leaky debug endpoint would name. A root is
-a directory an operator has decided is **publishable**.
+`roots` is separate from `document_root`, which may contain application source or secrets.
+Configure only directories intended to be served.
 
-The path is resolved (symlinks and all) before it is compared, so `root/link-to-etc/passwd` is
-refused. A path is inside a root when it is the root or begins with the root **followed by a
-separator** — a plain string prefix would treat `/srv/exported` as inside `/srv/export`.
+Volucer resolves symlinks before checking paths. A path must equal an allowed root or be
+inside it, with a path separator after the root; this prevents `/srv/exported` matching
+`/srv/export`.
 
-Every failure is a `403` with one fixed message, and the real reason goes to the log. Whether a path
-exists, is a directory, is a symlink pointing elsewhere, or is simply not allowed are all the same
-answer to whoever asked, and the difference is only useful to somebody probing for shape.
+Failures return the same `403` response; the specific reason is logged. This avoids revealing
+whether a path exists or why it was rejected.
 
-A root that does not exist is **refused at startup** rather than skipped: a skipped root is a feature
-that silently never works, and the `403` an operator then sees blames the application for a typo in
-the server's configuration.
+Missing or non-directory roots cause a startup error.
 
-### Two things it does not do
+### Header handling
 
-The header is **stripped from every backend response**, whether or not the feature is on. A path in a
-client's address bar is a disclosure, and an application that believed a proxy in front would honour
-it would leak the path it meant to keep internal.
+Volucer strips these headers from every backend response, even when the feature is disabled.
 
 ## `[[server.routes]]`
 
@@ -973,9 +884,8 @@ it would leak the path it meant to keep internal.
 | `redirect` | table | absent | Answer the matched requests with a redirect: `{ status = 301, to = "/new{path}" }`. |
 | `root` | path | absent | Serve this route's files from an absolute directory instead of the site's `document_root`. See [`root`](#root). |
 
-These routes belong to the unnamed site and are declared as `[[server.routes]]` alongside
-the other `[server]` settings. A `[sites.<name>]` table can define its own `routes`; that
-list **replaces** the global list rather than extending it.
+`[[server.routes]]` defines routes for the unnamed site. A named site's `routes` list
+replaces, rather than extends, this list.
 
 ### `redirect`
 
@@ -984,15 +894,13 @@ list **replaces** the global list rather than extending it.
 | `status` | integer | **required** | `301`, `302`, `303`, `307` or `308`. |
 | `to` | string | **required** | A path, an absolute `http(s)` URL, or one containing a token. |
 
-A redirect answers the request itself: it reaches no backend, so `backend` must be absent
-and `policy` must be left at its default. It is answered **before the static layer**, so
-it wins over a file that still exists at the old path — which is the whole point of a
-migration — and before the request body is read, so a redirected `POST` costs nothing.
+A redirect answers the request without a backend, so omit `backend` and leave `policy` at
+its default. Redirects run before static-file handling and request-body reads.
 
 #### The three tokens
 
-`to` may contain these, and nothing else. Each is a **verbatim slice of what the client
-sent** — never decoded, parsed, or re-encoded.
+`to` may contain these tokens. Each expands to the corresponding part of the request as sent,
+without decoding or re-encoding:
 
 | Token | Expands to |
 |---|---|
@@ -1007,11 +915,10 @@ path_prefix = "/blog"
 redirect = { status = 308, to = "/news{rest}" }
 ```
 
-`/blog/a/b?x=1` becomes `/news/a/b?x=1`. `{rest}` carries its own leading `/`, so the
-template does not add another one — `"/news/{rest}"` would produce `/news//a/b`.
+`/blog/a/b?x=1` becomes `/news/a/b?x=1`. `{rest}` includes its leading `/`, so
+`"/news/{rest}"` would produce `/news//a/b`.
 
-`{path}` keeps the prefix, which is why `{rest}` exists: the same route written with
-`{path}` would land on `/news/blog/a/b`, preserving the prefix being retired.
+`{path}` includes the prefix; use `{rest}` when removing it.
 
 `{query}` is for a form moved to a new path: `to = "/find?{query}"` sends
 `/search?q=rust&page=2` to `/find?q=rust&page=2`.
@@ -1163,28 +1070,25 @@ command = "php worker.php"
 | `grpc_services` | array of strings | empty | The gRPC services this backend may serve. |
 | `grpc_serve_any` | boolean | `false` | Serve any gRPC service instead of naming them. Refused beside a non-empty `grpc_services`. |
 | `grpc_proto` | array of paths | empty | Read the gRPC services from `.proto` files or directories. Refused beside both `grpc_services` and `grpc_serve_any`; re-read on reload. |
-| `measure_wait` | boolean | `false` | Measure how long each request waited for a slot, and report the mean and p50/p99 at shutdown. Off by default: the figures are read once, at exit, and producing them costs a clock read per request — a syscall at ~245 ns where the clocksource is not TSC. Turn it on when tuning `workers`; the report then says `wait not measured` rather than `0 us`, because those are different facts. |
+| `measure_wait` | boolean | `false` | Report mean and p50/p99 slot wait at shutdown. Disabled by default to avoid a clock read per request; when off, the report says `wait not measured`. |
 | `checksum` | string | `"required"` | `"required"` or `"optional"`. |
 | `transport` | string | platform default | `"pipe"` or `"socket"`. |
 | `socket` | string | absent | Where the socket transport listens. |
 
 `workers = 0` starts one worker per logical CPU.
 
-The default transport is `"socket"` on Windows and `"pipe"` on other platforms. This
-accounts for platform differences in PHP's stream handling: on Windows, a blocking pipe
-read can take about 8 ms to return, compared with about 0.09 ms for a socket. Volucer
-logs the selected transport at startup. A mismatched transport can still return
-successful responses, but more slowly.
+The default transport is `"socket"` on Windows and `"pipe"` elsewhere, reflecting PHP's
+platform-specific stream behavior. On Windows, blocking pipe reads can take about 8 ms,
+compared with 0.09 ms for sockets. Volucer logs the selected transport at startup.
 
-`socket` is a **prefix** and must start with `unix:`. Each worker listens on
-`<prefix>.<slot>.sock`. A bare path is relative and can produce an unexpected filename,
-so do not copy a socket address from an `external` backend. Volucer rejects `socket` when
-`transport = "pipe"` rather than silently ignoring the unused setting.
+`socket` is a prefix beginning with `unix:`; each worker listens on
+`<prefix>.<slot>.sock`. Bare paths are relative. Volucer rejects `socket` with
+`transport = "pipe"`.
 
 ### `kind = "attach"`
 
-This backend uses the same protocol as `worker`, but connects to a relay that a supervisor
-in your own process listens on, instead of starting worker processes.
+This backend uses the `worker` protocol but connects to a relay in a process you supervise
+instead of starting workers.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
@@ -1206,24 +1110,17 @@ in your own process listens on, instead of starting worker processes.
 | `grpc_proto` | array of paths | empty | Read the gRPC services from `.proto` files or directories. Refused beside both `grpc_services` and `grpc_serve_any`; re-read on reload. |
 | `measure_wait` | boolean | `false` | The same key and the same default as a `worker` backend's `measure_wait`: report slot waiting at shutdown, or pay nothing per request. |
 
-**`command` is what makes this backend deployable — on Unix.** Otherwise an `attach` deployment
-cannot roll its own code: a child is a `fork()` of its master, so it inherits the loaded classes
-and the OPcache segment, and replacing children replaces the process without changing the code. A
-new version therefore needs a *new master*. When `command` is set, Volucer starts the master,
-and a sweep starts a **successor** master that publishes the same relay path, re-dials the
-pool onto it, and then stops the predecessor. See
+On Unix, `command` lets Volucer supervise and roll the attached pool. Without it, child
+processes inherit their master's loaded code and OPcache, so replacing them does not deploy
+new code. With `command`, a sweep starts a successor master, moves the pool to it, then stops
+the predecessor. See
 [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
 
-That hand-over needs a relay path to `rename()` onto, so it is Unix only. On Windows the two
-masters would have to share one `host:port`, and `SO_REUSEADDR` there lets the successor bind it
-while every new connection still reaches the predecessor — a successor nothing can dial does not
-make a hand-over. Leave `command` unset there and deploy by restarting the master; a sweep then
-reports the pool as `unmanaged`, which is the honest answer rather than a roll that cannot work.
+This handover requires renaming a relay socket and is Unix-only. On Windows, leave `command`
+unset and deploy by restarting the master; sweeps report the pool as `unmanaged`.
 
-Without `command` the master is somebody else's process and a sweep reports the pool as
-`unmanaged` — volucer dials and owns nothing about the far side. That is the ordinary shape
-for a supervisor under `systemd` or a container entrypoint, and it is not a misconfiguration:
-it only means the deploy is that supervisor's to perform.
+Without `command`, the master is managed externally and Volucer reports the pool as
+`unmanaged`. This is appropriate when systemd or a container supervisor handles deployment.
 
 ### `kind = "external"`
 
@@ -1236,26 +1133,19 @@ Connect to an already-running FastCGI server, such as `php-fpm`.
 | `request_timeout_ms` | integer | `30000` | How long one request may take before Volucer abandons it. `0` is refused. |
 | `services` | array of strings | empty | What this backend's application may reach over `[rpc]`, by namespace or by method. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
-`request_timeout_ms` matters more here than on the kinds Volucer starts itself. A `worker`
-or `spawn_cgi` backend that stops answering is eventually killed by the pool that owns it;
-an `external` backend's children belong to `php-fpm`, so Volucer can only abandon the
-request. Without a deadline, one that is accepted and never answered would hold its
-connection, its `max_connections` place and, on the HTTP front-end, a runtime task for the
-life of the server. It bounds a single exchange, not a whole relayed body: for a streamed
-response it means "the backend stopped producing", one read at a time.
+`request_timeout_ms` is important because Volucer does not own an external backend's
+processes and can only abandon a stalled request. The deadline bounds one exchange, not the
+entire streamed body; for streaming, it applies to each read.
 
-There is no `workers` setting for `external`: the pool is managed separately. Configure
-its size where that server is configured, for example with `pm.max_children` or
-`PHP_FCGI_CHILDREN`.
+There is no `workers` setting for `external`; configure pool size in the backend, such as
+`pm.max_children` or `PHP_FCGI_CHILDREN`.
 
-This backend is not PHP-specific. Any FastCGI-speaking WSGI, Rack, or Go server can use
-it.
+This backend supports any FastCGI server, not only PHP.
 
 ### `kind = "spawn_cgi"`
 
-Use `spawn_cgi` to have Volucer start and supervise FastCGI processes. This includes
-`php-cgi` and other FastCGI servers. On Windows, it is the FastCGI option for
-per-request state reset.
+Use `spawn_cgi` to start and supervise FastCGI processes, including `php-cgi`. On Windows,
+it provides per-request state reset.
 
 Exactly one of `binary` and `command`:
 
@@ -1275,33 +1165,22 @@ Exactly one of `binary` and `command`:
 | `env` | table | empty | Extra environment variables for every slot. |
 | `services` | array of strings | empty | What this backend's application may reach over `[rpc]`, by namespace or by method. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
-Setting `children > 0` enables prefork. For the same concurrency, prefork uses about
-4.5× the memory: child processes inherit the listening socket and OPcache segment, so
-compiled scripts are shared. `children` counts child processes, not total processes;
-`php-cgi` also has a master process. The total is
-`workers × (children + 1)`. A value of `children = 1` is normalized to `0`, preserving
-the default no-prefork behavior.
+`children > 0` enables prefork. Prefork used about 4.5× the memory for the same concurrency
+in testing; children share the listening socket and OPcache. `children` excludes the
+`php-cgi` master, so total processes are `workers × (children + 1)`. A value of `1` is
+normalized to `0` (no prefork).
 
-Use `command` for a non-PHP server. Volucer replaces `{address}` in each argument with
-the address the slot must bind and also sets `VOLUCER_FCGI_ADDRESS` to that value. Startup
-fails if the command uses neither, because the pool would have no address to connect to.
-`concurrency` sets how many requests **one slot** can handle. The total capacity is
-`workers × concurrency`; setting the total as `concurrency` would incorrectly assign that
-many connections to every address.
+Use `command` for non-PHP FastCGI servers. Volucer substitutes `{address}` and sets
+`VOLUCER_FCGI_ADDRESS`; startup fails if neither is used. `concurrency` is the request
+capacity per slot, so total capacity is `workers × concurrency`.
 
-**Volucer runs the command once per slot**, providing a different `{address}` each time.
-Any processes the command starts belong to that slot, so their request capacity is
-`concurrency`. For example, a Gunicorn command with `--workers 4` needs
-`concurrency = 4`. If the server also uses four threads per worker, set
-`concurrency = 16`. With `workers = 4` and `concurrency = 4`, Volucer starts four
-Gunicorn instances with four workers each: sixteen processes in total, four per address.
-`volucer check` reports the total in its `processes:` line.
+Volucer starts the command once per slot with a distinct address. Set `concurrency` to the
+processes' per-slot request capacity. For Gunicorn, four workers need `concurrency = 4`;
+with four threads per worker, use `16`. `volucer check` reports the total process count.
 
-Do not set both `children` and `concurrency`; Volucer rejects that combination. The old
-setting name `capacity` is also rejected, with an error naming its replacement.
+Do not set both `children` and `concurrency`. The obsolete `capacity` setting is also rejected.
 
-**Use `{concurrency}` in the command to keep the worker count in one place.** Without the
-placeholder, the command and the configuration repeat the same number, and can disagree:
+Use `{concurrency}` to keep the command's worker count aligned with the configuration:
 
 ```toml
 [backends.py]
@@ -1312,19 +1191,14 @@ concurrency = 4   # substituted above: each address serves four requests at once
 working_dir = "/srv/app"
 ```
 
-Volucer substitutes the **resolved** concurrency. The default `concurrency = 0` resolves
-to `1`, so the program receives the actual per-slot limit rather than a zero that could
-mean “start no workers.” `volucer check` prints both the resolved command and total
-process count.
+Volucer substitutes the resolved concurrency. The default `0` resolves to `1`.
+`volucer check` displays the resolved command and total process count.
 
-`{workers}` is **not** a supported placeholder and is rejected. The command runs once for
-each slot, so the worker count controls how many copies Volucer starts; it is not a
-setting for an individual process. Other brace expressions are left unchanged, so
-arguments such as `--define={a:1}` still work.
+`{workers}` is not supported because `workers` controls how many command instances start.
+Other brace expressions, such as `--define={a:1}`, are unchanged.
 
-You can still write the number directly in the command, for example
-`command = "gunicorn myapp.wsgi --workers 4 --bind {address}"` with `concurrency = 4`.
-That starts the same processes, but you must keep the two values in sync.
+You can specify the worker count directly in the command, but keep it consistent with
+`concurrency`.
 
 Here, `socket` is also a prefix. It creates Unix sockets on Linux and macOS and **named
 pipes** on Windows, which is what `php-cgi -b` binds there. For example,
@@ -1352,14 +1226,12 @@ or Ruby.
 | `stream_idle_timeout_ms` | integer | absent — never | The longest gap allowed between response body frames. `0` is refused. |
 | `services` | array of strings | empty | What this origin's application may reach over `[rpc]`, as headers. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
-The default, `restart = "on_failure"`, restarts a process that exits with an error. A
-process that receives `SIGTERM` and exits successfully is treated as an intentional
-shutdown and is not restarted.
+By default, `restart = "on_failure"` restarts processes that exit with an error. A
+successful `SIGTERM` exit is treated as intentional and is not restarted.
 
-`request_timeout_ms` bounds the wait for the response **head**, not the whole exchange, because
-the bodies an origin streams — server-sent events, large downloads — legitimately take longer than
-any fixed deadline; `stream_idle_timeout_ms` bounds the gap between body frames and is opt-in for
-the same reason. See [Backends](02-BACKENDS.md#request-deadlines) for what each one ends.
+`request_timeout_ms` limits the wait for the response head. `stream_idle_timeout_ms` optionally
+limits the gap between body frames, allowing long-lived streams such as server-sent events.
+See [Backends](02-BACKENDS.md#request-deadlines).
 
 `[backends.app.upstream.tls]`:
 
@@ -1369,16 +1241,15 @@ the same reason. See [Backends](02-BACKENDS.md#request-deadlines) for what each 
 | `sni` | string | absent | The server name to send. |
 | `http2` | boolean | `true` | Whether ALPN may negotiate HTTP/2. `false` offers `http/1.1` alone. |
 
-`http2 = false` disables HTTP/2 negotiation for this TLS hop. WebSocket proxying normally uses a
-dedicated connection that offers HTTP/1.1 alongside HTTP/2, so an origin that prefers HTTP/2 needs
-no configuration change. An HTTP/2-only origin is unsupported: RFC 8441 extended `CONNECT` is not
-implemented toward origins, so the request returns a `502` identifying the failed handshake. See
+`http2 = false` offers only HTTP/1.1 for this TLS connection. WebSocket proxying offers
+HTTP/1.1 and HTTP/2 by default. HTTP/2-only origins are unsupported because RFC 8441 extended
+`CONNECT` is not implemented; such requests return `502`. See
 [Backends](02-BACKENDS.md#backends).
 
 ## `[status]`
 
-One listener, and three sets of routes whose presence is decided by the sub-tables the file carries
-— the same convention `[server.tls]` follows.
+One listener serves health, metrics, and worker-control routes. Metrics and worker routes are
+enabled by their respective tables.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
@@ -1409,11 +1280,8 @@ One listener, and three sets of routes whose presence is decided by the sub-tabl
 `buckets` is valid only for histograms. Volucer rejects it on counters and gauges rather
 than accepting an unused setting.
 
-`collect` may be written as headers or as one inline table. **The inline form is closed in the
-text that writes it**: a later `[status.metrics.collect.<name>]` header, or a dotted key inside the
-same table, is a parse error ("cannot extend value of type inline table"). Overrides are not
-affected — `-o status.metrics.collect.<name>.type=…` is applied after parsing, so it adds an entry
-to either spelling.
+`collect` may use table headers or an inline table. An inline table cannot be extended later
+in the same file, but `-o status.metrics.collect.<name>.type=…` can add entries after parsing.
 
 `allow` — `GET /workers`, `POST /workers/{index}/reset` and `POST /workers/restart`.
 Absent means none of the three exists.
@@ -1422,9 +1290,8 @@ Absent means none of the three exists.
 |---|---|---|---|
 | `allow` | array of strings | absent | The worker-control methods the routes may serve. |
 
-The three names are `"workers.list"` (`GET /workers`), `"workers.reset"`
-(`POST /workers/{index}/reset`) and `"workers.restart"` (`POST /workers/restart`). **The list is a
-grant, not a switch:**
+The available grants are `"workers.list"` (`GET /workers`), `"workers.reset"`
+(`POST /workers/{index}/reset`), and `"workers.restart"` (`POST /workers/restart`):
 
 ```toml
 [status]
@@ -1432,42 +1299,29 @@ listen = "127.0.0.1:2114"
 allow = ["workers.list"]     # read the pool, and nothing that mutates it
 ```
 
-A deployment that wants to *see* a pool should not have to arm a `POST` to do it, so
-`workers.list` alone publishes the list and answers `404` to a reset. Naming others adds them. An
-empty `allow` is refused: a key that grants nothing is a line an operator wrote expecting an
-endpoint.
+`workers.list` enables read-only listing; reset and restart require separate grants. An empty
+`allow` is rejected.
 
-`allow` is a key on `[status]` rather than a `[status.workers]` sub-table, because the grant is the
-only setting the worker routes have — a table whose whole content is its own `allow` is a level that
-says nothing. **One consequence of any key on `[status]`: it has to be written above the first
-`[status.*]` header**, or TOML puts it inside that table and the file is refused for an unknown
-field. Sibling tables — `[status.health]`, `[status.metrics]` — have no such ordering rule.
+`allow` belongs directly on `[status]`. Define it before the first `[status.*]` header;
+otherwise TOML places it inside that subtable. Sibling tables have no ordering requirement.
 
-**`workers.restart` is the rolling deploy and is not an alias for `workers.reset`.** A reset names
-one worker and either replaces it or is refused with `409`; a restart sweeps every slot and replaces
-the ones that are not serving a request, answering `200` when the sweep finished and `202` when it
-left a busy slot for the next pass. A deploy pipeline wants the sweep and has no business picking a
-worker off by index, which is why granting one does not grant the other. See
+`workers.reset` targets one worker and may return `409` if it is busy. `workers.restart` sweeps
+all slots, replacing idle ones; it returns `200` when complete and `202` when busy slots remain.
+The grants are independent. See
 [Operations](11-OPERATIONS.md#rolling-application-code).
 
-These are the same names a backend's `services` list uses, so one vocabulary describes both
-surfaces: `services = ["workers.list"]` gives an application the call and `[status] allow` gives an
-operator the route.
+Backend `services` uses the same names to grant applications access to these operations.
 
-**None of these routes authenticates.** What protects them is that they do not exist until the file
-grants them, and until then `/workers/{i}/reset` answers `405` — not `403`, because an endpoint that
-exists and refuses is an endpoint an attacker can enumerate. Volucer refuses `workers.reset` and
-`workers.restart` when `listen` is a wildcard address; `workers.list` alone is legal on any address,
-because a list of workers is a fact about the process rather than a lever on it. Bind `[status]` to
-loopback or a private interface and expose it only to your orchestrator.
+These routes have no authentication. Bind the listener to loopback or a private interface.
+Volucer rejects `workers.reset` and `workers.restart` on wildcard addresses; `workers.list`
+may be exposed on any address.
 
-`allow` can be changed in either direction with `SIGHUP`. Removing a method makes its route a `404`
-on the next request without restarting the server. Adding a mutation during a reload is subject to
-the same wildcard-address refusal as at startup. `[status] listen` cannot be reloaded because its
-socket is already bound.
+`allow` is reloadable with `SIGHUP`; removed routes return `404` on subsequent requests.
+Adding mutation grants is subject to the same wildcard-address restriction as startup.
+`[status] listen` requires restart because its socket is already bound.
 
-`volucer health` reads the address from `listen`, so you do not need to specify the port again. In a
-container, a wildcard listener is common; the health command probes it through loopback. See
+`volucer health` reads the address from `listen` and probes wildcard listeners through loopback.
+See
 [Health checks](11-OPERATIONS.md#health-checks).
 
 ## `[telemetry]`
@@ -1483,19 +1337,17 @@ container, a wildcard listener is common; the health command probes it through l
 | `sample` | string | `"parent_based"` | Which traces are exported: `"parent_based"`, `"always"` or `"ratio"`. See [Sampling](06-OBSERVABILITY.md#sampling). |
 | `sample_ratio` | number | absent | The fraction for `sample = "ratio"`, from `2^-56` to `1`. Refused for the other two modes. |
 
-What a backend receives is **not** configured here. `[server].trace_context` decides that,
-because it is a fact about the request path rather than about where spans go — see
+`[server].trace_context` configures context sent to backends. See
 [Observability](06-OBSERVABILITY.md#trace-context).
 
-`sample` decides what *leaves the process*, which is a different question: a deployment may
-propagate a trace to its backend and still decline to export its own span. See
+`sample` controls which traces Volucer exports. A trace may be propagated to a backend
+without being exported. See
 [Sampling](06-OBSERVABILITY.md#sampling).
 
 ## `[rpc]`
 
-The call plane for applications that are not workers: a socket a FastCGI or HTTP backend's
-application connects to, to reach the `services` its backend names. Absent means no
-listener.
+This listener lets FastCGI and HTTP applications call the services granted to their backend.
+If absent, no RPC listener is started.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
@@ -1504,9 +1356,8 @@ listener.
 | `idle_timeout_seconds` | integer | `300` | Close a connection this long after its last call. `0` is refused. |
 | `call_timeout_seconds` | integer | `10` | A per-call deadline. `0` is refused. |
 
-Unlike `[status]`, this table alone is not enough: at least one backend must
-also grant something in its `services`, or the listener would refuse every call. Volucer
-refuses either half alone, and names the key the file is missing.
+At least one backend must grant services in its `services` list; otherwise the listener has
+nothing to serve. Volucer rejects incomplete configuration and identifies the missing key.
 
 ```toml
 [backends.app]
@@ -1521,10 +1372,9 @@ driver = "memory"
 listen = "unix:/run/volucer/rpc.sock"
 ```
 
-The address and a per-backend token reach the application as the CGI parameters
-`VOLUCER_RPC` and `VOLUCER_RPC_TOKEN`, and an `upstream` origin receives the same two
-values as the headers `X-Volucer-Rpc` and `X-Volucer-Rpc-Token`. A backend that grants
-nothing is given neither. See
+Applications receive the address and per-backend token as CGI parameters
+`VOLUCER_RPC` and `VOLUCER_RPC_TOKEN`; `upstream` origins receive them as
+`X-Volucer-Rpc` and `X-Volucer-Rpc-Token`. Backends with no grants receive neither. See
 [Services](08-SERVICES.md#an-application-that-is-not-a-worker).
 
 ## `[kv.<name>]`

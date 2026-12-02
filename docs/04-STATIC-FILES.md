@@ -21,9 +21,9 @@ static_files = false
 `serve_only = "backend"` also disables static serving. When other options use their
 defaults, `static_files = true` is shorthand for `enabled = true`.
 
-Static files are served over HTTP. Volucer rejects an explicit static-file setting if no
-`server.http` listener is configured. On FastCGI-only deployments, omitting the setting
-leaves static serving disabled.
+Static files are served over HTTP. An explicit static-file setting requires a
+`server.http` listener. On FastCGI-only deployments, static serving stays disabled unless
+configured.
 
 ## Files-only site
 
@@ -37,20 +37,20 @@ document_root = "/srv/site"
 serve_only = "static"
 ```
 
-Use `--front-controller ''` to return 404 for paths that do not name a file. Otherwise,
-the default front controller (`index.php`) remains active. If it cannot handle a request,
-Volucer returns 500. `volucer check` reports this configuration issue at startup.
+Use `--front-controller ''` to return 404 for paths that are not files. Otherwise, the default
+front controller (`index.php`) remains active; if it cannot handle a request, Volucer returns
+500. `volucer check` reports this configuration at startup.
 
-A `404` this layer produces is answered with a body you can control:
+Customize the body of a static-layer `404` with an error page:
 
 ```toml
 [server.error_pages]
 "404" = "pages/404.html"
 ```
 
-The file is read from the configuration file's directory, not the document root, and its
-extension decides the `Content-Type` — so `pages/404.json` answers a JSON API. Without a
-configured page the refusal is a status with `Cache-Control: no-store` and no body. See
+The page path is relative to the configuration file's directory, not the document root. Its
+extension sets `Content-Type`; for example, `pages/404.json` returns JSON. Without a configured
+page, Volucer returns an empty response with `Cache-Control: no-store`. See
 [Error pages](06-OBSERVABILITY.md#error-pages).
 
 ## Request handling
@@ -58,15 +58,15 @@ configured page the refusal is a status with `Cache-Control: no-store` and no bo
 By default, static files and scripts use the same document root:
 `server.document_root`.
 
-If a request path resolves to a real file under the document root, Volucer serves it from
-disk. Otherwise, it dispatches the request to the application. For example,
-`/assets/app.css` may resolve to a file, while `/about` may continue to the front controller.
+Paths resolving to files under the document root are served from disk. Other paths go to the
+application; for example, `/assets/app.css` may be a file while `/about` goes to the front
+controller.
 
 ## Mount a directory with a route
 
-A `[[server.routes]]` entry with `root` serves its subtree from that directory. The
-route's `path_prefix` is the mount point and is **stripped** before joining the request
-path. The route root replaces the document root rather than nesting inside it:
+A `[[server.routes]]` entry with `root` serves its subtree from that directory. Volucer strips
+the route's `path_prefix` before joining the remaining request path to `root`. The route root
+replaces, rather than nests under, the document root:
 
 ```toml
 [[server.routes]]
@@ -75,9 +75,9 @@ root = "/srv/files"
 policy = "static"
 ```
 
-Volucer serves `/downloads/report.pdf` from `/srv/files/report.pdf`. Range requests,
-`ETag`, `If-Range`, and precompressed-variant handling work as usual. Use this to serve
-a directory outside the document root without a symlink or application script.
+`/downloads/report.pdf` maps to `/srv/files/report.pdf`. Range requests, `ETag`, `If-Range`,
+and precompressed variants are supported. This serves directories outside the document root
+without symlinks or application code.
 
 The route root does not change:
 
@@ -87,17 +87,90 @@ The route root does not change:
 - **Path protections.** Volucer rejects `..` before accessing the filesystem and hides
   dotfiles, as it does under the document root.
 
-Set `root` to an absolute path that exists; otherwise startup fails. A route root also
-requires `path_prefix`, which defines its mount point.
+Set `root` to an existing absolute path and specify `path_prefix`; otherwise startup fails.
+
+## Which extensions may be served
+
+By default, the layer serves any real, non-script file. Configure these lists to restrict
+which files it serves or passes to the backend:
+
+```toml
+[server.static_files.extensions]
+skip = [".php"]                      # hand to the backend, with no status of our own
+deny = [".sql", ".env", ".bak"]      # 403, and the backend is not consulted
+only = [".css", ".js", ".html"]      # serve these; hand everything else on
+```
+
+| List | Statement | Outcome |
+|---|---|---|
+| `deny` | an extension this layer must never serve | `403`, `Cache-Control: no-store`; the backend is not consulted |
+| `skip` | an extension this layer does not answer | the request goes to the backend, with no status from here |
+| `only` | the extensions this layer serves at all | anything else goes to the backend |
+
+A file not matched by any list is served as before. Adding `deny` only removes files from the
+served set; `only` changes handling for extensions not listed.
+
+### `deny` refuses at the door
+
+RoadRunner's `static.forbid` passes matching requests to PHP, where the application may still
+serve the file. Volucer's `deny` list instead returns `403` without consulting the backend.
+
+The response is `403` because an extension rule denies access. The response includes
+`Cache-Control: no-store`; unlike `403`, statuses such as `404` and `410` may be cached
+heuristically.
+
+The script-extension guard takes precedence over `skip` and `only`, so those lists cannot
+allow a script to be served. `deny = [".php"]` is also allowed; it changes the guard's normal
+handoff to the backend into a `403`.
+
+### `skip`, and why it never conflicts
+
+`skip` passes a request to the backend, so it can be combined with either list:
+
+| Pair | Result |
+|---|---|---|
+| `deny` + `skip` | Allowed; `deny` wins and returns `403` |
+| `skip` + `only` | Allowed; `skip` passes the request to the backend |
+| `deny` + `only` | **Rejected at startup** |
+
+Only `deny` and `only` together are rejected, because they give conflicting instructions for
+the same extension. This check applies to each configuration table before inheritance, so a
+site can add `skip` for an extension denied by `[server]`.
+
+### `only` and the directory index
+
+`only` also applies to directory indexes. With `only = [".css"]`, `/docs/` is passed to the
+application instead of serving `index.html`. Include `.html` to serve directory indexes.
+
+### Flat syntax and RoadRunner aliases
+
+The lists can also be set directly on `[server.static_files]`. RoadRunner's `forbid` and
+`allow` names are accepted as aliases:
+
+```toml
+[server.static_files]
+forbid = [".sql"]        # accepted as `deny`, with a warning
+allow = [".css", ".js"]  # accepted as `only`, with a warning
+skip = [".php"]
+```
+
+Using `forbid` or `allow` emits a startup warning because their behavior differs from
+RoadRunner's. Defining the same key both directly and under `extensions` is rejected.
+
+Both `php` and `.php` are accepted and normalize to the same entry. RoadRunner matches
+extensions literally, so `"php"` is not equivalent to `".php"` there.
+
+> This is separate from the router's hardcoded `.htaccess` refusal
+> (`volucer_fcgi::cgi::Routing::forbidden_extensions`), which protects `SCRIPT_FILENAME` on the
+> FastCGI front end and is not configurable.
 
 ## Security rules
 
-These protections apply whether or not static serving is enabled:
+These protections apply even when static serving is disabled:
 
-- **Non-script files are never executed as scripts.** Only files with `.php`, `.php3`, or
-  `.phtml` extensions can be executed. Other paths are passed to the front controller as
-  application input. This prevents `php-cgi` from returning files it cannot parse, such as
-  `/config.json` or `/.env`.
+- **Only `.php`, `.php3`, and `.phtml` files can execute.** Other paths go to the front
+  controller as application input, preventing `php-cgi` from returning files it cannot parse,
+  such as `/config.json` or `/.env`.
 - **Dotfiles are never passed to the application**, including as `PATH_INFO`. Requests
   for dotfiles return 404 for every method.
 
@@ -138,14 +211,14 @@ If a compressed file is missing, Volucer serves the original instead.
 
 ## Performance
 
-Static-file requests do not use a PHP worker. File lookup runs on the runtime thread: one
-`stat` on Unix, and `open` followed by `fstat` on Windows for non-304 responses.
+Static-file requests do not use a PHP worker. Lookups run on the runtime thread: one `stat`
+on Unix, or `open` followed by `fstat` on Windows for non-304 responses.
 
 ### Windows file lookup
 
-Windows uses `open` followed by `fstat`. For existing files, this scales better than
-`stat` (1.44x versus 1.10x throughput at 12 threads on a 12-core host) and uses one handle
-instead of two. Interleaved `GET /index.html` results at c=100:
+For existing files, Windows `open` followed by `fstat` outperformed `stat` (1.44x versus
+1.10x throughput at 12 threads on a 12-core host) and used one handle instead of two.
+Interleaved `GET /index.html` results at c=100:
 
 ```text
                      stat + open      open + fstat
@@ -154,10 +227,9 @@ instead of two. Interleaved `GET /index.html` results at c=100:
   304 (no body)         19,737          19,737      unchanged
 ```
 
-`304` responses still use only `stat`, so Volucer does not open the file. Unix keeps `stat`
-first: `statx` takes about 1.3 µs and scales 7.6x, so changing the lookup order is within
-measurement noise in interleaved tests from c=12 to c=400. Opening first could also block
-on a FIFO under the document root.
+`304` responses use `stat` only. Unix also checks with `stat` first: `statx` takes about
+1.3 µs and scales 7.6x. Interleaved tests from c=12 to c=400 found lookup-order changes
+within measurement noise; opening first could also block on a FIFO.
 
 On the same hardware, static-file performance was:
 
@@ -168,33 +240,28 @@ On the same hardware, static-file performance was:
   metadata, one thread    34.3 us      1.3 us
 ```
 
-Windows handles 6–8x fewer requests per second, largely because of filesystem costs. A Go
-server using the same `os.Stat` and `os.ReadFile` calls reached 8,546 rps, compared with
-59,721 rps for a route with no file access. Windows is supported, but performance tuning
-has focused on Linux.
+Windows handled 6–8x fewer requests per second, largely because of filesystem costs. A Go
+server using `os.Stat` and `os.ReadFile` reached 8,546 rps; a route without file access
+reached 59,721 rps. Performance tuning has focused on Linux.
 
-On Unix, a response slice of 256 KiB or less is read with one `pread` on the runtime
-thread. On Windows, Volucer seeks and reads the file on that thread. The slice is sent in
-one in-memory frame with an exact `Content-Length`; no stream needs to be polled. Larger
-slices are streamed from a `tokio` file in 512 KiB blocks with a `Content-Length` frame,
-so the response is not chunked.
+On Unix, slices up to 256 KiB are read with one `pread` on the runtime thread; on Windows,
+Volucer seeks and reads the file on that thread. These slices are sent in one memory frame
+with an exact `Content-Length`. Larger slices stream from a Tokio file in 512 KiB blocks,
+also with a `Content-Length` frame rather than chunked encoding.
 
-Both sizes are benchmark-driven. Reading a small file through `tokio::fs::File` requires a
-`spawn_blocking` call, two thread wakeups, and a `Mutex` handoff. Removing that overhead
-improved throughput 3.1x for a 4,976-byte file. Streaming in 64 KiB blocks requires 16
-reads and wakeups per MiB; 512 KiB blocks improved throughput 3.6x for a 1 MiB file.
-1 MiB blocks were also tested and were slightly slower.
+These thresholds were benchmarked. Reading a small file with `tokio::fs::File` adds a
+`spawn_blocking` call, two thread wakeups, and a `Mutex` handoff; avoiding that improved
+throughput 3.1x for a 4,976-byte file. Using 512 KiB instead of 64 KiB streaming blocks
+improved throughput 3.6x for a 1 MiB file. 1 MiB blocks were slightly slower.
 
-Serving a small file blocks a runtime thread only for the `pread` from the page cache,
-which takes microseconds on a local filesystem. On a network filesystem, each `stat` or
-read requires a round trip. Keep the document root local and serve remote files through
-the application instead.
+On a local filesystem, a small-file `pread` from the page cache takes microseconds. Network
+filesystems require a round trip for each `stat` or read; keep the document root local or serve
+remote files through the application.
 
-Volucer does not use zero-copy `sendfile`, which would require a separate Unix-only code
-path. It is the one measured case where another server is faster: at 4,976 bytes, a
-`sendfile`-based server reached about 111,000 responses per second, compared with 243,000
-here. From 100 KiB upward, copy-based streaming was faster. File data is copied as it is
-served.
+Volucer does not use zero-copy `sendfile`, which would require a separate Unix-only path. In
+one test, a `sendfile`-based server handled about 111,000 responses per second for 4,976-byte
+files, compared with 243,000 here. Copy-based streaming was faster for files of 100 KiB or
+larger.
 
 ## Configuration
 
@@ -206,6 +273,7 @@ served.
 | `dotfiles` | string | `"deny"` | Set to `"deny"` or `"allow"` to control dotfile access. |
 | `cache_control` | string | `"public, max-age=3600"` | Set the `Cache-Control` response header for served files. |
 | `max_multirange_bytes` | integer | `1048576` | Limit the total size requested by a multi-range request. |
+| `extensions` | table | *(none)* | `deny`, `skip` and `only` lists; see [above](#which-extensions-may-be-served). |
 
 With `dotfiles = "deny"`, requests return 404 rather than 403. This does not reveal
 whether a dotfile exists.
