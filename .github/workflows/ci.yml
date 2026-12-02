@@ -197,8 +197,8 @@ jobs:
         run: |
           cargo test -p volucer --test serve --no-run
           listed=$(cargo test -p volucer --test serve -- --list --format terse)
-          unix=$(echo "$listed" | grep -c '^a_unix_' || true)
-          drain=$(echo "$listed" | grep -c '^a_stop_finishes' || true)
+          unix=$(echo "$listed" | grep -cE '(^|::)a_unix_' || true)
+          drain=$(echo "$listed" | grep -cE '(^|::)a_stop_finishes' || true)
           echo "unix-socket tests: $unix, drain tests: $drain"
           if [ "$unix" -lt 2 ] || [ "$drain" -lt 1 ]; then
             echo "::error::expected >=2 a_unix_ tests and >=1 drain test on Linux, found $unix and $drain — a cfg gate has removed one"
@@ -210,7 +210,7 @@ jobs:
         run: |
           cargo test -p volucer --test serve --no-run
           listed=$(cargo test -p volucer --test serve -- --list --format terse)
-          unix=$(echo "$listed" | grep -c '^a_unix_' || true)
+          unix=$(echo "$listed" | grep -cE '(^|::)a_unix_' || true)
           echo "unix-socket tests: $unix"
           if [ "$unix" -lt 2 ]; then
             echo "::error::expected >=2 a_unix_ tests on macOS, found $unix"
