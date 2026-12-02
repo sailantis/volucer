@@ -292,10 +292,9 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
     )
     .expect("write the script");
 
-    // `drain_timeout_ms` is bounded so the wait below and the server's own worst case cannot be
-    // the same number. It defaults to `request_timeout_ms` (30 s), which is exactly this test's
-    // deadline, so a roll that legitimately spent its whole drain budget failed the assertion
-    // instead of the roll. Two seconds is far more than the 50 ms script needs to finish.
+    // `drain_timeout_ms` is bounded so a retiring generation cannot hold the sweep for the
+    // `request_timeout_ms` default (30 s) that it would otherwise inherit. The 50 ms script needs
+    // two seconds only for its in-flight requests.
     let document_root = toml_string(&root.display().to_string());
     let config = format!(
         "[server]\ndefault_backend = \"cgi\"\nhttp = \"127.0.0.1:0\"\ndocument_root = {document_root}\n\
@@ -374,7 +373,11 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
         std::io::Error::last_os_error()
     );
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // The roll is serial: two slots, `overlap_slots = 1`, and each successor has to boot a PHP
+    // tree before the previous one is retired. On a shared runner that is tens of seconds, so the
+    // bound is a liveness guard — a roll that never finishes — rather than a performance claim.
+    // Measured at 33-37 s on macOS CI, where the pre-existing 30 s failed intermittently.
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let now = masters(&mut server);
         if now.len() == 2 && now.iter().all(|pid| !before.contains(pid)) {
@@ -382,7 +385,7 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
         }
         assert!(
             Instant::now() < deadline,
-            "the roll did not replace both masters within 30 s: {before:?} -> {now:?}; stderr:\n{}",
+            "the roll did not replace both masters within 120 s: {before:?} -> {now:?}; stderr:\n{}",
             server.diagnostics()
         );
         std::thread::sleep(Duration::from_millis(50));
