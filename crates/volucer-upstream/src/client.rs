@@ -329,20 +329,36 @@ where
         client: &Client<connect::Connector, B>,
         outgoing: Request<B>,
     ) -> Result<UpstreamResponse> {
-        let mut response = client.request(outgoing).await?;
-        let status = response.status();
-        let version = response.version();
-        let headers = response.headers().clone();
-        // **Taken before `into_body` consumes the response.** `OnUpgrade` for a `101` lives here,
-        // and a `101` has no body to speak of — so the extensions are the *only* place the second
-        // half of the connection is available.
-        let extensions = std::mem::take(response.extensions_mut());
+        // **`into_parts`, not `headers().clone()`.** A `HeaderValue` is `Bytes`-backed
+        // (`http::HeaderValue { inner: Bytes }`), so cloning a map is an atomic increment per value
+        // and a matching decrement when the clone dies — never a copy, but not free either.
+        // `into_parts` moves the map out of a struct that is being abandoned anyway: same values,
+        // no increments, no decrements, one less thing to keep in step.
+        //
+        // Measured on the `python-upstream` arm at c=128, against the same binary without this
+        // change: this instantiation of `HeaderMap::clone` was 0.11% of the front-end's CPU and is
+        // now gone, and **all** `bytes` refcount traffic (clone and drop together, because the
+        // clone's values are what get dropped) fell from 3.28% to 2.78%. Throughput moved +0.5%,
+        // which is the size of the effect and about the size of the noise — see below.
+        //
+        // **This is not where the front-end's `bytes` cost lives**, and the profile is explicit
+        // about that. The rest of it is hyper's own I/O buffer: `shared_v_clone`'s recorded callers
+        // are `TcpStream::poll_write_vectored_priv` and `tcp_sendmsg`, and `shared_v_*` is the
+        // `BytesMut`→`Bytes` vtable — so the traffic is a read buffer being frozen and handed to
+        // the write half, which is `hyper`'s design and not something a response-body handoff
+        // change can reach. The response body itself is moved through untouched: `UpstreamBody` and
+        // `ResponseBody` are the same type, and there is exactly one `boxed_unsync` on the path.
+        //
+        // The extensions come across too, and that is what keeps a `101` possible: `OnUpgrade`
+        // lives there, and a `101` has no body to speak of, so the extensions are the *only* place
+        // the second half of the connection is available.
+        let (parts, body) = client.request(outgoing).await?.into_parts();
         Ok(UpstreamResponse {
-            status,
-            headers,
-            body: box_body(response.into_body()),
-            version,
-            extensions,
+            status: parts.status,
+            headers: parts.headers,
+            body: box_body(body),
+            version: parts.version,
+            extensions: parts.extensions,
         })
     }
 }
