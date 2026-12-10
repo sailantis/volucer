@@ -636,6 +636,20 @@ impl Config {
             }
         }
 
+        // **`threads = 0` is refused, not read as "no threads".** A runtime whose worker count is
+        // zero cannot make progress on a future, so accepting it would produce a listener that
+        // binds, accepts, and answers nothing — the failure mode that looks like a hung backend
+        // rather than a bad key. Absence is the way to say "size it from the machine", and it
+        // already means that.
+        if self.server.threads == Some(0) {
+            return Err(Error::Config(
+                "server.threads = 0 would give the HTTP runtime no worker threads, so no request \
+                 could ever be answered; omit the key to size it from the machine's CPU count, or \
+                 write the number of threads you mean"
+                    .to_string(),
+            ));
+        }
+
         // The error pages, per key. Checked here rather than only at render time because a page that
         // cannot be read is a deployment that answers a bare status where it had written a page, and
         // discovering that during an incident is the wrong moment.

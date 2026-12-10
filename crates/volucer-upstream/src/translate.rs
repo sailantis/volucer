@@ -91,11 +91,20 @@ pub fn is_grpc(headers: &HeaderMap) -> bool {
 /// `(name, value)` pair rather than as a `HeaderMap` entry, and asking the same question of a
 /// `String` by rebuilding a `HeaderMap` would be a copy per request to reuse a comparison.
 pub fn is_grpc_media_type(value: &str) -> bool {
-    let lowered = value.trim().to_ascii_lowercase();
-    let Some(rest) = lowered.strip_prefix("application/grpc") else {
+    // **Byte-wise, no allocation.** This used to be `value.trim().to_ascii_lowercase()` followed by
+    // a `strip_prefix`, which allocated a `String` for every request and every response — twice per
+    // request on the `upstream` path, because the listener asks once before dispatch and once
+    // again for the origin's answer. A media type is ASCII, so the prefix is a case-insensitive byte
+    // compare and the terminator is one byte test.
+    const GRPC: &[u8] = b"application/grpc";
+    let bytes = value.trim().as_bytes();
+    if bytes.len() < GRPC.len() || !bytes[..GRPC.len()].eq_ignore_ascii_case(GRPC) {
         return false;
-    };
-    matches!(rest.as_bytes().first(), None | Some(b';' | b'+' | b'-'))
+    }
+    // The prefix has to be followed by the end of the value, `;`, `+`, or `-` — not by any byte.
+    // `application/grpcx` is a *different* type that happens to begin with the same letters, and
+    // treating it as gRPC would route an ordinary origin's response down the h2 path.
+    matches!(bytes.get(GRPC.len()), None | Some(b';' | b'+' | b'-'))
 }
 
 /// The rule for the `X-Forwarded-*` set: append or replace.
@@ -192,7 +201,7 @@ impl ForwardedFor {
 /// without ever having negotiated it.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_request<B>(
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     method: Method,
     uri: Uri,
     version: Version,
@@ -211,6 +220,11 @@ pub fn prepare_request<B>(
     // Read before filtering: `Connection: X-Private` says `X-Private` is hop-local *for this
     // message*, so it has to be dropped along with the names above. Skipping this rule is how a
     // proxy leaks hop-local headers into the next hop.
+    //
+    // **This list is the reason the filter below cannot use `remove` by name alone**: the names it
+    // carries exist nowhere but in this one message's `Connection` header. It is normally empty —
+    // `Connection: keep-alive` names a directive, not a header, and is skipped by
+    // [`connection_named`] — so the usual cost is one `Vec` that is never allocated into.
     let named: Vec<HeaderName> = connection_named(&headers)
         .into_iter()
         .filter(|name| !never_forwarded(name))
@@ -225,35 +239,57 @@ pub fn prepare_request<B>(
         .and_then(|host| host.to_str().ok())
         .map(str::to_string);
 
-    // Copied rather than filtered in place, because `HeaderMap` has no retain-while-preserving-all-
-    // values operation and `remove` by name would need the full list of names up front — including
-    // the ones only this message's own `Connection` header knows about.
-    let mut outgoing = HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers.iter() {
-        if never_forwarded(name) || named.iter().any(|named| named == name) {
-            continue;
-        }
-        if name == CONTENT_LENGTH {
-            continue;
-        }
-        // **`Replace` discards the client's whole claim about the hop**, not only the address. Kept
-        // as one `continue` so a name added to `ADDRESS_HEADERS` later cannot be stripped on the CGI
-        // side and forwarded here.
-        if !forwarded_for.keeps_the_clients_value()
-            && volucer_core::config::ADDRESS_HEADERS
-                .iter()
-                .any(|candidate| name.as_str().eq_ignore_ascii_case(candidate))
-        {
-            continue;
-        }
-        // The operator's own list, applied before this function writes anything — so naming
-        // `X-Forwarded-For` here yields the resolved address and not an empty header.
-        if volucer_core::is_stripped(name.as_str(), stripped) {
-            continue;
-        }
-        outgoing.append(name.clone(), value.clone());
+    // **Filtered in place rather than copied into a second map.** This used to build a fresh
+    // `HeaderMap::with_capacity(headers.len())` and `append` every surviving name and value into
+    // it, which rehashed the whole map and cloned every value — the largest single allocation cost
+    // on this path, and entirely avoidable, because `http` 1.x has no `retain` but `remove` is
+    // already in-place.
+    //
+    // Three loops rather than one, because each has a different source of names and one of them is
+    // not a per-entry predicate:
+    //
+    //   1. the fixed hop-by-hop list plus `Content-Length`, by name;
+    //   2. the names *this message's* `Connection` header declared hop-local;
+    //   3. the names the operator's `strip_headers` and `forwarded_for = "replace"` remove.
+    //
+    // `remove` is O(1) per name on a map with no duplicates, so step 1 is ten lookups and step 2 is
+    // usually zero. The old loop was O(n) rehashes plus O(n) clones; this is O(1) per removed name
+    // and nothing at all for the headers that survive.
+    for name in NEVER_FORWARDED {
+        headers.remove(name);
     }
-    drop(headers);
+    headers.remove(CONTENT_LENGTH);
+    for name in &named {
+        headers.remove(name);
+    }
+    // **`Replace` discards the client's whole claim about the hop**, not only the address. Done as
+    // its own loop so a name added to `ADDRESS_HEADERS` later cannot be stripped on the CGI side
+    // and forwarded here.
+    //
+    // Only reachable under `forwarded_for = "replace"`; the default is `Append`, where this loop
+    // does not run at all. The parse is therefore on a path an operator chose rather than on the
+    // hot default one.
+    if !forwarded_for.keeps_the_clients_value() {
+        for candidate in volucer_core::config::ADDRESS_HEADERS {
+            if let Ok(name) = HeaderName::from_bytes(candidate.as_bytes()) {
+                headers.remove(&name);
+            }
+        }
+    }
+    // The operator's own list, applied before this function writes anything — so naming
+    // `X-Forwarded-For` here yields the resolved address and not an empty header.
+    //
+    // `HeaderName` normalises to lowercase, so `remove` matches the case-insensitively compared
+    // names `is_stripped` used to test. `stripped` is empty in every ordinary deployment, which is
+    // why the guard is worth having: the loop and its parses are skipped entirely.
+    if !stripped.is_empty() {
+        for name in stripped {
+            if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(&name);
+            }
+        }
+    }
+    let mut outgoing = headers;
 
     // **Constructed, not relayed.** The client's `Connection` may be `keep-alive, Upgrade`, and
     // `keep-alive` is hop-local — forwarding it is the bug RFC 9110 §7.6.1 describes. Only the two
@@ -320,51 +356,38 @@ pub fn prepare_request<B>(
 /// can be wrong. An HTTP origin's is protocol-level framing: `hyper` re-validates it against the
 /// frames it reads, so a mismatch is a clean protocol error rather than a desynchronised
 /// connection — which is the failure mode to prefer.
-pub fn translate_response(response: UpstreamResponse) -> UpstreamResponse {
-    let names = connection_named(&response.headers);
-    let UpstreamResponse {
-        status,
-        mut headers,
-        body,
-        version,
-        extensions,
-    } = response;
-
-    // **A granted switch is the one answer allowed to keep `Connection` and `Upgrade`.** Every
-    // other message has them removed, because they describe the hop and not the payload. Both are
-    // read before the filter loop, which would otherwise delete the very headers the client
-    // validates the handshake echo against — a `101` whose `Upgrade` was stripped is a
+///
+/// **The map is filtered in place.** This used to allocate a second `HeaderMap` and `append` every
+/// surviving name and value into it, on the response leg of every request; `remove` by name does the
+/// same job without rehashing or cloning anything that survives. `http` 1.x has no `retain`, so the
+/// two loops below are the in-place equivalent: the fixed hop-by-hop list, then the names this
+/// message's own `Connection` header declared hop-local.
+pub fn translate_response(mut response: UpstreamResponse) -> UpstreamResponse {
+    // **Read before the filter loop, which removes the headers it needs.** A granted switch is the
+    // one answer allowed to keep `Connection` and `Upgrade`: both are read here so the `101`'s
+    // handshake echo can be re-inserted below, because a `101` whose `Upgrade` was stripped is a
     // browser-level failure with no server-side symptom.
-    let upgrade_pairs = crate::upgrade::upgrade_response_headers(&headers);
-    let granted = crate::upgrade::is_granted(&headers);
+    let upgrade_pairs = crate::upgrade::upgrade_response_headers(&response.headers);
+    let granted = crate::upgrade::is_granted(&response.headers);
 
-    let mut outgoing = HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers.iter() {
-        if never_forwarded(name) || names.iter().any(|named| named == name) {
-            continue;
-        }
-        // `Expect` is an inbound request directive; an origin echoing one back is not a reason to
-        // drop anything else, but it must not be forwarded either.
-        outgoing.append(name.clone(), value.clone());
+    let named = connection_named(&response.headers);
+    for name in NEVER_FORWARDED {
+        response.headers.remove(name);
     }
-    headers = outgoing;
+    for name in &named {
+        response.headers.remove(name);
+    }
 
     if granted {
         for (name, value) in upgrade_pairs {
-            headers.insert(name, value);
+            response.headers.insert(name, value);
         }
     }
 
-    UpstreamResponse {
-        status,
-        headers,
-        body,
-        version,
-        // **Carried across, never rebuilt.** This is where a `101`'s `OnUpgrade` is, so a
-        // translation that produced a fresh map would strip the connection the caller needs to
-        // complete the handshake.
-        extensions,
-    }
+    // **`extensions` is carried across, never rebuilt.** This is where a `101`'s `OnUpgrade` is, so
+    // a translation that produced a fresh value would strip the connection the caller needs to
+    // complete the handshake. Moving the whole struct is the cheapest way to say that.
+    response
 }
 
 /// The two trailer field names gRPC defines for an outcome, and the only two the server moves.

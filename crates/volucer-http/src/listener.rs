@@ -1237,6 +1237,13 @@ pub struct ListenerSettings<'a> {
     /// response arrives complete would be flaky in the one direction that matters if its budget
     /// were absent.
     pub shutdown_timeout: Duration,
+    /// Worker threads for this listener's runtime, or `None` to size it from the machine.
+    ///
+    /// Taken from `[server] threads` and validated there (`0` is refused), so a `Some(n)` here is
+    /// always `n >= 1`. `None` is the behaviour every deployment had before the key existed:
+    /// `tokio` sizes its multi-threaded runtime from `available_parallelism()`, which is the
+    /// *machine's* CPU count rather than this process's share of it.
+    pub threads: Option<usize>,
 }
 
 impl Default for ListenerSettings<'_> {
@@ -1255,6 +1262,11 @@ impl Default for ListenerSettings<'_> {
             shutdown_timeout: Duration::from_millis(
                 volucer_core::config::DEFAULT_SHUTDOWN_TIMEOUT_MS,
             ),
+            // `None` rather than a number: a test or a bare `start()` should get the runtime
+            // `tokio` would build for the machine, which is what every caller got before the key
+            // existed. Writing a literal here would size a test's runtime to the test author's
+            // laptop.
+            threads: None,
         }
     }
 }
@@ -2120,10 +2132,16 @@ impl RunningHttp {
         limits: HttpLimits,
         settings: ListenerSettings<'_>,
     ) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(HttpError::Runtime)?;
+        // **`worker_threads` is set only when the deployment asked.** Passing it unconditionally
+        // would replace `tokio`'s own `available_parallelism()` default with a number this crate
+        // chose, and the two agree only on a machine with no cgroup quota and no affinity mask —
+        // which is exactly the case the key exists for, so the default has to stay `tokio`'s.
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all();
+        if let Some(threads) = settings.threads {
+            builder.worker_threads(threads);
+        }
+        let runtime = builder.build().map_err(HttpError::Runtime)?;
 
         let listener = runtime.block_on(HttpListener::bind_with_resolver(
             address, dispatcher, handles, limits, settings,
@@ -4804,6 +4822,13 @@ async fn upstream(
 
     // A gRPC call, so a failure has to be reported the way gRPC reports one: HTTP 200 with a status
     // in the trailers, never an HTTP error status. See `grpc_failure`.
+    //
+    // **The one `is_grpc` on this path, and its answer is reused for the response leg.** It is a
+    // `content-type` scan, and it was previously performed twice — once here and once after the
+    // origin answered — for the same request, which had not changed. A gRPC call's media type is a
+    // property of the message, not of the hop, and `translate_response` does not alter
+    // `content-type`, so the answer taken here holds below. The `Err` arm needs it *before* an
+    // origin exists, which is why it is taken here rather than from the answer.
     let is_grpc = volucer_upstream::is_grpc(&request.headers);
 
     let answer = match front_end

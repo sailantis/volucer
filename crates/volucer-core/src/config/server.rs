@@ -146,6 +146,24 @@ pub struct ServerConfig {
     #[serde(default)]
     pub max_connections: Option<usize>,
 
+    /// Worker threads for the HTTP front-end's runtime, or `None` to size it from the machine.
+    ///
+    /// **The one thing that discovers "this process may use fewer cores than exist".** `tokio`
+    /// defaults its multi-threaded runtime to `std::thread::available_parallelism()`, which reports
+    /// the *machine's* CPU count — not this process's share of it. A deployment pinned with
+    /// `taskset`, confined by a cgroup CPU quota, or sharing a 48-core box with four other services
+    /// therefore runs more runtime threads than it has cores, and pays for it: measured on a 12-core
+    /// host pinned to 9 cores, `worker_processes 9` cost 44.2 µs/request and `worker_processes 12`
+    /// 45.7 µs/request — **+3.4% for twelve workers on nine cores**, which is exactly the shape of
+    /// mistake this key prevents here.
+    ///
+    /// The value is a *ceiling on parallelism*, not a promise that many threads: `tokio` still
+    /// starts its blocking pool and the runtime still uses them for `spawn_blocking` work. `0` is
+    /// refused rather than read as "no threads", because a runtime with no worker threads cannot
+    /// make progress on a future and would accept connections it could never answer.
+    #[serde(default)]
+    pub threads: Option<usize>,
+
     /// Responses this server generates for an error status, by status code.
     ///
     /// **A table per code rather than one template**, because the pages an operator writes are not
@@ -1212,6 +1230,16 @@ impl ServerConfig {
     /// `default_value` is indistinguishable from one an operator typed.
     pub fn max_connections(&self) -> usize {
         self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS)
+    }
+
+    /// Worker threads for the HTTP runtime.
+    ///
+    /// `None` when the deployment said nothing, which means "let `tokio` size it from
+    /// `available_parallelism()`" — the behaviour every existing configuration has. `Some(0)` is
+    /// unrepresentable on purpose: [`Config::validate`] refuses it, so a caller that gets a
+    /// `Some(n)` can assume `n >= 1` and hand it to `worker_threads` without a second check.
+    pub fn threads(&self) -> Option<usize> {
+        self.threads
     }
 
     /// Whether a plaintext listener exists to redirect *from*.

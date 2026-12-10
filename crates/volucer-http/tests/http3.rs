@@ -237,6 +237,7 @@ fn start(config: &Config, cert: &Cert) -> RunningHttp3 {
             https_port: None,
             alt_svc_port: None,
             shutdown_timeout: std::time::Duration::from_secs(30),
+            threads: None,
         },
     )
     .expect("bind the HTTP/3 listener")
@@ -285,6 +286,7 @@ fn start_ignoring_validation(config: &Config, cert: &Cert) -> RunningHttp3 {
             https_port: None,
             alt_svc_port: None,
             shutdown_timeout: std::time::Duration::from_secs(30),
+            threads: None,
         },
     )
     .expect("bind the HTTP/3 listener")
@@ -1237,6 +1239,7 @@ async fn start_tcp_with_alt_svc(
             https_port: None,
             alt_svc_port,
             shutdown_timeout: std::time::Duration::from_secs(30),
+            threads: None,
         },
     )
     .await
@@ -1387,6 +1390,7 @@ fn binding_without_a_certificate_resolver_is_refused() {
             https_port: None,
             alt_svc_port: None,
             shutdown_timeout: std::time::Duration::from_secs(30),
+            threads: None,
         },
     );
     let err = match outcome {

@@ -21,6 +21,7 @@ mod sites;
 mod static_files;
 mod storages;
 mod strip_prefix;
+mod threads;
 mod tls;
 mod trace_context;
 mod upstream;

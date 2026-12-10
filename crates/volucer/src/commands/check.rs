@@ -138,6 +138,16 @@ pub(crate) fn check(
             ""
         }
     );
+    println!(
+        "    http threads:     {}",
+        match config.server.threads() {
+            Some(threads) => threads.to_string(),
+            // Said explicitly rather than as a number: the whole point of the key is that "the
+            // machine's count" and "this process's share of it" are not the same thing, so printing
+            // a resolved number would hide the distinction the report exists to surface.
+            None => "auto (available_parallelism)".to_string(),
+        }
+    );
 
     // The rate limit, or the absence of one stated out loud. The *absence* is what this prints in
     // the off case rather than printing nothing, because "no limit" and "a limit I configured

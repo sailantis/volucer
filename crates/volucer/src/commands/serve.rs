@@ -629,6 +629,7 @@ pub(crate) fn serve(
                     https_port: None,
                     alt_svc_port: None,
                     shutdown_timeout: config.server.shutdown_timeout(),
+                    threads: config.server.threads(),
                 },
             )
             .map_err(|err| ServerError::Listener {
@@ -665,6 +666,7 @@ pub(crate) fn serve(
         https_port,
         alt_svc_port,
         shutdown_timeout: config.server.shutdown_timeout(),
+        threads: config.server.threads(),
     };
 
     let http = match &http_address {
@@ -717,6 +719,7 @@ pub(crate) fn serve(
                     https_port,
                     alt_svc_port,
                     shutdown_timeout: config.server.shutdown_timeout(),
+                    threads: config.server.threads(),
                 },
             )
             .map_err(|err| ServerError::Listener {

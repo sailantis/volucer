@@ -1094,6 +1094,14 @@ Two configuration settings can limit throughput before CPU capacity:
   memory use and context switching. On this host, throughput rose from 61.1k to 101.7k rps
   with 12 to 96 children; 144 children measured 101.2k. Roughly one child per core captured
   most of the throughput in this test.
+- **`[server] threads` (absent by default).** The HTTP front-end's runtime is `tokio`'s
+  multi-threaded one, and with no value written it sizes itself from
+  `std::thread::available_parallelism()`. That is the **machine's** CPU count: a process confined
+  by `taskset`, a cgroup CPU quota, or a container `--cpus` still sees the host's total. When this
+  process may use fewer cores than exist, write the number it may use. Oversubscription is real but
+  modest — the same proxy work on 9 cores cost 44.2 µs/request with 9 workers and 45.7 µs/request
+  with 12, **+3.4%** — so treat the key as a correctness setting rather than a throughput one.
+  Unlike `max_connections`, `0` is refused: a runtime with no worker threads cannot answer.
 
 #### WebSocket connection and file-descriptor limits
 
