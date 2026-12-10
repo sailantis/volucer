@@ -133,6 +133,12 @@ without the worker SDK. The `spawn_cgi` backend can run a FastCGI Rack server as
 Four framework bridges are available. Each boots the framework and invokes its entry point
 from a worker loop without requiring changes to the framework.
 
+**Spiral, Symfony, Laravel and Azera all serve gRPC from the same worker as HTTP**, because a
+call is identified by its content type rather than by a separate process or port. Each bridge
+registers the `Volucer\Grpc\ServiceDispatcher` from `sailantis/volucer-worker` and reads its
+services from a `grpc-services.php` in the project root; see each package's README for the
+handler shape and the `grpc_services` / `grpc_proto` / `grpc_serve_any` keys a backend needs.
+
 ### Why a bridge rather than the `upstream` backend
 
 The `upstream` backend can supervise an existing HTTP application, including Puma, gunicorn,
