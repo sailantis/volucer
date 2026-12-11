@@ -252,6 +252,33 @@ contains HTTP `status = 500`.
 value to recycle workers above a configured threshold. A worker that encounters a fatal
 error sets `keep_alive = false`, so it is replaced rather than reused.
 
+#### The response head's `headers`
+
+A `RESPONSE` head's `headers` may be written in either of two JSON shapes, and the server
+accepts both:
+
+```json
+[["Content-Type", "text/plain"], ["Set-Cookie", "a=1"], ["Set-Cookie", "b=2"]]
+```
+
+```json
+{"Content-Type": ["text/plain"], "Set-Cookie": ["a=1", "b=2"]}
+```
+
+The first is the protocol's own shape: an ordered list of pairs, relayed in the order given.
+The second is the shape a PSR-7 response already holds — `array<string, list<string>>`, since
+a field such as `Set-Cookie` repeats — and it is accepted **because it is what every
+framework hands an application**. A flat `{"Content-Type": "text/plain"}` is accepted too.
+
+A list value is unfolded into one pair per value, so the map above produces two `set-cookie`
+header lines. A list is **never** stringified: folding it without an inner loop is what makes
+a repeated field the literal text `Array`, which is a response that looks correct and is not.
+
+Accepting the map here, rather than requiring the worker to unfold it, is deliberate. The
+translation is a property of the protocol, so it belongs in one place — the server's decoder —
+instead of in every application that answers a request. A conversion in application code is a
+conversion that gets copied, and the copy is where a repeated field is lost.
+
 ### A call, mid-request
 
 ```

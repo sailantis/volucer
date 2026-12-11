@@ -288,7 +288,22 @@ pub struct ResponseHead {
     #[serde(default = "default_status")]
     pub status: u16,
     /// Response headers, in the order the application produced them.
-    #[serde(default)]
+    ///
+    /// Serialized as the list of pairs it is. **Deserialized from either a list of pairs or a
+    /// map**, because the two are the same response written by two runtimes and the server is the
+    /// only place that can accept both.
+    ///
+    /// A PSR-7 response holds its headers as `array<string, list<string>>` — a map, since a field
+    /// such as `Set-Cookie` repeats — while this protocol carries an ordered `Vec<(String, String)>`.
+    /// Requiring the worker to unfold the map puts a per-request loop, and a decision about
+    /// repeated fields, in every application that ever answers a request: the kind of translation
+    /// that gets copied, and then copied wrongly. Accepting both shapes here costs one branch at
+    /// the decode site and removes the conversion from the application entirely.
+    ///
+    /// The map form emits one pair per value, so a repeated field keeps every value and the
+    /// front-end writes one header line per pair. Order within a field is the order the
+    /// application added them; order between fields is the map's, which PSR-7 does not define.
+    #[serde(default, deserialize_with = "headers_from_pairs_or_map")]
     pub headers: Vec<(String, String)>,
     /// How many body bytes follow in `Body` frames.
     ///
@@ -318,6 +333,145 @@ impl Default for ResponseHead {
 
 fn default_status() -> u16 {
     200
+}
+
+/// Accept a response's headers as **either** a list of pairs or a map of name to values.
+///
+/// The list of pairs is what this protocol speaks and what a worker SDK built for it sends. The map
+/// is what every PSR-7 response already holds, and what a framework's `Response::getHeaders()`
+/// returns: `array<string, list<string>>`, with a flat `array<string, string>` also accepted because
+/// a framework that returns one value per name is still describing headers.
+///
+/// **This belongs here rather than in the application** for the same reason `ResponseHead::default`
+/// is hand-written here: it is a property of what the protocol accepts, not of what any one
+/// application does. A conversion in application code is a conversion every application must copy,
+/// and the copy is where a repeated field silently becomes the string `"Array"`.
+///
+/// Implemented as a visitor, **not** by decoding to `serde_json::Value` first. The pair path is the
+/// hot one — it is what every worker in production sends — and this crate pins the allocations a
+/// response costs (`tests/allocations.rs`), so materialising an intermediate value per head would be
+/// a per-request regression paid by every deployment to support a shape one SDK version uses. The
+/// visitor allocates exactly what `Vec<(String, String)>` needs in both shapes: the strings, and the
+/// one vector.
+fn headers_from_pairs_or_map<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserializer.deserialize_any(HeadersVisitor)
+}
+
+/// The visitor behind [`headers_from_pairs_or_map`].
+struct HeadersVisitor;
+
+impl<'de> serde::de::Visitor<'de> for HeadersVisitor {
+    type Value = Vec<(String, String)>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "a list of [name, value] pairs, or a map of name to a string or a list of strings",
+        )
+    }
+
+    /// The protocol's own shape: `[["Content-Type", "text/plain"], ...]`.
+    fn visit_seq<A>(self, mut pairs: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut headers = Vec::with_capacity(pairs.size_hint().unwrap_or(0));
+        // A pair is decoded through `(String, String)`, which is what the protocol declares and what
+        // rejects a pair of the wrong arity or a non-string element with serde's own message.
+        while let Some((name, value)) = pairs.next_element::<(String, String)>()? {
+            headers.push((name, value));
+        }
+        Ok(headers)
+    }
+
+    /// The PSR-7 shape: `{"Content-Type": ["text/plain"], "Set-Cookie": ["a=1", "b=2"]}`. One pair
+    /// per value, in order, so a repeated field keeps every value.
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut headers = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        while let Some(name) = map.next_key::<String>()? {
+            // `OneOrMany` accepts a bare string or a list of them, so a flat map and a PSR-7 map are
+            // the same code path. It never stringifies a list into `"Array"`: the list is unfolded.
+            //
+            // The field's name travels into the seed so the error names *which* header was malformed.
+            // A response that is missing `Content-Type` answers faster than a correct one, so "some
+            // value was not a string" is not an actionable message.
+            let values = map.next_value_seed(HeaderValueSeed { name: name.clone() })?;
+            for value in values {
+                headers.push((name.clone(), value));
+            }
+        }
+        Ok(headers)
+    }
+}
+
+/// A header field's value: one string, or a list of them.
+///
+/// Deserialised through a visitor rather than an untagged enum because a list must stay a list. This
+/// is the type that makes `{"Set-Cookie": ["a=1", "b=2"]}` two header lines; folding it as though it
+/// were a string is what produced the literal `"Array"` at the call sites this replaced.
+struct OneOrMany(Vec<String>);
+
+/// [`OneOrMany`] carrying the field name, so a malformed value names the header it belongs to.
+struct HeaderValueSeed {
+    name: String,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for HeaderValueSeed {
+    type Value = Vec<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(OneOrManyVisitor)
+            .map(|OneOrMany(values)| values)
+            .map_err(|error| {
+                serde::de::Error::custom(format!("the response header {:?}: {}", self.name, error))
+            })
+    }
+}
+
+struct OneOrManyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OneOrManyVisitor {
+    type Value = OneOrMany;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a string or a list of strings")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(OneOrMany(vec![value.to_owned()]))
+    }
+
+    /// The flat form: `{"Content-Type": "text/plain"}`.
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        Ok(OneOrMany(vec![value]))
+    }
+
+    /// The PSR-7 form: `{"Set-Cookie": ["a=1", "b=2"]}`.
+    fn visit_seq<A>(self, mut values: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut collected = Vec::with_capacity(values.size_hint().unwrap_or(0));
+        while let Some(value) = values.next_element::<String>()? {
+            collected.push(value);
+        }
+        Ok(OneOrMany(collected))
+    }
 }
 
 /// The terminal message for a request: how it went, and what it cost.
@@ -773,6 +927,149 @@ mod tests {
         let decoded: ResponseHead = Json::decode(b"{}").unwrap();
         assert_eq!(decoded.status, 200);
         assert!(decoded.headers.is_empty());
+    }
+
+    /// The protocol's own shape, and the one the PHP SDK sends: a list of pairs.
+    #[test]
+    fn response_headers_arrive_as_a_list_of_pairs() {
+        let decoded: ResponseHead = Json::decode(
+            br#"{"status":200,"headers":[["Content-Type","text/plain; charset=utf-8"]]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            decoded.headers,
+            vec![(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string()
+            )]
+        );
+    }
+
+    /// What every PSR-7 `Response::getHeaders()` returns: a map of name to list of values. A worker
+    /// that hands the map straight to the SDK must work, because the alternative is a conversion in
+    /// application code — the thing this decoder exists to remove.
+    #[test]
+    fn response_headers_arrive_as_a_psr7_map() {
+        let decoded: ResponseHead = Json::decode(
+            br#"{"status":200,"headers":{"Content-Type":["text/plain; charset=utf-8"]}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            decoded.headers,
+            vec![(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string()
+            )]
+        );
+    }
+
+    /// The case that motivated accepting a map at all. Folding a map without unfolding its values
+    /// stringifies the list, and PHP's `(string)` on an array is the literal `"Array"` — a response
+    /// that looks successful and has the wrong headers.
+    #[test]
+    fn a_repeated_field_keeps_every_value() {
+        let decoded: ResponseHead =
+            Json::decode(br#"{"headers":{"Set-Cookie":["a=1; Path=/","b=2; Path=/"]}}"#).unwrap();
+
+        assert_eq!(
+            decoded.headers,
+            vec![
+                ("Set-Cookie".to_string(), "a=1; Path=/".to_string()),
+                ("Set-Cookie".to_string(), "b=2; Path=/".to_string()),
+            ]
+        );
+    }
+
+    /// A flat map of name to value is still a description of headers.
+    #[test]
+    fn response_headers_arrive_as_a_flat_map() {
+        let decoded: ResponseHead =
+            Json::decode(br#"{"headers":{"Content-Type":"text/plain"}}"#).unwrap();
+
+        assert_eq!(
+            decoded.headers,
+            vec![("Content-Type".to_string(), "text/plain".to_string())]
+        );
+    }
+
+    /// A repeated field must never be stringified: `"Array"` is what a fold without an inner loop
+    /// produces, so a test that only checked the *name* survived would pass on the bug.
+    #[test]
+    fn a_header_value_is_never_the_word_array() {
+        let decoded: ResponseHead =
+            Json::decode(br#"{"headers":{"Set-Cookie":["a=1","b=2"]}}"#).unwrap();
+
+        assert!(
+            decoded.headers.iter().all(|(_, value)| value != "Array"),
+            "a list value was stringified instead of unfolded: {:?}",
+            decoded.headers
+        );
+    }
+
+    /// A malformed value is an error rather than a silently dropped header, because a response that
+    /// is missing `Content-Type` answers *faster* than a correct one.
+    #[test]
+    fn a_non_string_header_value_is_an_error() {
+        let error = Json::decode::<ResponseHead>(br#"{"headers":{"X-Count":5}}"#).unwrap_err();
+        let message = error.to_string();
+
+        assert!(
+            message.contains("X-Count") && message.contains("integer"),
+            "the error should name the field and what arrived, got: {message}"
+        );
+    }
+
+    /// An object where a pair belongs is an error, not a header named after the object.
+    #[test]
+    fn a_pair_that_is_not_two_strings_is_an_error() {
+        let error = Json::decode::<ResponseHead>(br#"{"headers":[{"Content-Type":"text/plain"}]}"#)
+            .unwrap_err();
+
+        let message = error.to_string();
+        // serde names the arity itself; the assertion is that this is an error at all and that it
+        // describes a two-element sequence, rather than silently reading the object as one.
+        // serde names the arity itself ("expected a tuple of size 2"); the assertion is that this is
+        // an error at all, rather than the object being silently read as a single header.
+        assert!(
+            message.contains("tuple of size 2") || message.contains("pair"),
+            "the error should explain the expected shape, got: {message}"
+        );
+    }
+
+    /// A pair with a non-string element is an error rather than a coerced header.
+    #[test]
+    fn a_pair_of_the_wrong_types_is_an_error() {
+        let error = Json::decode::<ResponseHead>(br#"{"headers":[["X-Count", 5]]}"#).unwrap_err();
+
+        assert!(
+            error.to_string().contains("string"),
+            "the error should say a header value is a string, got: {error}"
+        );
+    }
+
+    /// Both shapes must render identically, because the front-end writes the pairs it is given.
+    #[test]
+    fn the_two_shapes_produce_the_same_wire_bytes() {
+        let as_pairs: ResponseHead = Json::decode(
+            br#"{"status":201,"headers":[["Content-Type","text/plain"],["Set-Cookie","a=1"],["Set-Cookie","b=2"]]}"#,
+        )
+        .unwrap();
+        let as_map: ResponseHead = Json::decode(
+            br#"{"status":201,"headers":{"Content-Type":["text/plain"],"Set-Cookie":["a=1","b=2"]}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(as_pairs.status, as_map.status);
+        assert_eq!(as_pairs.body_len, as_map.body_len);
+        // Field order is the map's and PSR-7 does not define it, so compare as multisets — the
+        // property that matters is that no pair is lost or invented.
+        let mut pairs_sorted = as_pairs.headers.clone();
+        let mut map_sorted = as_map.headers.clone();
+        pairs_sorted.sort();
+        map_sorted.sort();
+        assert_eq!(pairs_sorted, map_sorted);
     }
 
     #[test]
