@@ -17,6 +17,14 @@ members = [
     "crates/volucer-acme",
     "crates/volucer-upstream",
     "crates/volucer-websocket",
+    # The host side of the native language-module ABI: `dlopen`s a module, checks its version and
+    # resolves every entry point before a request is dispatched. Language-neutral by construction —
+    # nothing here knows what PHP is — because the module is what supplies the interpreter.
+    "crates/volucer-module",
+    # The module that crate's tests load: a `cdylib` implementing the ABI with no interpreter, so
+    # the host half of the contract is tested on every platform with nothing installed. `publish =
+    # false`, because an artifact with a fake interpreter in it must never reach a registry.
+    "crates/volucer-module-fixture",
     "crates/volucer",
     # Test-only: the skip gate and the environment probes every integration suite shares. A member
     # rather than a `tests/common` module because the suites live in nine crates, and the gate is the
@@ -129,6 +137,10 @@ volucer-upstream = { version = "0.8.0", path = "crates/volucer-upstream" }
 # It is also the half of the design that has to be shared: the front-end owns the socket and the
 # worker pool asks this crate what came down it.
 volucer-websocket = { version = "0.8.0", path = "crates/volucer-websocket" }
+# The host side of the language-module ABI. Published alongside the rest so a plugin outside this
+# workspace can depend on it by version or by `git` tag — the plugin repository does exactly that in
+# its `[dev-dependencies]`, which is what pins its conformance test to one release's ABI.
+volucer-module = { version = "0.8.0", path = "crates/volucer-module" }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"

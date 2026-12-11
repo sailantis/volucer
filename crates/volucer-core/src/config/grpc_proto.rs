@@ -29,6 +29,9 @@ impl Config {
             Some(BackendConfig::External(_))
             | Some(BackendConfig::SpawnCgi(_))
             | Some(BackendConfig::Upstream(_))
+            // No channel, so nothing can be delivered to it: gRPC grants are a worker-channel
+            // feature, and an embedded interpreter has no channel to install a handler on.
+            | Some(BackendConfig::EmbeddedLanguage(_))
             | None => &[],
         }
     }
@@ -111,7 +114,8 @@ impl Config {
                     }
                     BackendConfig::External(_)
                     | BackendConfig::SpawnCgi(_)
-                    | BackendConfig::Upstream(_) => {}
+                    | BackendConfig::Upstream(_)
+                    | BackendConfig::EmbeddedLanguage(_) => {}
                 }
             }
         }

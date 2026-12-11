@@ -1,0 +1,577 @@
+//! A language module with no language in it.
+//!
+//! This exists so that `volucer-module` — the host side of the module ABI — can be tested in this
+//! workspace's own CI, on every platform, with nothing installed. The real implementer of the ABI is
+//! `volucer_php`, which lives in another repository and needs a PHP SDK to build; a host whose tests
+//! required it would have its half of the contract verified only on machines that also build the
+//! other half, which in practice means verified by the side that has an interest in them agreeing.
+//!
+//! # It declares its own copies of the types
+//!
+//! Deliberately **not** `use volucer_module::abi`. A module is written against the C header, not
+//! against the host's Rust mirror, so reproducing the structs here is what makes a layout drift a
+//! test failure rather than a shared definition that agrees with itself. If these definitions and
+//! the loader's ever disagree, the fixture's responses come back garbled — which is precisely the
+//! failure mode a real out-of-tree plugin would have.
+//!
+//! # What it can be told to do
+//!
+//! A few environment variables at *load* and *start* time let the host's error paths be exercised
+//! against a module that really refuses, rather than against a mock:
+//!
+//! - `VOLUCER_FIXTURE_ABI` — report a different ABI version.
+//! - `VOLUCER_FIXTURE_UNLINKED=1` — report no interpreter.
+//! - `VOLUCER_FIXTURE_UNSAFE=1` — report that the interpreter is not thread safe.
+//! - `VOLUCER_FIXTURE_START_FAILS=1` — refuse `vm_start`, with an explanation.
+//!
+//! They are read through a process-global, so a test that changes one must run in its own process
+//! (`cargo test --test module` does this per test binary, and the loader's own tests set them before
+//! the first `load`). Reading them once at `vm_identity` and once at `vm_start` is what keeps a test
+//! from having to unload and reload the library to change its mind.
+
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int, c_long, c_void};
+use std::sync::Mutex;
+use std::thread::ThreadId;
+
+// ---------------------------------------------------------------------------
+// The ABI, as the C header declares it
+// ---------------------------------------------------------------------------
+
+const VM_OK: c_int = 0;
+const VM_ERR_NOT_STARTED: c_int = -1;
+const VM_ERR_ALREADY_STARTED: c_int = -2;
+const VM_ERR_START_FAILED: c_int = -3;
+const VM_ERR_NOT_ATTACHED: c_int = -4;
+const VM_ERR_BAD_ARGUMENT: c_int = -6;
+
+const VM_OUTCOME_OK: c_int = 0;
+const VM_OUTCOME_EXIT: c_int = -2;
+const VM_OUTCOME_BAILOUT: c_int = -3;
+const VM_OUTCOME_TIMEOUT: c_int = -4;
+
+/// The ABI this fixture implements.
+const ABI_VERSION: c_int = 1;
+
+/// The module API a real interpreter would report. Any positive number works: the loader only
+/// requires that it is reported at all, so that an extension can be checked against it.
+const MODULE_API: c_int = 20_250_925;
+
+#[repr(C)]
+pub struct VmPair {
+    name: *const c_char,
+    name_len: usize,
+    value: *const c_char,
+    value_len: usize,
+}
+
+#[repr(C)]
+pub struct VmRequest {
+    method: *const c_char,
+    method_len: usize,
+    uri: *const c_char,
+    uri_len: usize,
+    query: *const c_char,
+    query_len: usize,
+    content_type: *const c_char,
+    content_type_len: usize,
+    cookie: *const c_char,
+    cookie_len: usize,
+    body: *const c_char,
+    body_len: usize,
+    script: *const c_char,
+    script_len: usize,
+    server: *const VmPair,
+    server_count: usize,
+    timeout_seconds: c_long,
+}
+
+#[repr(C)]
+pub struct VmHeader {
+    name: *const c_char,
+    name_len: usize,
+    value: *const c_char,
+    value_len: usize,
+}
+
+#[repr(C)]
+pub struct VmResponse {
+    outcome: c_int,
+    status: c_int,
+    body: *const c_char,
+    body_len: usize,
+    headers: *mut VmHeader,
+    header_count: usize,
+    log: *const c_char,
+    log_len: usize,
+    had_fatal: c_int,
+    owner: *mut c_void,
+}
+
+impl VmResponse {
+    fn zeroed() -> Self {
+        Self {
+            outcome: VM_OUTCOME_OK,
+            status: 0,
+            body: std::ptr::null(),
+            body_len: 0,
+            headers: std::ptr::null_mut(),
+            header_count: 0,
+            log: std::ptr::null(),
+            log_len: 0,
+            had_fatal: 0,
+            owner: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+pub struct VmIdentity {
+    abi_version: c_int,
+    linked: c_int,
+    thread_safe: c_int,
+    module_api: c_int,
+    language: *const c_char,
+    language_len: usize,
+    version: *const c_char,
+    version_len: usize,
+}
+
+#[repr(C)]
+pub struct VmConfig {
+    ini: *const c_char,
+    ini_len: usize,
+    log: Option<extern "C" fn(*const c_char, usize)>,
+}
+
+// ---------------------------------------------------------------------------
+// Engine state
+// ---------------------------------------------------------------------------
+
+/// Everything one "engine" owns. The fixture keeps no interpreter state — only the facts a host is
+/// allowed to depend on: whether it started, which thread started it, and which threads registered.
+struct Engine {
+    /// The thread that called `vm_start`. `vm_stop` must be called on it, because a real
+    /// interpreter's shutdown runs against the starting thread's globals.
+    owner: ThreadId,
+    /// Threads that called `vm_thread_attach` and have not detached.
+    attached: HashSet<ThreadId>,
+}
+
+static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+/// The ini the last successful start was given, so a test can prove `AbiConfig` crossed intact.
+static INI: Mutex<String> = Mutex::new(String::new());
+
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| value != "0" && !value.is_empty())
+}
+
+thread_local! {
+    /// Each thread's own last failure, which is what `vm_last_error` is documented to return.
+    static LAST_ERROR: std::cell::RefCell<std::ffi::CString> =
+        std::cell::RefCell::new(std::ffi::CString::default());
+}
+
+fn set_last_error(message: impl AsRef<str>) {
+    let text = message.as_ref().replace('\0', " ");
+    LAST_ERROR.with(|cell| *cell.borrow_mut() = std::ffi::CString::new(text).unwrap_or_default());
+}
+
+/// Read a borrowed `(ptr, len)` pair as a string.
+///
+/// # Safety
+///
+/// `ptr` must be valid for `len` bytes, or null with a zero length.
+unsafe fn text<'a>(ptr: *const c_char, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    // SAFETY: the caller promised the range, and the ABI says these are UTF-8 (or ASCII).
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes).unwrap_or("")
+}
+
+/// The value of a `$_SERVER`-style entry, compared by name.
+///
+/// # Safety
+///
+/// The request's `server` array must be valid for `request.server_count` entries.
+unsafe fn server_value<'a>(request: &VmRequest, name: &str) -> Option<&'a str> {
+    if request.server.is_null() {
+        return None;
+    }
+    // SAFETY: the caller promised the array.
+    let pairs = unsafe { std::slice::from_raw_parts(request.server, request.server_count) };
+    for pair in pairs {
+        // SAFETY: each pointer is documented to be valid for its length.
+        let pair_name = unsafe { text(pair.name, pair.name_len) };
+        if pair_name == name {
+            // SAFETY: as above.
+            return Some(unsafe { text(pair.value, pair.value_len) });
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// The exported ABI
+// ---------------------------------------------------------------------------
+
+/// # Safety
+///
+/// Part of the C ABI; called by the loader with no arguments.
+#[no_mangle]
+pub extern "C" fn vm_abi_version() -> c_int {
+    std::env::var("VOLUCER_FIXTURE_ABI")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(ABI_VERSION)
+}
+
+/// # Safety
+///
+/// `out` must be a writable `vm_identity`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_identity(out: *mut VmIdentity) -> c_int {
+    if out.is_null() {
+        set_last_error("vm_identity: out is null");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+    // `'static` byte strings, so the pointers outlive every caller — which is what the header
+    // promises for the identity's own strings.
+    const LANGUAGE: &str = "fixture";
+    const VERSION: &str = "1.0.0";
+    let identity = VmIdentity {
+        abi_version: vm_abi_version(),
+        linked: i32::from(!env_flag("VOLUCER_FIXTURE_UNLINKED")),
+        thread_safe: i32::from(!env_flag("VOLUCER_FIXTURE_UNSAFE")),
+        module_api: MODULE_API,
+        language: LANGUAGE.as_ptr().cast(),
+        language_len: LANGUAGE.len(),
+        version: VERSION.as_ptr().cast(),
+        version_len: VERSION.len(),
+    };
+    // SAFETY: the caller promised `out` is writable.
+    unsafe { out.write(identity) };
+    VM_OK
+}
+
+/// # Safety
+///
+/// `config` must be null or point at a valid `vm_config` whose `ini` is valid for `ini_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vm_start(config: *const VmConfig) -> c_int {
+    let mut guard = match ENGINE.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            set_last_error("vm_start: the engine lock is poisoned");
+            return VM_ERR_START_FAILED;
+        }
+    };
+    if guard.is_some() {
+        set_last_error("one engine per process: vm_start was already called");
+        return VM_ERR_ALREADY_STARTED;
+    }
+
+    let mut ini = String::new();
+    let mut sink = None;
+    if !config.is_null() {
+        // SAFETY: the caller promised a valid `vm_config`.
+        let config = unsafe { &*config };
+        // SAFETY: the header says `ini` is valid for `ini_len` bytes.
+        ini = unsafe { text(config.ini, config.ini_len) }.to_string();
+        sink = config.log;
+    }
+
+    // The sink is installed before anything else happens, exactly as a real module does, so a
+    // startup error reaches the host's log rather than only `vm_last_error`.
+    if let Some(sink) = sink {
+        for line in ["fixture module starting", "fixture module ready"] {
+            sink(line.as_ptr().cast(), line.len());
+        }
+    }
+
+    let refusal =
+        if env_flag("VOLUCER_FIXTURE_START_FAILS") || ini.contains("fixture.start_fails=1") {
+            Some("the fixture was told to refuse this start".to_string())
+        } else {
+            None
+        };
+    if let Some(refusal) = refusal {
+        // The engine is left unstarted, so a host that retries gets the same answer rather than a
+        // second engine.
+        set_last_error(&refusal);
+        return VM_ERR_START_FAILED;
+    }
+
+    if let Ok(mut stored) = INI.lock() {
+        *stored = ini;
+    }
+    *guard = Some(Engine {
+        owner: std::thread::current().id(),
+        attached: HashSet::new(),
+    });
+    VM_OK
+}
+
+/// # Safety
+///
+/// Part of the C ABI; called by the loader with no arguments.
+#[no_mangle]
+pub extern "C" fn vm_stop() -> c_int {
+    let mut guard = match ENGINE.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            set_last_error("vm_stop: the engine lock is poisoned");
+            return VM_ERR_START_FAILED;
+        }
+    };
+    let Some(engine) = guard.as_ref() else {
+        // Documented as a no-op: stopping what was never started is not a failure.
+        return VM_OK;
+    };
+    if engine.owner != std::thread::current().id() {
+        // The measured failure this models: shutdown runs against the starting thread's globals, so
+        // a stop from anywhere else is the caller's mistake, and it must be visible.
+        set_last_error("vm_stop must be called on the thread that called vm_start");
+        return VM_ERR_NOT_STARTED;
+    }
+    *guard = None;
+    VM_OK
+}
+
+/// # Safety
+///
+/// Part of the C ABI; called by the loader with no arguments.
+#[no_mangle]
+pub extern "C" fn vm_thread_attach() -> c_int {
+    let mut guard = match ENGINE.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            set_last_error("vm_thread_attach: the engine lock is poisoned");
+            return VM_ERR_START_FAILED;
+        }
+    };
+    let Some(engine) = guard.as_mut() else {
+        set_last_error("vm_thread_attach: no engine is running");
+        return VM_ERR_NOT_STARTED;
+    };
+    // Idempotent, which is what makes a lane able to re-register after a detach.
+    engine.attached.insert(std::thread::current().id());
+    VM_OK
+}
+
+/// # Safety
+///
+/// Part of the C ABI; called by the loader with no arguments.
+#[no_mangle]
+pub extern "C" fn vm_thread_detach() {
+    if let Ok(mut guard) = ENGINE.lock() {
+        if let Some(engine) = guard.as_mut() {
+            engine.attached.remove(&std::thread::current().id());
+        }
+    }
+}
+
+/// # Safety
+///
+/// `request` must point at a valid `vm_request` whose every pointer is valid for its stated length,
+/// and `out` must be a writable `vm_response` that the host has not already filled.
+#[no_mangle]
+pub unsafe extern "C" fn vm_execute(request: *const VmRequest, out: *mut VmResponse) -> c_int {
+    if request.is_null() || out.is_null() {
+        set_last_error("vm_execute: request or response is null");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+
+    let started = match ENGINE.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .is_some_and(|engine| engine.attached.contains(&std::thread::current().id())),
+        Err(_) => {
+            set_last_error("vm_execute: the engine lock is poisoned");
+            return VM_ERR_START_FAILED;
+        }
+    };
+    if !started {
+        // The distinction matters: an unstarted engine and an unregistered thread are different
+        // operator mistakes, and the header names both.
+        let running = ENGINE.lock().is_ok_and(|guard| guard.is_some());
+        let message = if running {
+            "vm_execute: this thread never called vm_thread_attach"
+        } else {
+            "vm_execute: no engine is running"
+        };
+        set_last_error(message);
+        return if running {
+            VM_ERR_NOT_ATTACHED
+        } else {
+            VM_ERR_NOT_STARTED
+        };
+    }
+
+    // SAFETY: the caller promised a valid request.
+    let request = unsafe { &*request };
+    // SAFETY: each field is documented to be valid for its length.
+    let (method, uri, query, script, content_type, cookie, body) = unsafe {
+        (
+            text(request.method, request.method_len),
+            text(request.uri, request.uri_len),
+            text(request.query, request.query_len),
+            text(request.script, request.script_len),
+            text(request.content_type, request.content_type_len),
+            text(request.cookie, request.cookie_len),
+            text(request.body, request.body_len),
+        )
+    };
+    if script.is_empty() {
+        set_last_error("vm_execute: the request has no script");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+
+    // The script's own name decides how the request ends. A real module decides this from what the
+    // interpreter did; the fixture decides it from the path so a host's handling of each outcome can
+    // be tested with a file name.
+    let outcome = if script.ends_with("exit.fixture") {
+        VM_OUTCOME_EXIT
+    } else if script.ends_with("bailout.fixture") {
+        VM_OUTCOME_BAILOUT
+    } else if script.ends_with("timeout.fixture") {
+        VM_OUTCOME_TIMEOUT
+    } else {
+        VM_OUTCOME_OK
+    };
+    let had_fatal = i32::from(script.ends_with("fatal.fixture"));
+
+    // Status from a server entry, so a test can prove the environment crossed intact.
+    // SAFETY: the request's server array was promised valid.
+    let status = unsafe { server_value(request, "FIXTURE_STATUS") }
+        .and_then(|value| value.parse::<c_int>().ok())
+        .unwrap_or(200);
+
+    // A deliberate delay, so a host can prove its lanes run concurrently rather than one after
+    // another. Nothing else here takes time, and a parallelism test over four instant calls proves
+    // nothing at all — it would pass just as happily with a global lock around the whole ABI.
+    if let Some(millis) = unsafe { server_value(request, "FIXTURE_SLEEP_MS") }
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
+
+    // A body that proves every borrowed field arrived: the request line, the script, the content
+    // type and cookie when present, and then the raw request body.
+    let mut body_out = format!("{method} {uri}");
+    if !query.is_empty() {
+        body_out.push('?');
+        body_out.push_str(query);
+    }
+    body_out.push('\n');
+    body_out.push_str(script);
+    body_out.push('\n');
+    if !content_type.is_empty() {
+        body_out.push_str("content-type: ");
+        body_out.push_str(content_type);
+        body_out.push('\n');
+    }
+    if !cookie.is_empty() {
+        body_out.push_str("cookie: ");
+        body_out.push_str(cookie);
+        body_out.push('\n');
+    }
+    body_out.push_str(body);
+
+    // Two entries with the same name, because "repeats are preserved rather than joined" is a claim
+    // a response type has to earn and a single header cannot test.
+    let headers = vec![
+        ("Content-Type".to_string(), "text/plain".to_string()),
+        ("X-Fixture".to_string(), "alpha".to_string()),
+        ("X-Fixture".to_string(), "beta".to_string()),
+    ];
+    let log = format!("fixture served {method} {uri}\n");
+
+    // One allocation owns every buffer, and the response points into it. This is the ownership
+    // model the header requires: the module owns the bytes until `vm_response_free`, so handing out
+    // slices of a local would be a use-after-free of the very kind the ABI exists to prevent.
+    let held = Box::new(Held {
+        body: body_out.into_bytes(),
+        headers,
+        log: log.into_bytes(),
+        raw_headers: Vec::new(),
+    });
+    let mut held = held;
+    held.raw_headers = held
+        .headers
+        .iter()
+        .map(|(name, value)| VmHeader {
+            name: name.as_ptr().cast(),
+            name_len: name.len(),
+            value: value.as_ptr().cast(),
+            value_len: value.len(),
+        })
+        .collect();
+
+    let response = VmResponse {
+        outcome,
+        status,
+        body: held.body.as_ptr().cast(),
+        body_len: held.body.len(),
+        headers: held.raw_headers.as_mut_ptr(),
+        header_count: held.raw_headers.len(),
+        log: held.log.as_ptr().cast(),
+        log_len: held.log.len(),
+        had_fatal,
+        owner: Box::into_raw(held).cast(),
+    };
+    // SAFETY: the caller promised `out` is writable and not already filled.
+    unsafe { out.write(response) };
+    VM_OK
+}
+
+/// # Safety
+///
+/// `response` must be null, or point at a `vm_response` this module filled and that has not been
+/// freed. Calling it twice is documented as harmless, so it must also accept an already-cleared one.
+#[no_mangle]
+pub unsafe extern "C" fn vm_response_free(response: *mut VmResponse) {
+    if response.is_null() {
+        return;
+    }
+    // SAFETY: the caller promised a valid, writable response.
+    let owner = unsafe { (*response).owner };
+    if !owner.is_null() {
+        // SAFETY: `execute` put exactly this pointer here, from `Box::into_raw`, and it is freed
+        // once because the field is cleared immediately after.
+        drop(unsafe { Box::from_raw(owner.cast::<Held>()) });
+    }
+    // SAFETY: as above. Zeroing is what makes a second call a no-op.
+    unsafe { response.write(VmResponse::zeroed()) };
+}
+
+/// # Safety
+///
+/// Part of the C ABI. The returned pointer is valid until this thread's next failing call.
+#[no_mangle]
+pub extern "C" fn vm_last_error() -> *const c_char {
+    LAST_ERROR.with(|cell| cell.borrow().as_ptr())
+}
+
+/// The buffers one response owns.
+///
+/// `raw_headers` is built after `headers` so its pointers are into strings that are already in their
+/// final allocation; the box is what keeps them there until `vm_response_free`.
+struct Held {
+    body: Vec<u8>,
+    headers: Vec<(String, String)>,
+    log: Vec<u8>,
+    raw_headers: Vec<VmHeader>,
+}
+
+/// The ini the engine was started with, for a test that wants to prove `AbiConfig` crossed intact.
+///
+/// Not part of the ABI — nothing can call it through the loader — so it exists only for a test that
+/// links this crate directly rather than loading it.
+#[must_use]
+pub fn started_ini() -> String {
+    INI.lock().map_or_else(|_| String::new(), |ini| ini.clone())
+}

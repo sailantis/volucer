@@ -8,6 +8,7 @@ pub mod backend;
 pub mod build;
 pub mod calls;
 pub mod dispatch;
+pub mod embedded;
 pub mod error;
 pub mod frontend;
 pub mod jobs;

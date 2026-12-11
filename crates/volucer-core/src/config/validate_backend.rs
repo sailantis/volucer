@@ -76,6 +76,11 @@ impl Config {
                 | BackendConfig::SpawnCgi(_)
                 | BackendConfig::Attach(_) => "slot",
                 BackendConfig::External(_) | BackendConfig::Upstream(_) => "connection",
+                // A lane, and the distinction is worth the noun: it is a thread of this process that
+                // stays busy, so unlike a connection there is something here that *could* be
+                // abandoned — but the interpreter is the only thing that can unwind it safely, which
+                // is why the deadline is handed to PHP rather than enforced by killing a thread.
+                BackendConfig::EmbeddedLanguage(_) => "lane",
             };
             return bad(format!(
                 "request_timeout_ms = 0 would give a request no deadline at all, so one hung \
@@ -397,6 +402,13 @@ impl Config {
                         }
                     }
                 }
+            }
+            BackendConfig::EmbeddedLanguage(e) => {
+                // The table's own rules, kept on the type so this file does not become the second
+                // place they live: an empty module path, a zero lane count, a zero deadline, an ini
+                // line that is not `key=value`, and a `services` list that promises a channel this
+                // backend does not have.
+                e.validate(name).map_err(Error::Config)?;
             }
         }
         Ok(())

@@ -47,6 +47,10 @@ pub fn answers_asynchronously(backend: &Backend) -> bool {
         // *address* as well: a unix socket or a loopback port can be awaited, a named pipe cannot.
         Backend::SpawnCgi { pool, .. } => pool.drives_connections(),
         Backend::Upstream { .. } => false,
+        // Answered from the module rather than from the kind, and the answer is always true: the
+        // exchange crosses to the blocking pool inside the embedded backend, which is exactly what
+        // `answers_asynchronously` means for the two CGI kinds above.
+        Backend::Embedded { .. } => true,
     }
 }
 
@@ -63,7 +67,10 @@ pub fn answers_asynchronously(backend: &Backend) -> bool {
 /// cannot. So this says what the kind is capable of, and [`Dispatcher::answers_asynchronously`] asks
 /// the pool, which knows. That is why the two exist as separate functions rather than one.
 pub fn answers_asynchronously_kind(kind: &str) -> bool {
-    matches!(kind, "worker" | "attach" | "external" | "spawn_cgi")
+    matches!(
+        kind,
+        "worker" | "attach" | "external" | "spawn_cgi" | "embedded_language"
+    )
 }
 
 /// [`Dispatcher::is_upstream`], from a backend's configured *name*. See
@@ -1101,6 +1108,9 @@ impl Dispatcher {
                 BackendConfig::External(external) => external.services.as_slice(),
                 BackendConfig::SpawnCgi(cgi) => cgi.services.as_slice(),
                 BackendConfig::Upstream(upstream) => upstream.services.as_slice(),
+                // No channel, so no registry: `EmbeddedLanguageConfig::validate` refuses a non-empty
+                // list by name, and this arm states the same fact for a configuration built by hand.
+                BackendConfig::EmbeddedLanguage(_) => &[],
             };
             let registry = (!services.is_empty()).then(|| {
                 let registry = Arc::new(worker_registry(
@@ -1119,7 +1129,7 @@ impl Dispatcher {
             // ignores it for those, which is the same contract `from_config_with` already had.
             backends.insert(
                 name.clone(),
-                Backend::from_config_with(name, backend_config, registry)?,
+                Backend::from_config_full(name, backend_config, registry, config_dir)?,
             );
         }
 

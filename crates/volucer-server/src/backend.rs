@@ -11,6 +11,7 @@ use volucer_core::config::BackendConfig;
 use volucer_fcgi::{Endpoint, Request, Response};
 
 use crate::calls::MethodRegistry;
+use crate::embedded::EmbeddedPool;
 use crate::error::{Result, ServerError};
 use crate::pool::CgiPool;
 use crate::upstream_pool::Supervisor;
@@ -590,6 +591,19 @@ pub enum Backend {
         /// which is nginx's or systemd's job, and still the common case.
         supervisor: Option<Mutex<Box<Supervisor>>>,
     },
+    /// An interpreter loaded into this process as a native module.
+    ///
+    /// The only backend here that removes the transport hop: a request is handed to a shared library
+    /// through a versioned C ABI and its answer comes back in memory.
+    ///
+    /// Behind an `Arc` for the same reason the two pool variants are: the request path takes a borrow and
+    /// releases it, so N lanes really do run N requests at once. Holding a lock across a request instead
+    /// would serialize the whole backend behind one mutex — measured, and it is why `shutdown` takes
+    /// `&self` and does its own one-shot arbitration rather than needing exclusive access.
+    Embedded {
+        name: String,
+        pool: Arc<EmbeddedPool>,
+    },
 }
 
 /// A `reload` command for an `external` backend: what to run, and how long to give it.
@@ -690,7 +704,8 @@ fn drain_reload<R: std::io::Read + Send + 'static>(pid: u32, mut pipe: R, what: 
     }
 }
 
-/// The body an inbound HTTP request carries on its way to an origin.///
+/// The body an inbound HTTP request carries on its way to an origin.
+///
 /// `hyper::body::Incoming`, boxed by the listener. Boxed rather than generic because a `Backend`
 /// is one type for every configured backend, and making the *dispatcher* generic over a body type
 /// to accommodate this one arm would drag the type parameter through every CGI call site that has
@@ -710,11 +725,26 @@ impl Backend {
         Self::from_config_with(name, config, None)
     }
 
-    /// Build a backend from its configuration, with a method registry for its workers if it is a pool.
+    /// Build a backend from its configuration, resolving relative paths against the configuration's own
+    /// directory.
     ///
-    /// `registry` is ignored for the three kinds that have no channel to install a handler on, and is
-    /// passed to the pool for the one that does — the pool installs it on every worker's channel before
-    /// that worker's handshake, and again on every replacement.
+    /// A second entry point rather than an added parameter on [`Self::from_config_with`], for the reason
+    /// the dispatcher's own `from_config_in` gives: the parameter has one production caller and dozens of
+    /// test callers, and a `Path::new("")` written into sixty tests is how a test comes to assert that a
+    /// module lives in the process's working directory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_config_with`], plus everything an `embedded_language` backend can fail at while
+    /// loading its module and starting its interpreter.
+    pub fn from_config_in(
+        name: &str,
+        config: &BackendConfig,
+        config_dir: &std::path::Path,
+    ) -> Result<Self> {
+        Self::from_config_full(name, config, None, config_dir)
+    }
+
     /// Whether this backend's pool is keeping its idle workers alive.
     ///
     /// `false` for every backend that is not a worker pool, and for a pool with no `idle_ping_ms`,
@@ -729,10 +759,24 @@ impl Backend {
         }
     }
 
+    /// Build a backend from its configuration, with a method registry for its workers if it is a pool.
+    ///
+    /// `registry` is ignored for the kinds that have no channel to install a handler on, and is
+    /// passed to the pool for the one that does — the pool installs it on every worker's channel before
+    /// that worker's handshake, and again on every replacement.
     pub fn from_config_with(
         name: &str,
         config: &BackendConfig,
         registry: Option<Arc<MethodRegistry>>,
+    ) -> Result<Self> {
+        Self::from_config_full(name, config, registry, std::path::Path::new(""))
+    }
+
+    pub fn from_config_full(
+        name: &str,
+        config: &BackendConfig,
+        registry: Option<Arc<MethodRegistry>>,
+        config_dir: &std::path::Path,
     ) -> Result<Self> {
         match config {
             BackendConfig::External(external) => {
@@ -845,6 +889,10 @@ impl Backend {
                     supervisor,
                 })
             }
+            BackendConfig::EmbeddedLanguage(embedded) => Ok(Backend::Embedded {
+                name: name.to_string(),
+                pool: Arc::new(EmbeddedPool::start(name, embedded, config_dir)?),
+            }),
         }
     }
 
@@ -853,7 +901,8 @@ impl Backend {
             Backend::External { name, .. }
             | Backend::SpawnCgi { name, .. }
             | Backend::Worker { name, .. }
-            | Backend::Upstream { name, .. } => name,
+            | Backend::Upstream { name, .. }
+            | Backend::Embedded { name, .. } => name,
         }
     }
 
@@ -863,6 +912,7 @@ impl Backend {
             Backend::SpawnCgi { .. } => "spawn_cgi",
             Backend::Worker { .. } => "worker",
             Backend::Upstream { .. } => "upstream",
+            Backend::Embedded { .. } => "embedded_language",
         }
     }
 
@@ -883,7 +933,10 @@ impl Backend {
     /// origin never reads. See [`BackendConfig::interprets_path`], which is where the rule and its
     /// reasoning live; this is the same answer for the built backend.
     pub fn interprets_path(&self) -> bool {
-        matches!(self, Backend::External { .. } | Backend::SpawnCgi { .. })
+        matches!(
+            self,
+            Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Embedded { .. }
+        )
     }
 
     /// Whether the backend itself resets state between requests.
@@ -898,7 +951,10 @@ impl Backend {
     /// slot through whatever the configured command is. Which mechanism it is has no bearing on
     /// the answer.
     pub fn resets_per_request(&self) -> bool {
-        matches!(self, Backend::External { .. } | Backend::SpawnCgi { .. })
+        matches!(
+            self,
+            Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Embedded { .. }
+        )
     }
 
     /// Send a request to this backend.
@@ -911,6 +967,7 @@ impl Backend {
             Backend::External { .. } => self.request_external(request),
             Backend::SpawnCgi { pool, .. } => pool.request(request),
             Backend::Worker { pool, .. } => pool.request(request),
+            Backend::Embedded { pool, .. } => pool.request(request),
             Backend::Upstream { name, .. } => Err(ServerError::WrongProtocol {
                 backend: name.clone(),
             }),
@@ -927,6 +984,11 @@ impl Backend {
     pub async fn request_async(&self, request: &Request) -> Result<Response> {
         match self {
             Backend::Worker { pool, .. } => pool.request_async(request).await,
+            // An embedded interpreter serves through `&self` without parking a runtime thread: the
+            // exchange crosses to the blocking pool inside the embedded backend, which is the same
+            // boundary the CGI kinds cross and for the same reason — the call blocks on a condvar and
+            // then inside the interpreter, and neither has an `async` form.
+            Backend::Embedded { pool, .. } => pool.request_async(request).await,
             // `external` is awaited too. It used to fall through to `request` on the grounds that
             // `volucer-fcgi` had no `async fn` — which was true, and cost a blocking-pool thread
             // per in-flight request: measured at 185 threads against nginx's 5 at concurrency 100,
@@ -1071,9 +1133,14 @@ impl Backend {
                     backend: name.clone(),
                 })
             }
-            Backend::Upstream { name, .. } => Err(ServerError::WrongProtocol {
-                backend: name.clone(),
-            }),
+            // A module call takes the whole body: the ABI has one `body` field and no way to hand over
+            // bytes in pieces, and the CGI environment it reads declares `CONTENT_LENGTH` before the
+            // interpreter starts — which is the same reason an `external` backend refuses this.
+            Backend::Upstream { name, .. } | Backend::Embedded { name, .. } => {
+                Err(ServerError::WrongProtocol {
+                    backend: name.clone(),
+                })
+            }
         }
     }
 
@@ -1087,6 +1154,8 @@ impl Backend {
             Backend::External { .. } | Backend::SpawnCgi { .. } => false,
             // An origin is streamed to on its own path, never through this question.
             Backend::Upstream { .. } => false,
+            // The module takes the whole body, for the reason `request_streaming` gives.
+            Backend::Embedded { .. } => false,
         }
     }
 
@@ -1111,6 +1180,10 @@ impl Backend {
             }
             Backend::Worker { pool, .. } => pool.request_relayed(request, relay),
             Backend::Upstream { .. } => self.request(request).map(crate::pool::Delivery::Buffered),
+            // A module's answer is already whole: the ABI hands back one body buffer, so there is
+            // nothing left to relay. `Buffered` is the honest answer rather than a missing feature —
+            // the same one an upstream gives for the opposite reason (it has already streamed).
+            Backend::Embedded { .. } => self.request(request).map(crate::pool::Delivery::Buffered),
         }
     }
 
@@ -1146,6 +1219,11 @@ impl Backend {
     pub fn is_ready(&self) -> bool {
         match self {
             Backend::Worker { pool, .. } => pool.is_ready(),
+            // **Not unconditionally true, unlike the CGI kinds**, and the difference is worth the arm:
+            // the lanes are started by the pool's constructor and every one of them reports its
+            // registration before `start` returns, so a constructed pool is ready — but a pool that has
+            // been shut down is not, and this server can reach that state when a backend is drained.
+            Backend::Embedded { pool, .. } => !pool.is_stopped(),
             Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Upstream { .. } => true,
         }
     }
@@ -1172,6 +1250,21 @@ impl Backend {
     pub fn publish_metrics(&self, registry: &volucer_metrics::Registry) {
         match self {
             Backend::Worker { pool, .. } => pool.publish_metrics(registry),
+            // An interpreter's own numbers are worth graphing and are the one thing this backend can
+            // report that nothing else can: how many lanes exist, and how many requests the module
+            // itself refused. Both are per-process, which is exactly what a gauge is for.
+            Backend::Embedded { name, pool } => {
+                registry.gauge_set(
+                    "rr_http_embedded_lanes",
+                    &[("backend", name.as_str())],
+                    pool.lanes() as f64,
+                );
+                registry.counter_add(
+                    "rr_http_embedded_refused_total",
+                    &[("backend", name.as_str())],
+                    pool.refused() as u64,
+                );
+            }
             Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Upstream { .. } => {}
         }
     }
@@ -1217,6 +1310,19 @@ impl Backend {
         match self {
             Backend::Worker { pool, .. } => pool.respawn_idle_selected(selector),
             Backend::SpawnCgi { pool, .. } => pool.respawn_idle_selected(selector),
+            // There is no process to replace and no lane to recycle: a lane is a thread in this process,
+            // and the *application* is a script that is read again on the next request — so a roll of an
+            // embedded interpreter is already done by the time it is asked for. Reported as unmanaged
+            // rather than as a silent success, with the sentence that says why, because an operator
+            // running a deploy expecting a drain should be told there is nothing here that drains.
+            Backend::Embedded { name, .. } => crate::respawn::RespawnReport::unmanaged_by(
+                name.clone(),
+                0,
+                "this backend runs the interpreter inside volucer's own process, so there is no \
+                 process to replace and its lanes recycle a request at a time; a code change is picked \
+                 up by the next request that reads the script"
+                    .to_string(),
+            ),
             Backend::External { name, pool, reload } => {
                 if !selector.is_all() && !selector.selects(name, Some(0)) {
                     return crate::respawn::RespawnReport::new(name.clone());
@@ -1694,12 +1800,19 @@ impl Backend {
                     ),
                 }
             }
+            Backend::Embedded { pool, .. } => {
+                // Lanes first, then the engine, on the thread that started it — `EmbeddedPool::shutdown`
+                // is that order, and it is idempotent because this is not the only path that reaches it:
+                // the pool's own `Drop` calls it too, and both must stop the engine exactly once.
+                pool.shutdown();
+            }
         }
     }
 }
 
 /// Whether a failure means the connection is gone rather than the request being
 /// refused.
+///
 /// Whether a failure is the *deadline expiring* rather than a dropped connection.
 ///
 /// **Separate from [`is_transport_error`], and the distinction has to exist.** A timed-out request

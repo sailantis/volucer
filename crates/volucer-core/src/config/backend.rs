@@ -48,6 +48,19 @@ pub enum BackendConfig {
     /// four above because it shares none of their machinery: there is no CGI environment, no
     /// FastCGI record and no volucer protocol, only hyper's client.
     Upstream(UpstreamConfig),
+    /// An interpreter loaded into this process as a native module: the `mod_php` shape.
+    ///
+    /// This is a *sixth* shape, and the only one that removes the transport hop. A request is handed
+    /// to a shared library through a versioned C ABI and its answer comes back in memory — no socket,
+    /// no pipe, no frame, no serialization. It measured **205,289 rps at p50 3.27 ms** against
+    /// ePHPm through a local proxy hop, where the same interpreter reached 245,013 rps at 2.80 ms
+    /// in-process, and where `attach` — the shape that already avoids a cold interpreter — reached
+    /// 122,687 at 5.73 ms.
+    ///
+    /// It costs crash isolation, and that is the trade rather than a defect: a native extension that
+    /// segfaults takes the listener with it, exactly as it would with `mod_php`. An interpreter
+    /// bailout, `exit()` or a timeout is still contained and arrives as a response.
+    EmbeddedLanguage(EmbeddedLanguageConfig),
 }
 
 /// Whether a backend resets state between requests in the application's own runtime.
@@ -104,6 +117,12 @@ impl BackendConfig {
             BackendConfig::Worker(worker) => worker.env = server.env_for(&worker.env),
             BackendConfig::SpawnCgi(cgi) => cgi.env = server.env_for(&cgi.env),
             BackendConfig::Upstream(upstream) => upstream.env = server.env_for(&upstream.env),
+            // Merged for the same reason a `worker`'s is: an application reading a secret from the
+            // environment must read it the same way under every backend, and an interpreter's
+            // `getenv()` is where that lands here.
+            BackendConfig::EmbeddedLanguage(embedded) => {
+                embedded.env = server.env_for(&embedded.env);
+            }
             BackendConfig::Attach(_) | BackendConfig::External(_) => {}
         }
         merged
@@ -116,6 +135,7 @@ impl BackendConfig {
             BackendConfig::External(_) => "external",
             BackendConfig::SpawnCgi(_) => "spawn_cgi",
             BackendConfig::Upstream(_) => "upstream",
+            BackendConfig::EmbeddedLanguage(_) => "embedded_language",
         }
     }
 
@@ -133,6 +153,12 @@ impl BackendConfig {
             BackendConfig::Worker(_) | BackendConfig::Attach(_) => RequestScope::ApplicationScoped,
             BackendConfig::External(_) | BackendConfig::SpawnCgi(_) => RequestScope::PerRequest,
             BackendConfig::Upstream(_) => RequestScope::OriginScoped,
+            // Per-request, and for the reason that matters rather than by analogy: the module
+            // executes a complete interpreter request for each call, so request-scoped state is reset
+            // by the interpreter between them. Nothing here keeps an application alive across
+            // requests — that is the `worker` backend's promise, and `worker` mode over this path is
+            // a later step that will say so explicitly when it exists.
+            BackendConfig::EmbeddedLanguage(_) => RequestScope::PerRequest,
         }
     }
 
@@ -171,6 +197,15 @@ impl BackendConfig {
                 "one slot per listening socket, `concurrency` requests each"
             }
             BackendConfig::Upstream(_) => "the origin's own loop",
+            BackendConfig::EmbeddedLanguage(e) => {
+                // Not a pool and not an origin: a fixed number of lanes whose size *is* the ceiling,
+                // which is why this is the one kind that can state it as a number.
+                if e.lanes.is_none() {
+                    "`lanes` interpreter threads (one per CPU by default)"
+                } else {
+                    "`lanes` interpreter threads"
+                }
+            }
         }
     }
 
@@ -184,7 +219,13 @@ impl BackendConfig {
     pub fn interprets_path(&self) -> bool {
         matches!(
             self,
-            BackendConfig::External(_) | BackendConfig::SpawnCgi(_)
+            BackendConfig::External(_)
+                | BackendConfig::SpawnCgi(_)
+                // An embedded interpreter executes the file `SCRIPT_FILENAME` names, exactly as a
+                // `php-cgi` does — the fact that it runs in this process rather than in a child has no
+                // bearing on it. The path is resolved *before* the call, so a route that skipped the
+                // stat would hand the module a path nothing had checked.
+                | BackendConfig::EmbeddedLanguage(_)
         )
     }
 
@@ -205,6 +246,7 @@ impl BackendConfig {
             BackendConfig::External(e) => e.request_timeout_ms,
             BackendConfig::Attach(a) => a.request_timeout_ms,
             BackendConfig::Upstream(u) => u.request_timeout_ms,
+            BackendConfig::EmbeddedLanguage(e) => Some(e.request_timeout_ms),
         }
     }
 
@@ -253,6 +295,7 @@ impl BackendConfig {
             BackendConfig::External(e) => &e.strip_headers,
             BackendConfig::SpawnCgi(c) => &c.strip_headers,
             BackendConfig::Upstream(u) => &u.strip_headers,
+            BackendConfig::EmbeddedLanguage(e) => &e.strip_headers,
         }
     }
 }

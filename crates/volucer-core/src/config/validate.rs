@@ -661,6 +661,35 @@ impl Config {
             self.validate_backend(name, backend)?;
         }
 
+        // **One embedded interpreter per process**, refused here because this is the only place that
+        // can see every backend at once. The module refuses a second `start` itself, but by then the
+        // listener is starting and the message would be about a lock inside a language runtime rather
+        // than about the file the operator wrote. Two of these in one process is not a configuration
+        // choice this server can honour: an interpreter owns process-global state — its module and
+        // allocator registries, SAPI callbacks, timeout and signal handlers, extension lookup — and
+        // two engines sharing it fail by resolving one's symbols against the other's.
+        let embedded: Vec<&String> = self
+            .backends
+            .iter()
+            .filter(|(_, backend)| matches!(backend, BackendConfig::EmbeddedLanguage(_)))
+            .map(|(name, _)| name)
+            .collect();
+        if embedded.len() > 1 {
+            return Err(Error::Config(format!(
+                "{} are all `embedded_language` backends, and one process can load only one \
+                 interpreter: an embedded runtime owns process-global state, so a second one would \
+                 have to share it. Merge them onto one backend — a single interpreter already serves \
+                 any number of routes, sites and entry points — or move the ones that need their own \
+                 version to a `worker`, `attach` or `external` backend, or to a second volucer \
+                 instance",
+                embedded
+                    .iter()
+                    .map(|name| format!("backends.{name}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+
         // `[rpc]` is checked after the backends, because the two rules that matter are about the
         // *pair*: a listener with nothing granted would be a socket that refuses every call, and a
         // grant with no listener is a key that does nothing — both look supported in a file and

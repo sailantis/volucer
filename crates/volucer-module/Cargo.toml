@@ -1,0 +1,21 @@
+[package]
+name = "volucer-module"
+description = "Load a language runtime as a native module: the host side of a versioned C ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The only dynamic-loading dependency, and a deliberately small one: `dlopen`/`LoadLibraryEx` with
+# the flags this crate has an opinion about, plus a lifetime that cannot be outlived by the function
+# pointers taken from it.
+libloading = "0.8"
+thiserror.workspace = true
+
+[dev-dependencies]
+# A module to load in this crate's own tests, so the matrix here needs no PHP SDK. The PHP module
+# lives in another repository with its own release cadence, and a host that could not be tested
+# without it would have the ABI checked only by the side that has an interest in it agreeing.
+volucer-module-fixture = { path = "../volucer-module-fixture" }

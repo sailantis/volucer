@@ -1,0 +1,322 @@
+//! The `embedded_language` backend: an interpreter loaded into this process.
+//!
+//! This is the `mod_php` shape. There is no socket, no pipe and no frame between the front-end and
+//! the interpreter: a request is handed to a native module through a C ABI and its answer comes back
+//! in memory. It is the only backend here that removes the transport hop entirely, and it is worth
+//! knowing what that costs before choosing it.
+//!
+//! # One interpreter version per process
+//!
+//! **This is a hard process-level limit, not a packaging preference.** An interpreter of this kind
+//! owns process-global state: the module and allocator registries, the SAPI callbacks, signal and
+//! timeout handlers, compile caches, thread-local resources and extension lookup. Two engines in one
+//! ordinary address space would have to share all of it, and the failure mode is not a clean error —
+//! it is one engine's extension resolving symbols against the other. [`Config::validate`] therefore
+//! refuses a second embedded interpreter, by name, rather than letting the module fail at `start`
+//! with a message about a lock.
+//!
+//! `dlmopen` on glibc can give two engines separate link maps, and it is not the answer: it exists on
+//! Linux alone, and it does not make extension loading, signal handlers or native dependencies
+//! per-engine. A deployment that needs two versions runs two listeners or uses the isolated host.
+//!
+//! # What it does not do
+//!
+//! It does not isolate crashes. An interpreter bailout, an `exit()` and a timeout are all contained
+//! and arrive as a *response* — that is the ABI's job — but a native extension that segfaults takes
+//! the listener with it, exactly as it would with `mod_php`. Recovery is the service manager's, and
+//! [`request_scope`](BackendConfig::request_scope) reports this backend as per-request so that the
+//! two facts are not confused with each other.
+//!
+//! [`Config::validate`]: crate::config::Config::validate
+
+use super::*;
+
+/// An interpreter loaded into this process as a native module.
+///
+/// The module is named by a path to its shared library, and the configuration this server gives it is
+/// a `php.ini`-shaped list of lines. Everything else — which extensions exist, where the document root
+/// is — is per request, exactly as it is for the CGI kinds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedLanguageConfig {
+    /// The module: `volucer_php.so`, `volucer_php.dll` or `volucer_php.dylib`.
+    ///
+    /// An absolute path, or one relative to the configuration file's own directory. **Not a search**
+    /// — a server that loaded whichever module happened to sit beside its executable would make
+    /// which interpreter runs a question of the filesystem rather than of the configuration, which is
+    /// the same argument `volucer-plugin`'s discovery makes for naming a package directory.
+    pub module: String,
+
+    /// Interpreter configuration lines, applied before the engine starts.
+    ///
+    /// Newline-separated `key=value`, the same text a `php.ini` holds for the directives that matter
+    /// here. Applied *before* the engine starts because that is the only moment `PHP_INI_SYSTEM`
+    /// directives — `extension_dir`, `opcache.*`, `error_log` — can be set; a module that accepted
+    /// them later would be accepting them and ignoring them.
+    ///
+    /// Deliberately not a path to an ini file. A file would have to be resolved against the
+    /// package, parsed by PHP, and would then disagree with what `config.describe` reports; a table
+    /// of lines is what the server can state exactly, and an operator with a `php.ini` can paste the
+    /// directives they mean. `ini = "…"` on a 200-line file is the wrong tool for that anyway —
+    /// `extension=` and five settings are the whole of what a deployment usually needs here.
+    #[serde(default)]
+    pub ini: Option<String>,
+
+    /// How many requests this interpreter may run at once.
+    ///
+    /// **This is the lane count, and it is not a pool of processes.** Each lane is a thread that is
+    /// attached to the interpreter and executes one request at a time; the count is the concurrency
+    /// ceiling, so a request beyond it waits rather than being refused or opening another interpreter
+    /// — which cannot be opened.
+    ///
+    /// **Absent means one lane per logical CPU**, which is the only defensible default: a lane is a
+    /// CPU-bound execution unit, so one per core is the number that does not oversubscribe by
+    /// construction. A lane per core is *not* a lane per request, and a deployment whose application
+    /// blocks on I/O inside the interpreter needs to say so — that is the one case where a larger
+    /// number is right, and it is the operator's to make because nothing here can see whether the
+    /// application blocks.
+    ///
+    /// `Option` rather than a number with a `0` default, because the two meanings a `0` could carry
+    /// are not both wanted here: `workers = 0` means "size it from the machine" in another table, and
+    /// a key whose `0` silently meant the same thing would be a trap for anyone who wrote it to mean
+    /// "none". Absent sizes it from the machine; an explicit `0` is refused.
+    #[serde(default)]
+    pub lanes: Option<u32>,
+
+    /// How long one request may take, in milliseconds.
+    ///
+    /// Handed to the interpreter as its own `max_execution_time`, so the deadline fires *inside* PHP
+    /// where it can unwind the request and produce an error page, rather than here where the only
+    /// option would be to abandon a lane that is still running. `0` is refused for that reason: it
+    /// would mean "no deadline" in PHP and "no bound at all" here, and a wedged request would hold a
+    /// lane for ever.
+    pub request_timeout_ms: u64,
+
+    /// Environment variables for the interpreter's own process view.
+    ///
+    /// Merged under `[server] env`, like a `worker`'s, and reaching PHP as `$_ENV`/`getenv()` rather
+    /// than as request variables. Kept because an application that reads a secret from the
+    /// environment reads it the same way under every backend, and one that could not would make
+    /// moving between them a code change.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+
+    /// Request headers this backend must never receive from a client.
+    #[serde(default)]
+    pub strip_headers: Vec<String>,
+
+    /// The call-plane services this backend's application may reach.
+    ///
+    /// Always empty today, and refused if not: the call plane is a *channel*, and an embedded
+    /// interpreter has none — nothing in it can call back into this server. Accepting the key would
+    /// be granting something with no way to use it, which is the quiet failure
+    /// `validate_services` exists to prevent.
+    #[serde(default)]
+    pub services: Vec<String>,
+}
+
+impl EmbeddedLanguageConfig {
+    /// Check everything that can be checked without loading the module.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the key and the reason.
+    pub fn validate(&self, backend: &str) -> std::result::Result<(), String> {
+        let what = format!("backends.{backend}");
+        if self.module.trim().is_empty() {
+            return Err(format!(
+                "{what}.module is empty; name the language module to load, for example \
+                 \"plugins/php-8.5/volucer_php.so\""
+            ));
+        }
+        if self.request_timeout_ms == 0 {
+            return Err(format!(
+                "{what}.request_timeout_ms is 0, which would leave a request with no deadline while \
+                 holding an interpreter lane for ever; name the budget in milliseconds"
+            ));
+        }
+        if self.lanes == Some(0) {
+            // Refused rather than read as "one per core", because that is what *absent* already means
+            // and a key whose `0` silently meant the same thing would be a trap for an operator who
+            // wrote it expecting "none".
+            return Err(format!(
+                "{what}.lanes is 0, so no request could ever be served; remove the key for one lane \
+                 per logical CPU, which is the default"
+            ));
+        }
+        if !self.services.is_empty() {
+            return Err(format!(
+                "{what}.services is set, but an embedded interpreter has no channel to this server \
+                 and so cannot make a call; remove the key, or use a `worker`/`attach` backend for \
+                 an application that needs `kv`, `lock`, `jobs` or `workers`"
+            ));
+        }
+        if let Some(ini) = &self.ini {
+            // A `\0` cannot cross a C string, so it is refused here rather than truncated by the
+            // module's own conversion and discovered as a directive that mysteriously did nothing.
+            if ini.contains('\0') {
+                return Err(format!(
+                    "{what}.ini contains a NUL byte, which cannot be passed to the interpreter"
+                ));
+            }
+            // A directive list with no `=` is a line PHP logs and ignores, which is the kind of
+            // configuration error that survives to production because nothing fails.
+            for (index, line) in ini.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                if !line.contains('=') {
+                    return Err(format!(
+                        "{what}.ini line {} is {line:?}, which is not key=value or a comment; the \
+                         interpreter would log it and ignore it",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        crate::env::check_env_table(&format!("{what}.env"), &self.env)?;
+        Ok(())
+    }
+
+    /// The request deadline, resolved once rather than per request.
+    #[must_use]
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.request_timeout_ms)
+    }
+
+    /// The lane count, with absent — one per logical CPU — resolved.
+    #[must_use]
+    pub fn lane_count(&self) -> usize {
+        match self.lanes {
+            Some(lanes) => lanes as usize,
+            None => std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        }
+    }
+
+    /// The module, resolved against a directory — usually the one holding the configuration file.
+    ///
+    /// # Why a shared library needs its own rule
+    ///
+    /// Every other path in this file is a *data* path, and the rule for those is "absolute, or joined to
+    /// the configuration's directory". A module is different: the platform loader gives a bare relative
+    /// name its own meaning — the library search path on Unix, the working directory on Windows — and a
+    /// server whose interpreter depended on `LD_LIBRARY_PATH` would have a deployment where editing the
+    /// environment changed which PHP version runs.
+    ///
+    /// So the result is always absolute. An absolute setting is used as written; a relative one is joined
+    /// to `base_dir` when that names a file, and otherwise made absolute against the working directory.
+    /// The last case is not an error: the loader's own message names the path it could not open, and it
+    /// is more useful than a second refusal here would be.
+    #[must_use]
+    pub fn module_path(&self, base_dir: &std::path::Path) -> std::path::PathBuf {
+        let path = std::path::Path::new(&self.module);
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        let beside_the_config = base_dir.join(path);
+        if beside_the_config.is_file() {
+            return beside_the_config;
+        }
+        // The last case is not an error: the loader's own message names the path it could not open, and
+        // it is more useful than a second refusal here would be. `unwrap_or` rather than `unwrap_or_else`
+        // because `beside_the_config` is already built and cheap to move.
+        std::path::absolute(path).unwrap_or(beside_the_config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra: &str) -> EmbeddedLanguageConfig {
+        let text = format!(
+            r#"
+module = "plugins/php-8.5/volucer_php.so"
+request_timeout_ms = 30000
+{extra}
+"#
+        );
+        toml::from_str(&text).expect("the fixture parses")
+    }
+
+    #[test]
+    fn a_minimal_table_is_accepted() {
+        let config = config("");
+        assert!(config.validate("app").is_ok());
+        assert_eq!(config.lanes, None, "the default is resolved, not stored");
+        assert_eq!(config.lane_count(), {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        });
+    }
+
+    #[test]
+    fn an_explicit_lane_count_is_used_as_written() {
+        let config = config("lanes = 16");
+        assert_eq!(config.lane_count(), 16);
+    }
+
+    #[test]
+    fn a_zero_lane_count_is_refused_by_name() {
+        let error = config("lanes = 0").validate("app").unwrap_err();
+        assert!(error.contains("backends.app.lanes"), "{error}");
+    }
+
+    #[test]
+    fn a_request_timeout_is_required_and_must_be_nonzero() {
+        // The fixture already sets a good value, so a zero needs its own text: a duplicate key is a
+        // parse error rather than an override.
+        let text = "module = \"m.so\"\nrequest_timeout_ms = 0\n";
+        let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
+        let error = config.validate("app").unwrap_err();
+        assert!(error.contains("request_timeout_ms"), "{error}");
+
+        let missing: std::result::Result<EmbeddedLanguageConfig, _> =
+            toml::from_str("module = \"m.so\"\n");
+        assert!(
+            missing.is_err(),
+            "the deadline has no default, because every candidate is a guess"
+        );
+    }
+
+    #[test]
+    fn an_empty_module_path_is_refused() {
+        let text = "module = \"  \"\nrequest_timeout_ms = 1\n";
+        let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
+        let error = config.validate("app").unwrap_err();
+        assert!(error.contains("module"), "{error}");
+    }
+
+    #[test]
+    fn services_are_refused_because_there_is_no_channel() {
+        let error = config("services = [\"kv\"]").validate("app").unwrap_err();
+        assert!(error.contains("no channel"), "{error}");
+    }
+
+    #[test]
+    fn an_ini_line_without_an_equals_sign_is_refused() {
+        // The failure this prevents is silent: PHP logs a directive it cannot parse and serves the
+        // request anyway, so an operator's tuning quietly never applies.
+        let error = config("ini = \"opcache.enable=1\\nopcache.enabl\\n\"")
+            .validate("app")
+            .unwrap_err();
+        assert!(error.contains("not key=value"), "{error}");
+        assert!(
+            error.contains("line 2"),
+            "the refusal must name the line, got {error}"
+        );
+    }
+
+    #[test]
+    fn ini_comments_and_blank_lines_are_allowed() {
+        let config = config("ini = \"; a comment\\n\\nopcache.enable=1\\n\"");
+        assert!(config.validate("app").is_ok());
+    }
+
+    #[test]
+    fn an_env_name_that_cannot_cross_is_refused() {
+        let text = "module = \"m.so\"\nrequest_timeout_ms = 1\n[env]\n\"A=B\" = \"x\"\n";
+        let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
+        assert!(config.validate("app").is_err());
+    }
+}

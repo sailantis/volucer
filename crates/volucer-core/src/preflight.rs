@@ -863,6 +863,41 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                     )));
                 }
             }
+            BackendConfig::EmbeddedLanguage(embedded) => {
+                // **The two things this backend cannot check from a configuration file, reported
+                // because only a human can act on them.**
+                //
+                // 1. The module is a real file. `Config::validate` cannot check it and neither can
+                //    startup: the path may be relative to the configuration's own directory, which
+                //    only the loader knows, and a module that is missing is a load error with a
+                //    message about a shared library rather than about the file the operator wrote.
+                //    This is a warning and not an error for the reason every path in this function
+                //    is: an image that installs the plugin in a later layer is a normal thing to
+                //    check.
+                let module = resolve_program(&embedded.module);
+                if !module.is_file() {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: the language module {} does not exist",
+                            module.display()
+                        ),
+                        "install the plugin package that contains it, or fix `module` — the path \
+                         is absolute or relative to this configuration file, and nothing else is \
+                         searched",
+                    ));
+                }
+
+                // 2. What is being given up, stated where an operator reads it. This is the one
+                //    backend whose failure mode is the whole process, and a deployment that chose it
+                //    for the throughput should not have to learn that from an incident.
+                warnings.push(Warning::plain(format!(
+                    "backends.{name}: runs the interpreter inside this process, so a native \
+                     extension that crashes will take the listener with it; {} lane(s), {} ms per \
+                     request, reset per request",
+                    embedded.lane_count(),
+                    embedded.request_timeout_ms
+                )));
+            }
         }
     }
 }

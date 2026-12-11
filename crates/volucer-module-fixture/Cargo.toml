@@ -1,0 +1,17 @@
+[package]
+name = "volucer-module-fixture"
+description = "A language module that implements the ABI without an interpreter, for testing the loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Nothing outside this workspace builds it, and its whole purpose is to be loaded by
+# `volucer-module`'s tests. A published crate would be a real artifact with a fake interpreter in
+# it, which is the last thing a plugin registry needs.
+publish = false
+
+[lib]
+# The shape the loader loads. A `cdylib` exports only its `#[no_mangle]` items, which is exactly
+# what a language module must do — and the reason `volucer-php-module` is one too.
+crate-type = ["cdylib"]

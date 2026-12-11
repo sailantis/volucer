@@ -1586,6 +1586,10 @@ fn services_of(backend: &volucer_core::config::BackendConfig) -> &[String] {
         BackendConfig::External(external) => &external.services,
         BackendConfig::SpawnCgi(cgi) => &cgi.services,
         BackendConfig::Upstream(upstream) => &upstream.services,
+        // An embedded interpreter has no channel to this server, so it can be granted nothing — and
+        // `EmbeddedLanguageConfig::validate` refuses a non-empty list by name. This arm exists so that
+        // `check` prints "none" for a configuration built by hand rather than panicking on it.
+        BackendConfig::EmbeddedLanguage(_) => &[],
     }
 }
 
@@ -1649,6 +1653,9 @@ fn backend_env_names(
         volucer_core::config::BackendConfig::Worker(worker) => &worker.env,
         volucer_core::config::BackendConfig::SpawnCgi(cgi) => &cgi.env,
         volucer_core::config::BackendConfig::Upstream(upstream) => &upstream.env,
+        // It runs in *this* process, so it inherits this process's environment and the merge is not
+        // hypothetical: an operator's `env` entries really do reach `getenv()` inside the interpreter.
+        volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) => &embedded.env,
         // Neither starts a process here, so neither receives the baseline — see
         // `ServerConfig::env`.
         volucer_core::config::BackendConfig::Attach(_)

@@ -212,6 +212,13 @@ impl Config {
                     BackendConfig::Upstream(upstream) => &upstream.services,
                     // A worker and an attach already have a channel with a registry on it.
                     BackendConfig::Worker(_) | BackendConfig::Attach(_) => return None,
+                    // **Refused rather than ignored**, and the refusal is what keeps the two
+                    // sentences above true: this list is a grant, and an embedded interpreter has no
+                    // channel to make a call on. `EmbeddedLanguageConfig::validate` refuses a
+                    // non-empty list by name, so reaching this arm means the configuration was built
+                    // by hand rather than loaded — and the honest answer is still "nothing granted"
+                    // rather than a grant that could never be used.
+                    BackendConfig::EmbeddedLanguage(_) => return None,
                 };
                 (!services.is_empty()).then(|| (name.clone(), services.clone()))
             })

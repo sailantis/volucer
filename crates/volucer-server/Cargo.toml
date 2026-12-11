@@ -40,6 +40,10 @@ volucer-websocket.workspace = true
 # thing that owns a connection pool — so it belongs here rather than in the listener, which only
 # has to know how to *call* this.
 volucer-upstream.workspace = true
+# The host side of the language-module ABI: `dlopen`, an ABI check and the safe request/response views.
+# The embedded backend is the only thing in this crate that loads a shared library, and it is the only
+# consumer here that names an interpreter at all — nothing in this crate's public types does.
+volucer-module.workspace = true
 getrandom.workspace = true
 bytes.workspace = true
 # `TokioIo` adapts a `tokio` IO to `hyper`'s `Read`/`Write`, which is what a request body needs to
@@ -85,6 +89,10 @@ tracing-subscriber.workspace = true
 # in-memory halves. Both are test-only: the crate's own code builds its runtimes explicitly, so it
 # needs neither the macro nor a test fixture at runtime. `rt` is what the macro expands to.
 tokio = { workspace = true, features = ["net", "macros", "rt", "io-util", "time", "sync"] }
+# A backend's configuration is built from TOML text in the embedded suite, so the table the file is
+# parsed with has to be nameable. Test-only for the same reason: the crate itself only ever sees an
+# already-parsed `BackendConfig`.
+toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

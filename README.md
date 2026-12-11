@@ -14,13 +14,23 @@ Use a worker SDK to keep a PHP application running between requests. For applica
 
 ## How requests are handled
 
-Volucer supports two application backends. Both use the same listener and dispatcher, and
+Volucer supports three application backends. All use the same listener and dispatcher, and
 you can select a different backend for each route in `volucer.toml`.
 
-| Mode        | Application lifetime           | Request state                            | Use it for                                                     |
-| ----------- | ------------------------------ | ---------------------------------------- | -------------------------------------------------------------- |
-| **Worker**  | Starts once and stays resident | The application resets its request state | Persistent PHP, Python, or Ruby apps, or any custom worker     |
-| **FastCGI** | Managed by the FastCGI backend | Reset by the backend                     | Existing FastCGI apps and apps that need per-request isolation |
+| Mode          | Application lifetime                 | Request state                            | Use it for                                                      |
+| ------------- | ------------------------------------ | ---------------------------------------- | --------------------------------------------------------------- |
+| **Worker**    | Starts once and stays resident       | The application resets its request state | Persistent PHP, Python, or Ruby apps, or any custom worker      |
+| **FastCGI**   | Managed by the FastCGI backend       | Reset by the backend                     | Existing FastCGI apps and apps that need per-request isolation  |
+| **Embedded**  | The interpreter is in this process   | Reset by the interpreter, per request    | The same applications as FastCGI, when the transport is the cost |
+
+**Embedded mode removes the transport hop entirely.** A native module is loaded into the
+Volucer process at startup and a request is handed to it through a versioned C ABI, so there
+is no socket, no pipe and no frame. Measured on a hello-world page: **245,013 rps at p50
+2.80 ms** in-process, against 205,289 at 3.27 ms through one local proxy hop and 122,687 at
+5.73 ms for an attached worker. What it costs is crash isolation — a native extension that
+segfaults takes the listener with it, exactly as it would with `mod_php` — and one
+interpreter version per process, which is a process-level constraint rather than a packaging
+one. See [`embedded_language`](docs/02-BACKENDS.md#embedded_language).
 
 **Worker mode is language-agnostic.** Volucer starts a command, completes a protocol
 handshake, and keeps the process available for requests. The command can be

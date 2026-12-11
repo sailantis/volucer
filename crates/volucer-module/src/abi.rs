@@ -1,0 +1,870 @@
+//! The module ABI, mirrored from the C header.
+//!
+//! Every type here is `#[repr(C)]` and every constant is the same number the header uses. This module
+//! exists so the host's idea of the layout is written down once and checked by the compiler, rather
+//! than being re-derived at each call site.
+//!
+//! # What is *not* here
+//!
+//! No language, no interpreter, no PHP. A `volucer-module` caller loads a shared object, checks its
+//! ABI, and exchanges requests. Which language that is shows up only in [`ModuleIdentity`]'s strings,
+//! which are data rather than types.
+
+use std::ffi::{c_char, c_int, c_long};
+
+/// The ABI version this build speaks.
+///
+/// A module that reports anything else is refused before its other entry points are called. The
+/// number is a *major* version: additions ride a new symbol name or a new field the header marks as
+/// `reserved`, never a reinterpretation of an existing one.
+pub const ABI_VERSION: c_int = 1;
+
+// The return codes, shared with the header. `OK` is zero and every failure is negative, so a caller
+// can test `rc < 0` without knowing which function it just called.
+pub const OK: c_int = 0;
+/// No engine is running: `start` was not called, or `stop` already ended it.
+pub const ERR_NOT_STARTED: c_int = -1;
+/// `start` was called twice. One engine per process.
+pub const ERR_ALREADY_STARTED: c_int = -2;
+/// The engine refused to start; the module's error text says why.
+pub const ERR_START_FAILED: c_int = -3;
+/// This thread never registered with the engine.
+pub const ERR_NOT_ATTACHED: c_int = -4;
+/// The interpreter could not start a request. No response is valid.
+pub const ERR_REQUEST_STARTUP: c_int = -5;
+/// A pointer was NULL, a length was impossible, or a string was not valid UTF-8.
+pub const ERR_BAD_ARGUMENT: c_int = -6;
+/// The module caught a panic rather than unwinding into the host. A bug in the plugin.
+pub const ERR_PANIC: c_int = -7;
+/// This module was built without an interpreter.
+pub const ERR_NO_ENGINE: c_int = -8;
+
+/// The request completed. The response is complete.
+pub const OUTCOME_OK: c_int = 0;
+/// The script ended with an exit. The response is complete and keeps its status.
+pub const OUTCOME_EXIT: c_int = -2;
+/// The script unwound. The body is truncated and the status is 500.
+pub const OUTCOME_BAILOUT: c_int = -3;
+/// A deadline fired. The status is 500, but the body is a complete error page.
+pub const OUTCOME_TIMEOUT: c_int = -4;
+
+/// A borrowed name/value pair, as the header defines it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AbiPair {
+    /// Not NUL-terminated; `name_len` is authoritative.
+    pub name: *const c_char,
+    /// The name's byte length.
+    pub name_len: usize,
+    /// Not NUL-terminated; `value_len` is authoritative.
+    pub value: *const c_char,
+    /// The value's byte length.
+    pub value_len: usize,
+}
+
+/// One request, borrowed by the module for the duration of the call.
+///
+/// This mirrors the C `vm_request` field for field. Build one with [`RequestView::builder`] rather
+/// than by hand: the builder is what keeps the pointers valid for the call, which the raw struct
+/// cannot express.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AbiRequest {
+    /// `"GET"`, `"POST"`, …
+    pub method: *const c_char,
+    /// The method's byte length.
+    pub method_len: usize,
+    /// The path, without a query string.
+    pub uri: *const c_char,
+    /// The URI's byte length.
+    pub uri_len: usize,
+    /// The query string, without the leading `?`.
+    pub query: *const c_char,
+    /// The query's byte length.
+    pub query_len: usize,
+    /// `Content-Type`, or NULL when the request has no body to parse.
+    pub content_type: *const c_char,
+    /// The content type's byte length.
+    pub content_type_len: usize,
+    /// The raw `Cookie` header value, or NULL.
+    pub cookie: *const c_char,
+    /// The cookie's byte length.
+    pub cookie_len: usize,
+    /// The whole request body.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+    /// The absolute path of the script or entry point. Required.
+    pub script: *const c_char,
+    /// The script path's byte length.
+    pub script_len: usize,
+    /// `$_SERVER`-style entries.
+    pub server: *const AbiPair,
+    /// How many entries `server` holds.
+    pub server_count: usize,
+    /// Wall-clock budget. `<= 0` means no limit.
+    pub timeout_seconds: c_long,
+}
+
+/// One response header, as the header defines it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AbiHeader {
+    /// Not NUL-terminated.
+    pub name: *const c_char,
+    /// The name's byte length.
+    pub name_len: usize,
+    /// Not NUL-terminated.
+    pub value: *const c_char,
+    /// The value's byte length.
+    pub value_len: usize,
+}
+
+/// One response, as the header defines it.
+///
+/// The host allocates this (usually on the stack) and the module fills it in. Every pointer inside
+/// belongs to the module until the host calls the module's `response_free`.
+#[repr(C)]
+pub struct AbiResponse {
+    /// How the request ended; one of the `OUTCOME_*` values.
+    pub outcome: c_int,
+    /// The HTTP status.
+    pub status: c_int,
+    /// The body, or NULL when empty.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+    /// The header array, or NULL when there are none.
+    pub headers: *mut AbiHeader,
+    /// How many headers `headers` holds.
+    pub header_count: usize,
+    /// The interpreter's own log lines, newline-joined.
+    pub log: *const c_char,
+    /// The log's byte length.
+    pub log_len: usize,
+    /// Non-zero when the interpreter recorded a fatal error.
+    pub had_fatal: c_int,
+    /// Module-private bookkeeping. The host must treat it as opaque.
+    pub owner: *mut std::ffi::c_void,
+}
+
+impl Default for AbiResponse {
+    fn default() -> Self {
+        // A zeroed response is the documented "nothing here yet" value, and the module's
+        // `response_free` is required to accept it, so `Default` is the correct shape rather than a
+        // convenience.
+        AbiResponse {
+            outcome: OUTCOME_OK,
+            status: 0,
+            body: std::ptr::null(),
+            body_len: 0,
+            headers: std::ptr::null_mut(),
+            header_count: 0,
+            log: std::ptr::null(),
+            log_len: 0,
+            had_fatal: 0,
+            owner: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// What the module is, filled by the module's `identity` entry point.
+#[repr(C)]
+#[derive(Default, Debug)]
+pub struct ModuleIdentity {
+    /// The ABI the module implements.
+    pub abi_version: c_int,
+    /// Non-zero when an interpreter is actually linked in.
+    pub linked: c_int,
+    /// Non-zero when the interpreter can serve concurrent requests.
+    pub thread_safe: c_int,
+    /// The interpreter's own module API number, which extensions must match.
+    pub module_api: c_int,
+    /// The language, e.g. `php`. Not NUL-terminated.
+    pub language: *const c_char,
+    /// The language's byte length.
+    pub language_len: usize,
+    /// The version, e.g. `8.5.13`. Not NUL-terminated.
+    pub version: *const c_char,
+    /// The version's byte length.
+    pub version_len: usize,
+}
+
+/// What a host passes to start an engine. A NULL pointer means "all defaults".
+#[repr(C)]
+pub struct AbiConfig {
+    /// Extra interpreter configuration lines, `"key=value\n…"`.
+    pub ini: *const c_char,
+    /// The configuration's byte length.
+    pub ini_len: usize,
+    /// Receives the interpreter's log lines. Must not call back in and must not unwind.
+    pub log: Option<extern "C" fn(*const c_char, usize)>,
+}
+
+/// The function table a module exports.
+///
+/// Resolved once, completely, at load. A missing entry point is a load error rather than a failure
+/// discovered with a request's state already live.
+///
+/// # Safety of the stored pointers
+///
+/// Each field is a function that lives in the module's shared object. Calling one after the library
+/// is unloaded is undefined behaviour, which is why [`crate::LoadedModule`] owns the library and the
+/// table together and never exposes the table without it.
+#[derive(Clone, Copy)]
+pub struct LanguageModule {
+    pub abi_version: unsafe extern "C" fn() -> c_int,
+    pub identity: unsafe extern "C" fn(*mut ModuleIdentity) -> c_int,
+    pub start: unsafe extern "C" fn(*const AbiConfig) -> c_int,
+    pub stop: unsafe extern "C" fn() -> c_int,
+    pub thread_attach: unsafe extern "C" fn() -> c_int,
+    pub thread_detach: unsafe extern "C" fn(),
+    pub execute: unsafe extern "C" fn(*const AbiRequest, *mut AbiResponse) -> c_int,
+    pub response_free: unsafe extern "C" fn(*mut AbiResponse),
+    pub last_error: unsafe extern "C" fn() -> *const c_char,
+}
+
+impl std::fmt::Debug for LanguageModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LanguageModule { … nine entry points … }")
+    }
+}
+
+/// The module's own explanation for its last failure.
+///
+/// # Safety
+///
+/// `module` must be live, and this must be called on the thread that made the failing call: the ABI
+/// documents `last_error` as thread-local.
+pub unsafe fn last_error(module: &LanguageModule) -> String {
+    // SAFETY: the ABI documents this as never NULL and valid until the next failing call.
+    let ptr = unsafe { (module.last_error)() };
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Ask a module what it is.
+///
+/// # Safety
+///
+/// `module` must be live.
+pub unsafe fn identity(module: &LanguageModule) -> Result<Identified, String> {
+    let mut raw = ModuleIdentity::default();
+    // SAFETY: `raw` is a valid, writable struct.
+    let rc = unsafe { (module.identity)(&mut raw) };
+    if rc != OK {
+        return Err(unsafe { last_error(module) });
+    }
+
+    // SAFETY: the module owns these buffers for the process's life, and `raw` describes them.
+    let language = unsafe { text(raw.language, raw.language_len) }.to_owned();
+    // SAFETY: as above.
+    let version = unsafe { text(raw.version, raw.version_len) }.to_owned();
+
+    Ok(Identified {
+        abi_version: raw.abi_version,
+        linked: raw.linked != 0,
+        thread_safe: raw.thread_safe != 0,
+        module_api: raw.module_api,
+        language,
+        version,
+    })
+}
+
+/// A module's identity, as owned Rust values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identified {
+    /// The ABI the module implements.
+    pub abi_version: c_int,
+    /// Whether an interpreter is actually linked in.
+    pub linked: bool,
+    /// Whether the interpreter can serve concurrent requests.
+    pub thread_safe: bool,
+    /// The interpreter's module API number.
+    pub module_api: c_int,
+    /// The language name, e.g. `php`.
+    pub language: String,
+    /// The language version, e.g. `8.5.13`.
+    pub version: String,
+}
+
+/// Read a `(ptr, len)` string the module owns.
+///
+/// # Safety
+///
+/// `ptr` must be valid for `len` bytes, or NULL with a zero length.
+pub unsafe fn text<'a>(ptr: *const c_char, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    // SAFETY: the caller promised the range.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes).unwrap_or("<not utf-8>")
+}
+
+// ---------------------------------------------------------------------------
+// Borrowed, checked views of a request and a response
+// ---------------------------------------------------------------------------
+
+/// One request, with every buffer owned by the caller for the duration of the call.
+///
+/// This is the safe way to build an [`AbiRequest`]: it holds the `CString`/`Vec` allocations the raw
+/// pointers refer to, so the pointers cannot outlive their data and the request cannot be sent with
+/// a dangling field.
+pub struct RequestView {
+    method: std::ffi::CString,
+    uri: std::ffi::CString,
+    query: std::ffi::CString,
+    content_type: Option<std::ffi::CString>,
+    cookie: Option<std::ffi::CString>,
+    body: Vec<u8>,
+    script: std::ffi::CString,
+    /// Parallel allocations for the server pairs, so the pointers into them stay valid.
+    server: Vec<(std::ffi::CString, std::ffi::CString)>,
+    pairs: Vec<AbiPair>,
+    raw: AbiRequest,
+}
+
+impl std::fmt::Debug for RequestView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestView")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            // The body is deliberately summarised: a debug print of a 30 MiB upload is not useful,
+            // and an unbounded `Debug` impl is how a log line becomes an outage.
+            .field("body_len", &self.body.len())
+            .field("server", &self.server.len())
+            .finish()
+    }
+}
+
+impl RequestView {
+    /// Start building a request. `method`, `uri` and `script` are set by their builder methods; the
+    /// rest default to absent, which is what the ABI means by them.
+    #[must_use]
+    pub fn builder() -> RequestBuilder {
+        RequestBuilder::default()
+    }
+}
+
+/// Build a [`RequestView`] field by field.
+///
+/// A builder rather than a nine-argument constructor: the fields are independently optional and two of
+/// them are easy to transpose (a URI and a query string are both `&str`), so a positional call site is
+/// one silent argument swap away from serving the wrong path. Named methods make that a compile error.
+#[derive(Default)]
+pub struct RequestBuilder {
+    method: String,
+    uri: String,
+    query: String,
+    content_type: Option<String>,
+    cookie: Option<String>,
+    body: Vec<u8>,
+    script: String,
+    server: Vec<(String, String)>,
+    timeout_seconds: u64,
+}
+
+impl RequestBuilder {
+    /// The HTTP method.
+    #[must_use]
+    pub fn method(mut self, method: &str) -> Self {
+        self.method = method.to_string();
+        self
+    }
+
+    /// The path, without a query string.
+    #[must_use]
+    pub fn uri(mut self, uri: &str) -> Self {
+        self.uri = uri.to_string();
+        self
+    }
+
+    /// The raw query string, without the leading `?`.
+    #[must_use]
+    pub fn query(mut self, query: &str) -> Self {
+        self.query = query.to_string();
+        self
+    }
+
+    /// `Content-Type`, or absent when the request has no body to parse.
+    #[must_use]
+    pub fn content_type(mut self, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_string());
+        self
+    }
+
+    /// The raw `Cookie` header value.
+    #[must_use]
+    pub fn cookie(mut self, cookie: &str) -> Self {
+        self.cookie = Some(cookie.to_string());
+        self
+    }
+
+    /// The whole request body.
+    #[must_use]
+    pub fn body(mut self, body: &[u8]) -> Self {
+        self.body = body.to_vec();
+        self
+    }
+
+    /// The absolute path of the script or entry point.
+    #[must_use]
+    pub fn script(mut self, script: &str) -> Self {
+        self.script = script.to_string();
+        self
+    }
+
+    /// One `$_SERVER`-style entry.
+    #[must_use]
+    pub fn server(mut self, name: &str, value: &str) -> Self {
+        self.server.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Every `$_SERVER`-style entry at once.
+    #[must_use]
+    pub fn server_pairs(mut self, server: &[(&str, &str)]) -> Self {
+        self.server.extend(
+            server
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
+        self
+    }
+
+    /// The wall-clock budget in seconds. Zero, the default, means no limit.
+    #[must_use]
+    pub fn timeout_seconds(mut self, seconds: u64) -> Self {
+        self.timeout_seconds = seconds;
+        self
+    }
+
+    /// Build the view, borrowing every buffer for as long as it lives.
+    ///
+    /// # Errors
+    ///
+    /// The field name, when it contains an interior NUL and therefore cannot cross the ABI.
+    pub fn build(self) -> Result<RequestView, &'static str> {
+        let method = std::ffi::CString::new(self.method).map_err(|_| "method")?;
+        let uri = std::ffi::CString::new(self.uri).map_err(|_| "uri")?;
+        let query = std::ffi::CString::new(self.query).map_err(|_| "query")?;
+        let content_type = self
+            .content_type
+            .map(std::ffi::CString::new)
+            .transpose()
+            .map_err(|_| "content_type")?;
+        let cookie = self
+            .cookie
+            .map(std::ffi::CString::new)
+            .transpose()
+            .map_err(|_| "cookie")?;
+        let script = std::ffi::CString::new(self.script).map_err(|_| "script")?;
+
+        let server_owned: Vec<(std::ffi::CString, std::ffi::CString)> = self
+            .server
+            .iter()
+            .map(|(name, value)| {
+                Ok((
+                    std::ffi::CString::new(name.as_str()).map_err(|_| "server")?,
+                    std::ffi::CString::new(value.as_str()).map_err(|_| "server")?,
+                ))
+            })
+            .collect::<Result<_, &'static str>>()?;
+
+        let mut view = RequestView {
+            method,
+            uri,
+            query,
+            content_type,
+            cookie,
+            body: self.body.clone(),
+            script,
+            pairs: Vec::with_capacity(server_owned.len()),
+            server: server_owned,
+            raw: AbiRequest {
+                method: std::ptr::null(),
+                method_len: 0,
+                uri: std::ptr::null(),
+                uri_len: 0,
+                query: std::ptr::null(),
+                query_len: 0,
+                content_type: std::ptr::null(),
+                content_type_len: 0,
+                cookie: std::ptr::null(),
+                cookie_len: 0,
+                body: std::ptr::null(),
+                body_len: 0,
+                script: std::ptr::null(),
+                script_len: 0,
+                server: std::ptr::null(),
+                server_count: 0,
+                timeout_seconds: 0,
+            },
+        };
+        // The pairs point into `server`, so they are built after it is complete and never resized.
+        view.pairs = view
+            .server
+            .iter()
+            .map(|(name, value)| AbiPair {
+                name: name.as_ptr(),
+                name_len: name.as_bytes().len(),
+                value: value.as_ptr(),
+                value_len: value.as_bytes().len(),
+            })
+            .collect();
+        view.refresh();
+        // Zero is the interpreter's own "no limit", so it is stored as zero rather than converted to
+        // a deadline that would fire immediately.
+        view.raw.timeout_seconds = c_long::try_from(self.timeout_seconds).unwrap_or(c_long::MAX);
+        Ok(view)
+    }
+}
+
+impl RequestView {
+    /// Point the raw struct at the owned buffers.
+    ///
+    /// Called by [`RequestBuilder::build`] and by nothing else: every field is derived from a buffer
+    /// that is already in place, so this is the one place the mapping lives.
+    fn refresh(&mut self) {
+        self.raw.method = self.method.as_ptr();
+        self.raw.method_len = self.method.as_bytes().len();
+        self.raw.uri = self.uri.as_ptr();
+        self.raw.uri_len = self.uri.as_bytes().len();
+        self.raw.query = self.query.as_ptr();
+        self.raw.query_len = self.query.as_bytes().len();
+        // NULL stays NULL: the ABI distinguishes "no body to parse" from an empty content type.
+        self.raw.content_type = self
+            .content_type
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr());
+        self.raw.content_type_len = self
+            .content_type
+            .as_ref()
+            .map_or(0, |value| value.as_bytes().len());
+        self.raw.cookie = self
+            .cookie
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr());
+        self.raw.cookie_len = self
+            .cookie
+            .as_ref()
+            .map_or(0, |value| value.as_bytes().len());
+        self.raw.body = if self.body.is_empty() {
+            std::ptr::null()
+        } else {
+            self.body.as_ptr().cast()
+        };
+        self.raw.body_len = self.body.len();
+        self.raw.script = self.script.as_ptr();
+        self.raw.script_len = self.script.as_bytes().len();
+        self.raw.server = if self.pairs.is_empty() {
+            std::ptr::null()
+        } else {
+            self.pairs.as_ptr()
+        };
+        self.raw.server_count = self.pairs.len();
+    }
+
+    /// Set the wall-clock budget, in seconds. Zero means no limit.
+    pub fn with_timeout_seconds(mut self, seconds: u64) -> Self {
+        self.raw.timeout_seconds = c_long::try_from(seconds).unwrap_or(c_long::MAX);
+        self
+    }
+
+    /// The raw struct the module reads. Valid only while `self` is alive.
+    #[must_use]
+    pub fn as_raw(&self) -> &AbiRequest {
+        &self.raw
+    }
+}
+
+/// A response the module filled in, copied out and then freed.
+///
+/// Copying is not wasteful here: the module's buffers are reused by the next request on the same
+/// lane, so handing out a slice into them would produce a response that changes under its reader.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResponseView {
+    /// How the request ended; one of the `OUTCOME_*` values.
+    pub outcome: c_int,
+    /// The HTTP status.
+    pub status: c_int,
+    /// The response body.
+    pub body: Vec<u8>,
+    /// Headers in the order the interpreter produced them, repeats preserved.
+    pub headers: Vec<ResponseHeader>,
+    /// The interpreter's own log lines.
+    pub log: String,
+    /// Whether the interpreter recorded a fatal error.
+    pub had_fatal: bool,
+}
+
+impl ResponseView {
+    /// Whether the body can be delivered as-is.
+    ///
+    /// False for a bailout, whose body is truncated: delivering it would hand a client a page that
+    /// stops mid-sentence with a 200-shaped shape.
+    #[must_use]
+    pub fn body_is_trustworthy(&self) -> bool {
+        self.outcome != OUTCOME_BAILOUT
+    }
+
+    /// The first value of `name`, compared case-insensitively.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+            .map(|header| header.value.as_str())
+    }
+
+    /// Copy a response out of a module's buffers and free them.
+    ///
+    /// # Safety
+    ///
+    /// `response` must have been filled by the module's `execute`, and `module` must be the live
+    /// module that filled it. This consumes the response: the module's `response_free` runs before it
+    /// returns, so a caller must not free it again.
+    pub unsafe fn take(module: &LanguageModule, response: &mut AbiResponse) -> Self {
+        // SAFETY: the caller's contract, restated above.
+        let view = unsafe {
+            ResponseView {
+                outcome: response.outcome,
+                status: response.status,
+                body: slice_of(response.body, response.body_len).to_vec(),
+                headers: (0..response.header_count)
+                    .map(|index| {
+                        let header = &*response.headers.add(index);
+                        ResponseHeader {
+                            name: text(header.name, header.name_len).to_owned(),
+                            value: text(header.value, header.value_len).to_owned(),
+                        }
+                    })
+                    .collect(),
+                log: text(response.log, response.log_len).to_owned(),
+                had_fatal: response.had_fatal != 0,
+            }
+        };
+        // SAFETY: filled by `execute` and not yet freed.
+        unsafe { (module.response_free)(response) };
+        view
+    }
+}
+
+/// One response header, as owned Rust values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseHeader {
+    /// The header name, as the interpreter produced it.
+    pub name: String,
+    /// The header value. Repeats are separate entries rather than a joined string.
+    pub value: String,
+}
+
+/// The status of a running module, for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleStatus {
+    /// Who the module is.
+    pub identity: Identified,
+    /// Whether `start` has been called and has not been stopped.
+    pub running: bool,
+}
+
+/// Copy a `(ptr, len)` byte range.
+///
+/// # Safety
+///
+/// `ptr` must be valid for `len` bytes, or NULL with a zero length.
+unsafe fn slice_of<'a>(ptr: *const c_char, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The layout assertions. They are the Rust half of the contract: the C half is a
+    /// `_Static_assert` in the header, compiled by the module's build.
+    #[test]
+    fn the_abi_structs_have_the_layout_the_header_declares() {
+        use std::mem::{offset_of, size_of};
+
+        // `AbiRequest`: sixteen fields, and the offsets a C compiler would choose on a 64-bit target.
+        assert_eq!(offset_of!(AbiRequest, method), 0);
+        assert_eq!(offset_of!(AbiRequest, method_len), 8);
+        assert_eq!(offset_of!(AbiRequest, uri), 16);
+        assert_eq!(offset_of!(AbiRequest, uri_len), 24);
+        assert_eq!(offset_of!(AbiRequest, query), 32);
+        assert_eq!(offset_of!(AbiRequest, query_len), 40);
+        assert_eq!(offset_of!(AbiRequest, content_type), 48);
+        assert_eq!(offset_of!(AbiRequest, content_type_len), 56);
+        assert_eq!(offset_of!(AbiRequest, cookie), 64);
+        assert_eq!(offset_of!(AbiRequest, cookie_len), 72);
+        assert_eq!(offset_of!(AbiRequest, body), 80);
+        assert_eq!(offset_of!(AbiRequest, body_len), 88);
+        assert_eq!(offset_of!(AbiRequest, script), 96);
+        assert_eq!(offset_of!(AbiRequest, script_len), 104);
+        assert_eq!(offset_of!(AbiRequest, server), 112);
+        assert_eq!(offset_of!(AbiRequest, server_count), 120);
+        assert_eq!(offset_of!(AbiRequest, timeout_seconds), 128);
+
+        assert_eq!(offset_of!(AbiPair, value), 16);
+        assert_eq!(size_of::<AbiPair>(), 32);
+        assert_eq!(offset_of!(AbiHeader, value), 16);
+        assert_eq!(size_of::<AbiHeader>(), 32);
+
+        // `AbiResponse`: five words of scalars, then the header pointer and count, the log, and the
+        // owner.
+        assert_eq!(offset_of!(AbiResponse, outcome), 0);
+        assert_eq!(offset_of!(AbiResponse, status), 4);
+        assert_eq!(offset_of!(AbiResponse, body), 8);
+        assert_eq!(offset_of!(AbiResponse, body_len), 16);
+        assert_eq!(offset_of!(AbiResponse, headers), 24);
+        assert_eq!(offset_of!(AbiResponse, header_count), 32);
+        assert_eq!(offset_of!(AbiResponse, log), 40);
+        assert_eq!(offset_of!(AbiResponse, log_len), 48);
+        assert_eq!(offset_of!(AbiResponse, had_fatal), 56);
+        assert_eq!(offset_of!(AbiResponse, owner), 64);
+    }
+
+    #[test]
+    fn the_return_codes_match_the_header() {
+        // A spot check rather than a full restatement: the numbers are the header's, and a drift in
+        // any of them would be a silent misclassification rather than a crash.
+        assert_eq!(OK, 0);
+        assert_eq!(ERR_NOT_STARTED, -1);
+        assert_eq!(ERR_NO_ENGINE, -8);
+        assert_eq!(OUTCOME_OK, 0);
+        assert_eq!(OUTCOME_EXIT, -2);
+        assert_eq!(OUTCOME_TIMEOUT, -4);
+    }
+
+    #[test]
+    fn a_request_view_borrows_everything_it_needs() {
+        let view = RequestView::builder()
+            .method("POST")
+            .uri("/index.php")
+            .query("a=1")
+            .content_type("text/plain")
+            .cookie("session=abc")
+            .body(b"hello")
+            .script("/srv/app/index.php")
+            .server_pairs(&[("REQUEST_METHOD", "POST"), ("REMOTE_ADDR", "127.0.0.1")])
+            .build()
+            .unwrap();
+
+        let raw = view.as_raw();
+        // SAFETY: the view owns these buffers and is alive for the whole test.
+        unsafe {
+            assert_eq!(text(raw.method, raw.method_len), "POST");
+            assert_eq!(text(raw.uri, raw.uri_len), "/index.php");
+            assert_eq!(text(raw.query, raw.query_len), "a=1");
+            assert_eq!(text(raw.content_type, raw.content_type_len), "text/plain");
+            assert_eq!(text(raw.cookie, raw.cookie_len), "session=abc");
+            assert_eq!(slice_of(raw.body, raw.body_len), b"hello");
+            assert_eq!(text(raw.script, raw.script_len), "/srv/app/index.php");
+            assert_eq!(raw.server_count, 2);
+            let pairs = std::slice::from_raw_parts(raw.server, raw.server_count);
+            assert_eq!(text(pairs[0].name, pairs[0].name_len), "REQUEST_METHOD");
+            assert_eq!(text(pairs[0].value, pairs[0].value_len), "POST");
+        }
+    }
+
+    #[test]
+    fn an_absent_content_type_stays_null_rather_than_becoming_empty() {
+        // The distinction the ABI keeps: NULL means "no body to parse", an empty string does not.
+        let view = RequestView::builder()
+            .method("GET")
+            .uri("/")
+            .script("/srv/app/index.php")
+            .build()
+            .unwrap();
+        assert!(view.as_raw().content_type.is_null());
+        assert!(view.as_raw().cookie.is_null());
+        assert!(view.as_raw().body.is_null());
+        assert!(view.as_raw().server.is_null());
+        assert_eq!(view.as_raw().server_count, 0);
+    }
+
+    #[test]
+    fn a_nul_in_a_field_is_refused_by_name() {
+        let err = RequestView::builder()
+            .method("GET")
+            .uri("/a\0b")
+            .script("/srv/index.php")
+            .build()
+            .unwrap_err();
+        assert_eq!(err, "uri");
+    }
+
+    #[test]
+    fn a_zero_timeout_means_no_limit() {
+        let view = RequestView::builder()
+            .method("GET")
+            .uri("/")
+            .script("/srv/index.php")
+            .build()
+            .unwrap();
+        assert_eq!(
+            view.as_raw().timeout_seconds,
+            0,
+            "zero must reach the interpreter as its own 'no limit', not as a deadline"
+        );
+    }
+
+    #[test]
+    fn a_timeout_is_carried_as_seconds() {
+        let view = RequestView::builder()
+            .method("GET")
+            .uri("/")
+            .script("/srv/index.php")
+            .timeout_seconds(30)
+            .build()
+            .unwrap();
+        assert_eq!(view.as_raw().timeout_seconds, 30);
+    }
+
+    #[test]
+    fn a_truncated_body_is_not_trustworthy() {
+        let bailout = ResponseView {
+            outcome: OUTCOME_BAILOUT,
+            body: b"partial".to_vec(),
+            ..Default::default()
+        };
+        assert!(!bailout.body_is_trustworthy());
+
+        let completed = ResponseView {
+            outcome: OUTCOME_OK,
+            body: b"whole".to_vec(),
+            ..Default::default()
+        };
+        assert!(completed.body_is_trustworthy());
+    }
+
+    #[test]
+    fn a_header_lookup_ignores_case_and_keeps_repeats() {
+        let response = ResponseView {
+            headers: vec![
+                ResponseHeader {
+                    name: "Set-Cookie".to_string(),
+                    value: "a=1".to_string(),
+                },
+                ResponseHeader {
+                    name: "SET-COOKIE".to_string(),
+                    value: "b=2".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        // Two cookies must stay two headers; joining them is how one cookie disappears.
+        assert_eq!(response.headers.len(), 2);
+        assert_eq!(response.header("set-cookie"), Some("a=1"));
+        assert_eq!(response.header("content-type"), None);
+    }
+}

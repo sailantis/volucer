@@ -190,7 +190,8 @@ impl Config {
             ),
             BackendConfig::External(_)
             | BackendConfig::SpawnCgi(_)
-            | BackendConfig::Upstream(_) => return None,
+            | BackendConfig::Upstream(_)
+            | BackendConfig::EmbeddedLanguage(_) => return None,
         };
         // The proto half first, because it is the one that is *not* in the file: an entry that has
         // not been expanded yet (a configuration built by hand, in a test) grants nothing, which is

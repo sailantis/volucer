@@ -2,12 +2,12 @@
 
 Backends connect Volucer to the application that handles a request. Choose the backend
 that matches how your application runs: as a persistent Volucer worker, a FastCGI service,
-or an HTTP server. PHP, Python, Ruby, and other runtimes can all be served through the
-appropriate backend.
+an HTTP server, or an interpreter loaded into this process. PHP, Python, Ruby, and other
+runtimes can all be served through the appropriate backend.
 
-## The five kinds
+## The six kinds
 
-Set `kind` in `[backends.<name>]` to choose one of five backend types:
+Set `kind` in `[backends.<name>]` to choose one of six backend types:
 
 | `kind` | What it is | State between requests | Platforms |
 |---|---|---|---|
@@ -16,6 +16,7 @@ Set `kind` in `[backends.<name>]` to choose one of five backend types:
 | `external` | An already-running FastCGI server (`php-fpm`, or anything else) | Reset by the backend, per request | Linux, macOS |
 | `spawn_cgi` | FastCGI processes volucer starts — `php-cgi`, or any command | Reset by the backend, per request | all — **required on Windows** |
 | `upstream` | An HTTP origin: Node, Go, Python, Ruby | The origin's own business | all |
+| `embedded_language` | An interpreter loaded into the Volucer process itself, through a native module | Reset by the interpreter, per request | all |
 
 ## Choosing one
 
@@ -34,6 +35,12 @@ by the application server: PHP's SAPI for `php-cgi` and `php-fpm`, or the releva
 framework for a `spawn_cgi` `command`.
 
 If your application already serves HTTP, use `upstream` to relay requests to it.
+
+If per-request reset is all you need and the transport itself is the cost, use
+`embedded_language`: it removes the socket, the pipe and the frame, and measured
+**245,013 rps at p50 2.80 ms** against 205,289 at 3.27 ms through one local proxy hop and
+122,687 at 5.73 ms for `attach`. See [`embedded_language`](#embedded_language) for what it
+gives up — the short version is crash isolation.
 
 Backends can be combined in one Volucer instance. Routes select the backend for each
 request; for example, the default can use a persistent worker while `/legacy` uses
@@ -840,7 +847,7 @@ many sockets while using no worker slots for delivery.
 
 ## Large responses: what each backend does
 
-A 1 GB download does not behave the same way on all five backends, and the difference is worth
+A 1 GB download does not behave the same way on every backend, and the difference is worth
 knowing before choosing one for an application that serves files.
 
 | Backend | Request body | Response body | A 1 GB download |
@@ -849,6 +856,7 @@ knowing before choosing one for an application that serves files.
 | `spawn_cgi` | buffered | relayed above `stream_threshold_bytes` | ✅ 64 KiB records, relayed |
 | `external` (php-fpm) | buffered | relayed above `stream_threshold_bytes` | ✅ 64 KiB records, relayed |
 | `worker` | buffered, but a multipart file part is spooled to disk as it arrives | relayed when the worker streams | ✅ forwarded chunk by chunk |
+| `embedded_language` | buffered | buffered | ❌ one allocation for the whole body |
 | static files | n/a | streams | ✅ 64 KiB reads, ranges supported |
 
 The two FastCGI kinds **relay** a response larger than
@@ -863,6 +871,11 @@ SDK does this for a generator — and the server answers the head before the bod
 each frame as it arrives. A worker that declares a length keeps exactly the behaviour it had: the
 response is buffered, length-checked and compressible. Which one an answer is belongs to the
 application, so one route can stream an export while another returns a page.
+
+**An embedded interpreter buffers both directions**, and that is the ABI rather than a choice: one
+call takes one body and returns one body, so a 1 GB download costs a 1 GB allocation inside the module.
+Streaming this path would need a second entry point that hands back bytes as they are produced, which is
+a later step and must be measured before it is promised.
 
 The request direction is asymmetric, and the asymmetry is worth knowing before sizing a deployment.
 An `upstream` origin streams because it is an HTTP server reading its own socket; a CGI backend
@@ -933,6 +946,85 @@ Disabling certificate verification would encrypt traffic without verifying the s
 identity. If an internal deployment intentionally does not use TLS verification, use an
 `http://` origin over a trusted local connection rather than an apparently secure but
 unverified TLS connection.
+
+## `embedded_language`
+
+The interpreter runs **inside the Volucer process**, loaded at startup from a native module:
+`volucer_php.so` on Linux, `volucer_php.dll` on Windows, `volucer_php.dylib` on macOS. This is
+the `mod_php` shape, and it is the only backend here that removes the transport hop — a request
+is handed to a shared library through a versioned C ABI and its answer comes back in memory.
+
+```toml
+[backends.app]
+kind = "embedded_language"
+module = "plugins/php-8.5/volucer_php.so"
+ini = '''
+extension_dir=plugins/php-8.5/ext
+opcache.enable=1
+'''
+request_timeout_ms = 30000
+lanes = 16
+```
+
+| Key | Meaning |
+|---|---|
+| `module` | The native module. Absolute, or relative to this configuration file |
+| `ini` | Interpreter configuration lines, applied **before** the engine starts |
+| `request_timeout_ms` | The budget, handed to the interpreter as its own execution limit. Required, and `0` is refused |
+| `lanes` | How many requests may run at once. Absent means one per logical CPU |
+| `env` | Environment variables the interpreter sees, merged under `[server] env` |
+| `strip_headers` | Request headers this backend must never receive |
+
+**`ini` is applied at start, and that is the only moment it can be.** `extension_dir`,
+`opcache.*` and `error_log` are `PHP_INI_SYSTEM` directives: a module that accepted them later
+would be accepting them and ignoring them. Measured ? `ini_set('extension_dir', ?)` returns
+`false`, and a `dl()` afterwards fails with `Temporary module name should contain only filename`
+because the engine looked where it was started with.
+
+### Why the deadline is the interpreter's
+
+A lane is a thread inside an interpreter and it cannot be cancelled. `pthread_cancel` against one
+is a crash, and abandoning it would leave the interpreter's per-thread state allocated with no
+thread to own it. So the budget travels *into* the interpreter, where it becomes the engine's own
+execution limit and unwinds the request through machinery that already exists ? producing a real
+error page rather than a vanished lane.
+
+### One interpreter per process, and it is a hard rule
+
+An embedded runtime owns process-global state: its module and allocator registries, SAPI
+callbacks, signal and timeout handlers, compile caches, thread-local resources and extension
+lookup. Two in one address space would have to share all of it, and the failure mode is not a
+clean error ? it is one engine's extension resolving symbols against the other.
+
+So `Config::validate` refuses a second `embedded_language` backend, by name, before anything
+starts. That is a process-level constraint rather than a packaging one: a deployment that needs
+two versions runs two listeners, or uses `attach`/`worker` for the second.
+
+`dlmopen` on glibc can give two engines separate link maps and it is not the answer ? Linux only,
+and it does not make extension loading, signal handlers or native dependencies per-engine.
+
+### What it gives up
+
+**Crash isolation.** An interpreter bailout, an `exit()` and a timeout are all contained and
+arrive as a response ? that is the ABI's job. A native extension that segfaults takes the listener
+with it, exactly as it would with `mod_php`, and recovery is the service manager's. This is the
+trade, not a defect, and `volucer check` says so for any deployment that chooses it.
+
+WebSocket endpoints are refused on this kind for a related reason: a lane executes one request and
+returns it to the pool, so there is nothing holding a connection's state between frames.
+
+### Where the module comes from
+
+The PHP module is built and shipped by the
+[plugin repository](https://github.com/sailantis/volucer-php-plugin), one package per PHP version
+and target. Volucer's binary contains no PHP headers, no PHP libraries and no reference to a PHP
+version: it loads a module and asks it what it is.
+
+The loader ? `dlopen` with global visibility, the ABI check, complete symbol resolution and the
+safe request/response types ? is `crates/volucer-module` in this repository. It is
+language-neutral by construction: it knows a request, a response and a versioned ABI, and nothing
+about PHP. Its own tests run against a fixture module this workspace builds, so they need no
+interpreter on any platform.
 
 ## The `kind` you cannot use
 

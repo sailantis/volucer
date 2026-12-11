@@ -25,3 +25,6 @@ rustc-ice-*.txt
 .vscode/
 temp/
 .git-commit-msg.tmp
+
+# a scratch commit-message file, never a source file
+msg.txt

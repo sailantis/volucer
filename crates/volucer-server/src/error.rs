@@ -99,6 +99,15 @@ pub enum ServerError {
         source: volucer_worker::WorkerError,
     },
 
+    /// An embedded language module refused to run a request.
+    ///
+    /// Its own variant rather than a [`ServerError::Worker`]: there is no socket and no protocol here, so
+    /// an `FcgiError` would describe a transport that does not exist. The module's own sentence is what
+    /// names the cause — a bad script path, an engine that went away, a panic contained by the ABI — and
+    /// it is carried verbatim because it is the only text that can.
+    #[error("backend {backend:?} interpreter refused the request: {reason}")]
+    Embedded { backend: String, reason: String },
+
     /// A job could not be handed back to its pipeline.
     ///
     /// **Its own variant rather than a driver error passed through**, because the two are different
