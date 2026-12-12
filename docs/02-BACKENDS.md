@@ -1526,6 +1526,40 @@ is the whole remaining gap in the call — and the hand-off, which the conc=8 nu
 majority of latency but is *not* what makes `per_request` slower than `worker` (worker has the same
 hand-off and is faster). Those are different problems and should not be fixed in one change.
 
+### The script phase, isolated: it is the request environment, not the lifecycle
+
+The phase timer pointed at the script, so the next step was to remove the script from the equation.
+Same four arms, same concurrency, once against the framework page and once against a `<?php echo`
+page — so the difference between the two columns is exactly what an application's boot costs:
+
+| per-lane rps | framework page | trivial page | cost of the boot |
+|---|---:|---:|---:|
+| ePHPm `per_request` | 1,955 | 3,181 | 1,226 → **0.31 ms per request** |
+| this backend `per_request` | 1,525 | 2,442 | 917 → **0.36 ms per request** |
+| ePHPm `worker` | 3,729 | 3,685 | ~0, as designed |
+| this backend `worker` | 3,207 | 3,193 | ~0, as designed |
+
+Read the two `per_request` rows together and the conclusion is unavoidable: **both stacks pay about
+the same boot per request** (0.31 against 0.36 ms, a 17% difference), and both `worker` rows confirm
+the boot is zero when it is moved out of the request.
+
+**So `per_request`'s deficit against ePHPm is not a bootstrapping problem at all.** It is the *same*
+deficit as `worker`'s: ~0.88×, present at equal concurrency, with the boot removed from both sides.
+The gap is one thing — the cost around the interpreter — and the mode is a second, much larger
+variable (2.1× here, and 2.4× for ePHPm) that happens to dominate whenever an application has a boot.
+
+**This also corrects the framing of the `per_request` comparison in the table above.** The 0.69–0.75×
+figure was measured when the arms were effectively oversubscribed; at equal concurrency with a real
+application the honest number is **0.78×**, and against a trivial page it is a wash at low concurrency
+(0.95× at 4 lanes, 0.76–0.77× at 8 and 12). `per_request` scales worse than ePHPm's, which is the
+concurrency-scaling defect already described, not a per-request one.
+
+**Refuted along the way, each by measurement rather than argument:** the Zend MM allocator
+(`USE_ZEND_ALLOC=0` makes it *worse*, 252 µs against 204 µs of CPU per request); the PHP lifecycle
+(startup plus shutdown are 12–14 µs and barely differ between the two pages); and the request
+environment (18 `$_SERVER` entries against ePHPm's 20, 417 bytes against 444 — near-identical, so
+`$_SERVER` construction is not it either).
+
 ### A table that was wrong, and how
 
 An earlier version of this section showed ePHPm's `per_request` at **124,103 / 225,080** and beating
