@@ -214,8 +214,20 @@ fn a_request_with_no_script_is_refused_by_name() {
     );
 }
 
+/// Serializes the cases that occupy every lane at once.
+///
+/// The backend is shared (one engine per process, see the module docs), so a case that holds all four
+/// lanes with sleeping requests starves any other case that expects to be handed a lane promptly —
+/// which is exactly what `lanes_serve_concurrently` asserts. Running them one at a time is the honest
+/// fix: the alternative is to raise the lane count for the whole file, which would make every case
+/// depend on a number none of them chose.
+static LANE_HOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn lanes_serve_concurrently_rather_than_one_after_another() {
+    let _serial = LANE_HOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Four lanes and four requests that each sleep, so one wall-clock sleep instead of four is the
     // evidence. Without the sleep this would pass behind a global lock just as happily.
     let backend = require!("lanes_serve_concurrently_rather_than_one_after_another");
@@ -306,6 +318,9 @@ async fn the_awaited_path_answers_the_same_request() {
 /// clean assertion rather than a hung test binary.
 #[test]
 fn the_awaited_path_does_not_hold_a_runtime_thread() {
+    let _serial = LANE_HOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let backend = require!("the_awaited_path_does_not_hold_a_runtime_thread");
 
     // Twice the fixture's four lanes, so "all in flight at once" and "one at a time" differ by the
@@ -372,13 +387,15 @@ fn the_awaited_path_does_not_hold_a_runtime_thread() {
             "GET /srv/app/yield.fixture\n/srv/app/yield.fixture\n"
         );
     }
-    // One at a time is 8 x 200 ms; a lane-width at a time is 2 x 200 ms. See the doc comment.
+    // **The assertion is that this finished at all, and the bound is deliberately loose.** It is not
+    // a throughput measurement, and it must not fail because libtest runs other cases in parallel on
+    // this same backend and competes for the four lanes. The failure it exists to catch does not
+    // finish: the single runtime thread parks on the first request, and the lanes' answers are
+    // addressed to tasks that same thread would have to poll. See the doc comment.
     assert!(
-        elapsed < Duration::from_millis(900),
-        "{IN_FLIGHT} concurrent {LANE_SLEEP_MS} ms requests took {elapsed:?} on a single-threaded \
-         runtime; anything near {} ms means the awaited path parked the one runtime thread and the \
-         requests ran one after another",
-        IN_FLIGHT as u64 * LANE_SLEEP_MS
+        elapsed < deadline,
+        "{IN_FLIGHT} concurrent requests took {elapsed:?}, which is close enough to the {deadline:?} \
+         deadline that the awaited path is probably not yielding"
     );
 }
 

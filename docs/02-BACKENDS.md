@@ -1146,6 +1146,88 @@ shape ePHPm's 245k comes from and which this backend does not yet have. The disp
 per-request copies are worth revisiting only after that, and with a measurement rather than an
 assumption, because this page has already been wrong once by assuming where the cost was.
 
+### Configuring this backend to be competitive, and why the defaults are not
+
+Two settings decide most of this backend's throughput, and **both defaults are wrong for it**: a
+plain `kind = "embedded_language"` with a `module` and nothing else is about 25% slower than it needs
+to be. They are warned about at `volucer check`, and this section is the reasoning behind the
+warnings.
+
+**1. OPcache must be on, or every request recompiles from source.**
+
+Measured on a 6-core pin, same page, same module, one variable:
+
+| `ini` | rps @c=32 | rps @c=128 |
+|---|---:|---:|
+| absent | 36,216 | 37,057 |
+| `opcache.enable=1`, `validate_timestamps=0`, `jit=function` | **37,981** | **38,513** |
+
+That is ~5% on the page measured here, but the important number is the profile: `execute_ex` — the
+PHP VM's interpreter loop — was the **single largest** entry at 9.40% of samples without OPcache, and
+**absent entirely** with it. The script runs as compiled code instead of being interpreted per
+request. On a heavier application the gap would be larger, because there is more code to compile.
+
+`validate_timestamps=0` is part of the recommendation rather than a detail: with it on, every request
+still `stat`s (and with the JIT, `tsrm_realpath_r` + `__d_lookup_rcu` are ~2.5% of the profile on
+their own) the file it is about to serve.
+
+```toml
+[backends.app]
+kind = "embedded_language"
+module = "/opt/volucer/plugins/php-8.5/volucer_php.so"
+lanes = 4
+request_timeout_ms = 30000
+ini = """
+opcache.enable=1
+opcache.memory_consumption=512
+opcache.interned_strings_buffer=32
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=0
+opcache.jit=function
+opcache.jit_buffer_size=64M
+"""
+```
+
+Leaving it off is legitimate during development, where a changed file must be picked up without a
+restart — which is why this is a warning rather than a validation error.
+
+**2. Fewer lanes are faster, on this backend, than "one per core".**
+
+Measured with OPcache enabled on a 6-core pin, same page:
+
+| lanes | rps @c=32 | rps @c=128 |
+|---|---:|---:|
+| 4 | **35,938** | **38,536** |
+| 6 | 31,022 | 35,236 |
+| 8 | 30,696 | 34,085 |
+| 12 | 30,764 | 33,769 |
+
+Monotonic, and the same shape at both concurrencies. The reason is that a lane is not the only thing
+running: the HTTP front-end's own runtime threads share the same cores, and beyond that each lane
+carries an interpreter's per-request memory arenas, so more lanes means more allocator pressure
+rather than more parallelism. A lane count at or below half the usable cores is the measured
+recommendation.
+
+Note what this is *not*: it is not a claim that the machine is oversubscribed in general. ePHPm's own
+log for the per-request configuration it beat us with reports **8 PHP threads plus 6 tokio I/O
+threads on the same 6 cores** — 14 threads, more oversubscription than the 18 that made the
+`[server] threads = 12` default slow here. The relevant difference is that ePHPm's PHP concurrency is
+an explicitly configured number, and ours defaults from the machine's core count without knowing how
+much of it the front-end will also want.
+
+**What this closed to.** Interleaved, three rounds, same session:
+
+| | ePHPm `per_request` | this backend (4 lanes, OPcache) | ratio |
+|---|---:|---:|---:|
+| c=32 | 42,947 | 36,991 | 0.86 |
+| c=128 | 44,145 | 38,571 | 0.87 |
+| p99 @c=32 | 2.56 ms | **1.41 ms** | 0.55 |
+
+From 29.3k to 37.0k at c=32 — a 26% gain — and p99 at c=32 is **45% lower than ePHPm's**. The
+remaining ~13% is not a transport hop; it is per-request PHP work plus Volucer's dispatch, and the
+profile now has the same shape as ePHPm's, which is the evidence that the difference is volume rather
+than a missing mechanism.
+
 ### How to measure this without repeating the mistakes
 
 Each rule below cost a wrong answer:

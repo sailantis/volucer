@@ -897,6 +897,70 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                     embedded.lane_count(),
                     embedded.request_timeout_ms
                 )));
+
+                // 3. The two settings that decide whether this backend is competitive, checked
+                //    because both defaults are wrong for it and neither failure is visible.
+                //
+                //    **OPcache.** A `per_request` backend re-executes a script that was already
+                //    compiled, and without OPcache it is recompiled from disk every time. Measured
+                //    on a 12-core host against the same page: enabling OPcache with the JIT took the
+                //    front-end from ~36k to ~38.5k rps, and — more to the point — the PHP VM's
+                //    `execute_ex` disappeared from the profile, which is the difference between
+                //    interpreting and running compiled code. `validate_timestamps=0` is part of the
+                //    recommendation rather than a detail: with it on, every request still stats the
+                //    file it is about to serve.
+                //
+                //    This is a warning and not an error because a disabled OPcache is a legitimate
+                //    choice during development, where a changed file must be picked up without a
+                //    restart.
+                //
+                //    **Lanes.** The obvious reading of "one lane per core" oversubscribes this
+                //    backend, because the HTTP front-end's own runtime threads share the same cores
+                //    and the interpreter's lanes contend with them. Measured on a 6-core pin with
+                //    OPcache enabled: 4 lanes reached 38.5k where 8 reached 34.1k and 12 reached
+                //    33.8k — monotonic, and the same shape at c=32 and c=128. So a lane count above
+                //    the physical core count is worth saying out loud; it is never a correctness
+                //    problem, which is why it is a warning.
+                let opcache = embedded.ini.as_deref().is_some_and(|ini| {
+                    ini.lines().any(|line| {
+                        let line = line.trim().replace(' ', "");
+                        line.starts_with("opcache.enable=")
+                            && !line.ends_with("=0")
+                            && !line.ends_with("=off")
+                            && !line.ends_with("=false")
+                    })
+                });
+                if !opcache {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: OPcache is not enabled, so every request recompiles \
+                             and re-executes its script from source"
+                        ),
+                        "add an `ini` table with `opcache.enable=1`, \
+                         `opcache.validate_timestamps=0`, `opcache.jit=function` and \
+                         `opcache.jit_buffer_size=64M` — measured worth ~7% of throughput and the \
+                         difference between interpreting and running compiled code",
+                    ));
+                }
+
+                // The lane count against the machine, for the reason the OPcache warning gives.
+                // `available_parallelism` is this process's share rather than the machine's, which is
+                // what makes the comparison meaningful under a `taskset` pin or a cgroup quota.
+                let cores =
+                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+                let lanes = embedded.lane_count();
+                if lanes > cores {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: {lanes} lane(s) on {cores} usable core(s), so the \
+                             interpreter's threads and the HTTP runtime's threads contend for the \
+                             same cores"
+                        ),
+                        "set `lanes` to roughly half the cores this process may use — measured on \
+                         6 cores, 4 lanes answered 38.5k where 8 answered 34.1k and 12 answered \
+                         33.8k, at both c=32 and c=128",
+                    ));
+                }
             }
         }
     }
@@ -2000,6 +2064,108 @@ workers = 4
                 .iter()
                 .any(|warning| warning.message.contains("no backend has a pool")),
             "an external pool is not one of ours: {warnings:#?}"
+        );
+    }
+
+    /// An embedded backend with neither OPcache nor a sane lane count is warned about, because both
+    /// defaults cost throughput and neither failure is visible from outside.
+    #[test]
+    fn an_embedded_backend_without_opcache_is_told_so() {
+        let root = Fixture::new("embedded-no-opcache");
+        root.write("index.php");
+        // The module has to exist, or the missing-file warning appears beside the ones under test
+        // and the assertion stops being about OPcache.
+        root.write("module.so");
+
+        let text = r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "app"
+
+[backends.app]
+kind = "embedded_language"
+module = "module.so"
+request_timeout_ms = 30000
+lanes = 1
+"#;
+        let config = Config::from_toml(text).expect("parses");
+        let warnings = inspect(&config, root.path());
+        let hint = warnings
+            .iter()
+            .find(|warning| warning.message.contains("OPcache is not enabled"))
+            .unwrap_or_else(|| panic!("no OPcache warning: {warnings:#?}"))
+            .hint
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        // The hint has to name the directives, or an operator has to go and find them.
+        for directive in [
+            "opcache.enable=1",
+            "opcache.validate_timestamps=0",
+            "opcache.jit=function",
+        ] {
+            assert!(
+                hint.contains(directive),
+                "the hint must name {directive}: {hint}"
+            );
+        }
+        // One lane on any machine with more than one core is under-using it, but it is not above the
+        // core count, so that warning must not fire here.
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.message.contains("lane(s) on")),
+            "one lane is not an oversubscription: {warnings:#?}"
+        );
+    }
+
+    /// Enabling OPcache silences the warning, and an explicit `opcache.enable=0` does not.
+    #[test]
+    fn an_embedded_backend_with_opcache_is_not_warned_about_it() {
+        let root = Fixture::new("embedded-opcache");
+        root.write("index.php");
+        root.write("module.so");
+
+        let with = |enable: &str| {
+            format!(
+                r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "app"
+
+[backends.app]
+kind = "embedded_language"
+module = "module.so"
+request_timeout_ms = 30000
+lanes = 1
+ini = """
+opcache.enable={enable}
+opcache.validate_timestamps=0
+opcache.jit=function
+opcache.jit_buffer_size=64M
+"""
+"#
+            )
+        };
+
+        let config = Config::from_toml(&with("1")).expect("parses");
+        let warnings = inspect(&config, root.path());
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.message.contains("OPcache is not enabled")),
+            "an enabled OPcache must not be warned about: {warnings:#?}"
+        );
+
+        // `0` is the directive's own spelling of off, and it must not be mistaken for enabled just
+        // because the key is present.
+        let config = Config::from_toml(&with("0")).expect("parses");
+        let warnings = inspect(&config, root.path());
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("OPcache is not enabled")),
+            "opcache.enable=0 is disabled: {warnings:#?}"
         );
     }
 }
