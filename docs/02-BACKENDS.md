@@ -1003,6 +1003,42 @@ two versions runs two listeners, or uses `attach`/`worker` for the second.
 `dlmopen` on glibc can give two engines separate link maps and it is not the answer ? Linux only,
 and it does not make extension loading, signal handlers or native dependencies per-engine.
 
+### Why the engine is built thread-safe, and why NTS-plus-fork is not the answer
+
+The lanes are OS threads in this process, so the engine must be ZTS. That invites an obvious
+alternative — **use the non-thread-safe build and `fork()` a pool of children**, which is what
+`php-fpm` and Apache `mod_php`'s prefork MPM do, and which would let a lane be a process rather
+than a thread. It is worth stating plainly why this is not worth building here, because the
+reasoning is not about performance.
+
+**Thread safety is not measurably expensive.** Same source tree, same configure flags, the only
+difference `--enable-zts`, running the same application's dispatch 300 times with the JIT on:
+
+| build | best µs per dispatch |
+|---|---:|
+| NTS (8.5.11, distro) | 2.41 |
+| ZTS (8.5.13, same tree and flags as the module) | 2.37 |
+
+Indistinguishable, and the ZTS build is nominally the faster of the two. So there is no throughput
+argument for NTS.
+
+**What prefork would actually buy and cost.**
+
+- *Bought:* crash isolation, since a segfaulting extension takes one child; and one engine per
+  process is no longer a constraint, so several PHP versions could run side by side.
+- *Cost:* the response has to leave the child to reach the socket the client is on, which
+  reintroduces exactly the hop this backend exists to remove — the same hop the measurements above
+  show is worth 13–26%. It also means an IPC protocol, a supervisor, and the same problem `attach`
+  already solves.
+- *Already available:* the crash isolation and multi-version properties are what `attach`,
+  `external` and `worker` provide today, and `volucer-php-host` is the planned version of it. A
+  prefork mode would be a fourth mechanism for a property three backends already have.
+
+Verified rather than assumed, because it was the one thing that could have made prefork cheaper than
+it looks: a forked child **does** inherit an initialised OPcache and JIT (`opcache_get_status`
+reports both enabled in the child), so a prefork design would not pay a recompilation cost per child.
+The reason not to build it is the hop it reintroduces, not a missing capability.
+
 ### What it gives up
 
 **Crash isolation.** An interpreter bailout, an `exit()` and a timeout are all contained and
