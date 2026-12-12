@@ -39,6 +39,7 @@
 use std::ffi::{c_int, c_void, CString};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use volucer_module::abi::{AbiWorkerOps, AbiWorkerPair, AbiWorkerRequest, AbiWorkerResponse};
 use volucer_module::LoadedModule;
@@ -403,6 +404,7 @@ pub(super) fn run_lane(
     shared: Arc<Shared>,
     entrypoint: &std::path::Path,
     ready: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    timeout: Duration,
 ) {
     // SAFETY: registering before the first request on this thread, as the ABI requires.
     let rc = unsafe { (module.functions().thread_attach)() };
@@ -430,6 +432,7 @@ pub(super) fn run_lane(
 
     // The path must survive the whole call: the module keeps it for the resident request's
     // `SG(request_info).path_translated`.
+    let entrypoint_path = entrypoint.to_path_buf();
     let entrypoint = match CString::new(entrypoint.to_string_lossy().as_bytes()) {
         Ok(path) => path,
         Err(_) => {
@@ -492,7 +495,21 @@ pub(super) fn run_lane(
     // The lane is gone, so the pool has one fewer. Recorded rather than merely logged: the concurrency the
     // configuration promised is now a fiction, and `check`/status has to be able to say so.
     shared.lanes_lost.fetch_add(1, Ordering::Relaxed);
+    shared.live.fetch_sub(1, Ordering::AcqRel);
 
     // SAFETY: this thread attached above, and detaches exactly once, here.
     unsafe { (module.functions().thread_detach)() };
+
+    // Hand the slot to a fresh lane. Detaching first is deliberate: the replacement gets its own thread
+    // and its own registration, and this one must not leave an interpreter attachment behind for it to
+    // inherit. `replace_lane` refuses once the pool is closing, so a drain never gains a lane.
+    let entrypoint = Arc::new(entrypoint_path);
+    super::replace_lane(
+        index,
+        &module,
+        &shared,
+        volucer_core::config::EmbeddedMode::Worker,
+        &Some(entrypoint),
+        timeout,
+    );
 }

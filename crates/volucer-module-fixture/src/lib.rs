@@ -23,6 +23,7 @@
 //! - `VOLUCER_FIXTURE_UNLINKED=1` — report no interpreter.
 //! - `VOLUCER_FIXTURE_UNSAFE=1` — report that the interpreter is not thread safe.
 //! - `VOLUCER_FIXTURE_START_FAILS=1` — refuse `vm_start`, with an explanation.
+//! - `VOLUCER_FIXTURE_WORKER_ENDS_AFTER=N` — end the worker loop after N requests on a lane.
 //!
 //! They are read through a process-global, so a test that changes one must run in its own process
 //! (`cargo test --test module` does this per test binary, and the loader's own tests set them before
@@ -510,6 +511,17 @@ pub unsafe extern "C" fn vm_worker_run(
 
     let mut served: usize = 0;
     loop {
+        // **A lane that ends its loop on purpose.** `VOLUCER_FIXTURE_WORKER_ENDS_AFTER=N` returns the
+        // documented "end your loop" once this lane has answered N requests, which is the only way to
+        // exercise lane replacement without a real interpreter crashing. Each lane counts its own
+        // `served`, so a replacement starts from zero and can be told apart from its predecessor.
+        let end_after: usize = std::env::var("VOLUCER_FIXTURE_WORKER_ENDS_AFTER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        if end_after > 0 && served >= end_after {
+            return VM_OUTCOME_OK;
+        }
         let mut raw = std::mem::MaybeUninit::<VmWorkerRequest>::zeroed();
         // SAFETY: `raw` is writable and the host's contract is to fill it and answer 1/0/negative.
         let taken = unsafe { take(raw.as_mut_ptr(), ops.context) };

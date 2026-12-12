@@ -239,7 +239,23 @@ pub(crate) struct Shared {
     /// Only a worker lane can reach this: a per-request lane loops until the pool closes. Recorded rather
     /// than merely logged, because the concurrency the configuration promised is now a fiction and a
     /// status reader has to be able to see that instead of inferring it from a throughput drop.
+    ///
+    /// **Cumulative, not current.** A lane that ends and is replaced has still been lost once, so this
+    /// only ever climbs; [`Self::lanes_live`] is the one that says how many are serving now.
     lanes_lost: AtomicUsize,
+    /// Lanes currently registered with the interpreter.
+    ///
+    /// Maintained separately from `lanes_lost` because the two answer different questions and one cannot
+    /// be derived from the other: a replaced lane is both lost-once and live-now, so `lanes - lanes_lost`
+    /// would report a healthy pool as permanently shrunken.
+    live: AtomicUsize,
+    /// Whether a lane ending should be replaced by a fresh one.
+    ///
+    /// Worker lanes only: a resident application can be rebooted from scratch, while a per-request lane
+    /// that ends is a defect this pool cannot repair. Set at construction and cleared for ever the first
+    /// time the pool closes, so a replacement can never race a shutdown and start a lane for a backend
+    /// that is already draining.
+    replacements: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct Queue {
@@ -292,6 +308,110 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Start one lane and hand back the channel it reports its registration on.
+///
+/// # Why this takes a boxed entrypoint
+///
+/// A worker lane's entrypoint has to outlive the lane's whole resident-request loop, and a replacement
+/// lane starts up to an hour after the pool did, so the string cannot be borrowed from the caller's
+/// stack. It is shared as an `Arc<Path>`, which is also what makes the startup path and the replacement
+/// path able to use one function instead of two that have to be kept in step.
+fn spawn_lane(
+    index: usize,
+    module: &Arc<LoadedModule>,
+    shared: &Arc<Shared>,
+    mode: volucer_core::config::EmbeddedMode,
+    entrypoint: Option<Arc<std::path::PathBuf>>,
+    timeout: Duration,
+) -> std::result::Result<mpsc::Receiver<std::result::Result<(), String>>, String> {
+    let lane_module = Arc::clone(module);
+    let lane_shared = Arc::clone(shared);
+    let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
+    std::thread::Builder::new()
+        .name(format!("{}-lane-{index}", shared.name))
+        .spawn(move || match (mode, entrypoint) {
+            (volucer_core::config::EmbeddedMode::Worker, Some(entrypoint)) => {
+                worker::run_lane(
+                    index,
+                    lane_module,
+                    lane_shared,
+                    &entrypoint,
+                    ready_tx,
+                    timeout,
+                );
+            }
+            // The per-request arm, and the worker arm's fallback, which cannot happen: `start`
+            // only reaches here with `Worker` after resolving an entrypoint.
+            _ => run_lane(index, lane_module, lane_shared, timeout, ready_tx),
+        })
+        .map_err(|err| format!("could not start interpreter lane {index}: {err}"))?;
+    Ok(ready_rx)
+}
+
+/// Replace a worker lane whose loop ended, so promised concurrency is not silently lost.
+///
+/// # Why a replacement is unconditional here
+///
+/// A resident application that has drained, called `exit()`, or bailed out is not a lane this pool can
+/// repair: its interpreter thread state is gone. But the configuration promised `lanes` of them, and a
+/// pool that quietly runs one fewer converts an application bug into a permanent capacity loss that
+/// nothing reports. So the lane is replaced — and `lanes_lost` is still incremented, because a
+/// restart that is invisible is its own problem.
+///
+/// # Why this cannot start a lane after shutdown
+///
+/// `replacements` is cleared by [`close`] under the same lock that sets `closing`, and re-checked here
+/// under that lock before anything is spawned. A pool being drained therefore never gains a lane, which
+/// would otherwise be a thread parked on a queue nobody will ever fill.
+fn replace_lane(
+    index: usize,
+    module: &Arc<LoadedModule>,
+    shared: &Arc<Shared>,
+    mode: volucer_core::config::EmbeddedMode,
+    entrypoint: &Option<Arc<std::path::PathBuf>>,
+    timeout: Duration,
+) {
+    {
+        let queue = lock(&shared.queue);
+        if queue.closing || !shared.replacements.load(Ordering::Acquire) {
+            return;
+        }
+    }
+    let entrypoint = entrypoint.clone();
+    // The name is derived from the lane index rather than a fresh counter, so a replacement is
+    // recognisable in a thread dump as the successor of the lane it stands in for.
+    match spawn_lane(index, module, shared, mode, entrypoint, timeout) {
+        Ok(ready_rx) => match ready_rx.recv() {
+            Ok(Ok(())) => {
+                shared.live.fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    backend = %shared.name,
+                    lane = index,
+                    "worker lane was replaced after its loop ended; its application state is new, and it \
+                     booted again"
+                );
+            }
+            Ok(Err(reason)) => tracing::error!(
+                backend = %shared.name,
+                lane = index,
+                "worker lane could not be replaced: {reason}; the pool now runs one lane fewer than \
+                 configured"
+            ),
+            Err(_) => tracing::error!(
+                backend = %shared.name,
+                lane = index,
+                "worker lane replacement died before it reported its registration; the pool now runs \
+                 one lane fewer than configured"
+            ),
+        },
+        Err(reason) => tracing::error!(
+            backend = %shared.name,
+            lane = index,
+            "{reason}; the pool now runs one lane fewer than configured"
+        ),
+    }
 }
 
 impl EmbeddedPool {
@@ -374,15 +494,21 @@ impl EmbeddedPool {
             in_flight: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             lanes_lost: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            // Only a worker lane has state worth rebuilding. A per-request lane that ends is a defect,
+            // and replacing it would hide the defect behind a loop of fresh threads.
+            replacements: std::sync::atomic::AtomicBool::new(
+                config.mode == volucer_core::config::EmbeddedMode::Worker,
+            ),
         });
 
         // A worker lane runs a fixed entrypoint, resolved once against the configuration's directory
         // rather than per request, because a worker's script is chosen by the operator and does not
         // change while the process runs.
-        let entrypoint = match config.mode {
+        let entrypoint: Option<Arc<std::path::PathBuf>> = match config.mode {
             volucer_core::config::EmbeddedMode::Worker => {
                 let raw = config.entrypoint.as_deref().unwrap_or_default();
-                Some(config.resolve_entrypoint(base_dir, raw))
+                Some(Arc::new(config.resolve_entrypoint(base_dir, raw)))
             }
             volucer_core::config::EmbeddedMode::PerRequest => None,
         };
@@ -393,45 +519,40 @@ impl EmbeddedPool {
         // module's own explanation of which registration was refused.
         let mut spawned = 0;
         for index in 0..lanes {
-            let lane_module = Arc::clone(&owner_module);
-            let lane_shared = Arc::clone(&shared);
-            let lane_entrypoint = entrypoint.clone();
-            let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
-            let handle = std::thread::Builder::new()
-                .name(format!("{name}-lane-{index}"))
-                .spawn(move || match (mode, lane_entrypoint) {
-                    (volucer_core::config::EmbeddedMode::Worker, Some(entrypoint)) => {
-                        worker::run_lane(index, lane_module, lane_shared, &entrypoint, ready_tx);
+            match spawn_lane(
+                index,
+                &owner_module,
+                &shared,
+                mode,
+                entrypoint.clone(),
+                timeout,
+            ) {
+                Ok(ready_rx) => match ready_rx.recv() {
+                    Ok(Ok(())) => {
+                        shared.live.fetch_add(1, Ordering::AcqRel);
                     }
-                    // The per-request arm, and the worker arm's fallback, which cannot happen: `start`
-                    // only reaches here with `Worker` after resolving an entrypoint.
-                    _ => run_lane(index, lane_module, lane_shared, timeout, ready_tx),
-                });
-            if let Err(err) = handle {
-                close(&shared);
-                let _ = stop_tx.send(());
-                return Err(bad(format!(
-                    "could not start interpreter lane {index}: {err}"
-                )));
+                    Ok(Err(reason)) => {
+                        // The lanes already up are told to close, so a half-started pool does not leave
+                        // threads behind a listener that is about to exit anyway.
+                        close(&shared);
+                        let _ = stop_tx.send(());
+                        return Err(bad(reason));
+                    }
+                    Err(_) => {
+                        close(&shared);
+                        let _ = stop_tx.send(());
+                        return Err(bad(format!(
+                            "interpreter lane {index} died before it reported its registration"
+                        )));
+                    }
+                },
+                Err(err) => {
+                    close(&shared);
+                    let _ = stop_tx.send(());
+                    return Err(bad(err));
+                }
             }
             spawned += 1;
-            match ready_rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(reason)) => {
-                    // The lanes already up are told to close, so a half-started pool does not leave
-                    // threads behind a listener that is about to exit anyway.
-                    close(&shared);
-                    let _ = stop_tx.send(());
-                    return Err(bad(reason));
-                }
-                Err(_) => {
-                    close(&shared);
-                    let _ = stop_tx.send(());
-                    return Err(bad(format!(
-                        "interpreter lane {index} died before it reported its registration"
-                    )));
-                }
-            }
         }
 
         tracing::info!(
@@ -489,6 +610,15 @@ impl EmbeddedPool {
     #[must_use]
     pub fn lanes_lost(&self) -> usize {
         self.shared.lanes_lost.load(Ordering::Relaxed)
+    }
+
+    /// Lanes currently registered with the interpreter.
+    ///
+    /// The promise minus the unreplaced losses: a lane that ended and was replaced counts as live again,
+    /// which is exactly why this is not `lanes - lanes_lost`.
+    #[must_use]
+    pub fn lanes_live(&self) -> usize {
+        self.shared.live.load(Ordering::Acquire)
     }
 
     /// Requests the module refused outright since startup.
@@ -586,6 +716,9 @@ impl Drop for EmbeddedPool {
 fn close(shared: &Shared) {
     let mut queue = lock(&shared.queue);
     queue.closing = true;
+    // Cleared under the same lock that sets `closing`, which is what stops a lane that is already in
+    // `replace_lane` from starting a successor for a pool that is being drained.
+    shared.replacements.store(false, Ordering::Release);
     // A waiting caller gets a closed channel, which it reports as a stopped backend rather than as a
     // timeout — the two are different operator problems.
     queue.jobs.clear();

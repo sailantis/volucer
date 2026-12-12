@@ -1588,10 +1588,43 @@ surprising result to be explained — it is a contradiction to be investigated.
 - You need more than one PHP version in one process. That is one engine per process, which is why
   `worker`/`attach`/`upstream` exist.
 
-A lane whose loop ends — a drain, an `exit()` between requests, or a bailout — is not replaced. The
-module reports how it ended, the lane thread exits, and `EmbeddedPool::lanes_lost` records it: the
-concurrency the configuration promised is then lower than it says, and a status reader should be able
-to see that rather than infer it from a throughput drop.
+### When a lane ends, it is replaced
+
+A lane whose loop ends — an application that drains, an `exit()` between requests, or a bailout — is
+**replaced by a fresh lane on the slot it leaves**, and `EmbeddedPool::lanes_lost` records the event as
+well, because a restart that nobody can see is its own kind of failure.
+
+Three details make that safe rather than merely convenient:
+
+- **The replacement is a new thread with a new interpreter registration.** A resident request that
+  bailed out leaves thread-level state that cannot be repaired, so the dying lane detaches before its
+  successor attaches. The successor boots the entrypoint again, which is why its application state is
+  new — an operator relying on in-process warm state should know that a lane failure costs one bootstrap.
+- **It happens on the dying lane's own thread, before the next request.** A pool that only rebuilt a
+  lane when a request found none would put a cold boot on that request's latency; this way the pool is
+  whole again first. The test `a_lane_is_replaced_promptly_rather_than_on_the_next_request` asserts the
+  successor has registered before the next request is sent.
+- **It can never race a drain.** The "replace" flag is cleared under the same lock that sets `closing`,
+  and re-checked under that lock before anything is spawned, so a pool being shut down never gains a
+  lane that would park on a queue nobody will fill.
+
+`per_request` lanes are not replaced: they loop until the pool closes, so a per-request lane that ends
+is a defect this pool cannot repair, and quietly respawning it would hide that behind a loop of fresh
+threads.
+
+Two gauges report the consequences, because one cannot be derived from the other:
+
+| metric | meaning |
+|---|---|
+| `rr_http_embedded_lanes` | lanes the configuration promised |
+| `rr_http_embedded_lanes_live` | lanes registered with the interpreter right now |
+| `rr_http_embedded_refused_total` | requests the module refused outright |
+
+`lanes_lost` is **cumulative**, so a healthy pool with a flapping lane shows a climbing loss count and
+an unchanged live count. That pair is the signal: losses rising *while* live stays at the promised
+count is replacement working. Live below the promise means a replacement failed, and the log carries the
+module's reason.
+
 
 
 

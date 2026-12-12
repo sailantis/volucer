@@ -916,6 +916,32 @@ impl Backend {
         }
     }
 
+    /// How many lanes this backend still has, for an embedded one; `None` for every other kind.
+    ///
+    /// Exposed on the backend rather than only on the pool because a test and a status reader both hold
+    /// a `Backend`, and neither should have to match on the variant to ask a question this backend asks
+    /// itself.
+    #[must_use]
+    pub fn embedded_lanes_live(&self) -> Option<usize> {
+        match self {
+            Backend::Embedded { pool, .. } => Some(pool.lanes_live()),
+            _ => None,
+        }
+    }
+
+    /// How many lanes an embedded backend has lost to a loop that ended, replacement included.
+    ///
+    /// Non-zero on a healthy pool is normal in worker mode — a lane that drains or bails out is replaced,
+    /// and this is the record of it. What it must not do is keep climbing while `embedded_lanes_live`
+    /// stays below the configured count, which is a pool that cannot rebuild a lane.
+    #[must_use]
+    pub fn embedded_lanes_lost(&self) -> Option<usize> {
+        match self {
+            Backend::Embedded { pool, .. } => Some(pool.lanes_lost()),
+            _ => None,
+        }
+    }
+
     /// Whether this backend runs the application rather than interpreting a path.
     ///
     /// A worker is told the request's `script_filename` but does not switch file on it:
@@ -1293,6 +1319,13 @@ impl Backend {
                     "rr_http_embedded_lanes",
                     &[("backend", name.as_str())],
                     pool.lanes() as f64,
+                );
+                // The promise and the fact, as two gauges rather than one: a pool that lost a lane and
+                // could not replace it would otherwise look healthy on the only lane gauge there is.
+                registry.gauge_set(
+                    "rr_http_embedded_lanes_live",
+                    &[("backend", name.as_str())],
+                    pool.lanes_live() as f64,
                 );
                 registry.counter_add(
                     "rr_http_embedded_refused_total",
