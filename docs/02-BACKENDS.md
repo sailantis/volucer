@@ -1694,6 +1694,81 @@ The tell should have been the shape rather than the digits: a worker boots once 
 bootstrap once, so a `per_request` arm outrunning a `worker` arm at matched concurrency is not a
 surprising result to be explained — it is a contradiction to be investigated.
 
+### The tail in worker mode: where it is, and what it is not
+
+The end-to-end table above leaves one honest difference: at c=128 this backend's p50 is *better* than
+ePHPm's (0.92 against 0.95 ms) while its **p99 is worse** (2.38 against 1.87). A rate comparison hides
+that, so it was investigated on its own, and it turned out to be a different problem from every one this
+page has recorded so far.
+
+**First, it is stable and it is real.** Rotating which arm runs first across three rounds, both arms on
+all 12 cores so neither is starved:
+
+| | rps | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|
+| ePHPm `worker` | 151,735 | 0.78 ms | 1.14 ms | 1.68–1.75 ms |
+| this backend `worker` | 150,882 | **0.77 ms** | 1.19 ms | **1.97–2.02 ms** |
+| a static file, no interpreter | 230,481 | 0.48 ms | 0.78 ms | 1.50–1.58 ms |
+
+Equal rate, equal-or-better median, worse tail — and the static arm proves the front-end alone is not
+the source, since with no backend at all it reaches 230k at a *lower* p99 than either.
+
+**Second, it is not execution, and it is not lane capacity.** A temporary phase instrument in the request
+path (an env-gated histogram, measured and then reverted) split each request into four spans at 8 lanes,
+c=128:
+
+| span | p50 | p90 | p99 |
+|---|---:|---:|---:|
+| queue wait, from submit to a lane taking it | 146 µs | 367 µs | 597 µs |
+| execution, lane taking it to answer handed back | 15 µs | 32 µs | 75 µs |
+| wake, from answer ready to the caller resuming | 24 µs | 145 µs | 393 µs |
+| **total inside the backend** | **166 µs** | **389 µs** | **630 µs** |
+
+**The interpreter is 75 µs at p99.** Nine tenths of the backend's own tail is the two spans on either
+side of it — waiting to be picked up, and waiting to be resumed after the answer already exists. Both are
+scheduling, and neither is arithmetic that can be optimised away.
+
+Four measurements pin down what it is **not**:
+
+- **Not lane capacity.** 4, 6 and 8 lanes at c=128 gave p99 2.43, 2.33 and 2.34 ms — flat. Adding lanes
+  changes throughput (120k → 128k) and barely touches the tail, so requests are not waiting because no
+  lane exists.
+- **Not runtime thread count, and this one is the interesting result.** 8, 16, 32 and 64 runtime threads
+  gave p99 2.33, **2.78**, **2.86**, **2.96 ms** — monotonically *worse*. More threads means more of them
+  contending for 12 cores, which confirms the direction of the mechanism even though it does not explain
+  the whole gap.
+- **Not CPU saturation.** This is the measurement that rules out the obvious explanation, because the
+  obvious explanation has the wrong sign: measured through `utime+stime` per completed request, **this
+  backend uses 59–60 µs of CPU per request and ePHPm uses 70 µs**. We do 15% *less* work and still have
+  the fatter tail, so it is not "we are closer to the ceiling".
+- **Not the front-end.** Volucer proxying to the *same* ePHPm as an `upstream` is far worse — 70,215 rps
+  at p99 4.0 ms — so Volucer's front-end is not what costs the embedded path its tail. The embedded path
+  does better than that through a different code path entirely.
+
+**The mechanism, stated as a mechanism rather than a conclusion.** ePHPm has no shared hot lock in the
+request path: one thread serves one connection, so a thread the scheduler deschedules delays only its own
+client. This backend has a single mutex around the job queue, and every runtime thread submitting and
+every lane taking work acquires it. The instrument measured that lock directly: **at p90 it is acquired
+in 0 µs, and at p99 submission waits 534 µs and a lane waits 356 µs**, and in one 10 s run it counted
+5,390 submissions and 3,369 lane takes that waited a millisecond or more. That distribution — most
+instants, a heavy tail — is a lock *convoy*: a holder descheduled mid-critical-section, and every other
+thread waiting a full scheduler slice for a mutex that is otherwise free. With ~20 threads on 12 cores
+that is reachable, and it explains why adding threads made it worse rather than better.
+
+**What this means for the remaining work, and what it deliberately does not.** The tail is a scheduling
+artefact of *how this backend multiplexes*, not a cost of embedding PHP — the interpreter is 75 µs at p99
+and total CPU is below ePHPm's. Removing it means removing the shared lock from the hot path (a
+per-lane submission queue, or a lock-free exchange), which is a change to lane admission rather than to
+the module, the ABI, or the engine. It is worth doing for the latency it recovers; it is **not** a reason
+to doubt the design, and the throughput comparison — parity at c=64, ahead at c=128 — does not depend on
+it.
+
+**Two hypotheses this refuted along the way, both of which looked right:** that the tail was the
+oversubscription of two thread sets (8 lanes plus N runtime threads) on 8 pinned cores — relieving it
+across all 12 cores improved p99 from 2.34 to 1.97 ms and throughput from 128k to 150k, but a
+4-lane run on 8 cores still showed p99 2.43 ms, so oversubscription is a contributor and not the cause;
+and that it was queue depth, which more runtime threads should have relieved and instead made worse.
+
 ### When not to use it
 
 - The application was written for `php-fpm` and holds no state between requests. `per_request` is
