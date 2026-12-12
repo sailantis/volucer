@@ -30,6 +30,7 @@
 
 pub mod params;
 pub mod response;
+pub mod worker;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -60,11 +61,11 @@ extern "C" fn log_sink(message: *const std::ffi::c_char, len: usize) {
 }
 
 /// One request and where its answer goes.
-struct Job {
-    request: volucer_fcgi::Request,
+pub(crate) struct Job {
+    pub(crate) request: volucer_fcgi::Request,
     /// Filled exactly once by whichever lane ran the job. Dropped when the pool closes without running it,
     /// which is how a waiting caller learns it will never get an answer.
-    reply: Completion,
+    pub(crate) reply: Completion,
 }
 
 /// The lane's half of one request's answer.
@@ -88,12 +89,12 @@ struct Job {
 /// for the synchronous callers, and [`Waiter`] is a `Future` the async callers `.await`. The lane
 /// fills it from a plain OS thread with no runtime in sight, which is why this cannot simply be a
 /// `tokio::sync::oneshot` — that would put a runtime requirement on the lane side of the boundary.
-struct Completion {
+pub(crate) struct Completion {
     inner: Arc<CompletionInner>,
 }
 
 /// A request's answer, awaited rather than parked on.
-struct Waiter {
+pub(crate) struct Waiter {
     inner: Arc<CompletionInner>,
 }
 
@@ -223,7 +224,7 @@ impl std::future::Future for Waiter {
 }
 
 /// What the lanes and the handle share.
-struct Shared {
+pub(crate) struct Shared {
     name: String,
     /// The queue and the counters a caller decides on.
     queue: Mutex<Queue>,
@@ -233,9 +234,15 @@ struct Shared {
     in_flight: AtomicUsize,
     /// Requests the module refused outright — a server fault rather than the application's.
     refused: AtomicUsize,
+    /// Lanes whose loop ended and were not replaced.
+    ///
+    /// Only a worker lane can reach this: a per-request lane loops until the pool closes. Recorded rather
+    /// than merely logged, because the concurrency the configuration promised is now a fiction and a
+    /// status reader has to be able to see that instead of inferring it from a throughput drop.
+    lanes_lost: AtomicUsize,
 }
 
-struct Queue {
+pub(crate) struct Queue {
     jobs: std::collections::VecDeque<Job>,
     /// Lanes parked and ready to take work.
     idle: usize,
@@ -251,6 +258,9 @@ pub struct EmbeddedPool {
     shared: Arc<Shared>,
     /// How many lanes were started, so a diagnostic can state the ceiling.
     lanes: usize,
+    /// Which way this pool drives the interpreter. Fixed for the pool's life: a resident application
+    /// cannot become a per-request one without tearing the engine down.
+    mode: volucer_core::config::EmbeddedMode,
     /// The stop channel for the owner thread, taken by the first `shutdown`.
     stop: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// Set once, so `shutdown` is idempotent — the dispatcher may call it twice.
@@ -363,7 +373,20 @@ impl EmbeddedPool {
             ready: Condvar::new(),
             in_flight: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
+            lanes_lost: AtomicUsize::new(0),
         });
+
+        // A worker lane runs a fixed entrypoint, resolved once against the configuration's directory
+        // rather than per request, because a worker's script is chosen by the operator and does not
+        // change while the process runs.
+        let entrypoint = match config.mode {
+            volucer_core::config::EmbeddedMode::Worker => {
+                let raw = config.entrypoint.as_deref().unwrap_or_default();
+                Some(config.resolve_entrypoint(base_dir, raw))
+            }
+            volucer_core::config::EmbeddedMode::PerRequest => None,
+        };
+        let mode = config.mode;
 
         // **Lanes last, and every one reports before a request can be admitted.** A lane that cannot
         // register is a deployment whose first request would fail, so it fails here — carrying the
@@ -372,10 +395,18 @@ impl EmbeddedPool {
         for index in 0..lanes {
             let lane_module = Arc::clone(&owner_module);
             let lane_shared = Arc::clone(&shared);
+            let lane_entrypoint = entrypoint.clone();
             let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-lane-{index}"))
-                .spawn(move || run_lane(index, lane_module, lane_shared, timeout, ready_tx));
+                .spawn(move || match (mode, lane_entrypoint) {
+                    (volucer_core::config::EmbeddedMode::Worker, Some(entrypoint)) => {
+                        worker::run_lane(index, lane_module, lane_shared, &entrypoint, ready_tx);
+                    }
+                    // The per-request arm, and the worker arm's fallback, which cannot happen: `start`
+                    // only reaches here with `Worker` after resolving an entrypoint.
+                    _ => run_lane(index, lane_module, lane_shared, timeout, ready_tx),
+                });
             if let Err(err) = handle {
                 close(&shared);
                 let _ = stop_tx.send(());
@@ -415,6 +446,7 @@ impl EmbeddedPool {
             module: owner_module,
             shared,
             lanes: spawned,
+            mode,
             stop: Mutex::new(Some((stop_tx, stopped_rx))),
             stopped: AtomicBool::new(false),
             timeout,
@@ -431,6 +463,32 @@ impl EmbeddedPool {
     #[must_use]
     pub fn lanes(&self) -> usize {
         self.lanes
+    }
+
+    /// Whether this pool keeps an application alive across requests.
+    ///
+    /// Stated by the pool rather than by the backend because the pool is what runs the lanes, and the
+    /// two callers that need it — `Backend::is_worker` and `Backend::resets_per_request` — must not be
+    /// able to disagree with each other about it.
+    #[must_use]
+    pub fn is_application_scoped(&self) -> bool {
+        self.mode.is_application_scoped()
+    }
+
+    /// The mode this pool was started in.
+    #[must_use]
+    pub fn mode(&self) -> volucer_core::config::EmbeddedMode {
+        self.mode
+    }
+
+    /// Lanes whose loop ended and were not replaced.
+    ///
+    /// Only a worker lane can reach a non-zero value, and it is worth reporting: the concurrency the
+    /// configuration promised is then lower than it says, which is the kind of drift a status page
+    /// should not have to infer from a throughput drop.
+    #[must_use]
+    pub fn lanes_lost(&self) -> usize {
+        self.shared.lanes_lost.load(Ordering::Relaxed)
     }
 
     /// Requests the module refused outright since startup.
@@ -534,6 +592,62 @@ fn close(shared: &Shared) {
     shared.ready.notify_all();
 }
 
+/// Take the next job, or `None` when the pool is closing.
+///
+/// # Why this is shared rather than owned by a lane kind
+///
+/// A per-request lane blocks here between requests; a worker lane blocks in the module's
+/// `take_request` callback, which calls this. Both are "wait until there is work", seen from opposite
+/// sides of the interpreter, so both must count themselves idle and both must observe `closing` the
+/// same way — otherwise a drain would wait for one kind of lane and not the other.
+pub(crate) fn pop(shared: &Shared) -> Option<Job> {
+    let mut queue = lock(&shared.queue);
+    queue.idle += 1;
+    while queue.jobs.is_empty() && !queue.closing {
+        queue = shared
+            .ready
+            .wait(queue)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    queue.idle -= 1;
+    if queue.closing {
+        // Closing wins over a queued job: a shutdown must not begin work it will not finish, and
+        // `close` has already dropped whatever was queued.
+        None
+    } else {
+        queue.jobs.pop_front()
+    }
+}
+
+/// A `(ptr, len)` string a module owns, for the duration of a call.
+///
+/// # Safety
+///
+/// `ptr` must be valid for `len` bytes, or NULL with a zero length.
+pub(crate) unsafe fn text<'a>(ptr: *const std::ffi::c_char, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    // SAFETY: the caller promised the range.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    // A header or body that is not UTF-8 is not a reason to fail a request: the bytes are what the
+    // client will receive, and `Lossy` keeps them rather than dropping the answer over a name.
+    std::str::from_utf8(bytes).unwrap_or("<not utf-8>")
+}
+
+/// The bytes behind a `(ptr, len)` pair, for the duration of a call.
+///
+/// # Safety
+///
+/// `ptr` must be valid for `len` bytes, or NULL with a zero length.
+pub(crate) unsafe fn bytes<'a>(ptr: *const std::ffi::c_char, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller promised the range.
+    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }
+}
+
 /// Queue one request, or say why it cannot be queued.
 fn submit(shared: &Shared, _timeout: Duration, request: volucer_fcgi::Request) -> Result<Waiter> {
     let (completion, waiter) = Completion::new();
@@ -575,26 +689,7 @@ fn run_lane(
     let _ = ready.send(Ok(()));
 
     loop {
-        let job = {
-            let mut queue = lock(&shared.queue);
-            queue.idle += 1;
-            while queue.jobs.is_empty() && !queue.closing {
-                queue = shared
-                    .ready
-                    .wait(queue)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            queue.idle -= 1;
-            if queue.closing {
-                // Closing wins over a queued job: a shutdown must not begin work it will not finish, and
-                // `close` has already dropped whatever was queued.
-                None
-            } else {
-                queue.jobs.pop_front()
-            }
-        };
-
-        let Some(job) = job else {
+        let Some(job) = pop(&shared) else {
             break;
         };
 

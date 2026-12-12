@@ -43,22 +43,7 @@ pub fn render(view: &ResponseView) -> Response {
     stdout.extend_from_slice(b"\r\n");
 
     for header in &view.headers {
-        // A header name or value containing CR or LF cannot be rendered as a header, and rendering it
-        // would let an interpreter inject a header of its choosing into the block this server then
-        // parses. The module is supposed to have refused these; dropping one here is the second line of
-        // that defence and it must not be silent.
-        if header.name.contains(['\r', '\n']) || header.value.contains(['\r', '\n']) {
-            tracing::warn!(
-                name = ?header.name,
-                "a language module returned a response header containing a line break; it was dropped \
-                 rather than rendered into the header block"
-            );
-            continue;
-        }
-        stdout.extend_from_slice(header.name.as_bytes());
-        stdout.extend_from_slice(b": ");
-        stdout.extend_from_slice(header.value.as_bytes());
-        stdout.extend_from_slice(b"\r\n");
+        write_header(&mut stdout, &header.name, &header.value);
     }
     stdout.extend_from_slice(b"\r\n");
 
@@ -69,6 +54,59 @@ pub fn render(view: &ResponseView) -> Response {
         stdout.extend_from_slice(&view.body);
     }
 
+    finish(stdout, view.outcome)
+}
+
+/// The same for an answer that arrived as separate parts rather than as a `ResponseView`.
+///
+/// # Why this is not a second implementation
+///
+/// A worker lane's response comes from the host's `send_response` callback — a status, a header list
+/// and a body — rather than from [`ResponseView`], which also carries an outcome, a log and a fatal
+/// flag that a worker's answer has none of. Building a `ResponseView` just to pass it here would mean
+/// inventing an outcome for an answer that is by definition `OUTCOME_OK` (the script called
+/// `send_response`; the loop continues), and inventing data to satisfy a struct is how two paths
+/// start disagreeing.
+///
+/// So the CGI rendering is shared and the *classification* is not: a worker's response has no bailout
+/// to declare, because the module reports that through its return value instead.
+#[must_use]
+pub fn render_parts(status: u16, headers: &[(String, String)], body: &[u8]) -> Response {
+    let mut stdout = Vec::with_capacity(body.len() + 64 * (headers.len() + 1));
+    stdout.extend_from_slice(b"Status: ");
+    write_status(&mut stdout, i32::from(status));
+    stdout.extend_from_slice(b"\r\n");
+    for (name, value) in headers {
+        write_header(&mut stdout, name, value);
+    }
+    stdout.extend_from_slice(b"\r\n");
+    stdout.extend_from_slice(body);
+    finish(stdout, abi::OUTCOME_OK)
+}
+
+/// Append one header, dropping the ones that cannot be rendered.
+///
+/// A header name or value containing CR or LF cannot be a header, and rendering it would let an
+/// interpreter inject a header of its choosing into the block this server then parses. The module is
+/// supposed to have refused these; dropping one here is the second line of that defence and it must not
+/// be silent.
+fn write_header(stdout: &mut Vec<u8>, name: &str, value: &str) {
+    if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
+        tracing::warn!(
+            name = ?name,
+            "a language module returned a response header containing a line break; it was dropped \
+             rather than rendered into the header block"
+        );
+        return;
+    }
+    stdout.extend_from_slice(name.as_bytes());
+    stdout.extend_from_slice(b": ");
+    stdout.extend_from_slice(value.as_bytes());
+    stdout.extend_from_slice(b"\r\n");
+}
+
+/// Parse the rendered block back into the `Response` every other backend returns.
+fn finish(stdout: Vec<u8>, outcome: i32) -> Response {
     let (status, headers, body) = parse_response(&stdout);
 
     // The body is copied out because `stdout` is a local. It is the one copy on this path, and it exists
@@ -84,12 +122,19 @@ pub fn render(view: &ResponseView) -> Response {
     // module that reported a status and emitted nothing parseable still gets that status, because the
     // `Status:` line written above is the first line of the block.
     debug_assert!(
-        status == u16::try_from(view.status).unwrap_or(200) || view.outcome != abi::OUTCOME_OK,
-        "the rendered status {status} disagrees with the module's {} for a completed request",
-        view.status
+        outcome != abi::OUTCOME_OK || status != 0,
+        "a completed response must parse to a status"
     );
     let _ = headers;
-    response.end = Some(end_request(view));
+    let mut end = EndRequest::complete();
+    end.app_status = match outcome {
+        abi::OUTCOME_OK => 0,
+        abi::OUTCOME_EXIT => 1,
+        abi::OUTCOME_BAILOUT => 2,
+        abi::OUTCOME_TIMEOUT => 3,
+        other => u32::try_from(other).unwrap_or(0),
+    };
+    response.end = Some(end);
     response
 }
 
@@ -137,25 +182,6 @@ fn write_status(out: &mut Vec<u8>, status: i32) {
         out.extend_from_slice(phrase.as_bytes());
     }
 }
-
-/// The `END_REQUEST` a module's answer corresponds to.
-///
-/// Always complete, because there is no connection to break: a module call either produced an answer or
-/// failed, and a failure is an error rather than a partial response. The **application** status carries
-/// the distinction the module made about how the request ended, which is what an operator reading a log
-/// wants — an `exit()` and a completed script are different events even though both are `200`-shaped.
-fn end_request(view: &ResponseView) -> EndRequest {
-    let mut end = EndRequest::complete();
-    end.app_status = match view.outcome {
-        abi::OUTCOME_OK => 0,
-        abi::OUTCOME_EXIT => 1,
-        abi::OUTCOME_BAILOUT => 2,
-        abi::OUTCOME_TIMEOUT => 3,
-        other => u32::try_from(other).unwrap_or(0),
-    };
-    end
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

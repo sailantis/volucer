@@ -972,6 +972,8 @@ lanes = 16
 | `ini` | Interpreter configuration lines, applied **before** the engine starts |
 | `request_timeout_ms` | The budget, handed to the interpreter as its own execution limit. Required, and `0` is refused |
 | `lanes` | How many requests may run at once. Absent means one per logical CPU |
+| `mode` | `per_request` (default) or `worker`. See [Worker mode](#worker-mode-one-boot-per-lane-instead-of-one-per-request) |
+| `entrypoint` | The worker script. Required by `mode = "worker"`, refused otherwise |
 | `env` | Environment variables the interpreter sees, merged under `[server] env` |
 | `strip_headers` | Request headers this backend must never receive |
 
@@ -1307,7 +1309,125 @@ language-neutral by construction: it knows a request, a response and a versioned
 about PHP. Its own tests run against a fixture module this workspace builds, so they need no
 interpreter on any platform.
 
-## The `kind` you cannot use
+## Worker mode: one boot per lane instead of one per request
+
+Everything above describes the **`per_request`** mode, which is the default: PHP's whole request
+lifecycle — `php_request_startup()`, the script, `php_request_shutdown()` — runs for every HTTP
+request. That is the `php-fpm` model, and it means an application's bootstrap (autoload, container,
+routes) is paid once per request.
+
+`mode = "worker"` inverts control. The entrypoint boots **once per lane**, inside one resident PHP
+request, and loops:
+
+```toml
+[backends.app]
+kind = "embedded_language"
+module = "plugins/php-8.5/volucer_php.so"
+request_timeout_ms = 30000
+lanes = 4
+mode = "worker"
+entrypoint = "public/worker.php"
+```
+
+```php
+<?php
+$kernel = new App\Kernel();          // once per lane, never per request
+$kernel->bootstrap();
+
+while (($request = \Volucer\Worker\take_request()) !== null) {
+    $response = $kernel->handle($request);
+    \Volucer\Worker\send_response($response->status, $response->headers, $response->body);
+    $kernel->cleanup();              // request-scoped reset is the application's
+}
+```
+
+`take_request()` blocks until a request is routed to that lane and returns `null` when the lane
+should stop. `send_response()` takes a status, a header map and a body; a header value may be a list,
+which becomes one header line per element (the PSR-7 shape, so a repeated `Set-Cookie` survives).
+
+### What the envelope carries
+
+The envelope handed to the script exposes the request without copying it:
+
+| Method | Returns |
+|---|---|
+| `method()` | `"GET"`, `"POST"`, … |
+| `path()` | The path, without a query string |
+| `uri()` | The whole target, path and query |
+| `queryString()` | The raw query string, without the leading `?` |
+| `contentType()` | `?string` — `null` and `""` are kept distinct |
+| `cookieHeader()` | `?string` — the raw `Cookie` header |
+| `body()` | The raw body, the same bytes `php://input` would read |
+| `headers()` | `array<string, string>` of request headers |
+| `serverVars()` | `array<string, string>` of `$_SERVER` entries |
+
+Parsed query and body are deliberately absent: `parse_str()` and the framework's own body parsing do
+them better than a second implementation here would, and an envelope that stashed a parsed copy would
+put an allocation per request on the path the mode exists to make cheap.
+
+### What the mode requires of the application
+
+A resident request is not reset for you. `php_request_shutdown()` is what clears the SAPI output,
+headers, status, output buffers and the error high-water mark, and this mode never calls it between
+requests — so the module performs that reset itself at the top of every iteration. Measured, in
+`volucer-php-plugin`'s conformance suite: a `Set-Cookie` from request 1 does not appear on request 2,
+a `404` from request 2 does not become request 3's status.
+
+What nothing can reset is **your application's own state**, because that is what you asked to keep.
+An object that accumulates request data on a resident instance will leak it into the next request.
+That is why `volucer check` prints the scope:
+
+```
+app: embedded-language (default)
+  per-request reset: no (application-scoped worker)
+```
+
+### Why `entrypoint` and `mode` must agree
+
+Both mismatches are refused rather than warned about:
+
+- `mode = "worker"` without `entrypoint` has nothing to boot.
+- `entrypoint` with the default `mode` would serve the application one request at a time, with a
+  bootstrap each — which *works*, and is exactly the problem worker mode exists to fix.
+
+### Measured
+
+12-core Xeon, load generator on a separate 8-core host, interleaved rounds, the same application and
+the same PHP 8.5.13 build in every arm, `wrk` 10s, warm-up discarded:
+
+| | c=32 | c=128 | p50 @c=128 |
+|---|---:|---:|---:|
+| ePHPm `worker`, 4 concurrency | 88,135 / 89,291 | 144,839 / 143,235 | 0.84 ms |
+| **Volucer worker, 4 lanes** | **90,470 / 90,561** | **136,334 / 135,609** | 0.87 ms |
+| ePHPm `per_request`, 12 concurrency | 124,103 / 122,630 | 225,080 / 231,044 | 0.47 ms |
+| Volucer `per_request`, 12 lanes | 48,480 / 49,625 | 69,454 / 68,944 | 1.77 ms |
+
+**Worker mode puts this backend at parity with ePHPm's worker** — 1.03× and 0.94× across the two
+concurrencies, p50 within 4% — where `per_request` is 0.39× and 0.31× of ePHPm's `per_request`.
+
+Two things this table says that are easy to read past:
+
+- **Against *our own* `per_request` the mode is worth 1.9× at c=32 and 2.0× at c=128**, which is the
+  comparison that isolates the mode: same binary, same module, same app, one configuration line.
+- **ePHPm's `per_request` beating its own `worker`** at 12 concurrency is not a contradiction: its
+  `per_request` arm ran 12 threads and the worker arm 4, because a worker lane is a resident
+  interpreter and the two knobs mean different things. The matched comparison is worker-to-worker.
+
+### When not to use it
+
+- The application was written for `php-fpm` and holds no state between requests. `per_request` is
+  correct and needs no code.
+- You need crash isolation. Both modes run in the listener's address space; a native extension that
+  crashes takes the listener with it, in either.
+- You need more than one PHP version in one process. That is one engine per process, which is why
+  `worker`/`attach`/`upstream` exist.
+
+A lane whose loop ends — a drain, an `exit()` between requests, or a bailout — is not replaced. The
+module reports how it ended, the lane thread exits, and `EmbeddedPool::lanes_lost` records it: the
+concurrency the configuration promised is then lower than it says, and a status reader should be able
+to see that rather than infer it from a throughput drop.
+
+
 
 `kind = "spawn_fpm"` is rejected because this backend is not implemented. Volucer does
 not manage `php-fpm` processes; `php-fpm` already provides pool management, recycling,

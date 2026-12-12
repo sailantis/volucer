@@ -501,3 +501,108 @@ lanes = 4
     );
     assert!(config.backends["app"].interprets_path());
 }
+
+// ---------------------------------------------------------------------------
+// Worker mode
+// ---------------------------------------------------------------------------
+
+/// A worker backend over the fixture, in its own process.
+///
+/// # Why its own backend, and its own test binary
+///
+/// One engine per process. The per-request cases above already start one, so a worker backend cannot
+/// start a second — the same constraint a real deployment has. `tests/embedded_worker.rs` is therefore a
+/// separate test binary, and this helper lives here only so the configuration cases below can assert what
+/// the *config* says without starting anything.
+fn worker_table(path: &std::path::Path, entrypoint: &str) -> String {
+    format!(
+        "module = {}\nrequest_timeout_ms = 30000\nlanes = 2\nmode = \"worker\"\nentrypoint = {}\n",
+        toml_string(path),
+        toml_string(std::path::Path::new(entrypoint))
+    )
+}
+
+#[test]
+fn worker_mode_is_opt_in_and_absent_means_per_request() {
+    let path = fixture_path();
+    let bare: EmbeddedLanguageConfig = toml::from_str(&format!(
+        "module = {}\nrequest_timeout_ms = 30000\n",
+        toml_string(&path)
+    ))
+    .expect("the table parses");
+    // An existing configuration must not change meaning because a key was added.
+    assert_eq!(bare.mode, volucer_core::config::EmbeddedMode::PerRequest);
+    assert_eq!(bare.entrypoint, None);
+    bare.validate("app").expect("the minimal table is valid");
+
+    let worker: EmbeddedLanguageConfig =
+        toml::from_str(&worker_table(&path, "/srv/app/worker.php")).expect("the table parses");
+    assert_eq!(worker.mode, volucer_core::config::EmbeddedMode::Worker);
+    worker
+        .validate("app")
+        .expect("a worker table with an entrypoint is valid");
+}
+
+#[test]
+fn a_worker_table_without_an_entrypoint_is_refused_by_name() {
+    let path = fixture_path();
+    let config: EmbeddedLanguageConfig = toml::from_str(&format!(
+        "module = {}\nrequest_timeout_ms = 30000\nmode = \"worker\"\n",
+        toml_string(&path)
+    ))
+    .expect("the table parses");
+    let error = config
+        .validate("app")
+        .expect_err("worker mode needs a script");
+    assert!(error.contains("entrypoint"), "got {error}");
+    assert!(error.contains("worker"), "got {error}");
+}
+
+#[test]
+fn an_entrypoint_in_per_request_mode_is_refused_rather_than_ignored() {
+    // The failure this prevents: an operator sets `entrypoint` and leaves `mode` at its default, and the
+    // application is served one request at a time with a bootstrap each — which works, and is exactly the
+    // problem they were trying to fix. Silence is the wrong answer.
+    let path = fixture_path();
+    let config: EmbeddedLanguageConfig = toml::from_str(&format!(
+        "module = {}\nrequest_timeout_ms = 30000\nentrypoint = \"/srv/app/worker.php\"\n",
+        toml_string(&path)
+    ))
+    .expect("the table parses");
+    let error = config.validate("app").expect_err("the keys disagree");
+    assert!(error.contains("per_request"), "got {error}");
+    assert!(error.contains("mode"), "got {error}");
+}
+
+#[test]
+fn a_worker_configuration_reports_application_scope() {
+    use volucer_core::config::BackendConfig as Kind;
+    let path = fixture_path();
+    let text = format!(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "embedded_language"
+module = {}
+request_timeout_ms = 30000
+lanes = 2
+mode = "worker"
+entrypoint = "/srv/app/worker.php"
+"#,
+        toml_string(&path)
+    );
+    let config: Config = toml::from_str(&text).expect("the file parses");
+    config.validate().expect("one interpreter is a deployment");
+    assert!(matches!(
+        config.backends.get("app"),
+        Some(Kind::EmbeddedLanguage(_))
+    ));
+    // The scope is the fact an operator reads out of `check`: in worker mode the application is
+    // responsible for clearing its own per-request state, and this backend does not.
+    assert_eq!(
+        config.backends["app"].request_scope(),
+        volucer_core::config::RequestScope::ApplicationScoped
+    );
+}

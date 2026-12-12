@@ -30,7 +30,7 @@
 //! from having to unload and reload the library to change its mind.
 
 use std::collections::HashSet;
-use std::ffi::{c_char, c_int, c_long, c_void};
+use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
@@ -371,6 +371,182 @@ pub extern "C" fn vm_thread_detach() {
         if let Some(engine) = guard.as_mut() {
             engine.attached.remove(&std::thread::current().id());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The optional worker surface
+// ---------------------------------------------------------------------------
+//
+// A real module boots a PHP script inside one request and loops, calling the host's `take_request`
+// and `send_response` from inside the interpreter. This fixture has no interpreter, so it reproduces
+// the *host-facing contract* instead: the loop shape, the drain, the callback discipline, and the
+// outcome classification. That is enough to prove the half Volucer owns on every platform, and it is
+// what `volucer-server --test embedded` drives.
+//
+// What it deliberately does not reproduce is anything PHP-specific — the per-iteration SAPI reset,
+// the envelope class, the bailout classification. Those are the module's, and
+// `volucer-php-plugin`'s conformance suite proves them against a real engine.
+
+/// `VM_CAP_WORKER`. Mirrors the header.
+const VM_CAP_WORKER: std::ffi::c_uint = 1;
+
+/// What this fixture can do. `VOLUCER_FIXTURE_NO_WORKER=1` reports none, which is how a test proves
+/// that a host asked for worker mode refuses a module that cannot run it.
+#[no_mangle]
+pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
+    if env_flag("VOLUCER_FIXTURE_NO_WORKER") {
+        0
+    } else {
+        VM_CAP_WORKER
+    }
+}
+
+/// A name/value pair, identical to `vm_pair`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VmWorkerPair {
+    name: *const c_char,
+    name_len: usize,
+    value: *const c_char,
+    value_len: usize,
+}
+
+/// A request supplied by the host's `take_request`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VmWorkerRequest {
+    method: *const c_char,
+    method_len: usize,
+    uri: *const c_char,
+    uri_len: usize,
+    path: *const c_char,
+    path_len: usize,
+    query: *const c_char,
+    query_len: usize,
+    content_type: *const c_char,
+    content_type_len: usize,
+    cookie: *const c_char,
+    cookie_len: usize,
+    body: *const c_char,
+    body_len: usize,
+    server: *const VmWorkerPair,
+    server_count: usize,
+    headers: *const VmWorkerPair,
+    header_count: usize,
+}
+
+/// A response the fixture asks the host to deliver.
+#[repr(C)]
+pub struct VmWorkerResponse {
+    status: c_int,
+    headers: *const VmWorkerPair,
+    header_count: usize,
+    body: *const c_char,
+    body_len: usize,
+}
+
+/// The host's two callbacks.
+#[repr(C)]
+pub struct VmWorkerOps {
+    take_request: Option<unsafe extern "C" fn(*mut VmWorkerRequest, *mut c_void) -> c_int>,
+    send_response: Option<unsafe extern "C" fn(*const VmWorkerResponse, *mut c_void)>,
+    context: *mut c_void,
+}
+
+/// Run the worker loop the host asked for, exactly as a real module would.
+///
+/// # Safety
+///
+/// `entrypoint` must be a NUL-terminated path and `ops` must point at a table whose callbacks obey
+/// the header's rules.
+#[no_mangle]
+pub unsafe extern "C" fn vm_worker_run(
+    entrypoint: *const c_char,
+    ops: *const VmWorkerOps,
+) -> c_int {
+    if entrypoint.is_null() || ops.is_null() {
+        set_last_error("vm_worker_run: entrypoint or ops is null");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+    // An empty entrypoint is the shape a module gets when the host forgot to configure one, and it
+    // is a configuration error rather than a request failure.
+    // SAFETY: the caller promised a NUL-terminated string.
+    if unsafe { CStr::from_ptr(entrypoint) }.to_bytes().is_empty() {
+        set_last_error("vm_worker_run: entrypoint is empty");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+
+    let attached = match ENGINE.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .is_some_and(|engine| engine.attached.contains(&std::thread::current().id())),
+        Err(_) => {
+            set_last_error("vm_worker_run: the engine lock is poisoned");
+            return VM_ERR_START_FAILED;
+        }
+    };
+    if !attached {
+        let running = ENGINE.lock().is_ok_and(|guard| guard.is_some());
+        set_last_error(if running {
+            "vm_worker_run: this thread never registered"
+        } else {
+            "vm_worker_run: no engine is running"
+        });
+        return if running {
+            VM_ERR_NOT_ATTACHED
+        } else {
+            VM_ERR_NOT_STARTED
+        };
+    }
+
+    // SAFETY: the caller promised a valid table with both callbacks present, which the header makes
+    // required; a null is reported rather than called.
+    let ops = unsafe { &*ops };
+    let (Some(take), Some(send)) = (ops.take_request, ops.send_response) else {
+        set_last_error("vm_worker_run: take_request and send_response are both required");
+        return VM_ERR_BAD_ARGUMENT;
+    };
+
+    let mut served: usize = 0;
+    loop {
+        let mut raw = std::mem::MaybeUninit::<VmWorkerRequest>::zeroed();
+        // SAFETY: `raw` is writable and the host's contract is to fill it and answer 1/0/negative.
+        let taken = unsafe { take(raw.as_mut_ptr(), ops.context) };
+        match taken {
+            1 => {}
+            // A graceful end: drain, recycle, or shutdown. Reported as a clean loop end, because a
+            // lane that stopped being handed work is not a failure.
+            0 => return VM_OUTCOME_OK,
+            _ => {
+                set_last_error("vm_worker_run: the host's take_request failed");
+                return VM_ERR_START_FAILED;
+            }
+        }
+        // SAFETY: the host said it filled the struct.
+        let request = unsafe { raw.assume_init() };
+        served += 1;
+
+        // The body echoes the path, which is what makes the host-facing test able to assert that
+        // one request's data reached one response and did not leak into the next.
+        // SAFETY: the host promised the pointers are valid until this iteration's `send`.
+        let path = unsafe { text(request.path, request.path_len) };
+        let body = format!("worker {served}: {path}");
+        let headers = [VmWorkerPair {
+            name: b"Content-Type".as_ptr().cast(),
+            name_len: 12,
+            value: b"text/plain".as_ptr().cast(),
+            value_len: 10,
+        }];
+        let response = VmWorkerResponse {
+            status: 200,
+            headers: headers.as_ptr(),
+            header_count: 1,
+            body: body.as_ptr().cast(),
+            body_len: body.len(),
+        };
+        // SAFETY: `response` and the buffers it points at live for this call.
+        unsafe { send(&response, ops.context) };
     }
 }
 

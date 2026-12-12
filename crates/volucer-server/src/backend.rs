@@ -921,8 +921,17 @@ impl Backend {
     /// A worker is told the request's `script_filename` but does not switch file on it:
     /// it routes on `REQUEST_URI`, and the path is metadata. That is what makes a route
     /// to a worker able to skip resolving the path to a script at all.
+    ///
+    /// An embedded backend in `worker` mode is the same: its entrypoint is fixed by the configuration,
+    /// so the request's path selects a route rather than a file. In `per_request` mode it is not — there
+    /// the path *is* the script, and `scripts`/`try_files` resolution applies exactly as it does for
+    /// `php-fpm`.
     pub fn is_worker(&self) -> bool {
-        matches!(self, Backend::Worker { .. })
+        match self {
+            Backend::Worker { .. } => true,
+            Backend::Embedded { pool, .. } => pool.is_application_scoped(),
+            _ => false,
+        }
     }
 
     /// Whether this backend reads the path as a file to execute.
@@ -933,13 +942,14 @@ impl Backend {
     /// origin never reads. See [`BackendConfig::interprets_path`], which is where the rule and its
     /// reasoning live; this is the same answer for the built backend.
     pub fn interprets_path(&self) -> bool {
-        matches!(
-            self,
-            Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Embedded { .. }
-        )
+        match self {
+            Backend::External { .. } | Backend::SpawnCgi { .. } => true,
+            Backend::Embedded { pool, .. } => !pool.is_application_scoped(),
+            Backend::Worker { .. } | Backend::Upstream { .. } => false,
+        }
     }
 
-    /// Whether the backend itself resets state between requests.
+    /// Whether this backend resets state between requests.
     ///
     /// **Only meaningful for the CGI-shaped kinds.** An upstream is somebody else's runtime
     /// and this cannot answer for it — which is why it is not the question the front-end asks.
@@ -950,11 +960,17 @@ impl Backend {
     /// Both FastCGI shapes answer `true`: `php-fpm` resets through PHP's SAPI and a `spawn_cgi`
     /// slot through whatever the configured command is. Which mechanism it is has no bearing on
     /// the answer.
+    ///
+    /// **An embedded backend answers from its mode**, and that is not a detail: in `worker` mode the
+    /// entrypoint is resident and the application clears its own request state, so answering `true`
+    /// would tell a caller that state is reset for it when it is not — the one answer here that could
+    /// cause a data leak rather than a misreport.
     pub fn resets_per_request(&self) -> bool {
-        matches!(
-            self,
-            Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Embedded { .. }
-        )
+        match self {
+            Backend::External { .. } | Backend::SpawnCgi { .. } => true,
+            Backend::Embedded { pool, .. } => !pool.is_application_scoped(),
+            Backend::Worker { .. } | Backend::Upstream { .. } => false,
+        }
     }
 
     /// Send a request to this backend.

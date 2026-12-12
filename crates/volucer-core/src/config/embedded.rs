@@ -113,6 +113,72 @@ pub struct EmbeddedLanguageConfig {
     /// `validate_services` exists to prevent.
     #[serde(default)]
     pub services: Vec<String>,
+
+    /// How the interpreter is driven: one request at a time, or one resident application loop.
+    ///
+    /// `per_request` runs PHP's whole request lifecycle — `php_request_startup()`, the script,
+    /// `php_request_shutdown()` — for every HTTP request, and executes
+    /// [`script_filename`](Self::script_filename) from the request's own CGI variables. It is what
+    /// this backend has always done, and it is the right mode for an application that was written
+    /// for `php-fpm`.
+    ///
+    /// `worker` boots [`entrypoint`](Self::entrypoint) **once per lane**, inside one resident PHP
+    /// request, and the script loops over requests itself:
+    ///
+    /// ```php
+    /// while (($envelope = \Volucer\Worker\take_request()) !== null) {
+    ///     \Volucer\Worker\send_response(200, [], $kernel->handle($envelope));
+    /// }
+    /// ```
+    ///
+    /// The difference is not a transport — both are in-process and pay no hop. It is that the
+    /// application's bootstrap (autoload, framework container, routes) runs **once per lane instead
+    /// of once per request**. That is where most of a PHP request's cost lives, which is why this is
+    /// the mode worth measuring.
+    ///
+    /// Absent means `per_request`, so an existing configuration keeps its meaning.
+    #[serde(default)]
+    pub mode: EmbeddedMode,
+
+    /// The worker entrypoint, required by and only meaningful in `mode = "worker"`.
+    ///
+    /// Absolute, or relative to the configuration file's directory — the same rule
+    /// [`module`](Self::module) follows, for the same reason: which script runs should be a fact
+    /// about the configuration rather than about where the process was started.
+    ///
+    /// Separate from `script_filename`, which is a CGI variable naming the script for *this*
+    /// request. A worker's entrypoint is chosen once, by the operator, and does not change.
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+}
+
+/// Which way this backend drives the interpreter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddedMode {
+    /// A complete PHP request lifecycle per HTTP request. The `php-fpm` model.
+    #[default]
+    PerRequest,
+    /// One resident PHP request per lane, looping over HTTP requests. The `worker` model.
+    Worker,
+}
+
+impl EmbeddedMode {
+    /// The phrase `volucer check` prints for this mode.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            EmbeddedMode::PerRequest => "per_request (a full request lifecycle per HTTP request)",
+            EmbeddedMode::Worker => "worker (the entrypoint boots once per lane and loops)",
+        }
+    }
+
+    /// Whether this mode runs the application's bootstrap once per lane rather than once per
+    /// request.
+    #[must_use]
+    pub fn is_application_scoped(self) -> bool {
+        matches!(self, EmbeddedMode::Worker)
+    }
 }
 
 impl EmbeddedLanguageConfig {
@@ -176,6 +242,44 @@ impl EmbeddedLanguageConfig {
             }
         }
         crate::env::check_env_table(&format!("{what}.env"), &self.env)?;
+
+        // The mode decides which script runs and where it comes from, so the two keys have to agree
+        // before anything is loaded. Both mismatches are refusals rather than warnings: an operator
+        // who set `entrypoint` and left `mode` default got the per-request path silently, serving
+        // their application one request at a time with a bootstrap each — which works, and is
+        // exactly the problem they were trying to fix.
+        match self.mode {
+            EmbeddedMode::Worker => {
+                let Some(entrypoint) = self.entrypoint.as_deref().map(str::trim) else {
+                    return Err(format!(
+                        "{what}.mode is \"worker\" but {what}.entrypoint is not set; name the script \
+                         that boots the application and loops, for example \"public/worker.php\""
+                    ));
+                };
+                if entrypoint.is_empty() {
+                    return Err(format!(
+                        "{what}.entrypoint is empty; name the script that boots the application and \
+                         loops"
+                    ));
+                }
+                if entrypoint.contains('\0') {
+                    return Err(format!(
+                        "{what}.entrypoint contains a NUL byte, which cannot be passed to the \
+                         interpreter"
+                    ));
+                }
+            }
+            EmbeddedMode::PerRequest => {
+                if self.entrypoint.is_some() {
+                    return Err(format!(
+                        "{what}.entrypoint is set but {what}.mode is \"per_request\", where the \
+                         script comes from each request's SCRIPT_FILENAME; set mode = \"worker\" or \
+                         remove the key"
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -221,6 +325,31 @@ impl EmbeddedLanguageConfig {
         // The last case is not an error: the loader's own message names the path it could not open, and
         // it is more useful than a second refusal here would be. `unwrap_or` rather than `unwrap_or_else`
         // because `beside_the_config` is already built and cheap to move.
+        std::path::absolute(path).unwrap_or(beside_the_config)
+    }
+
+    /// A worker entrypoint, resolved against a directory — the same rule
+    /// [`module_path`](Self::module_path) follows, and for the same reason.
+    ///
+    /// # Why this does not check that the file exists
+    ///
+    /// The module reports which path it could not compile, with its own explanation, at start. A second
+    /// refusal here would have to guess between "the operator wrote the wrong path" and "the path is
+    /// right and PHP could not read it", and it would replace the useful message with a less useful one.
+    #[must_use]
+    pub fn resolve_entrypoint(
+        &self,
+        base_dir: &std::path::Path,
+        entrypoint: &str,
+    ) -> std::path::PathBuf {
+        let path = std::path::Path::new(entrypoint);
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        let beside_the_config = base_dir.join(path);
+        if beside_the_config.is_file() {
+            return beside_the_config;
+        }
         std::path::absolute(path).unwrap_or(beside_the_config)
     }
 }

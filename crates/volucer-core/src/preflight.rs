@@ -890,12 +890,17 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                 // 2. What is being given up, stated where an operator reads it. This is the one
                 //    backend whose failure mode is the whole process, and a deployment that chose it
                 //    for the throughput should not have to learn that from an incident.
+                //
+                //    The scope phrase follows the mode rather than the kind: a worker lane keeps the
+                //    application alive across requests, so printing "reset per request" there would
+                //    tell an operator the opposite of what the mode does.
                 warnings.push(Warning::plain(format!(
                     "backends.{name}: runs the interpreter inside this process, so a native \
                      extension that crashes will take the listener with it; {} lane(s), {} ms per \
-                     request, reset per request",
+                     request, {}",
                     embedded.lane_count(),
-                    embedded.request_timeout_ms
+                    embedded.request_timeout_ms,
+                    embedded.mode.describe()
                 )));
 
                 // 3. The two settings that decide whether this backend is competitive, checked
@@ -2116,6 +2121,62 @@ lanes = 1
                 .iter()
                 .any(|warning| warning.message.contains("lane(s) on")),
             "one lane is not an oversubscription: {warnings:#?}"
+        );
+    }
+
+    /// The crash-risk warning states the scope the *mode* implies, not the one the kind implies.
+    ///
+    /// This is the line an operator reads to decide whether their application is responsible for
+    /// clearing its own per-request state. Printing "reset per request" for a worker backend would tell
+    /// them the opposite of what the mode does, and the mistake it invites — leaving request state on a
+    /// resident object — is the kind that shows up as one tenant's data in another tenant's response.
+    #[test]
+    fn the_embedded_warning_states_the_scope_the_mode_implies() {
+        let root = Fixture::new("embedded-mode-scope");
+        root.write("index.php");
+        root.write("module.so");
+        root.write("worker.php");
+
+        let warnings_for = |mode: &str| {
+            let text = format!(
+                r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "app"
+
+[backends.app]
+kind = "embedded_language"
+module = "module.so"
+request_timeout_ms = 30000
+lanes = 1
+{mode}
+ini = """
+opcache.enable=1
+"""
+"#
+            );
+            let config = Config::from_toml(&text).expect("parses");
+            inspect(&config, root.path())
+                .into_iter()
+                .find(|warning| warning.message.contains("will take the listener with it"))
+                .unwrap_or_else(|| panic!("no crash-risk warning for mode {mode:?}"))
+                .message
+        };
+
+        let per_request = warnings_for("");
+        assert!(
+            per_request.contains("per_request"),
+            "the default mode must be named: {per_request}"
+        );
+
+        let worker = warnings_for("mode = \"worker\"\nentrypoint = \"worker.php\"");
+        assert!(
+            worker.contains("worker"),
+            "worker mode must be named: {worker}"
+        );
+        assert!(
+            !worker.contains("per_request"),
+            "worker mode must not be described as per-request: {worker}"
         );
     }
 

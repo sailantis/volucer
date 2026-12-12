@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use libloading::Library;
 
 use crate::abi::{
-    identity, last_error, Identified, LanguageModule, ModuleIdentity, ABI_VERSION, ERR_NO_ENGINE,
-    OK,
+    identity, last_error, AbiWorkerOps, Identified, LanguageModule, LanguageWorker, ModuleIdentity,
+    ABI_VERSION, ERR_NO_ENGINE, OK,
 };
 
 /// Why a module could not be loaded or used.
@@ -170,6 +170,39 @@ pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
             };
         }
 
+        // The optional entry points. A module that predates them is not a broken module, so a
+        // missing symbol here is `None` rather than a load error — and that is the whole reason
+        // worker mode did not have to move the ABI version.
+        //
+        // Resolved before constructing the table so a partially present set is visible as a
+        // capability mismatch rather than as a table with a NULL function in it.
+        let capabilities = library
+            .get::<unsafe extern "C" fn() -> std::ffi::c_uint>(b"vm_capabilities\0")
+            .ok()
+            .map(|function| function());
+        let worker_run = library
+            .get::<unsafe extern "C" fn(*const std::ffi::c_char, *const AbiWorkerOps) -> i32>(
+                b"vm_worker_run\0",
+            )
+            .ok()
+            .map(|function| *function);
+        let worker = match (capabilities, worker_run) {
+            (Some(bits), Some(run)) if bits & crate::abi::capabilities::WORKER != 0 => {
+                Some(LanguageWorker { run })
+            }
+            // A module that advertises the capability without exporting the symbol is lying about
+            // its own surface, and one that exports the symbol without advertising it is a module
+            // whose author forgot the capability call. Both are refused: serving worker requests
+            // through a table that disagrees with itself is how a lane ends up calling nothing.
+            (Some(bits), None) if bits & crate::abi::capabilities::WORKER != 0 => {
+                return Err(ModuleError::MissingSymbol {
+                    module: path.display().to_string(),
+                    symbol: "vm_worker_run",
+                })
+            }
+            _ => None,
+        };
+
         LanguageModule {
             abi_version: resolve!("vm_abi_version", unsafe extern "C" fn() -> i32),
             identity: resolve!(
@@ -198,6 +231,7 @@ pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
                 "vm_last_error",
                 unsafe extern "C" fn() -> *const std::ffi::c_char
             ),
+            worker,
         }
     };
 
@@ -322,6 +356,16 @@ impl LoadedModule {
     #[must_use]
     pub fn is_stub(&self) -> bool {
         !self.identity.linked && self.identity.module_api == 0
+    }
+
+    /// The worker entry point, when this module has one.
+    ///
+    /// `None` is not an error: a module built before worker mode existed serves per-request work
+    /// perfectly well, and a backend that was asked for `mode = "worker"` is the thing that must
+    /// report the mismatch — it knows what the operator asked for, and this does not.
+    #[must_use]
+    pub fn worker(&self) -> Option<&crate::abi::LanguageWorker> {
+        self.functions.worker.as_ref()
     }
 }
 

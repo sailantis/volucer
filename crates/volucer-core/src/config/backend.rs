@@ -153,12 +153,19 @@ impl BackendConfig {
             BackendConfig::Worker(_) | BackendConfig::Attach(_) => RequestScope::ApplicationScoped,
             BackendConfig::External(_) | BackendConfig::SpawnCgi(_) => RequestScope::PerRequest,
             BackendConfig::Upstream(_) => RequestScope::OriginScoped,
-            // Per-request, and for the reason that matters rather than by analogy: the module
-            // executes a complete interpreter request for each call, so request-scoped state is reset
-            // by the interpreter between them. Nothing here keeps an application alive across
-            // requests — that is the `worker` backend's promise, and `worker` mode over this path is
-            // a later step that will say so explicitly when it exists.
-            BackendConfig::EmbeddedLanguage(_) => RequestScope::PerRequest,
+            // The scope follows the *mode*, not the transport, and that is the whole point of having
+            // two: in `per_request` the module runs a complete interpreter request per call, so the
+            // interpreter resets request state between them; in `worker` the entrypoint is resident and
+            // the application clears its own. Answering from the kind alone would have printed
+            // "per_request" for a backend that boots once — the single most misleading thing `check`
+            // could say about it.
+            BackendConfig::EmbeddedLanguage(config) => {
+                if config.mode.is_application_scoped() {
+                    RequestScope::ApplicationScoped
+                } else {
+                    RequestScope::PerRequest
+                }
+            }
         }
     }
 

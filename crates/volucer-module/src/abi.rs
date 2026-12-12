@@ -10,14 +10,27 @@
 //! ABI, and exchanges requests. Which language that is shows up only in [`ModuleIdentity`]'s strings,
 //! which are data rather than types.
 
-use std::ffi::{c_char, c_int, c_long};
+use std::ffi::{c_char, c_int, c_long, c_void};
 
-/// The ABI version this build speaks.
+/// The ABI this build speaks.
 ///
 /// A module that reports anything else is refused before its other entry points are called. The
 /// number is a *major* version: additions ride a new symbol name or a new field the header marks as
 /// `reserved`, never a reinterpretation of an existing one.
+///
+/// That is why worker mode did not move it. `vm_capabilities` and `vm_worker_run` are **optional
+/// symbols**, resolved if present and absent if not, and a module built before they existed keeps
+/// loading and keeps serving per-request work.
 pub const ABI_VERSION: c_int = 1;
+
+/// The `VM_CAP_*` bits, shared with the header.
+///
+/// A capability says an optional entry point exists, not that the engine can be talked into using
+/// it. `vm_capabilities` is the module's own statement about what it exports.
+pub mod capabilities {
+    /// `vm_worker_run` is exported and the engine can keep one PHP request alive across many.
+    pub const WORKER: u32 = 1;
+}
 
 // The return codes, shared with the header. `OK` is zero and every failure is negative, so a caller
 // can test `rc < 0` without knowing which function it just called.
@@ -201,6 +214,102 @@ pub struct AbiConfig {
     pub log: Option<extern "C" fn(*const c_char, usize)>,
 }
 
+/// One name/value pair in a worker request, mirroring `vm_pair`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AbiWorkerPair {
+    /// Not NUL-terminated; `name_len` is authoritative.
+    pub name: *const c_char,
+    /// The name's byte length.
+    pub name_len: usize,
+    /// Not NUL-terminated; `value_len` is authoritative.
+    pub value: *const c_char,
+    /// The value's byte length.
+    pub value_len: usize,
+}
+
+/// One HTTP request a host hands to a resident worker lane, mirroring `vm_worker_request`.
+///
+/// Absent `script`: a worker's entrypoint is fixed at [`LanguageWorker::run`] time, which is the
+/// whole point of the mode.
+///
+/// Every pointer here is borrowed from the host, and the host must keep it valid until that
+/// request's `send_response` callback has returned — a PHP accessor reads it while the script runs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbiWorkerRequest {
+    /// `"GET"`, `"POST"`, …
+    pub method: *const c_char,
+    /// The method's byte length.
+    pub method_len: usize,
+    /// The whole request target, path and query.
+    pub uri: *const c_char,
+    /// The URI's byte length.
+    pub uri_len: usize,
+    /// The path, without a query string.
+    pub path: *const c_char,
+    /// The path's byte length.
+    pub path_len: usize,
+    /// The query string, without the leading `?`.
+    pub query: *const c_char,
+    /// The query's byte length.
+    pub query_len: usize,
+    /// `Content-Type`, or NULL when the request has no body.
+    pub content_type: *const c_char,
+    /// The content type's byte length.
+    pub content_type_len: usize,
+    /// The raw `Cookie` header value, or NULL.
+    pub cookie: *const c_char,
+    /// The cookie's byte length.
+    pub cookie_len: usize,
+    /// The whole request body.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+    /// `$_SERVER`-style entries.
+    pub server: *const AbiWorkerPair,
+    /// How many entries `server` holds.
+    pub server_count: usize,
+    /// The request headers, separately from `server`.
+    pub headers: *const AbiWorkerPair,
+    /// How many entries `headers` holds.
+    pub header_count: usize,
+}
+
+/// One response a resident worker lane produced, mirroring `vm_worker_response`.
+///
+/// The host fills this and the module reads it during the callback, so every pointer only has to
+/// live for that call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbiWorkerResponse {
+    /// The HTTP status. Zero or negative means the script set none and the host chooses.
+    pub status: c_int,
+    /// The header pairs, in the order the script produced them.
+    pub headers: *const AbiWorkerPair,
+    /// How many headers `headers` holds.
+    pub header_count: usize,
+    /// The body.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+}
+
+/// The callbacks a host publishes for one lane, mirroring `vm_worker_ops`.
+///
+/// Both are required: a host with either NULL is refused by the module rather than serving requests
+/// whose answers go nowhere.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AbiWorkerOps {
+    /// Block for the next request. `1` and a filled `out`, `0` to end the lane, `< 0` on failure.
+    pub take_request: unsafe extern "C" fn(*mut AbiWorkerRequest, *mut c_void) -> c_int,
+    /// Deliver one response.
+    pub send_response: unsafe extern "C" fn(*const AbiWorkerResponse, *mut c_void),
+    /// Passed back to both unchanged.
+    pub context: *mut c_void,
+}
+
 /// The function table a module exports.
 ///
 /// Resolved once, completely, at load. A missing entry point is a load error rather than a failure
@@ -222,6 +331,32 @@ pub struct LanguageModule {
     pub execute: unsafe extern "C" fn(*const AbiRequest, *mut AbiResponse) -> c_int,
     pub response_free: unsafe extern "C" fn(*mut AbiResponse),
     pub last_error: unsafe extern "C" fn() -> *const c_char,
+    /// The optional worker entry points. `None` on a module that predates them, which is why they
+    /// are a separate struct rather than fields that would have to be defaulted to a stub.
+    pub worker: Option<LanguageWorker>,
+}
+
+/// The optional entry points a worker-capable module exports.
+///
+/// # Why a capability and not a version check
+///
+/// A host that asked "is this ABI ≥ 2?" would refuse every module built before worker mode existed,
+/// and would have to keep answering that question as more optional surfaces arrive. A capability
+/// answers the question that actually matters — *can this module run this backend* — and a module
+/// that cannot keeps working for everything else.
+///
+/// # Safety of the stored pointers
+///
+/// As [`LanguageModule`].
+#[derive(Clone, Copy)]
+pub struct LanguageWorker {
+    pub run: unsafe extern "C" fn(*const c_char, *const AbiWorkerOps) -> c_int,
+}
+
+impl std::fmt::Debug for LanguageWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LanguageWorker { run }")
+    }
 }
 
 impl std::fmt::Debug for LanguageModule {
