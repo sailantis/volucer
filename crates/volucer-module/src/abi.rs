@@ -497,6 +497,15 @@ impl RequestView {
 /// A builder rather than a nine-argument constructor: the fields are independently optional and two of
 /// them are easy to transpose (a URI and a query string are both `&str`), so a positional call site is
 /// one silent argument swap away from serving the wrong path. Named methods make that a compile error.
+///
+/// # Why the server entries are offsets rather than `String`s
+///
+/// This used to hold `Vec<(String, String)>`, so `server_pairs` copied every name and every value into
+/// an owned `String` and [`RequestBuilder::build`] then packed them into one buffer — two copies of the
+/// whole environment, and forty of the fifty-one allocations a request's hand-in cost. Packing as the
+/// entries arrive leaves one copy, and the pair offsets are `usize` positions in this builder's own
+/// arena, so the arena may be moved (into the view, or when the vector grows) and the offsets still
+/// address the same bytes. Only `build` turns them into pointers.
 #[derive(Default)]
 pub struct RequestBuilder {
     method: String,
@@ -506,7 +515,16 @@ pub struct RequestBuilder {
     cookie: Option<String>,
     body: Vec<u8>,
     script: String,
-    server: Vec<(String, String)>,
+    /// Every server entry as `name\0value\0`, packed as it arrives.
+    server_arena: Vec<u8>,
+    /// `(name offset, name length, value offset, value length)` for each entry in `server_arena`.
+    server_spans: Vec<(usize, usize, usize, usize)>,
+    /// The name of the first field that arrived with an interior NUL.
+    ///
+    /// Deferred to [`RequestBuilder::build`] because every builder method returns `Self` rather than a
+    /// `Result`, and changing that would be a breaking change to the public API for the sake of a case
+    /// that is a client defect rather than an ordinary outcome.
+    bad_field: Option<&'static str>,
     timeout_seconds: u64,
 }
 
@@ -563,19 +581,39 @@ impl RequestBuilder {
     /// One `$_SERVER`-style entry.
     #[must_use]
     pub fn server(mut self, name: &str, value: &str) -> Self {
-        self.server.push((name.to_string(), value.to_string()));
+        self.push_server(name, value);
         self
     }
 
     /// Every `$_SERVER`-style entry at once.
     #[must_use]
     pub fn server_pairs(mut self, server: &[(&str, &str)]) -> Self {
-        self.server.extend(
-            server
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string())),
-        );
+        for (name, value) in server {
+            self.push_server(name, value);
+        }
         self
+    }
+
+    /// Pack one entry into the arena and record where its two parts landed.
+    ///
+    /// Records a bad field rather than failing: the builder's methods return `Self`, and a NUL is a
+    /// client defect that `build` reports in the same place every other field's is reported.
+    fn push_server(&mut self, name: &str, value: &str) {
+        if self.bad_field.is_some() {
+            return;
+        }
+        if name.contains('\0') || value.contains('\0') {
+            self.bad_field = Some("server");
+            return;
+        }
+        let name_at = self.server_arena.len();
+        self.server_arena.extend_from_slice(name.as_bytes());
+        self.server_arena.push(0);
+        let value_at = self.server_arena.len();
+        self.server_arena.extend_from_slice(value.as_bytes());
+        self.server_arena.push(0);
+        self.server_spans
+            .push((name_at, name.len(), value_at, value.len()));
     }
 
     /// The wall-clock budget in seconds. Zero, the default, means no limit.
@@ -606,36 +644,10 @@ impl RequestBuilder {
             .map_err(|_| "cookie")?;
         let script = std::ffi::CString::new(self.script).map_err(|_| "script")?;
 
-        // One buffer for every server entry, each part followed by a NUL.
-        //
-        // The ABI carries an explicit length per part, so a terminator is not required *by the ABI* —
-        // but it is required by every interpreter that consumes these entries, because a CGI variable
-        // reaches PHP through `php_register_variable_safe`, which takes C strings. Interleaving
-        // `name\0value\0` in one buffer keeps that property and costs two allocations for a whole
-        // environment instead of one per part.
-        //
-        // The interior NUL check is what `CString::new` used to do implicitly, and it is kept for the
-        // same reason: a name or value containing a NUL would silently become a shorter string, so the
-        // application would read a variable under a name it was never sent.
-        let parts = self.server.len();
-        let bytes = self
-            .server
-            .iter()
-            .map(|(name, value)| name.len() + value.len() + 2)
-            .sum::<usize>();
-        let mut server_arena = Vec::with_capacity(bytes);
-        let mut pairs = Vec::with_capacity(parts);
-        for (name, value) in &self.server {
-            if name.contains('\0') || value.contains('\0') {
-                return Err("server");
-            }
-            let name_at = server_arena.len();
-            server_arena.extend_from_slice(name.as_bytes());
-            server_arena.push(0);
-            let value_at = server_arena.len();
-            server_arena.extend_from_slice(value.as_bytes());
-            server_arena.push(0);
-            pairs.push((name_at, name.len(), value_at, value.len()));
+        // Reported here rather than by the builder methods, which return `Self`: a NUL is a client
+        // defect, and the same answer arrives at the same place as every other field's.
+        if let Some(field) = self.bad_field {
+            return Err(field);
         }
 
         let mut view = RequestView {
@@ -650,8 +662,8 @@ impl RequestBuilder {
             script,
             // Filled below, once the arena has a stable address; a pair's pointers must not be
             // computed from a buffer that is still free to move when the struct is constructed.
-            pairs: Vec::new(),
-            server_arena,
+            pairs: Vec::with_capacity(self.server_spans.len()),
+            server_arena: self.server_arena,
             raw: AbiRequest {
                 method: std::ptr::null(),
                 method_len: 0,
@@ -672,20 +684,20 @@ impl RequestBuilder {
                 timeout_seconds: 0,
             },
         };
-        // Now that the arena has a stable address, point the pairs into it. Nothing may resize it
-        // afterwards, which is why it is filled above and only read from here on.
+        // Now that the arena has a stable address, point the pairs into it. The arena is already
+        // packed — it was filled as the entries arrived — so this turn offsets into pointers and
+        // copies nothing. Nothing may resize it afterwards, which is why it is only read from here on.
         let base = view.server_arena.as_ptr();
-        view.pairs = pairs
-            .into_iter()
-            .map(|(name_at, name_len, value_at, value_len)| AbiPair {
+        for (name_at, name_len, value_at, value_len) in self.server_spans {
+            view.pairs.push(AbiPair {
                 // SAFETY: every offset was recorded while filling the arena and points at a byte this
                 // view owns, so the arithmetic cannot leave the allocation.
                 name: unsafe { base.add(name_at) }.cast(),
                 name_len,
                 value: unsafe { base.add(value_at) }.cast(),
                 value_len,
-            })
-            .collect();
+            });
+        }
         view.refresh();
         // Zero is the interpreter's own "no limit", so it is stored as zero rather than converted to
         // a deadline that would fire immediately.

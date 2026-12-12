@@ -248,20 +248,27 @@ fn the_hand_in_copies_the_request_three_times() {
         "a clone owns every pair — twenty names and twenty values — and an empty body adds none; \
          got {clone_count}"
     );
-    // **The one this file exists to keep fixed.** A `CString` per name and per value was ninety-five
-    // allocations and 3.4 µs for a twenty-entry request; one arena with a terminator after each part is
-    // fifty-one and 1.8 µs. The ABI carries explicit lengths, so only the terminators an interpreter
-    // needs survive — and `view_bytes` is the check that a whole environment still crosses.
+    // **The one this file exists to keep fixed.** Three shapes have been measured for the same
+    // twenty-entry request:
+    //
+    //   a `CString` per name and value, then copied again into pairs   95 allocations   3,358 ns
+    //   one arena per build, built from owned `String`s                51 allocations   1,831 ns
+    //   one arena packed as the entries arrive                          21 allocations   1,046 ns
+    //
+    // The middle step removed the per-part `CString`s; the last one removed the owned `String`s the
+    // builder used to hold. What is left is the view's own six fields, its pair vector, its arena and
+    // the pair structs — which is close to the floor without changing the ABI.
     assert!(
-        view_count < 60,
-        "the view must not allocate per part any more: one arena plus the pair vector is about fifty \
-         allocations for twenty entries; got {view_count}. A figure near ninety-five means the \
-         per-entry `CString`s are back"
+        view_count < 30,
+        "the view must not copy a name or a value any more: one packed arena plus the fields and the \
+         pair vector is about twenty-one allocations for twenty entries; got {view_count}. A figure \
+         near fifty means the builder is holding owned `String`s again"
     );
     assert!(
-        view_bytes > 2_000,
-        "every name and value still has to cross, so the arena must hold the environment; got \
-         {view_bytes} bytes"
+        view_bytes > 4_000,
+        "every name and value still has to cross, so the arena must hold the environment — about \
+         5,000 bytes for twenty entries; got {view_bytes}. A much smaller figure means entries were \
+         dropped rather than packed"
     );
     std::hint::black_box(view);
 }
