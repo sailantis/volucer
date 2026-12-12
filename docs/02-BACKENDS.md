@@ -1629,18 +1629,51 @@ matters — the first version used `contains` and passed even when every reporte
 short. Shortening the lengths by one now fails it with `"VOLUCER_A=shor"`, so it is a regression test
 rather than a restatement.
 
-**What is not yet claimed is an end-to-end number.** Cutting 1.5 µs of host work is 3–4% of a 41 µs
-request, which is below the noise floor of a run where the load generator shares the host with the
-server: `volucer` measured 26.1k/28.5k and ePHPm 37.6k/38.3k at c=32/128 in one such session, a
-0.70–0.75× ratio against the 0.78× the separate-generator table recorded, with `wrk` itself competing
-for the same cores. The microbenchmark is the evidence; quantifying the share of the gap needs the
-generator on its own box, and that re-run has not been done.
+**The end-to-end share is now measured**, on a rig where the generator cannot steal the server's cores —
+see the next section. The short version: `per_request` sits at 0.71–0.75× of ePHPm and is flat across
+concurrency, and `worker` is at parity (0.87 / 0.93 / 1.015).
 
 **What is left is `Request::clone` into the job, at 40 allocations and 1,225 ns** — now the largest single
 stage, and the one this page has not addressed. `EmbeddedPool::request{,_async}` takes `&Request` and
 clones it so the job owns one; both callers hold a reference, so removing the copy needs the dispatcher
 to hand over ownership rather than a borrow. That is a change to the call path, not to this backend's
 internals.
+
+### The end-to-end measurement, with the generator on its own host
+
+Everything above is a microbenchmark, and the honest question about a microbenchmark is whether it shows
+up end to end. It does not have to be measured by guessing: put the generator on a **different machine**
+and the number means what it says.
+
+That is `192.168.9.138` (server, 12 cores, taskset `0-7`) and `192.168.9.139` (generator, 8 cores,
+`wrk -t6` on `taskset 0-5`), **0.26 ms apart on the LAN**. Three interleaved rounds, a discarded warm-up
+each, the same application and the same PHP 8.5.13 build in every arm. All four arms at
+`lanes`/`concurrency = 8`:
+
+| | c=32 | c=64 | c=128 | p50 @c=128 | p99 @c=128 |
+|---|---:|---:|---:|---:|---:|
+| ePHPm `per_request` | 46,500 | 51,740 | 51,591 | 2.37 ms | 3.92 ms |
+| this backend `per_request` | 33,740 | 36,574 | 38,777 | 3.08 ms | 6.78 ms |
+| ePHPm `worker` | 93,300 | 118,183 | 125,256 | 0.95 ms | 1.87 ms |
+| **this backend `worker`** | **81,249** | **110,319** | **127,173** | **0.92 ms** | 2.38 ms |
+
+**Two findings, one of which closes a question this page has carried for a long time.**
+
+1. **`worker` is at parity, and at high concurrency slightly ahead.** Ratio 0.87 / 0.93 / **1.015**, and
+   p50 is *lower* than ePHPm's at c=128 (0.92 against 0.95 ms). p99 is worse (2.38 against 1.87), which is
+   the honest remaining difference: a tail, not a rate. This is the answer to "would embedding PHP ever
+   justify itself" — in the mode that matters, it does, and the earlier parity claim is now confirmed on
+   a rig where the generator cannot steal the server's cores.
+
+2. **`per_request` is 0.71–0.75×, and it is flat across concurrency** — 0.726, 0.707, 0.752. Volucer
+   gains 38,777/33,740 = **+15%** from c=32 to c=128 while ePHPm gains **+11%** and then *stops*
+   (51,740 → 51,591). So this is not a scaling defect in either stack; it is a flat per-request cost, and
+   the ~1 µs of hand-in removed above is part of closing it, not all of it.
+
+**Why this table is worth more than the ones before it:** the load generator shared the host in every
+earlier run, so `wrk` competed with the server for the same cores and the absolute numbers moved with
+that contention. Here `wrk` has six whole cores on another machine, and the repeatability shows it —
+across three rounds no arm moved by more than 6%, where the same-host runs scattered by 20% or more.
 
 ### A table that was wrong, and how
 
