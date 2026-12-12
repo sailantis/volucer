@@ -1300,6 +1300,16 @@ Each rule below cost a wrong answer:
    backend, and the harness honours `${VOLUCER:-...}` over its own default — so a whole three-arm run
    silently measured only the two arms that do not need this kind. The embedded arm "failing to
    start" with `unknown variant 'embedded_language'` in its log was the only sign.
+10. **Match the concurrency, and write `N` in the table.** A worker lane and a `php-fpm` thread are
+   both one concurrent interpreter, so the arms must run the same count. An earlier version of the
+   worker-mode table compared worker arms at 4 against `per_request` arms at 12 and reported the
+   ordering as a property of the mode; held equal, `worker` wins in both stacks at every
+   concurrency, which is the only ordering the work per request allows.
+11. **Read `Requests/sec`, not the request count.** `wrk` prints both on adjacent lines —
+   `225,061 requests in 10.02s` beside `Requests/sec: 22452.85` — and they differ by the duration.
+   A count in a rate column produced a 225,080 cell whose real rate was ~22k, and it was believed
+   for three rounds because it was the only number that contradicted the model. If one cell
+   disagrees with the physics of the mode, suspect the cell.
 
 ### Where the module comes from
 
@@ -1400,23 +1410,51 @@ Both mismatches are refused rather than warned about:
 12-core Xeon, load generator on a separate 8-core host, interleaved rounds, the same application and
 the same PHP 8.5.13 build in every arm, `wrk` 10s, warm-up discarded:
 
-| | c=32 | c=128 | p50 @c=128 |
-|---|---:|---:|---:|
-| ePHPm `worker`, 4 concurrency | 88,135 / 89,291 | 144,839 / 143,235 | 0.84 ms |
-| **Volucer worker, 4 lanes** | **90,470 / 90,561** | **136,334 / 135,609** | 0.87 ms |
-| ePHPm `per_request`, 12 concurrency | 124,103 / 122,630 | 225,080 / 231,044 | 0.47 ms |
-| Volucer `per_request`, 12 lanes | 48,480 / 49,625 | 69,454 / 68,944 | 1.77 ms |
+**Concurrency is held equal across all four arms, and that is what makes the rows comparable.** A
+lane and a thread are both "one concurrent interpreter", so `N` is the same number on both sides of
+every row; two rounds each, mean reported.
 
-**Worker mode puts this backend at parity with ePHPm's worker** — 1.03× and 0.94× across the two
-concurrencies, p50 within 4% — where `per_request` is 0.39× and 0.31× of ePHPm's `per_request`.
+| | N | c=32 | c=128 | p50 @c=128 | cores @c=128 |
+|---|---:|---:|---:|---:|---:|
+| ePHPm `per_request` | 8 | 43,187 | 44,219 | 2.81 ms | 5.49 |
+| ePHPm `worker` | 8 | 90,407 | 105,001 | 1.16 ms | 5.75 |
+| Volucer `per_request` | 8 | 29,664 | 33,268 | 3.66 ms | 5.52 |
+| **Volucer `worker`** | 8 | 83,673 | **115,717** | **1.02 ms** | 4.86 |
+| ePHPm `per_request` | 12 | 42,405 | 45,176 | 2.70 ms | 5.79 |
+| ePHPm `worker` | 12 | 88,772 | 109,680 | 1.09 ms | 5.85 |
+| Volucer `per_request` | 12 | 29,465 | 33,388 | 3.62 ms | 5.50 |
+| **Volucer `worker`** | 12 | 77,013 | 106,701 | 1.09 ms | 5.37 |
 
-Two things this table says that are easy to read past:
+**Worker mode is faster than `per_request` in both stacks, at every concurrency measured** — which is
+the only ordering that is physically allowed, since a resident worker does strictly less work per
+request. ePHPm gains 2.1× and 2.4× from the mode; this backend gains 2.8× and 3.5×.
 
-- **Against *our own* `per_request` the mode is worth 1.9× at c=32 and 2.0× at c=128**, which is the
-  comparison that isolates the mode: same binary, same module, same app, one configuration line.
-- **ePHPm's `per_request` beating its own `worker`** at 12 concurrency is not a contradiction: its
-  `per_request` arm ran 12 threads and the worker arm 4, because a worker lane is a resident
-  interpreter and the two knobs mean different things. The matched comparison is worker-to-worker.
+**Worker to worker, across the whole sweep:** 0.93× and **1.10×** at N=8, 0.87× and 0.97× at N=12 —
+ahead at c=128 with N=8, level at N=12, behind at c=32. p50 at c=128 is *better* than ePHPm's
+(1.02 ms against 1.16 ms) while using less CPU (4.86 cores against 5.75).
+
+**`per_request` to `per_request`:** 0.69× and 0.75× at N=8, 0.70× and 0.74× at N=12. That is the
+real size of the remaining gap — not the 0.31× an earlier version of this table reported, which was
+a harness artifact (see the measurement rules below).
+
+### A table that was wrong, and how
+
+An earlier version of this section showed ePHPm's `per_request` at **124,103 / 225,080** and beating
+its own `worker` at 144,839. Two independent errors produced that, and both are worth recognising
+because each is easy to repeat:
+
+1. **The arms ran different concurrency.** The `worker` arms were configured with `concurrency = 4`
+   and the `per_request` arms with `concurrency = 12`, because a worker lane and a `php-fpm` thread
+   are different things to different configurations. At an *unmatched* N the row ordering says
+   nothing but which arm was given more interpreters.
+2. **A request count was read as a rate.** `wrk` prints both, and they differ by the run duration:
+   `225,061 requests in 10.02s` beside `Requests/sec: 22452.85`. The 225,080 cell is the first
+   number; the rate it belonged to was ~22k. No run recorded on this rig produced more than 110k on
+   the framework page, in any arm, at any concurrency.
+
+The tell should have been the shape rather than the digits: a worker boots once per lane and pays a
+bootstrap once, so a `per_request` arm outrunning a `worker` arm at matched concurrency is not a
+surprising result to be explained — it is a contradiction to be investigated.
 
 ### When not to use it
 

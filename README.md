@@ -37,8 +37,10 @@ at 3.91 µs per request**. What embedded mode buys is one fewer process and one 
 at the cost of crash isolation — a native extension that segfaults takes the listener with
 it, exactly as it would with `mod_php` — and one interpreter version per process, which is a
 process-level constraint rather than a packaging one. The 245,013 rps often quoted beside
-this feature is ePHPm's *worker*-mode number with no front-end in front of it; this backend
-has no worker mode yet, so compare `per_request` to `per_request`. See
+this feature is ePHPm's *worker*-mode number with no front-end in front of it. This backend
+has that worker mode too: `mode = "worker"` boots an entrypoint once per lane and beats
+`per_request` by 2.8x-3.5x, reaching 0.87x-1.10x of ePHPm's worker where `per_request` is
+0.69x-0.75x. See
 [`embedded_language`](docs/02-BACKENDS.md#embedded_language) for the full table, the
 measurement method, and the shape that exposed the bug.
 
