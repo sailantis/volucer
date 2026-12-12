@@ -44,6 +44,12 @@ volucer-upstream.workspace = true
 # The embedded backend is the only thing in this crate that loads a shared library, and it is the only
 # consumer here that names an interpreter at all — nothing in this crate's public types does.
 volucer-module.workspace = true
+# The lane pool's wake-up. A lane is a plain thread when it parks (`pop`), but a worker lane reaches
+# the same `pop` from inside the module's `take_request` callback, which runs on the lane's thread —
+# and that thread may be one the front-end is driving through `Handle::block_on`. `futures`'
+# `block_on` is the only wait that is legal in both places, which is the same reason
+# `volucer-http`'s body pump takes it.
+futures.workspace = true
 getrandom.workspace = true
 bytes.workspace = true
 # `TokioIo` adapts a `tokio` IO to `hyper`'s `Read`/`Write`, which is what a request body needs to

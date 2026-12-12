@@ -330,7 +330,7 @@ conflicting flag.
 | `shutdown_timeout_ms` | integer | `30000` | How long a stop may spend finishing in-flight requests. `0` means do not wait. See [Operations](11-OPERATIONS.md#systemd). |
 | `stream_threshold_bytes` | integer | `1048576` (1 MiB) | The response size past which a backend's answer is relayed rather than buffered. `0` disables relaying. See [Streamed responses](#stream_threshold_bytes). |
 | `max_connections` | integer | `512` | The most concurrent client connections the HTTP front-end accepts. `0` means no ceiling; `--max-connections` overrides it. |
-| `threads` | integer | absent | Worker threads for the HTTP front-end's runtime. Absent sizes it from `std::thread::available_parallelism()`, which reports the **machine's** CPU count rather than this process's share — see [Operations](11-OPERATIONS.md#scaling-a-single-process). `0` is refused. |
+| `threads` | integer | absent | Worker threads for the HTTP front-end's runtime. Absent sizes it from `std::thread::available_parallelism()`, which reports the **machine's** CPU count rather than this process's share — except when an `embedded_language` backend is configured, where an absent value becomes **half the cores** so the interpreter lanes keep their share (measured: p99 2.06 → 1.44 ms). A written number is always used as written. `0` is refused. See [Operations](11-OPERATIONS.md#scaling-a-single-process). |
 | `error_pages` | table | absent | A page per error status: `"502" = "pages/502.html"`, or a class such as `"4xx"`, or `"default"`. Only 400–599 are accepted. |
 | `static_files` | table or bool | enabled | The static file layer. See [Static Files](04-STATIC-FILES.md). |
 | `compression` | table | absent | Response compression. Off unless the table is there. |

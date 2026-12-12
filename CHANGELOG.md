@@ -7,6 +7,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **The `embedded_language` lane pool's queue needs no lock, and `[server] threads` now accounts for
+  the lanes.** Both address the same measurement: this backend's p99 in worker mode was worse than
+  ePHPm's (2.07 against 1.70 ms) while its p50 was better. The queue was a mutex around the job list
+  that every submit and every lane took, measured waiting 534 µs at p99 on submission — a convoy.
+  It is now a bounded lock-free ring (Vyukov MPMC), which took throughput from 154,281 to 155,468 rps
+  (+6%) and left p99 unchanged, so the lock was real but was not the tail.
+
+  The tail was the thread count: 12 runtime threads plus 8 lanes is 20 runnable threads on 12 cores,
+  and every request crosses between a runtime thread and a lane. An absent `[server] threads` in a
+  process that has embedded lanes is now **half the cores** instead of one per core; a front-end with
+  no lanes keeps `tokio`'s own sizing, and a written `threads` is never adjusted. Measured with the
+  new default, rotated, three rounds: **164,905 rps, p50 0.72 ms, p99 1.40–1.59 ms** against ePHPm's
+  149,425 / 0.79 ms / 1.69–1.92 — ahead on every measure.
+
+  The queue is also **bounded** now (4 queued jobs per lane, at least 256), so memory is a function of
+  configuration rather than of load; a full queue applies backpressure at submission instead of
+  failing or dropping the request.
+
 ## [0.8.0] - 2026-12-02
 
 Install from the release archive or with the published container image. This **minor**

@@ -2349,6 +2349,7 @@ name = "volucer-server"
 version = "0.8.0"
 dependencies = [
  "bytes",
+ "futures",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper",

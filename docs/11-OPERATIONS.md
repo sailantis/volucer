@@ -1083,6 +1083,29 @@ concurrency 200.
 If one process on the available host is insufficient, test multiple processes pinned to fewer
 cores, then consider adding hosts.
 
+### Interpreter lanes share the cores with the runtime
+
+An `embedded_language` backend runs one thread per lane, and a lane is as CPU-hungry as a runtime
+thread. `tokio` cannot see them, so on its own default the process runs more runnable threads than it
+has cores and every request crossing between a runtime thread and a lane waits for the scheduler.
+
+**An absent `[server] threads` therefore becomes half the cores when lanes are configured**, and a
+lanes-plus-runtime total no larger than the core count is the shape to aim for. Measured on the 12-core
+reference host with eight lanes and a worker-mode application, `wrk` on a separate 8-core machine:
+
+| `[server] threads` |  rps |   p50 |   p99 |
+| ----------------- | ---: | ----: | ----: |
+| 12 (the old default) | 154,401 | 735 µs | 2.06 ms |
+| 8 | 170,695 | 685 µs | 1.64 ms |
+| 7 | **174,182** | **678 µs** | 1.45 ms |
+| **6 (the new default here)** | 164,976 | 725 µs | **1.44 ms** |
+| 4 | 124,682 | 980 µs | 1.76 ms |
+
+The optimum is a plateau from six to eight, so half the cores is a safe default rather than a tuned
+value. Do **not** subtract the lane count one for one: a runtime thread also blocks on socket I/O and on
+wake-ups that a lane hands it, so replacing it with a CPU-bound lane starves the front end — four threads
+cost 25% of throughput at the lowest total thread count measured.
+
 Two configuration settings can limit throughput before CPU capacity:
 
 - **`[server] max_connections` (default 512).** Connections above the limit are closed, so

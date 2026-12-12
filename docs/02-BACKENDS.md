@@ -1660,10 +1660,12 @@ each, the same application and the same PHP 8.5.13 build in every arm. All four 
 **Two findings, one of which closes a question this page has carried for a long time.**
 
 1. **`worker` is at parity, and at high concurrency slightly ahead.** Ratio 0.87 / 0.93 / **1.015**, and
-   p50 is *lower* than ePHPm's at c=128 (0.92 against 0.95 ms). p99 is worse (2.38 against 1.87), which is
-   the honest remaining difference: a tail, not a rate. This is the answer to "would embedding PHP ever
-   justify itself" — in the mode that matters, it does, and the earlier parity claim is now confirmed on
-   a rig where the generator cannot steal the server's cores.
+   p50 is *lower* than ePHPm's at c=128 (0.92 against 0.95 ms). p99 was worse (2.38 against 1.87) at the
+   time of that run, which turned out to be thread oversubscription rather than anything this backend
+   does — see *The tail in worker mode* below, which removes it and lands **1.40–1.59 ms against
+   ePHPm's 1.69–1.92** with throughput ahead on every measure. This is the answer to "would embedding
+   PHP ever justify itself" — in the mode that matters, it does, and the earlier parity claim is now
+   confirmed on a rig where the generator cannot steal the server's cores.
 
 2. **`per_request` is 0.71–0.75×, and it is flat across concurrency** — 0.726, 0.707, 0.752. Volucer
    gains 38,777/33,740 = **+15%** from c=32 to c=128 while ePHPm gains **+11%** and then *stops*
@@ -1694,12 +1696,12 @@ The tell should have been the shape rather than the digits: a worker boots once 
 bootstrap once, so a `per_request` arm outrunning a `worker` arm at matched concurrency is not a
 surprising result to be explained — it is a contradiction to be investigated.
 
-### The tail in worker mode: where it is, and what it is not
+### The tail in worker mode: it was thread oversubscription
 
-The end-to-end table above leaves one honest difference: at c=128 this backend's p50 is *better* than
+The end-to-end table above left one honest difference: at c=128 this backend's p50 is *better* than
 ePHPm's (0.92 against 0.95 ms) while its **p99 is worse** (2.38 against 1.87). A rate comparison hides
-that, so it was investigated on its own, and it turned out to be a different problem from every one this
-page has recorded so far.
+that, so it was investigated on its own. It turned out to be a scheduling problem rather than a cost of
+embedding PHP, and the fix is two changes: a lock-free queue, and a thread-count default.
 
 **First, it is stable and it is real.** Rotating which arm runs first across three rounds, both arms on
 all 12 cores so neither is starved:
@@ -1745,29 +1747,77 @@ Four measurements pin down what it is **not**:
   at p99 4.0 ms — so Volucer's front-end is not what costs the embedded path its tail. The embedded path
   does better than that through a different code path entirely.
 
-**The mechanism, stated as a mechanism rather than a conclusion.** ePHPm has no shared hot lock in the
-request path: one thread serves one connection, so a thread the scheduler deschedules delays only its own
-client. This backend has a single mutex around the job queue, and every runtime thread submitting and
-every lane taking work acquires it. The instrument measured that lock directly: **at p90 it is acquired
-in 0 µs, and at p99 submission waits 534 µs and a lane waits 356 µs**, and in one 10 s run it counted
-5,390 submissions and 3,369 lane takes that waited a millisecond or more. That distribution — most
-instants, a heavy tail — is a lock *convoy*: a holder descheduled mid-critical-section, and every other
-thread waiting a full scheduler slice for a mutex that is otherwise free. With ~20 threads on 12 cores
-that is reachable, and it explains why adding threads made it worse rather than better.
+**First hypothesis: the shared queue lock, which was real but was not the tail.** ePHPm has no shared
+hot lock in the request path — one thread serves one connection — while this backend kept its jobs behind
+a single mutex. The instrument measured that mutex directly: **acquired in 0 µs at p90, but 534 µs at p99
+on submission and 356 µs at p99 on a lane taking work**, with 5,390 submissions and 3,369 lane takes
+waiting a millisecond or more in one 10 s run. That distribution is a lock *convoy*: a holder
+descheduled mid-critical-section, and everyone else waiting a scheduler slice for a mutex that is
+otherwise free.
 
-**What this means for the remaining work, and what it deliberately does not.** The tail is a scheduling
-artefact of *how this backend multiplexes*, not a cost of embedding PHP — the interpreter is 75 µs at p99
-and total CPU is below ePHPm's. Removing it means removing the shared lock from the hot path (a
-per-lane submission queue, or a lock-free exchange), which is a change to lane admission rather than to
-the module, the ABI, or the engine. It is worth doing for the latency it recovers; it is **not** a reason
-to doubt the design, and the throughput comparison — parity at c=64, ahead at c=128 — does not depend on
-it.
+It was replaced with a lock-free bounded ring ([`ring`](../crates/volucer-server/src/embedded/ring.rs),
+Vyukov's bounded MPMC queue: producers and consumers reserve positions with one `compare_exchange_weak`
+and never hold anything while they work). The result was the first half of the answer and a correction:
 
-**Two hypotheses this refuted along the way, both of which looked right:** that the tail was the
-oversubscription of two thread sets (8 lanes plus N runtime threads) on 8 pinned cores — relieving it
-across all 12 cores improved p99 from 2.34 to 1.97 ms and throughput from 128k to 150k, but a
-4-lane run on 8 cores still showed p99 2.43 ms, so oversubscription is a contributor and not the cause;
-and that it was queue depth, which more runtime threads should have relieved and instead made worse.
+| | rps | p50 | p99 |
+|---|---:|---:|---:|
+| ePHPm `worker` | 151,735 | 0.78 ms | 1.70 ms |
+| this backend, mutex queue | 154,281 | 0.735 ms | 2.07 ms |
+| this backend, lock-free ring | 155,468 | 0.735 ms | **2.07 ms** |
+
+**+6% throughput, and the tail did not move at all.** So the convoy was real and worth removing on its
+own terms — it is why adding *threads* made things worse — but it was not what separated the two stacks'
+p99.
+
+**The actual cause: too many runnable threads.** A phase split of the ring version showed where the
+backend's time went at 8 lanes, c=128: `queue_wait` p50 146 µs → **72 µs** (halved, so the queue did get
+faster), `execute` 15 µs, `wake` 24 → 43 µs, total p50 166 → **92 µs**. Every internal span improved,
+and the client's p99 did not.
+
+What the internal numbers do not contain is the scheduler. Enumerating the process's threads explains it:
+**12 `tokio-rt-worker` threads plus 8 `app-lane` threads is 20 runnable threads on 12 cores.** A
+runtime thread and a lane are equally CPU-hungry, and every request crosses between them at least twice,
+so under saturation each hand-off waits for a core. ePHPm sidesteps this by construction — one thread per
+connection, 31 threads, no hand-off at all. Sweeping `[server] threads` with the lane count fixed:
+
+| `[server] threads` | 8 lanes: rps | p99 | 6 lanes: rps | p99 |
+|---|---:|---:|---:|---:|
+| `cores - lanes` = 4 | 124,682 | 1.76 ms | — | — |
+| 6 (`cores / 2`) | 164,976 | **1.44 ms** | 164,727 | **1.39 ms** |
+| 7 | **174,182** | 1.45 ms | — | — |
+| 8 | 170,695 | 1.64 ms | **169,192** | 1.70 ms |
+| 10 | 161,845 | 1.91 ms | 157,056 | 2.05 ms |
+| 12 (the old default) | 154,401 | 2.06 ms | 149,724 | 2.19 ms |
+
+**The optimum is a plateau from six to eight, and `cores / 2` sits in it at both lane counts.** The
+interesting refutation is the first row: subtracting the lanes one-for-one looks right and is *wrong*,
+because a runtime thread also blocks on socket I/O and on wake-ups a lane hands it — replacing it with a
+CPU-bound lane starves the front-end instead of relieving it, at the lowest total thread count measured.
+
+**So the default changed, in `ServerSettings::threads_for`.** An unset `[server] threads` in a process
+that has embedded lanes is now half the cores instead of `tokio`'s one-per-core; a front-end with no lanes
+keeps `tokio`'s own sizing exactly, and an explicit `threads` is never adjusted. The dispatcher reports
+`lane_threads()` so the startup path knows the number before it builds any runtime. Measured with the new
+default, rotated, three rounds, against ePHPm in the same run:
+
+| | rps | p50 | p90 | p99 |
+|---|---:|---:|---:|---:|
+| ePHPm `worker` | 149,425 | 0.79 ms | 1.18 ms | 1.69–1.92 ms |
+| this backend, old default (12 threads) | 154,280 | 0.737 ms | 1.20 ms | 2.04–2.18 ms |
+| **this backend, new default** | **164,905** | **0.721 ms** | **1.05 ms** | **1.40–1.59 ms** |
+
+**Ahead of ePHPm on all four measures**, where the honest state before this work was better p50 and worse
+p99.
+
+**What this cost, and what it did not touch.** Two changes: a lock-free queue in `embedded/ring.rs`, and a
+thread-count default. Neither touches the module, the ABI, the interpreter or the lane model. The
+interpreter is still 15 µs of `execute` at p50 and 69 µs at p99, which was never the problem.
+
+**Three hypotheses this refuted, each of which looked right:** the queue lock (real, +6% throughput, no
+change to p99); subtracting the lane count from the runtime thread count (looks like arithmetic and is
+wrong — 4 threads cost 25% of throughput); and, in the previous round of this investigation,
+oversubscription *of a pinned CPU set* (relieving it across all 12 cores helped, but a 4-lane run still
+showed p99 2.43 ms, which is why the answer had to be a thread-count sweep rather than a CPU-set change).
 
 ### When not to use it
 

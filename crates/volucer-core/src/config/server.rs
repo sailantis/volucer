@@ -157,6 +157,13 @@ pub struct ServerConfig {
     /// 45.7 µs/request — **+3.4% for twelve workers on nine cores**, which is exactly the shape of
     /// mistake this key prevents here.
     ///
+    /// **Absent is not one-per-core when the process also runs interpreter lanes.** An
+    /// `embedded_language` backend runs lanes that are as CPU-hungry as a runtime thread and that
+    /// `tokio` cannot see, so an absent value becomes **half the cores** in that case — see
+    /// [`Self::threads_for`] for the measurement (p99 2.06 → 1.44 ms and 154k → 165k rps at eight
+    /// lanes on twelve cores). A deployment with no lanes keeps `tokio`'s own sizing; a written
+    /// number is always used as written.
+    ///
     /// The value is a *ceiling on parallelism*, not a promise that many threads: `tokio` still
     /// starts its blocking pool and the runtime still uses them for `spawn_blocking` work. `0` is
     /// refused rather than read as "no threads", because a runtime with no worker threads cannot
@@ -1240,6 +1247,52 @@ impl ServerConfig {
     /// `Some(n)` can assume `n >= 1` and hand it to `worker_threads` without a second check.
     pub fn threads(&self) -> Option<usize> {
         self.threads
+    }
+
+    /// Worker threads for the HTTP runtime, sized to leave the interpreter lanes room.
+    ///
+    /// [`Self::threads`] answers what the deployment asked for, which is the right answer for a
+    /// front-end on its own. It is the wrong answer for a process that also runs embedded interpreter
+    /// lanes: those are runnable threads too, they are CPU-bound, and `tokio`'s default counts only the
+    /// machine's cores. Measured on a 12-core host with p99 as the metric, leaving the default alone
+    /// cost **2.07 ms against 1.44 ms** and 154,400 rps against 164,976.
+    ///
+    /// **The rule is half the cores, and it is a plateau rather than a point.** At eight lanes on
+    /// twelve cores, every value from six to eight runtime threads beats the default, and six gives the
+    /// best tail in both configurations measured:
+    ///
+    /// | threads | 8 lanes: rps | p99 | 6 lanes: rps | p99 |
+    /// |---|---:|---:|---:|---:|
+    /// | `cores - lanes` = 4 | 124,682 | 1.76 ms | — | — |
+    /// | 6 (`cores / 2`) | 164,976 | **1.44 ms** | 164,727 | **1.39 ms** |
+    /// | 7 | **174,182** | 1.45 ms | — | — |
+    /// | 8 | 170,695 | 1.64 ms | **169,192** | 1.70 ms |
+    /// | 10 | 161,845 | 1.91 ms | 157,056 | 2.05 ms |
+    /// | 12 (the old default) | 154,401 | 2.06 ms | 149,724 | 2.19 ms |
+    ///
+    /// **Why not subtract the lanes one for one.** A runtime thread is not always running: it blocks on
+    /// socket I/O and on wake-ups that a lane hands it. Replacing it with a CPU-bound lane starves the
+    /// front-end instead of relieving it — 4 threads cost 25% of throughput even though the total thread
+    /// count is the lowest measured. Half the cores keeps enough front-end parallelism that the lanes
+    /// are fed, which is why the whole plateau is better than either extreme.
+    ///
+    /// **An explicit `threads` still wins unchanged**: a deployment that sized its runtime from a
+    /// measurement knows more than this rule does, and a default that overrode it would be help that is
+    /// hard to undo. With no lanes the answer stays `None`, so a front-end-only deployment keeps
+    /// `tokio`'s own sizing exactly.
+    #[must_use]
+    pub fn threads_for(&self, lane_threads: usize) -> Option<usize> {
+        match self.threads {
+            Some(explicit) => Some(explicit),
+            None if lane_threads == 0 => None,
+            None => {
+                let cores =
+                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+                // Ceiling, so an odd core count leaves the front-end the larger half rather than
+                // rounding a one-thread runtime into existence on a two-core host.
+                Some(cores.div_ceil(2).max(1))
+            }
+        }
     }
 
     /// Whether a plaintext listener exists to redirect *from*.

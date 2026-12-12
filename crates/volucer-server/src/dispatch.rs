@@ -1365,6 +1365,34 @@ impl Dispatcher {
         !self.backends.is_empty()
     }
 
+    /// How many interpreter threads this dispatcher's backends add to the process.
+    ///
+    /// **A lane is a runnable thread that is not a runtime thread, and the two compete for the same
+    /// cores.** Measured on a 12-core host with eight lanes in worker mode and p99 as the metric:
+    ///
+    /// | `[server] threads` | rps | p50 | p99 |
+    /// |---|---:|---:|---:|
+    /// | 12 (the machine default) | 155,468 | 0.735 ms | 2.07 ms |
+    /// | 8 | 169,865 | 0.689 ms | 1.65 ms |
+    /// | 7 | 172,897 | 0.678 ms | **1.50 ms** |
+    /// | 6 | 164,832 | 0.723 ms | 1.45 ms |
+    /// | 4 | 119,394 | 1.03 ms | 1.86 ms |
+    ///
+    /// Twelve runtime threads plus eight lanes is twenty runnable threads on twelve cores, and every
+    /// hand-off between a runtime thread and a lane then waits for the scheduler. That is why the tail
+    /// improved only marginally when the queue's shared mutex was replaced with a lock-free ring: the
+    /// lock was real but it was not the tail. Sizing the runtime to leave the lanes their cores is.
+    ///
+    /// Reported by the dispatcher rather than by each backend because the question is about the
+    /// *process* — a deployment may have several embedded backends and they share one runtime.
+    #[must_use]
+    pub fn lane_threads(&self) -> usize {
+        self.backends
+            .values()
+            .filter_map(Backend::embedded_lanes_live)
+            .sum()
+    }
+
     /// The routing table in use, so a front-end can resolve paths for logging.
     pub fn routing(&self) -> &cgi::Routing {
         &self.routing

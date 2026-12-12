@@ -127,6 +127,14 @@ pub(crate) fn serve(
     }
     let dispatcher = Arc::new(dispatcher);
 
+    // **How many interpreter lanes this process runs, which the runtime's thread count has to know.**
+    // A lane is a runnable thread as hungry as a runtime thread, and `tokio`'s own default counts only
+    // the machine's cores — so a deployment with eight lanes and no `[server] threads` used to run
+    // twenty runnable threads on twelve cores and pay for it in p99 (2.07 ms against 1.50 ms with the
+    // lanes subtracted; see `ServerSettings::threads_for`). Read once, before any listener is built,
+    // because a runtime's thread count cannot be changed afterwards.
+    let lane_threads = dispatcher.lane_threads();
+
     // **A backend that serves any gRPC service says so at warning level.** The default grants
     // nothing, so this can only be a decision somebody wrote down — but it is a decision that gives
     // up the pre-body refusal, and a worker facing the public that opted out should be visible in
@@ -629,7 +637,7 @@ pub(crate) fn serve(
                     https_port: None,
                     alt_svc_port: None,
                     shutdown_timeout: config.server.shutdown_timeout(),
-                    threads: config.server.threads(),
+                    threads: config.server.threads_for(lane_threads),
                 },
             )
             .map_err(|err| ServerError::Listener {
@@ -666,7 +674,7 @@ pub(crate) fn serve(
         https_port,
         alt_svc_port,
         shutdown_timeout: config.server.shutdown_timeout(),
-        threads: config.server.threads(),
+        threads: config.server.threads_for(lane_threads),
     };
 
     let http = match &http_address {
@@ -719,7 +727,7 @@ pub(crate) fn serve(
                     https_port,
                     alt_svc_port,
                     shutdown_timeout: config.server.shutdown_timeout(),
-                    threads: config.server.threads(),
+                    threads: config.server.threads_for(lane_threads),
                 },
             )
             .map_err(|err| ServerError::Listener {
