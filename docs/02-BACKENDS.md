@@ -1437,6 +1437,65 @@ ahead at c=128 with N=8, level at N=12, behind at c=32. p50 at c=128 is *better*
 real size of the remaining gap — not the 0.31× an earlier version of this table reported, which was
 a harness artifact (see the measurement rules below).
 
+### Where the `per_request` gap is, and where it is not
+
+The gap was profiled rather than guessed, and it is **not** the dispatch path this backend was
+written to optimise. Three measurements localise it:
+
+**1. At one lane, with one connection, there is no queueing to blame.** `wrk -c1` against a single
+lane makes the client the only source of concurrency, so p50 is the full server cost of one request:
+
+| one lane, conc=1 | p50 | CPU per request |
+|---|---:|---:|
+| this backend `worker` | 217–226 µs | |
+| ePHPm `worker` | 203–204 µs | |
+| this backend `per_request` | 353–366 µs | 204–220 µs |
+| ePHPm `per_request` | 264–286 µs | 163–165 µs |
+
+Two things follow. **Worker mode is at parity even here** (217 against 203 µs), so nothing about the
+in-process call or the lane hand-off costs meaningfully more than ePHPm's. And the whole
+`per_request` deficit is the **request lifecycle**: 2.2× ePHPm's, a constant ~41 µs of CPU per
+request, not a scaling effect.
+
+**2. The lifecycle gap does not scale with the application's bootstrap.** Against a framework page
+and a `<?php echo` page, single lane, conc=1:
+
+| | framework page | trivial page |
+|---|---:|---:|
+| this backend | 329 µs | 296 µs |
+| ePHPm | 287 µs | 230 µs |
+
+The 33 µs the framework adds is *less* than ePHPm's 57 µs, so the bootstrap is not where the deficit
+lives — and against the trivial page this backend is still 66 µs behind ePHPm, up from 42 µs. If the
+bootstrap were the cause the ratio would shrink on the trivial page; it grows.
+
+**3. It is not a hotspot, and it is not the queue.** Profiling at 4 and 12 lanes produced the same
+symbol profile to within a point or two, with PHP at 35.8% and 36.1% of samples and no function
+moving by more than 0.3%. A growing hotspot would look nothing like that.
+
+The one part of the gap this backend does own is **concurrency scaling**. With connections equal to
+lanes — so the hand-off is never under pressure — per-lane throughput falls for both stacks as lanes
+rise, because 12 resident interpreters on 6 physical cores contend for one memory bandwidth:
+
+| | 4 lanes, conc=4 | 12 lanes, conc=12 |
+|---|---:|---:|
+| ePHPm per-lane rps | 3,144 | 2,137 (−32%) |
+| this backend per-lane rps | 2,510 | 1,642 (−35%) |
+| **ratio** | **0.78×** | **0.76×** |
+
+So roughly a quarter is lost at one lane and at twelve alike — the same defect at both, a flat
+per-request cost, which is why fixing lanes does not fix it. Confirmed separately: lanes 4 → 12
+moves this backend 36.6k → 33.2k while ePHPm moves 39.2k → 45.1k, so ePHPm converts added
+concurrency into throughput and this backend does not.
+
+**What to look at next, in order:** the phase of `php_request_startup()`/`php_request_shutdown()`
+that ePHPm skips or does more cheaply is the outstanding question, and it needs a *timer* inside the
+shim rather than a sampler — a 41 µs constant is below what `perf` resolves well here. The
+`Zend MM` allocator is the first candidate, because ePHPm's profile shows `_mi_page_malloc_zero` and
+`mi_theap_malloc_aligned` (mimalloc) where this backend shows `_emalloc`/`_efree` and our own
+`_rjem_malloc`, and two allocators on one path is the kind of thing that costs a constant per
+request without appearing as a hotspot.
+
 ### A table that was wrong, and how
 
 An earlier version of this section showed ePHPm's `per_request` at **124,103 / 225,080** and beating
