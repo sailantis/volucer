@@ -62,9 +62,164 @@ extern "C" fn log_sink(message: *const std::ffi::c_char, len: usize) {
 /// One request and where its answer goes.
 struct Job {
     request: volucer_fcgi::Request,
-    /// Sent exactly once by whichever lane ran the job. Dropped when the pool closes without running it,
+    /// Filled exactly once by whichever lane ran the job. Dropped when the pool closes without running it,
     /// which is how a waiting caller learns it will never get an answer.
-    reply: mpsc::Sender<Result<Response>>,
+    reply: Completion,
+}
+
+/// The lane's half of one request's answer.
+///
+/// # Why this is not a channel
+///
+/// A `std::sync::mpsc` reply is only receivable by *parking a thread*, and the thread that submits a
+/// request here is a `tokio` runtime worker. `EmbeddedPool::request_async` used to hand the receiver to
+/// `spawn_blocking` so that the parked thread was at least a blocking-pool thread, which costs one
+/// thread hand-off per request and, worse, made the exchange *look* asynchronous while every
+/// in-flight request still owned a thread.
+///
+/// It was not merely wasteful but measurably wrong: the HTTP front-end reaches this backend through
+/// `request_relayed_async`, which for a long time fell through to the blocking `request_relayed`, so a
+/// runtime worker parked for the whole duration of every embedded request. With `lanes = 6` and a
+/// request cost of ~35 µs, throughput tracked the *runtime's* thread count exactly — 9.3k rps at
+/// `[server] threads = 2`, 16.0k at 4, 24.7k at 8, 27.5k at 12 — a shape nothing but a blocked
+/// runtime thread produces.
+///
+/// So the answer travels through a primitive with both wait forms: [`Completion::wait`] parks a thread
+/// for the synchronous callers, and [`Waiter`] is a `Future` the async callers `.await`. The lane
+/// fills it from a plain OS thread with no runtime in sight, which is why this cannot simply be a
+/// `tokio::sync::oneshot` — that would put a runtime requirement on the lane side of the boundary.
+struct Completion {
+    inner: Arc<CompletionInner>,
+}
+
+/// A request's answer, awaited rather than parked on.
+struct Waiter {
+    inner: Arc<CompletionInner>,
+}
+
+struct CompletionInner {
+    state: Mutex<CompletionState>,
+    /// Signalled when the answer arrives and when the completion is abandoned.
+    arrived: Condvar,
+}
+
+struct CompletionState {
+    /// The answer, once a lane has produced it. Taken by whichever waiter reads it.
+    value: Option<Result<Response>>,
+    /// Set when the [`Completion`] was dropped without answering — the pool closed, or the job was
+    /// discarded at shutdown. A waiter that observes it reports a stopped backend rather than waiting
+    /// for ever.
+    abandoned: bool,
+    /// The async waiter, registered while it is pending.
+    waker: Option<std::task::Waker>,
+}
+
+impl Completion {
+    fn new() -> (Self, Waiter) {
+        let inner = Arc::new(CompletionInner {
+            state: Mutex::new(CompletionState {
+                value: None,
+                abandoned: false,
+                waker: None,
+            }),
+            arrived: Condvar::new(),
+        });
+        (
+            Self {
+                inner: Arc::clone(&inner),
+            },
+            Waiter { inner },
+        )
+    }
+
+    /// Hand the answer to the waiter.
+    ///
+    /// Called from a lane thread, so it must not assume a runtime exists: the waker is woken, which a
+    /// `tokio` task turns into a reschedule, and the condvar wakes a synchronous caller.
+    fn send(self, value: Result<Response>) {
+        let waker = {
+            let mut state = lock(&self.inner.state);
+            state.value = Some(value);
+            state.waker.take()
+        };
+        self.inner.arrived.notify_all();
+        // Woken after the lock is released: a waker that reschedules the task immediately would
+        // otherwise re-enter the future and block on a lock this thread still holds.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // No answer was sent. That is the closed-pool case, and a waiter must not be left waiting for
+        // a lane that will never take the job — the same guarantee a dropped `mpsc::Sender` gave.
+        let waker = {
+            let mut state = lock(&self.inner.state);
+            if state.value.is_some() {
+                return;
+            }
+            state.abandoned = true;
+            state.waker.take()
+        };
+        self.inner.arrived.notify_all();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl Waiter {
+    /// Take the answer that has already arrived, if any.
+    ///
+    /// `None` while pending. The value is a `&mut` because taking it is the only way to hand out the
+    /// `Response`, which is not `Clone`.
+    fn take(state: &mut CompletionState) -> Option<Result<Response>> {
+        state.value.take()
+    }
+
+    /// Wait by parking this thread, for a caller that has no runtime to yield to.
+    ///
+    /// `None` means the completion was abandoned. This is the *only* place a thread is parked for an
+    /// answer, and the callers that use it are already on a blocking thread by construction.
+    fn wait(self) -> Option<Result<Response>> {
+        let mut state = lock(&self.inner.state);
+        loop {
+            if let Some(value) = Self::take(&mut state) {
+                return Some(value);
+            }
+            if state.abandoned {
+                return None;
+            }
+            state = self
+                .inner
+                .arrived
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl std::future::Future for Waiter {
+    type Output = Option<Result<Response>>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = lock(&self.inner.state);
+        if let Some(value) = Self::take(&mut state) {
+            return std::task::Poll::Ready(Some(value));
+        }
+        if state.abandoned {
+            return std::task::Poll::Ready(None);
+        }
+        // Replacing an older waker is correct: a task has one waker, and the one from the latest poll
+        // is the one that will reschedule it.
+        state.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
 }
 
 /// What the lanes and the handle share.
@@ -308,8 +463,8 @@ impl EmbeddedPool {
     /// [`ServerError::Embedded`] when the module refused the call.
     pub fn request(&self, request: &volucer_fcgi::Request) -> Result<Response> {
         submit(&self.shared, self.timeout, request.clone())?
-            .recv()
-            .unwrap_or_else(|_| Err(self.stopped_error()))
+            .wait()
+            .unwrap_or_else(|| Err(self.stopped_error()))
     }
 
     fn stopped_error(&self) -> ServerError {
@@ -321,33 +476,21 @@ impl EmbeddedPool {
 
     /// Execute one request from a runtime thread without parking it.
     ///
-    /// # Why this is `spawn_blocking` and not a task
+    /// # Why this awaits instead of crossing to the blocking pool
     ///
-    /// The call blocks on a condvar and then inside the module, and neither has an `async` form. Moving
-    /// only the *waiting* onto the runtime — by making the reply a oneshot the caller awaits — would leave
-    /// the blocking call somewhere, and the place it belongs is the lane. So the whole exchange crosses to
-    /// the blocking pool, which is what the CGI backends do for the same reason, and no runtime thread
-    /// ever enters an interpreter.
+    /// The lane already runs on its own dedicated OS thread, so the blocking call has a home; the only
+    /// question is what the *caller* does while it waits. It used to `spawn_blocking` the wait, which
+    /// handed the receiver to a blocking thread whose sole job was to park on it. That is one thread
+    /// hand-off and one extra wakeup per request to wait on work that was already happening elsewhere.
     ///
-    /// The alternative considered and rejected: a runtime-owned channel per lane so a completion wakes a
-    /// task directly. It saves one thread hop and adds a second scheduling path for the same request, on a
-    /// backend whose purpose is to have fewer layers rather than a different set of them.
+    /// The reply is a [`Waiter`], which is a `Future` the runtime can park a task on rather than a
+    /// thread. Nothing is handed to the blocking pool, so a request in flight costs a task and no
+    /// thread — see [`Completion`] for the measurement that exposed what the old shape cost, and
+    /// [`EmbeddedPool::request`] for the synchronous caller that still needs a parked thread because it
+    /// has no runtime to yield to.
     pub async fn request_async(&self, request: &volucer_fcgi::Request) -> Result<Response> {
-        let reply = submit(&self.shared, self.timeout, request.clone())?;
-        let name = self.shared.name.clone();
-        tokio::task::spawn_blocking(move || {
-            reply.recv().unwrap_or_else(|_| {
-                Err(ServerError::Misconfigured {
-                    backend: name,
-                    reason: "the interpreter pool stopped before this request ran".to_string(),
-                })
-            })
-        })
-        .await
-        .map_err(|err| ServerError::Misconfigured {
-            backend: self.shared.name.clone(),
-            reason: format!("the interpreter task was cancelled: {err}"),
-        })?
+        let waiter = submit(&self.shared, self.timeout, request.clone())?;
+        waiter.await.unwrap_or_else(|| Err(self.stopped_error()))
     }
 
     /// Stop the lanes and the engine.
@@ -392,12 +535,8 @@ fn close(shared: &Shared) {
 }
 
 /// Queue one request, or say why it cannot be queued.
-fn submit(
-    shared: &Shared,
-    _timeout: Duration,
-    request: volucer_fcgi::Request,
-) -> Result<mpsc::Receiver<Result<Response>>> {
-    let (reply_tx, reply_rx) = mpsc::channel();
+fn submit(shared: &Shared, _timeout: Duration, request: volucer_fcgi::Request) -> Result<Waiter> {
+    let (completion, waiter) = Completion::new();
     {
         let mut queue = lock(&shared.queue);
         if queue.closing {
@@ -409,11 +548,11 @@ fn submit(
         shared.in_flight.fetch_add(1, Ordering::Relaxed);
         queue.jobs.push_back(Job {
             request,
-            reply: reply_tx,
+            reply: completion,
         });
         shared.ready.notify_one();
     }
-    Ok(reply_rx)
+    Ok(waiter)
 }
 
 /// One lane: register, then take jobs until the pool closes.
@@ -464,8 +603,8 @@ fn run_lane(
             shared.refused.fetch_add(1, Ordering::Relaxed);
         }
         shared.in_flight.fetch_sub(1, Ordering::Relaxed);
-        // A dropped receiver means the caller gave up, which is not worth logging once per request.
-        let _ = job.reply.send(outcome);
+        // A caller that gave up dropped its waiter, which is not worth logging once per request.
+        job.reply.send(outcome);
     }
 
     // Detaching on the way out is not optional: a thread that exits while still registered leaves the

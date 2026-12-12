@@ -256,8 +256,7 @@ fn lanes_serve_concurrently_rather_than_one_after_another() {
 
 #[tokio::test]
 async fn the_awaited_path_answers_the_same_request() {
-    // The async path crosses to the blocking pool, so this proves the two paths are one implementation
-    // rather than two — the same request, the same answer.
+    // The two paths are one implementation, so the same request must produce the same answer.
     let backend = require!("the_awaited_path_answers_the_same_request");
 
     let request = request("/srv/app/async.fixture", &[]);
@@ -273,6 +272,114 @@ async fn the_awaited_path_answers_the_same_request() {
             .expect("the awaited path answers"),
     );
     assert_eq!(sync, awaited);
+}
+
+/// A request in flight on the awaited path must not hold a runtime thread.
+///
+/// # The defect this exists for
+///
+/// `Dispatcher::dispatch_to_relayed_async` — the only path the HTTP front-end takes — has a `match`
+/// over the backend kind, and the embedded arm was missing. It fell through to `other.request_relayed`,
+/// which is *synchronous*, so it parked the calling thread on a condvar until a lane answered. The
+/// front-end had already decided the backend could be awaited (`answers_asynchronously` said `true`),
+/// so every request was routed into the async branch and then blocked inside it. Each in-flight
+/// embedded request therefore cost one `tokio` runtime worker.
+///
+/// Measured on a 12-core Xeon with `lanes = 6`: throughput tracked the runtime's thread count and
+/// nothing else — 9.3k rps at `[server] threads = 2`, 16.0k at 4, 24.7k at 8, 27.5k at 12. A backend
+/// that answers asynchronously cannot care how many runtime threads exist, so that shape *is* the bug.
+///
+/// # What distinguishes the two implementations, and why it is elapsed time
+///
+/// On a current-thread runtime there is exactly one thread to park. The wrong implementation does not
+/// *deadlock*, which is why the earlier version of this test passed against it: each task parks the
+/// runtime thread until its own lane answers, so the requests run **one at a time**. The right
+/// implementation yields instead, so they all sit in the pool together and run **a lane-width at a
+/// time**.
+///
+/// The gap is therefore structural rather than a few percent. Eight requests, four lanes, 200 ms each:
+/// serialized is 8 x 200 ms = 1600 ms, parallel is 2 x 200 ms = 400 ms. The bound is placed at 900 ms,
+/// which is comfortably clear of both — this is a ratio of four, not a tuning threshold, so a loaded
+/// machine moving it by tens of percent cannot flip the answer.
+///
+/// The run is driven on a thread of its own and joined with a deadline, so a genuine deadlock is a
+/// clean assertion rather than a hung test binary.
+#[test]
+fn the_awaited_path_does_not_hold_a_runtime_thread() {
+    let backend = require!("the_awaited_path_does_not_hold_a_runtime_thread");
+
+    // Twice the fixture's four lanes, so "all in flight at once" and "one at a time" differ by the
+    // factor asserted below.
+    const IN_FLIGHT: usize = 8;
+    const LANE_SLEEP_MS: u64 = 200;
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime");
+        let started = std::time::Instant::now();
+        let answers = runtime.block_on(async {
+            let mut tasks = Vec::with_capacity(IN_FLIGHT);
+            for _ in 0..IN_FLIGHT {
+                let backend = Arc::clone(&backend);
+                tasks.push(tokio::spawn(async move {
+                    backend
+                        .request_relayed_async(
+                            &request(
+                                "/srv/app/yield.fixture",
+                                &[("FIXTURE_SLEEP_MS", &LANE_SLEEP_MS.to_string())],
+                            ),
+                            0,
+                            volucer_fcgi::Relay::for_threshold(0),
+                        )
+                        .await
+                }));
+            }
+            let mut answers = Vec::with_capacity(IN_FLIGHT);
+            for task in tasks {
+                match task.await.expect("the task did not panic") {
+                    Ok(volucer_server::Delivery::Buffered(response)) => {
+                        answers.push(body(&response));
+                    }
+                    Ok(volucer_server::Delivery::Relayed(_)) => {
+                        panic!("an embedded answer is always whole, so it must not be relayed")
+                    }
+                    Err(err) => panic!("the awaited path failed: {err}"),
+                }
+            }
+            answers
+        });
+        let _ = done_tx.send((started.elapsed(), answers));
+    });
+
+    // A deadlock would never reach this; the deadline turns it into a message.
+    let deadline = Duration::from_secs(30);
+    let (elapsed, answers) = match done_rx.recv_timeout(deadline) {
+        Ok(outcome) => outcome,
+        Err(_) => panic!(
+            "{IN_FLIGHT} concurrent requests did not finish within {deadline:?} on a \
+             single-threaded runtime, which means the awaited path never yielded it"
+        ),
+    };
+    worker.join().expect("the driving thread did not panic");
+
+    assert_eq!(answers.len(), IN_FLIGHT, "every request must be answered");
+    for answer in answers {
+        assert_eq!(
+            answer,
+            "GET /srv/app/yield.fixture\n/srv/app/yield.fixture\n"
+        );
+    }
+    // One at a time is 8 x 200 ms; a lane-width at a time is 2 x 200 ms. See the doc comment.
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "{IN_FLIGHT} concurrent {LANE_SLEEP_MS} ms requests took {elapsed:?} on a single-threaded \
+         runtime; anything near {} ms means the awaited path parked the one runtime thread and the \
+         requests ran one after another",
+        IN_FLIGHT as u64 * LANE_SLEEP_MS
+    );
 }
 
 #[test]

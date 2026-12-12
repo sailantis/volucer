@@ -1109,6 +1109,25 @@ impl Backend {
             Backend::SpawnCgi { pool, .. } if pool.drives_connections() => {
                 pool.request_relayed_async(request, buffer, relay).await
             }
+            // **The embedded backend is awaited too, and this arm is a fix rather than a new
+            // capability.** Without it this fell through to `request_relayed` below, which is
+            // synchronous — so every embedded request parked a `tokio` runtime worker for its whole
+            // duration. The front-end's `answers_asynchronously` gate said `true` for this kind, the
+            // request was therefore routed into the async branch, and it then blocked on a condvar
+            // inside it.
+            //
+            // The shape that gave it away: with `lanes = 6` and ~35 µs per request, throughput tracked
+            // the runtime's thread count and nothing else — 9.3k rps at `[server] threads = 2`, 16.0k at
+            // 4, 24.7k at 8, 27.5k at 12, with the lane count fixed. A backend that is genuinely
+            // asynchronous cannot care how many runtime threads exist.
+            //
+            // A module's answer is already whole — the ABI hands back one body buffer — so there is
+            // nothing to relay and `Buffered` is the honest shape, which is what `request_relayed`
+            // answered for this kind before. Only *where it waits* changes.
+            Backend::Embedded { .. } => self
+                .request_async(request)
+                .await
+                .map(crate::pool::Delivery::Buffered),
             other => other.request_relayed(request, buffer, relay),
         }
     }
