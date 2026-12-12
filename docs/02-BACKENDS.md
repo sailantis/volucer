@@ -1174,15 +1174,20 @@ deliberate — the parser owns the "a bare `Location` means 302" rule, and dupli
 second answer to a question that already has one — and it is now measurable: the response round trip
 is the next candidate, but it is no longer competing with a parked thread.
 
-**What this means for choosing a backend today:** this backend now matches or beats a local hop to
-ePHPm, at the cost of crash isolation and one interpreter version per process. The 245,013 rps often
-quoted beside this feature still belongs to ePHPm's **worker** mode with no front-end in front of it,
-and this backend does not have that mode yet — so compare `per_request` to `per_request`.
+**What this means for choosing a backend today:** in `per_request` this backend matches or beats a
+local hop to ePHPm, at the cost of crash isolation and one interpreter version per process. The
+245,013 rps often quoted beside this feature belongs to ePHPm's **worker** mode with no front-end in
+front of it, so compare like with like: `per_request` to `per_request`. This backend has that worker
+mode too, and it is measured in the next section.
 
-**What to fix next, in order:** a worker-mode lane — a resident application per lane, which is the
-shape ePHPm's 245k comes from and which this backend does not yet have. The dispatcher's remaining
-per-request copies are worth revisiting only after that, and with a measurement rather than an
-assumption, because this page has already been wrong once by assuming where the cost was.
+**What the table says the hop is worth:** removing it bought at most about 15% by throughput (1.15x
+at c=32) and nothing at c=128 (0.995x), so deleting the socket was never going to be worth much on
+its own. Worker mode is where the larger factor lives — 1.9x to 2.0x over this backend's own
+`per_request`, from one configuration line — and that is a difference in *mode*, not in transport.
+What is still unexplained is the `per_request` gap to ePHPm at matched concurrency, which is a
+dispatcher question rather than a transport one; the response render-and-reparse described above is
+the first candidate, worth measuring rather than assuming, because this page has already been wrong
+once by assuming where the cost was.
 
 ### Configuring this backend to be competitive, and why the defaults are not
 
