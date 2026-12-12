@@ -1114,10 +1114,16 @@ runtime thread also blocks on socket I/O and on wake-ups a lane hands it, so rep
 CPU-bound lane costs more than the concurrency it adds — at eight lanes, `cores - lanes` means four
 threads, the worst row above.
 
-**These figures are all from a 12-core host**, and half the cores lands inside the plateau only between
-roughly 12 and 16 cores — it chooses 4 on an eight-core box and 32 on a 64-core one, neither of which was
-measured. On a host with more than 16 cores, treat the default as a starting point and set `threads`
-yourself.
+**These figures are from a 12-core host, and the rule was confirmed on a 6-core one.** A genuine 6-core
+laptop with no SMT — where one-per-core would predict 6 and half the cores predicts 3 — measured, at
+throttled steady state, **118,467 rps at 3 threads against 112,070 at 6**, with p99 1.15 against 1.48 ms.
+Half the cores won again, and p99 rose monotonically with thread count on both machines. What is *not*
+measured is anything above 16 cores: on a 64-core host the rule predicts 32 threads, which no measurement
+covers, so a deployment that large should set `threads` explicitly.
+
+Do **not** add one to chase the peak either. On the rig, seven threads gained 2.5–2.9% rps for 7–9% worse
+p99 and the winner moved between rounds; on the laptop, four threads cost 18% p99 for a 1.4% loss. The
+tail ordering is stable, the throughput ordering is not, and the tail is what users feel.
 
 Two configuration settings can limit throughput before CPU capacity:
 

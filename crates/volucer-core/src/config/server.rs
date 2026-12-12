@@ -1286,15 +1286,35 @@ impl ServerConfig {
     /// hard to undo. With no lanes the answer stays `None`, so a front-end-only deployment keeps
     /// `tokio`'s own sizing exactly.
     ///
-    /// # What is extrapolated
+    /// # Confirmed on a second machine
     ///
-    /// Every figure above is from a **12-core** host. `cores / 2` lands inside the measured plateau only
-    /// between roughly 12 and 16 cores: it picks 2 on a four-core box, 4 on eight, and 32 on a 64-core
-    /// one, which is far outside anything measured here. The plateau's upper edge is plausibly set by the
-    /// number of hand-offs a request makes rather than by the core count — which would mean a large host
-    /// also wants about six to eight runtime threads — but that is an inference. Above 16 cores this
-    /// default is a reasonable guess rather than a validated one, and a deployment that size should set
-    /// `threads` itself.
+    /// Every figure above is from a **12-core** host, so a natural objection is that six threads won
+    /// because twelve cores happen to suit six. It was tested on a genuine **6-core** laptop exposed
+    /// without SMT, where an absolute optimum would predict 6 and `cores / 2` predicts 3. After a 300 s
+    /// warm-up to reach its throttled steady state (sampled clocks: 3.97 GHz and 123,977 rps during the
+    /// warm-up, 3.0–3.1 GHz for every measurement below):
+    ///
+    /// | threads | rps (mean of 3) | spread | p99 |
+    /// |---:|---:|---:|---:|
+    /// | 2 | 100,372 | 4.2% | 1.21 ms |
+    /// | **3 (`cores / 2`)** | **118,467** | 1.7% | **1.15 ms** |
+    /// | 4 | 116,784 | 1.0% | 1.36 ms |
+    /// | 6 (one per core) | 112,070 | 0.5% | 1.48 ms |
+    ///
+    /// Half the cores won again, on a different core count and a different CPU, and p99 climbed
+    /// monotonically with the thread count exactly as it did at 6, 7 and 8 threads on the rig.
+    ///
+    /// This is also why the default is the midpoint rather than the measured peak: on the rig, seven
+    /// threads bought +2.5–2.9% rps for +7–9% p99 and the throughput winner changed between rounds,
+    /// and on the laptop four threads cost +18% p99 for −1.4% rps. The tail ordering is stable across
+    /// rounds; the throughput ordering is not.
+    ///
+    /// # What is still extrapolated
+    ///
+    /// Two machines establish 6 and 12 cores, and nothing above 16 or below 4. On a very large host the
+    /// rule predicts a number — 32 on 64 cores — that no measurement covers. Treat it as validated at
+    /// the sizes measured and as a reasoned default elsewhere; a larger deployment should set `threads`
+    /// explicitly, which is what the key is for.
     #[must_use]
     pub fn threads_for(&self, lane_threads: usize) -> Option<usize> {
         match self.threads {

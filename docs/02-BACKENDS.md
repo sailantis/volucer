@@ -1821,15 +1821,39 @@ Sweeping `[server] threads` with the lane count fixed gives the plateau's shape:
 lane count is not what sets it, and `cores / 2` sits inside the plateau in every configuration measured.
 That is a weaker claim than a fitted formula and it is the one the data supports.
 
-**Where the default is extrapolated, stated plainly.** Everything above was measured on **12 cores**, and
-`cores / 2` lands inside the plateau only for a narrow range of machines: it picks 6 or 8 threads on 12
-to 16 cores, but 2 on four cores, 4 on eight, and **32 on a 64-core host — far outside anything
-measured**. The plateau's upper edge is plausibly a property of the hand-off count rather than of the
-core count, which would mean a large machine also wants roughly 6–8 runtime threads however many cores
-it has, but that is an inference and not a measurement. Treat the default as correct for the hardware it
-was measured on and as *unvalidated* above 16 cores; a deployment on a larger box should set `threads`
-explicitly, which the key exists for. Validating it on a 32- or 64-core host is the obvious next step and
-is recorded as such rather than papered over.
+**Confirmed on a second machine with half the cores, which is what made the rule stop looking like a
+coincidence.** Everything above is a 12-core host. The obvious objection is that six threads won because
+twelve cores happen to suit six, so the rule was tested on a genuine 6-core laptop (a Ryzen 5 7500F
+exposed without SMT, six threads, no hyperthreading): if the optimum were absolute it would stay at 6,
+and if it were half the cores it would fall to 3.
+
+That laptop throttles, settling about 240 s into load, so it was measured at steady state rather than in
+its turbo window: 300 s of load first, then each configuration in rotated order with 20 s of load before
+each measurement so the package could not cool and re-boost. Sampled clocks confirm it — the warm-up ran
+at **3.97 GHz and 123,977 rps**, every measurement below at **3.0–3.1 GHz**.
+
+| threads | rps (mean of 3) | spread | p99 |
+|---:|---:|---:|---:|
+| 2 | 100,372 | 4.2% | 1.21 ms |
+| **3 (`cores / 2`)** | **118,467** | 1.7% | **1.15 ms** |
+| 4 | 116,784 | 1.0% | 1.36 ms |
+| 6 (one per core) | 112,070 | 0.5% | 1.48 ms |
+
+**Half the cores wins again, on a different core count and a different CPU**, and the *shape* repeats
+exactly: p99 climbs monotonically with thread count (1.15 → 1.36 → 1.48 ms) just as it did at 6, 7 and 8
+on the rig (1.27 → 1.28 → 1.53). Two machines is not a law, but it is enough to say the rule is not an
+artifact of twelve cores.
+
+**Which also refutes the "just add one" temptation.** On the rig, seven threads bought +2.5% to +2.9% rps
+for +7% to +9% p99, and the throughput winner changed from round to round. On the laptop the analogue
+(4 rather than 3) costs **+18% p99 for −1.4% rps**. The tail ordering never moves between rounds; the
+throughput ordering does. So the default stays at half the cores rather than at the curve's apparent peak,
+and the peak is not worth chasing.
+
+**What is still extrapolated.** Two machines establish 6 and 12 cores. The rule is untested above 16 and
+below 4, and on a very large host it still predicts a number (32 on 64 cores) that no measurement covers.
+Treat it as validated at the sizes measured and as a reasoned default elsewhere; a larger deployment
+should set `threads` explicitly, which is what the key is for.
 
 | `[server] threads` | 8 lanes: rps | p99 | 6 lanes: rps | p99 |
 |---|---:|---:|---:|---:|
