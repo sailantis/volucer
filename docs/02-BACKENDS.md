@@ -1559,6 +1559,23 @@ concurrency-scaling defect already described, not a per-request one.
 environment (18 `$_SERVER` entries against ePHPm's 20, 417 bytes against 444 — near-identical, so
 `$_SERVER` construction is not it either).
 
+**A fourth, and the most tempting: "ePHPm answers before it tears down."** That is true — ePHPm sends the
+response on its oneshot and only then calls `php_request_shutdown()`, in php-fpm's
+`fastcgi_finish_request()` order. It looks like a free win, and it is not the same comparison:
+
+- **`register_shutdown_function()` callbacks and the output-buffer flush must run before the response is
+  captured**, in both stacks and for the same reason: `ob_start(); echo "hi";` otherwise returns an
+  empty body, and a page that writes from a shutdown function would lose it. ePHPm's own architecture
+  document lists that as step 8 of its request, ahead of capture.
+- What ePHPm defers is only `php_request_shutdown()`: destructors, extension `RSHUTDOWN`, INI restore.
+
+Measured, and this is the number that settles it: a page whose *shutdown function* slept one second
+reported a **1.000 s p50** through this backend — and would report it through ePHPm too, because that
+callback precedes capture in both. The deferrable part is the ~5 µs this page already attributes to
+shutdown, so deferring it is a latency win of that size, bought with an ABI capability, a new optional
+entry point, and an obligation that the request's buffers outlive the call. Built, measured, and
+**reverted** as a poor trade rather than shipped because it sounded right.
+
 ### What the host spends around the interpreter
 
 Every instrument so far measured *inside* PHP — the shim's phase timer covers
@@ -1572,9 +1589,18 @@ twenty-entry environment:
 |---|---:|---:|
 | `Request::clone` into a job | 40 | 1,225 ns |
 | `params::pairs` (borrowed) | 1 | 351 ns |
-| `RequestView::build` | **95 → 51** | **3,358 → 1,831 ns** |
+| `RequestView::build` | **95 → 21** | **3,358 → 1,046 ns** |
 | `response::render` (10 headers, 12 KB) | — | 1,112 ns |
 | of which the CGI re-parse | — | 350 ns (31%) |
+
+The `RequestView` row is the one that moved, and it took two changes rather than one because the first
+left half the cost behind. Three shapes were measured for the same twenty-entry request:
+
+| how the environment crosses | allocations | time |
+|---|---:|---:|
+| a `CString` per name and value, then copied again into pairs | 95 | 3,358 ns |
+| one arena per build, built from owned `String`s | 51 | 1,831 ns |
+| one arena packed as the entries arrive | 21 | 1,046 ns |
 
 **The re-parse was the documented "first candidate", and it is refuted as the explanation.** It is 350 ns
 — a third of `render`, but 0.03% of a 41 µs gap. It stays, because it is what keeps one answer to
@@ -1583,8 +1609,14 @@ twenty-entry environment:
 **The hand-in was the real cost, and most of it was unnecessary.** The ABI carries an explicit length
 beside every name and value — the header says so: *"Not NUL-terminated; `name_len` is authoritative"* —
 so a `CString` allocation per name and per value was buying nothing the contract required. Packing each
-list into one buffer with a terminator after every part is **95 allocations down to 51 and 3,358 ns down
-to 1,831 ns**, measured; the same change is applied to worker mode's `Handoff`, which had the same shape.
+list into one buffer with a terminator after every part took **95 allocations down to 51 and 3,358 ns
+down to 1,831 ns**; the same change is applied to worker mode's `Handoff`, which had the same shape.
+
+The other half was the builder. `server_pairs` held `Vec<(String, String)>`, so every name and value was
+copied into an owned `String` and then packed again — two copies of the whole environment. Packing as
+the entries arrive took the rest: **51 down to 21, 1,831 ns down to 1,046 ns**. The offsets are `usize`
+positions rather than pointers precisely because the arena still moves — into the view, and while the
+vector grows — and only `build` turns one into a pointer.
 
 The terminators are kept even though the contract does not require them, and that was checked rather
 than assumed: removing them entirely still passes the whole suite, because every consumer reads by
@@ -1604,11 +1636,11 @@ server: `volucer` measured 26.1k/28.5k and ePHPm 37.6k/38.3k at c=32/128 in one 
 for the same cores. The microbenchmark is the evidence; quantifying the share of the gap needs the
 generator on its own box, and that re-run has not been done.
 
-**The next 40 allocations are in the builder, not the ABI.** `RequestBuilder::server_pairs` copies every
-name and value into an owned `String` before `build` packs them again, so 40 of the remaining 51
-allocations are still duplication. Removing them needs a lifetime on the builder, and one existing call
-site passes `&script.to_string_lossy()` — a temporary — so that is a real change rather than a
-mechanical one.
+**What is left is `Request::clone` into the job, at 40 allocations and 1,225 ns** — now the largest single
+stage, and the one this page has not addressed. `EmbeddedPool::request{,_async}` takes `&Request` and
+clones it so the job owns one; both callers hold a reference, so removing the copy needs the dispatcher
+to hand over ownership rather than a borrow. That is a change to the call path, not to this backend's
+internals.
 
 ### A table that was wrong, and how
 
