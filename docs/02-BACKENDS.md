@@ -1597,6 +1597,19 @@ matters — the first version used `contains` and passed even when every reporte
 short. Shortening the lengths by one now fails it with `"VOLUCER_A=shor"`, so it is a regression test
 rather than a restatement.
 
+**What is not yet claimed is an end-to-end number.** Cutting 1.5 µs of host work is 3–4% of a 41 µs
+request, which is below the noise floor of a run where the load generator shares the host with the
+server: `volucer` measured 26.1k/28.5k and ePHPm 37.6k/38.3k at c=32/128 in one such session, a
+0.70–0.75× ratio against the 0.78× the separate-generator table recorded, with `wrk` itself competing
+for the same cores. The microbenchmark is the evidence; quantifying the share of the gap needs the
+generator on its own box, and that re-run has not been done.
+
+**The next 40 allocations are in the builder, not the ABI.** `RequestBuilder::server_pairs` copies every
+name and value into an owned `String` before `build` packs them again, so 40 of the remaining 51
+allocations are still duplication. Removing them needs a lifetime on the builder, and one existing call
+site passes `&script.to_string_lossy()` — a temporary — so that is a real change rather than a
+mechanical one.
+
 ### A table that was wrong, and how
 
 An earlier version of this section showed ePHPm's `per_request` at **124,103 / 225,080** and beating
