@@ -33,6 +33,48 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   language and version the module itself reports, so a swapped package is visible in a scrape rather
   than only in the startup log line.
 
+- **A package manifest, owned by the host, and a check that a package matches it.** `Manifest`,
+  `Package`/`discover` and `SUPPORTED_ABI` now live in `volucer-module` beside the ABI, because a
+  manifest is a promise the **host** enforces — the numbers in it are compared against what the module
+  reports, and the host is the side that refuses the mismatch. The plugin repository's `volucer-plugin`
+  crate re-exports them rather than defining a second copy, which it had, with **no dependents at all**:
+  the `php_api`/`zend_module_api`/`target` triple was validated by a crate nothing imported.
+
+  Two shape changes came with the move, both of them bugs the old type had:
+
+  - **`host` was required and `module` did not exist.** The type was written when the isolated host was
+    the architecture, so a `mod_php`-shaped package had to name an executable that does not exist and
+    was refused for the absence. Both artifacts are optional now, and which are mandatory follows from
+    the capability: claiming `embedded` obliges a `module`, claiming `isolated_host` obliges a `host`,
+    and declaring an artifact no capability would select is refused.
+  - **`validate` never compared a claim to an artifact**, so a package that promised an interpreter and
+    shipped nothing passed.
+
+  `volucer_module::verify` then checks what `validate` cannot: it **loads** the module and compares
+  `runtime`, `zend_module_api` and `language` against `vm_identity`'s answer, requires the shared
+  engine beside the module (the rpath is `$ORIGIN`), and requires the file at `module` to be a shared
+  object rather than a text file with the right name. `volucer check` runs it and **fails** on a
+  finding rather than warning, because every other preflight finding is a legitimate intermediate
+  state and a package that disagrees with its own binary is not. Verified against a real PHP 8.5.13
+  build: a package missing its engine, and one whose manifest claimed `8.4.24`/`20240924`, were both
+  refused by name; the matching one reported `php 8.5.13 (module API 20250925)`.
+
+### Fixed
+
+- **A module loaded from a package outside `PATH` failed on Windows with `ERROR_MOD_NOT_FOUND`.**
+  `LoadLibraryExW(path, NULL, 0)` resolves a module's dependencies against the **process** search
+  order, not against the module's own directory, so the engine beside the module was only found on the
+  machine that built it — where the SDK also put it on `PATH`. The loader now passes
+  `LOAD_WITH_ALTERED_SEARCH_PATH`. Measured both ways: the engine loaded fine from the same directory
+  and the module did not, and with the flag the module loads on its own. The suite now passes with
+  **no PHP directory on `PATH`**, which was impossible before. This crate's own comment asserted the
+  opposite ("no flag is required here") and is corrected.
+
+- **`verify` called a package "consistent" when its module could not be loaded at all.** The load
+  failure returned early with only the engine-presence check, so a module that failed for any other
+  reason — a missing transitive dependency, a wrong architecture, a truncated file — produced an empty
+  problem list. Found by verifying a real package. A failed load is now its own finding.
+
 ### Changed
 
 - **The `embedded_language` lane pool's queue needs no lock, and `[server] threads` now accounts for

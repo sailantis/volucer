@@ -26,10 +26,18 @@
 //! not the other is a build failure rather than a shifted read of a host struct.
 
 pub mod abi;
+pub mod discovery;
 pub mod loader;
+pub mod manifest;
+pub mod package;
 
 pub use abi::{
     Identified, LanguageModule, ModuleStatus, RequestBuilder, RequestView, ResponseHeader,
     ResponseView, ABI_VERSION, ERR_NOT_STARTED, ERR_NO_ENGINE, OUTCOME_EXIT, OUTCOME_OK,
 };
+pub use discovery::{
+    discover, find, matches_version, DiscoveryError, Package, MANIFEST_NAME, SEARCH_PATH_ENV,
+};
 pub use loader::{load, load_expecting, Expected, LoadedModule, ModuleError};
+pub use manifest::{Capability, Manifest, ManifestError, SUPPORTED_ABI};
+pub use package::{verify, verify_package, Problem, Report, VerifyError};

@@ -2172,6 +2172,7 @@ dependencies = [
  "volucer-fcgi",
  "volucer-http",
  "volucer-metrics",
+ "volucer-module",
  "volucer-observe",
  "volucer-otlp",
  "volucer-reload",
@@ -2302,7 +2303,9 @@ name = "volucer-module"
 version = "0.8.0"
 dependencies = [
  "libloading",
+ "serde",
  "thiserror 2.0.21",
+ "toml",
  "volucer-module-fixture",
 ]
 

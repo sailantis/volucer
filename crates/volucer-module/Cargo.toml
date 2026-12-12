@@ -13,6 +13,11 @@ repository.workspace = true
 # pointers taken from it.
 libloading = "0.8"
 thiserror.workspace = true
+# A package manifest is TOML, and reading one is this crate's job rather than the plugin's: the
+# version numbers in it are compared against the module's own report, so the type that holds them
+# belongs beside the ABI that defines what they mean.
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
 
 [dev-dependencies]
 # A module to load in this crate's own tests, so the matrix here needs no PHP SDK. The PHP module

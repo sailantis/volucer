@@ -29,6 +29,9 @@ volucer-observe.workspace = true
 # The registry behind the metrics endpoint. A leaf crate, and the only new dependency this step
 # adds; see its manifest for why the exposition encoder is written by hand.
 volucer-metrics.workspace = true
+# The loader, for `check`'s package verification: a manifest is only worth declaring because the
+# host compares it against what the module reports, and `check` is where an operator asks that.
+volucer-module.workspace = true
 volucer-server.workspace = true
 volucer-otlp.workspace = true
 # The polling watcher behind `[server.reload]`. Its own crate so the walk and diff are testable

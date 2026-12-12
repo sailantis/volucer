@@ -1323,6 +1323,70 @@ language-neutral by construction: it knows a request, a response and a versioned
 about PHP. Its own tests run against a fixture module this workspace builds, so they need no
 interpreter on any platform.
 
+### A package: what it says, and what it must contain
+
+A plugin package is one directory per version and target, with a `plugin.toml` whose fields are all
+facts about a specific build:
+
+```toml
+abi = "1.0"                 # the module ABI this package implements
+kind = "language"
+language = "php"
+runtime = "8.5.13"          # exact, not a minor — see below
+target = "x86_64-unknown-linux-gnu"
+
+module = "volucer_php.so"   # and/or `host = "volucer-php-host"`
+php_api = 20250925
+zend_module_api = 20250925
+
+capabilities = ["embedded", "worker", "per_request"]
+```
+
+**An artifact follows from a capability, in both directions.** `embedded` obliges a `module`,
+`isolated_host` obliges a `host`, and an artifact no capability would select is refused because it is
+always a mistake. `Manifest::validate` enforces that plus the things a file cannot:
+
+- A PHP package must declare `php_api` and `zend_module_api`. A version string cannot stand in: two
+  8.5 builds with different module APIs share no extensions.
+- No path may escape the package. A manifest is untrusted input, and one naming `../host` would be an
+  installer executing a file of its choosing.
+
+### The engine must sit beside the module
+
+The module is linked with an rpath of `$ORIGIN` (`@loader_path` on macOS), so the loader looks for the
+engine in the module's own directory and nowhere else. A package that puts the engine one level down
+works on the machine that built it and fails everywhere else.
+
+Windows needs the flag rather than the rpath, and needed it too. The loader passes
+`LOAD_WITH_ALTERED_SEARCH_PATH`, because `LoadLibraryExW(path, NULL, 0)` resolves a DLL's dependencies
+against the **process** search order and not the DLL's own directory — so an engine sitting correctly
+beside the module was still not found unless the build machine already had PHP on `PATH`. Measured:
+the engine loaded from that directory and the module did not, with `ERROR_MOD_NOT_FOUND`; with the
+flag the module loads on its own, and this workspace's suite passes with no PHP directory on `PATH`.
+
+### Verifying a package against its binary
+
+A manifest can be internally consistent and still describe a different build. `volucer_module::verify`
+**loads the module** and compares what it reports against what the package claims:
+
+| Check | Catches |
+|---|---|
+| the module opens | a missing transitive dependency, a wrong architecture, a truncated file |
+| `runtime` vs `vm_identity` | a package assembled from an SDK other than the one it names |
+| `zend_module_api` vs the module's own | extensions compiled for one API, shipped beside another |
+| the file is a shared object | a placeholder or a text file with the right name |
+| the engine is beside it | the package that only works where it was built |
+
+```text
+cargo run -p volucer-module --example verify-package -- /opt/volucer/plugins/php-8.5.13
+```
+
+`volucer check` runs the same code for every `embedded_language` backend whose directory contains a
+`plugin.toml`, and **fails** rather than warning. Every preflight warning above is a legitimate
+intermediate state on the way to a working deployment; a package whose manifest disagrees with its own
+binary is a deployment that installs cleanly and breaks a page later. A configuration naming a bare
+`.so` with no manifest is left alone — that is a valid install with nothing to cross-check.
+
 ### Saying which interpreter you meant
 
 `module` is a **path**, so by itself it accepts any build placed there. Two failures follow from that,

@@ -418,14 +418,35 @@ fn load_globally(path: &Path) -> Result<Library, libloading::Error> {
     Ok(library.into())
 }
 
-/// `LoadLibrary` on Windows.
+/// `LoadLibrary` on Windows, with the module's own directory on the search path.
 ///
-/// Windows has no local/global distinction: a loaded DLL's exports are visible to the whole process,
-/// which is the behaviour the module needs and why no flag is required here.
+/// # Windows does not search the loading DLL's own directory, and this used to assume it did
+///
+/// The comment here said "Windows has no local/global distinction: a loaded DLL's exports are
+/// visible to the whole process, which is the behaviour the module needs and why no flag is required
+/// here." The first half is true and the second was a bug.
+///
+/// What actually happens: `LoadLibraryExW(path, NULL, 0)` resolves the module's dependencies against
+/// the **process** search order — the application directory, the system directories, the current
+/// directory and `PATH` — and *not* against the directory the module lives in. Only
+/// `LOAD_WITH_ALTERED_SEARCH_PATH`, or a preloaded dependency, changes that.
+///
+/// Measured on a real package: `php8ts.dll` and the module in one directory outside `PATH`,
+/// `LoadLibraryExW(module, NULL, 0)` failed with `ERROR_MOD_NOT_FOUND` while
+/// `LoadLibraryExW(engine, NULL, 0)` succeeded from the same directory and made the module load
+/// afterwards. With `LOAD_WITH_ALTERED_SEARCH_PATH` the module loads on its own, which is the shape a
+/// plugin package promises: the engine sits beside the module ([`$ORIGIN`](crate::package)) and
+/// nothing has to be on `PATH`.
+///
+/// The failure is invisible on a build machine, where the engine's directory *is* on `PATH` because
+/// the SDK put it there. That is why it survived until a package was verified somewhere else.
 #[cfg(windows)]
 fn load_globally(path: &Path) -> Result<Library, libloading::Error> {
-    // SAFETY: as the Unix arm.
-    unsafe { Library::new(path) }
+    use libloading::os::windows::{Library as OsLibrary, LOAD_WITH_ALTERED_SEARCH_PATH};
+
+    // SAFETY: the caller owns the returned handle through the `Library` wrapper.
+    let library = unsafe { OsLibrary::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH)? };
+    Ok(library.into())
 }
 
 /// What a host expects a module to be, before it is allowed to serve.

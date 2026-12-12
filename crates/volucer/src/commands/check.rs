@@ -1561,8 +1561,71 @@ pub(crate) fn check(
         }
     }
 
+    // A package that does not describe itself, checked here because this is the one command whose
+    // job is to answer "would this deployment work". The configuration's own warnings can say a
+    // module file is missing; only the loader can say the module it found is not the interpreter the
+    // manifest claims — which is the failure that installs cleanly and breaks a page later.
+    //
+    // **An inconsistent package is not a warning.** Every preflight warning above is a legitimate
+    // intermediate state on the way to a working deployment; a package whose manifest disagrees with
+    // its own binary is not, and reporting it under a closing "configuration OK" would let a CI step
+    // that checks the exit code pass a deployment that cannot serve.
+    let package_problems = inspect_packages(&config, Some(&config_dir));
+    if !package_problems.is_empty() {
+        println!("  packages:");
+        for problem in &package_problems {
+            println!("    - {problem}");
+        }
+        return Err(ServerError::Misconfigured {
+            backend: "package".to_string(),
+            reason: format!(
+                "{} package problem(s) above; the deployment would start and then answer with an \
+                 interpreter nobody chose, or not answer at all",
+                package_problems.len()
+            ),
+        });
+    }
+
     println!("configuration OK");
     Ok(())
+}
+
+/// Verify every `embedded_language` package a configuration names.
+///
+/// Loads each module, so the numbers in a manifest or in `expect_*` are compared against what the
+/// binary actually is rather than against each other. Only packages whose manifest is beside the
+/// module are verified: a configuration that names a bare `.so` with no `plugin.toml` is a valid
+/// deployment, it simply has nothing to cross-check, and inventing a complaint about that would make
+/// every hand-assembled install look broken.
+#[allow(dead_code)]
+fn inspect_packages(config: &volucer_core::Config, config_dir: Option<&Path>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, backend) in &config.backends {
+        let volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) = backend else {
+            continue;
+        };
+        let module = match config_dir {
+            Some(dir) => embedded.module_path(dir),
+            None => embedded.module_path(Path::new(".")),
+        };
+        let Some(dir) = module.parent() else {
+            continue;
+        };
+        // The manifest is optional, and this command must not manufacture an error for a package
+        // that never had one. See the doc comment above.
+        if !dir.join(volucer_module::MANIFEST_NAME).is_file() {
+            continue;
+        }
+        match volucer_module::verify(dir) {
+            Ok(report) => {
+                for problem in report.problems {
+                    problems.push(format!("backends.{name}: {problem}"));
+                }
+            }
+            Err(err) => problems.push(format!("backends.{name}: {dir:?}: {err}")),
+        }
+    }
+    problems
 }
 
 /// One extension list as a comma-separated string, with the leading dots restored.
