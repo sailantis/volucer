@@ -36,11 +36,11 @@ framework for a `spawn_cgi` `command`.
 
 If your application already serves HTTP, use `upstream` to relay requests to it.
 
-If per-request reset is all you need and the transport itself is the cost, use
-`embedded_language`: it removes the socket, the pipe and the frame, and measured
-**245,013 rps at p50 2.80 ms** against 205,289 at 3.27 ms through one local proxy hop and
-122,687 at 5.73 ms for `attach`. See [`embedded_language`](#embedded_language) for what it
-gives up — the short version is crash isolation.
+If per-request reset is all you need and the transport itself is the cost, `embedded_language`
+removes the socket, the pipe and the frame. **Measured, that made no difference: the transport was
+not the cost.** On a dedicated host with a separate load generator it answered 37,239 rps against
+39,268 for the same origin behind one hop; `attach` lands in the same band, and a static file through
+the same front-end runs at ~200k. See [`embedded_language`](#embedded_language).
 
 Backends can be combined in one Volucer instance. Routes select the backend for each
 request; for example, the default can use a persistent worker while `/legacy` uses
@@ -1006,12 +1006,88 @@ and it does not make extension loading, signal handlers or native dependencies p
 ### What it gives up
 
 **Crash isolation.** An interpreter bailout, an `exit()` and a timeout are all contained and
-arrive as a response ? that is the ABI's job. A native extension that segfaults takes the listener
+arrive as a response — that is the ABI's job. A native extension that segfaults takes the listener
 with it, exactly as it would with `mod_php`, and recovery is the service manager's. This is the
 trade, not a defect, and `volucer check` says so for any deployment that chooses it.
 
 WebSocket endpoints are refused on this kind for a related reason: a lane executes one request and
 returns it to the pool, so there is nothing holding a connection's state between frames.
+
+### What the removed hop is worth, measured twice: nothing, because the hop was never the cost
+
+Two hosts, two attempts, one conclusion, and it is negative.
+
+**First attempt (12-thread WSL2, throttled laptop) could not separate the arms** — `upstream` and
+this backend both sat at 11–15k rps while ePHPm alone answered 20–34k. That was dismissed as a bad
+host, which it was, but the reason given for dismissing it was wrong: it is not that the host was
+too slow, it is that the **front-end is the bottleneck on any host**.
+
+**Second attempt (12-core Xeon, dedicated 8-core load generator on a separate machine, rounds
+interleaved, warm-up discarded).** Same page, same PHP 8.5.13 build, one difference: the transport.
+
+| | rps @c=32 | rps @c=64 | rps @c=128 | p50 @c=64 |
+|---|---:|---:|---:|---:|
+| ePHPm `per_request`, **nothing in front** | 81,412 | 84,060 | 83,448 | 0.72 ms |
+| → ePHPm through `upstream` (one hop) | 39,268 | 45,635 | 50,609 | 1.32 ms |
+| → **this backend** (no hop) | 37,239 | 37,609 | 37,951 | 1.68 ms |
+
+This backend is **0.95, 0.82 and 0.75** of the hop it removes, and p50 is **0.07 / 0.36 / 0.88 ms
+worse**. Deleting the socket made it slower, not faster.
+
+**The module is not the slow part, and that is measured rather than argued.** Called directly from C
+on the same host — one engine, one pre-attached thread per lane, no HTTP and no Volucer — it does
+**256,045 rps at 3.91 µs per request** across six lanes (72k at one, 126k at two, 237k at four). A
+`per_request` PHP request through this ABI costs about four microseconds.
+
+So the 39k is entirely Volucer's per-request work, and three numbers show it is not specific to this
+backend:
+
+| | rps |
+|---|---:|
+| Volucer serving a **static file** (no interpreter, no backend, no dispatch) | ~199,800 |
+| Volucer → **`attach`** (a different backend, different transport, forked children) | ~36,400 |
+| Volucer → **this backend** | ~37,600 |
+| Volucer → `upstream` to ePHPm, which alone answers 84,000 | ~45,600 |
+
+`attach` and the embedded backend land within 3% of each other while sharing no code path below the
+dispatcher. The front-end has ~200k of headroom with no backend, and every backend — including one
+that writes its answer straight into a socket instead of a function call — arrives at a 36–50k
+band. That is the dispatcher, not the transport, and it is the thing to fix before any claim about
+in-process PHP can be made.
+
+**One contribution this backend does make, measured:** a config with `request_timeout_ms` set is
+~3% slower than one without, because arming the deadline writes a process-global INI entry under a
+mutex (`zend_alter_ini_entry_chars` mutates the shared `ini_directives` hash) plus a
+`zend_set_timeout`. 38.5k against 39.1k at c=128. Real, small, and worth knowing — but it does not
+explain a 45% gap.
+
+**What this means for choosing a backend today:** do not choose this one for throughput. It
+structurally provides one fewer process and one fewer socket, at the cost of crash isolation, and it
+currently answers ~5% slower than a local hop that is itself limited by the same dispatcher. The
+245,013 rps often quoted beside this feature belongs to ePHPm's worker mode with no front-end in
+front of it.
+
+**What to fix next, in order:** the dispatcher's per-request cost (it bounds every backend here,
+not just this one), then a worker-mode lane — a resident application per lane, which is the shape
+ePHPm's 245k comes from and which this backend does not yet have.
+
+### How to measure this without repeating the mistakes
+
+Each rule below cost a wrong answer:
+
+1. **The load generator must be a separate host.** A co-located `wrk` caps out around 70k on a
+   12-thread box and every arm then reads the same number. The published grid uses a sibling guest;
+   the runs above used one too, with only the command line and its output crossing `ssh`.
+2. **Bind the measured server to the LAN address**, and probe it from the same address the generator
+   uses. A harness that waits on `127.0.0.1` while the arm listens on `eth0` reports "failed to
+   start" for a server whose own log says it is ready.
+3. **Pin by physical core.** `0-7` on a 6-core-with-SMT machine is four cores and both hyperthreads
+   of each, not eight cores.
+4. **Refuse to run when a stray server is alive.** One leaked `volucer` moved every number by ~40%
+   and looked like arm variance.
+5. **Discard the first round**, and report the median of the rest; round one was 30–60% low.
+6. **Give the direct arms their own `BIND`.** An origin *behind* Volucer stays on loopback on purpose
+   — routing that hop over the LAN would add a network round trip to the thing under test.
 
 ### Where the module comes from
 
