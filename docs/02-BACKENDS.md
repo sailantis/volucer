@@ -1488,13 +1488,43 @@ per-request cost, which is why fixing lanes does not fix it. Confirmed separatel
 moves this backend 36.6k → 33.2k while ePHPm moves 39.2k → 45.1k, so ePHPm converts added
 concurrency into throughput and this backend does not.
 
-**What to look at next, in order:** the phase of `php_request_startup()`/`php_request_shutdown()`
-that ePHPm skips or does more cheaply is the outstanding question, and it needs a *timer* inside the
-shim rather than a sampler — a 41 µs constant is below what `perf` resolves well here. The
-`Zend MM` allocator is the first candidate, because ePHPm's profile shows `_mi_page_malloc_zero` and
-`mi_theap_malloc_aligned` (mimalloc) where this backend shows `_emalloc`/`_efree` and our own
-`_rjem_malloc`, and two allocators on one path is the kind of thing that costs a constant per
-request without appearing as a hotspot.
+**Where the 41 µs is, measured with a timer rather than a sampler.** `perf` cannot resolve a 41 µs
+constant on this rig, so the shim was temporarily instrumented with `CLOCK_MONOTONIC` around each
+phase and a per-window average printed to stderr. One lane, conc=8:
+
+| phase | trivial page | framework page |
+|---|---:|---:|
+| `php_request_startup()` | 9.6 µs | 9.1 µs |
+| the script | 4.6 µs | **53.8 µs** |
+| `php_request_shutdown()` | 3.4 µs | 5.0 µs |
+| **whole call** | **14.6 µs** | **63.1 µs** |
+
+Both hypotheses this section used to name are **refuted**, and one of them was mine:
+
+- **The allocator is not it.** `USE_ZEND_ALLOC=0` made `per_request` *worse* (252 µs against 204 µs
+  of CPU per request at one lane), so the Zend MM is not the constant.
+- **The lifecycle is not it either.** Startup and shutdown are ~12–14 µs together and barely move
+  between the two pages. `per_request` is not paying a large fixed cost per request; it is paying for
+  *the script*, and only where the script is expensive.
+
+**What the timer does show is a real, fixable inefficiency: our script costs 11.5× the trivial page
+where ePHPm's costs 4.2×** (53.8 µs against their ~27 µs by the same subtraction). The lifecycle
+being cheap is good news — it means the work to optimise is the request environment the application
+sees at startup, not the setup/teardown around it.
+
+**Two caveats, stated because this page has been wrong before.** The timer is an average of what runs
+on the lane; at conc=8 the *measured* 63 µs against a p50 of ~674 µs means about 90% of a request's
+wall time is outside the call — the hand-off and scheduler latency — which the timer cannot see and
+which the single-lane CPU figures do cover. And the instrumentation had to be validated before it
+could be believed: the first version divided a 200-request window sum by the *cumulative* request
+count, so a deliberately slow `usleep(10000)` page read as 2020–3366 µs instead of 10,000. Only after
+fixing the divisor did it read 10,099 µs. A probe that is never checked against a known input is how
+this section's earlier numbers went wrong.
+
+**What to look at next, in order:** the script phase for the framework page — 53.8 µs against 27 µs
+is the whole remaining gap in the call — and the hand-off, which the conc=8 numbers say is the
+majority of latency but is *not* what makes `per_request` slower than `worker` (worker has the same
+hand-off and is faster). Those are different problems and should not be fixed in one change.
 
 ### A table that was wrong, and how
 
