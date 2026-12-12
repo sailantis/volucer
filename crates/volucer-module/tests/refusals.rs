@@ -109,7 +109,52 @@ fn every_refusal_a_module_can_make_is_reported_as_that_refusal() {
         );
     }
 
-    // 4. The healthy module, which is what makes the three refusals above meaningful: the same file,
+    // 4. A module that is healthy but not the one the configuration asked for. Each expectation is
+    //    checked separately, because each one catches a different deployment mistake and an operator
+    //    needs the sentence to say which one they made.
+    {
+        let module = load(&path).expect("the fixture loads with no switches set");
+        let right = module.identity().clone();
+
+        let expecting = |version: Option<&str>, api: Option<i32>| {
+            volucer_module::load_expecting(
+                &path,
+                &volucer_module::Expected {
+                    language: None,
+                    version: version.map(str::to_string),
+                    module_api: api,
+                },
+            )
+            .err()
+            .map(|err| err.to_string())
+        };
+
+        // 4a. What actually is installed is accepted, which is the case that makes the three
+        //     refusals below meaningful: the same file and the same loader.
+        assert!(
+            expecting(Some(&right.version), Some(right.module_api)).is_none(),
+            "a module must be accepted when it is what the configuration expects"
+        );
+
+        // 4b. The wrong interpreter version. `module` is a path, so a plugin directory replaced by
+        //     another build loads cleanly — and a wrong engine that started cannot be replaced
+        //     without a restart, which is why this is checked before `start`.
+        let message = expecting(Some("9.9.9"), None).expect("a version mismatch must be refused");
+        assert!(
+            message.contains("version") && message.contains("9.9.9"),
+            "the refusal must name the field and what was expected, got {message:?}"
+        );
+
+        // 4c. The wrong module API, which is the number that decides whether an extension loads.
+        let message =
+            expecting(None, Some(right.module_api + 1)).expect("an API mismatch must be refused");
+        assert!(
+            message.contains("module_api"),
+            "the refusal must name the field, got {message:?}"
+        );
+    }
+
+    // 5. The healthy module, which is what makes the refusals above meaningful: the same file,
     //    with nothing set, loads.
     let module = load(&path).expect("the fixture must load with no switches set");
     assert!(module.identity().linked);

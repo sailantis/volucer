@@ -150,6 +150,36 @@ pub struct EmbeddedLanguageConfig {
     /// request. A worker's entrypoint is chosen once, by the operator, and does not change.
     #[serde(default)]
     pub entrypoint: Option<String>,
+
+    /// The interpreter version this configuration is meant to run, e.g. `"8.5.13"`.
+    ///
+    /// Optional, and absent means "whatever the module is" — which is the right default for a
+    /// development checkout and the wrong one for a deployment, because both failures it catches are
+    /// silent until a page is already broken:
+    ///
+    /// - **The wrong package is installed.** `module` is a path, so a plugin directory replaced by a
+    ///   different version loads cleanly and serves requests with an engine nobody chose.
+    /// - **The right package is installed beside the wrong extensions.** `extension_dir` in
+    ///   [`ini`](Self::ini) names a directory of shared objects compiled against one module API. An
+    ///   engine built against another will fail to load them, or — worse, for an extension that
+    ///   resolves Zend symbols — load them against the wrong engine.
+    ///
+    /// Checked as an **exact** match against what the module reports, not a prefix: `"8.5"` would
+    /// accept `8.5.13` and `8.5.1` alike, and a plugin package pins the full version precisely
+    /// because an extension cannot tell those two apart. Refused at startup, before the engine is
+    /// initialized, because one engine per process means a wrong one that started cannot be replaced
+    /// without restarting the listener.
+    #[serde(default)]
+    pub expect_version: Option<String>,
+
+    /// The Zend module API the extensions in this package were built against, e.g. `20250925`.
+    ///
+    /// The number that actually decides whether an extension loads: `php -i` reports it as "Zend
+    /// Module Api", and a plugin package's own build knows it. Set together with
+    /// [`expect_version`](Self::expect_version) — the version says which interpreter an operator
+    /// meant, and this says which one its extensions were compiled for.
+    #[serde(default)]
+    pub expect_module_api: Option<u32>,
 }
 
 /// Which way this backend drives the interpreter.
@@ -242,6 +272,37 @@ impl EmbeddedLanguageConfig {
             }
         }
         crate::env::check_env_table(&format!("{what}.env"), &self.env)?;
+
+        // The expectations are compared against an `int` the module reports, so a value that cannot
+        // fit in one would be truncated before it was compared and would then never match an honest
+        // module. A real Zend module API is a date (`20250925`), so this only ever catches a typo.
+        if let Some(api) = self.expect_module_api {
+            if i32::try_from(api).is_err() {
+                return Err(format!(
+                    "{what}.expect_module_api is {api}, which is larger than the module API number \
+                     an interpreter reports; a Zend module API is a date such as 20250925"
+                ));
+            }
+        }
+        if let Some(version) = self.expect_version.as_deref() {
+            let version = version.trim();
+            if version.is_empty() {
+                return Err(format!(
+                    "{what}.expect_version is empty; name the exact interpreter version this module \
+                     must be, for example \"8.5.13\", or remove the key to accept whatever is \
+                     installed"
+                ));
+            }
+            // An exact match is what makes this check worth having: a prefix would accept `8.5.1` for
+            // `8.5.13`, which is the pair an extension cannot distinguish. Saying so here is easier
+            // than debugging a module that loaded and then rejected its own extensions.
+            if version.len() < 5 || version.matches('.').count() != 2 {
+                return Err(format!(
+                    "{what}.expect_version is {version:?}, which is not a full version; this is \
+                     compared exactly, so name all three parts, for example \"8.5.13\""
+                ));
+            }
+        }
 
         // The mode decides which script runs and where it comes from, so the two keys have to agree
         // before anything is loaded. Both mismatches are refusals rather than warnings: an operator
@@ -383,6 +444,39 @@ request_timeout_ms = 30000
     fn an_explicit_lane_count_is_used_as_written() {
         let config = config("lanes = 16");
         assert_eq!(config.lane_count(), 16);
+    }
+
+    #[test]
+    fn a_stated_version_must_be_a_full_one_because_the_check_is_exact() {
+        for accepted in ["8.5.13", "8.3.31"] {
+            let table = config(&format!("expect_version = \"{accepted}\""));
+            assert!(
+                table.validate("app").is_ok(),
+                "{accepted:?} should be accepted"
+            );
+        }
+        // A minor is refused rather than treated as a prefix. `"8.5"` would accept 8.5.1 and 8.5.13
+        // alike, and those are the two an extension cannot tell apart — which is the whole reason a
+        // plugin package pins the full version.
+        for refused in ["8.5", "8", "", "eight"] {
+            let table = config(&format!("expect_version = \"{refused}\""));
+            let error = table.validate("app").unwrap_err();
+            assert!(
+                error.contains("expect_version"),
+                "{refused:?} should be refused by name, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_module_api_that_cannot_cross_as_an_int_is_refused() {
+        let table = config(&format!("expect_module_api = {}", u32::MAX));
+        let error = table.validate("app").unwrap_err();
+        assert!(error.contains("expect_module_api"), "{error}");
+
+        // A real one is a date, and the number the ABI carries.
+        let table = config("expect_module_api = 20250925");
+        assert!(table.validate("app").is_ok());
     }
 
     #[test]

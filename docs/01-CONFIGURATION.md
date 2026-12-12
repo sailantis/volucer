@@ -1086,6 +1086,47 @@ compared with 0.09 ms for sockets. Volucer logs the selected transport at startu
 `<prefix>.<slot>.sock`. Bare paths are relative. Volucer rejects `socket` with
 `transport = "pipe"`.
 
+### `kind = "embedded_language"`
+
+An interpreter loaded into this process as a native module — the `mod_php` shape, with no socket or
+pipe between the front end and PHP. See [Backends](02-BACKENDS.md#embedded_language) for what it costs
+and when not to use it.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `module` | path | **required** | The module: `volucer_php.so`, `.dll` or `.dylib`. Absolute, or relative to this configuration file. **Not a search** — nothing else is looked in. |
+| `ini` | string | empty | Newline-separated `key=value` lines applied before the engine starts, which is the only moment `PHP_INI_SYSTEM` directives (`extension_dir`, `opcache.*`) can be set. A NUL byte is refused. |
+| `lanes` | integer | one per logical CPU | How many requests this interpreter runs at once. Each lane is a thread registered with the engine, so this is the concurrency ceiling: a request beyond it waits rather than opening another interpreter, which cannot be opened. `0` is refused. |
+| `request_timeout_ms` | integer | **required** | Handed to the interpreter as its own `max_execution_time`, so the deadline unwinds *inside* PHP. `0` is refused: a wedged request would hold a lane for ever. |
+| `mode` | string | `"per_request"` | `"per_request"` runs PHP's whole request lifecycle per HTTP request; `"worker"` boots `entrypoint` once per lane and loops. |
+| `entrypoint` | path | required by `worker` | The script that boots the application and loops. Refused in `per_request` mode rather than ignored. |
+| `expect_version` | string | absent | The exact interpreter version this module must report — `"8.5.13"`. Checked against the module before the engine starts; a minor such as `"8.5"` is refused because it would accept `8.5.1` and `8.5.13` alike. |
+| `expect_module_api` | integer | absent | The Zend module API the extensions were built against, e.g. `20250925`. See [Saying which interpreter you meant](02-BACKENDS.md#saying-which-interpreter-you-meant). |
+| `env` | table | empty | Environment variables for the interpreter's own view, reaching PHP as `$_ENV`/`getenv()`. Merged under `[server] env`. |
+| `strip_headers` | array of strings | empty | Request headers this backend must never receive. |
+| `services` | array of strings | empty | Always refused: an embedded interpreter has no channel back into this server, so it cannot call `kv`, `lock`, `jobs` or `workers`. |
+
+```toml
+[backends.app]
+kind = "embedded_language"
+module = "plugins/php-8.5.13/volucer_php.so"
+expect_version = "8.5.13"
+expect_module_api = 20250925
+request_timeout_ms = 30000
+lanes = 6
+ini = """
+opcache.enable=1
+opcache.validate_timestamps=0
+opcache.jit=function
+opcache.jit_buffer_size=64M
+"""
+```
+
+**One interpreter version per process.** A second `embedded_language` backend is refused by name:
+the engine owns process-global state, so two of them would resolve each other's extension symbols
+rather than share the process politely. A deployment that needs two versions runs two listeners, or
+uses `worker`/`attach`/`upstream`.
+
 ### `kind = "attach"`
 
 This backend uses the `worker` protocol but connects to a relay in a process you supervise

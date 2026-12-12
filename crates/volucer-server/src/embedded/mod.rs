@@ -448,7 +448,22 @@ impl EmbeddedPool {
         };
 
         let path = config.module_path(base_dir);
-        let module = volucer_module::load(&path).map_err(|err| bad(err.to_string()))?;
+        // The expectations are checked as part of loading, not after it, so a module that is the wrong
+        // version is refused before `start` initializes an engine. That ordering is what makes the
+        // check useful: one engine per process means a wrong one that started cannot be replaced
+        // without restarting the listener, so a check after `start` would be a check too late.
+        let expected = volucer_module::Expected {
+            // Not a configured key: this backend is `embedded_language`, and which language it embeds
+            // is whatever the module reports. A second name for it would be a key the operator has to
+            // keep in agreement with `module` for no benefit.
+            language: None,
+            version: config.expect_version.clone(),
+            // `u32` to `i32` is lossless here because `validate` already refused anything above
+            // `i32::MAX`; see `EmbeddedLanguageConfig::validate`.
+            module_api: config.expect_module_api.map(|api| api as i32),
+        };
+        let module =
+            volucer_module::load_expecting(&path, &expected).map_err(|err| bad(err.to_string()))?;
 
         // The engine is started on a thread of its own, because that thread is the one that will stop it
         // and it has to outlive every lane. An interpreter's shutdown runs against the starting thread's

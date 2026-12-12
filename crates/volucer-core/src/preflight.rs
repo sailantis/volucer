@@ -903,6 +903,39 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                     embedded.mode.describe()
                 )));
 
+                // 2b. What the module is required to be, or the fact that nothing requires anything.
+                //
+                //    Both halves are worth printing, and the silent one is the more useful: a
+                //    deployment that pins nothing will load whatever package happens to be at
+                //    `module`, including one left behind by a failed rollback. The check itself runs
+                //    at startup — this only reports whether it is armed.
+                let expectations = [
+                    embedded
+                        .expect_version
+                        .as_deref()
+                        .map(|version| format!("version {version}")),
+                    embedded
+                        .expect_module_api
+                        .map(|api| format!("module API {api}")),
+                ];
+                let stated: Vec<String> = expectations.into_iter().flatten().collect();
+                if stated.is_empty() {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: nothing is declared about which interpreter this \
+                             module must be, so whichever build sits at `module` will serve traffic"
+                        ),
+                        "add `expect_version` and `expect_module_api` to match the package — they are \
+                         checked against the module's own report before the engine starts, and a \
+                         mismatch is a startup failure rather than a page that breaks later",
+                    ));
+                } else {
+                    warnings.push(Warning::plain(format!(
+                        "backends.{name}: the module must report {}, or startup is refused",
+                        stated.join(" and ")
+                    )));
+                }
+
                 // 3. The two settings that decide whether this backend is competitive, checked
                 //    because both defaults are wrong for it and neither failure is visible.
                 //

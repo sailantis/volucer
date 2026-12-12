@@ -8,7 +8,7 @@
 //! 1. **Load with global symbol visibility.** A Rust `cdylib` exports only its own `#[no_mangle]`
 //!    items. An interpreter's symbols reach a *loaded extension* because the module `NEEDED`s a
 //!    shared engine, and an extension opened by a **host** (preloading, an extension cache) resolves
-//!    against the process's global scope — which `RTLD_LOCAL`, the default in `libloading` and in
+//!    against the process's global scope â€” which `RTLD_LOCAL`, the default in `libloading` and in
 //!    plain `dlopen` usage, does not provide. Measured: `RTLD_LOCAL` gives
 //!    `undefined symbol: zend_wrong_parameters_count_error`, `RTLD_GLOBAL` loads it.
 //! 2. **Check the ABI before anything else.** The symbol names are identical across ABI versions and
@@ -21,6 +21,7 @@
 //! It does not know which language it loaded, whether the engine started, or what a request means.
 //! Those are the caller's, and keeping them out is what lets one loader serve every runtime.
 
+use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 
 use libloading::Library;
@@ -86,6 +87,18 @@ pub enum ModuleError {
         module: String,
     },
 
+    #[error("{module} reports {field} {found:?}, and the configuration expects {expected:?}")]
+    Unexpected {
+        /// The module's path.
+        module: String,
+        /// Which of the module's answers disagreed.
+        field: &'static str,
+        /// What the configuration asked for.
+        expected: String,
+        /// What the module said it was.
+        found: String,
+    },
+
     #[error("the engine refused to start: {0}")]
     Start(String),
 }
@@ -125,7 +138,7 @@ pub struct LoadedModule {
     ///
     /// Declared **before** `functions` so it outlives them: struct fields drop in declaration order,
     /// and unloading a library while its function pointers are still reachable is undefined
-    /// behaviour. It is never read through — its lifetime is the whole point, and the underscore-free
+    /// behaviour. It is never read through â€” its lifetime is the whole point, and the underscore-free
     /// name is used by `Drop` to make that explicit.
     library: Library,
     functions: LanguageModule,
@@ -171,7 +184,7 @@ pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
         }
 
         // The optional entry points. A module that predates them is not a broken module, so a
-        // missing symbol here is `None` rather than a load error — and that is the whole reason
+        // missing symbol here is `None` rather than a load error â€” and that is the whole reason
         // worker mode did not have to move the ABI version.
         //
         // Resolved before constructing the table so a partially present set is visible as a
@@ -350,7 +363,7 @@ impl LoadedModule {
 
     /// Whether the module was built without an engine.
     ///
-    /// Always false for a module this type can hold — [`load`] refuses an unlinked module — but kept
+    /// Always false for a module this type can hold â€” [`load`] refuses an unlinked module â€” but kept
     /// because a *stub* module is a real, loadable artifact and a caller diagnosing one needs to say
     /// so without guessing.
     #[must_use]
@@ -362,7 +375,7 @@ impl LoadedModule {
     ///
     /// `None` is not an error: a module built before worker mode existed serves per-request work
     /// perfectly well, and a backend that was asked for `mode = "worker"` is the thing that must
-    /// report the mismatch — it knows what the operator asked for, and this does not.
+    /// report the mismatch â€” it knows what the operator asked for, and this does not.
     #[must_use]
     pub fn worker(&self) -> Option<&crate::abi::LanguageWorker> {
         self.functions.worker.as_ref()
@@ -386,7 +399,7 @@ impl Drop for LoadedModule {
     }
 }
 
-// SAFETY: a loaded module can be moved to another thread — `libloading::Library` is `Send` and
+// SAFETY: a loaded module can be moved to another thread â€” `libloading::Library` is `Send` and
 // `Sync`, and the function table is a set of process-wide code addresses. It is **not** `Sync` for
 // request execution: every thread that serves must register with the engine itself, which is what
 // `vm_thread_attach` is for and what the `Thread`-style API in the backend enforces.
@@ -413,6 +426,103 @@ fn load_globally(path: &Path) -> Result<Library, libloading::Error> {
 fn load_globally(path: &Path) -> Result<Library, libloading::Error> {
     // SAFETY: as the Unix arm.
     unsafe { Library::new(path) }
+}
+
+/// What a host expects a module to be, before it is allowed to serve.
+///
+/// Every field is optional and an absent one is not checked, because the three answers are useful in
+/// different situations:
+///
+/// - **`module_api`** is the one that protects a deployment. A PHP extension is compiled against one
+///   module API and *cannot* be loaded by an engine built against another, and the failure is not a
+///   refusal â€” it is the extension either failing to load or resolving symbols against the wrong
+///   engine. An operator who installed a package against 8.4 while the configuration named 8.5 needs
+///   to read that as a sentence at startup, not as a broken page later.
+/// - **`version`** is the operator's own statement of which interpreter they meant. Checked as an
+///   exact match rather than a prefix: `"8.5"` would accept 8.5.13 and 8.5.1 alike, and the whole
+///   reason to name a version is that the two are not interchangeable to an extension.
+/// - **`language`** exists so a package for the wrong *language* is caught before it is started.
+///
+/// The comparison lives here rather than in the backend because this crate already owns "is this
+/// module what the host thinks it is" â€” [`load`] answers three of those questions already â€” and a
+/// second implementation in a backend is how two answers drift apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Expected {
+    /// The language the module must embed, e.g. `php`.
+    pub language: Option<String>,
+    /// The exact interpreter version, e.g. `8.5.13`.
+    pub version: Option<String>,
+    /// The interpreter's module API number, which its extensions are compiled against.
+    pub module_api: Option<c_int>,
+}
+
+impl Expected {
+    /// Check a module's identity against what was expected.
+    ///
+    /// # Errors
+    ///
+    /// [`ModuleError::Unexpected`] naming the first field that disagreed. The module's path is
+    /// supplied by the caller rather than taken from the identity, because `Identified` deliberately
+    /// does not carry where it was loaded from.
+    fn check(&self, module: &Path, identity: &Identified) -> Result<(), ModuleError> {
+        let mismatch = |field: &'static str, expected: &str, found: &str| ModuleError::Unexpected {
+            module: module.display().to_string(),
+            field,
+            expected: expected.to_string(),
+            found: found.to_string(),
+        };
+
+        if self
+            .language
+            .as_deref()
+            .is_some_and(|wanted| wanted != identity.language.as_str())
+        {
+            return Err(mismatch(
+                "language",
+                self.language.as_deref().unwrap_or_default(),
+                &identity.language,
+            ));
+        }
+        if self
+            .version
+            .as_deref()
+            .is_some_and(|wanted| wanted != identity.version.as_str())
+        {
+            return Err(mismatch(
+                "version",
+                self.version.as_deref().unwrap_or_default(),
+                &identity.version,
+            ));
+        }
+        if self
+            .module_api
+            .is_some_and(|wanted| wanted != identity.module_api)
+        {
+            return Err(mismatch(
+                "module_api",
+                &self.module_api.unwrap_or_default().to_string(),
+                &identity.module_api.to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Open a language module, and prove it is the one the configuration asked for.
+///
+/// The same load as [`load`], with [`Expected`] checked against the module's identity in the same
+/// place and at the same moment as the ABI, unlinked and thread-safety checks. Checking here rather
+/// than after the return means a mismatched module is refused **before** `start`, so an interpreter
+/// that is the wrong version is never initialized in this process â€” which matters because one engine
+/// per process means a wrong one that started cannot be replaced without a restart.
+///
+/// # Errors
+///
+/// Every [`ModuleError`] [`load`] can report, plus [`ModuleError::Unexpected`].
+pub fn load_expecting(path: &Path, expected: &Expected) -> Result<LoadedModule, ModuleError> {
+    let module = load(path)?;
+    expected.check(path, module.identity())?;
+    Ok(module)
 }
 
 /// A module's path from an environment variable, for the tests and for a host's own diagnostics.

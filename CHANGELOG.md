@@ -7,6 +7,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`expect_version` and `expect_module_api` on an `embedded_language` backend, so a deployment says
+  which interpreter it meant.** `module` is a path, so by itself it accepts any build placed there: a
+  plugin directory replaced by another version loads cleanly and serves traffic with an engine nobody
+  chose, and the right engine beside extensions built against a different Zend module API fails to
+  load them or resolves their symbols against the wrong engine. Both are checked against the module's
+  own `vm_identity` report **before the engine starts** (`load_expecting`, not `load` then a check),
+  because one engine per process means a wrong one that started cannot be replaced without restarting
+  the listener. `expect_version` is an exact match — `"8.5"` is refused, since it would accept `8.5.1`
+  and `8.5.13` alike. `volucer check` reports whether either is armed, and warns when neither is.
+  Verified end to end: a mismatched module exits 1 with
+  `reports version "1.0.0", and the configuration expects "9.9.9"`, and a matching one starts.
+
+- **A test for the crash this backend trades away.** A native extension that crashes takes the
+  listener with it — documented in the config module, in `volucer check` and in the backend docs, and
+  until now asserted by nothing, so a `catch_unwind` added at the ABI boundary would have made every
+  one of those warnings false with the suite still green. `tests/serve/embedded_crash.rs` spawns
+  `volucer serve`, proves a normal request answers first, then drives a fixture script that calls
+  `process::abort()` and requires the process to exit by signal. Verified by sabotage both ways:
+  disabling the crash fails it, and containing it as a bailout fails it too.
+
+- **The module's identity is exported as a metric.** `rr_http_embedded_module_api`, labelled with the
+  language and version the module itself reports, so a swapped package is visible in a scrape rather
+  than only in the startup log line.
+
 ### Changed
 
 - **The `embedded_language` lane pool's queue needs no lock, and `[server] threads` now accounts for

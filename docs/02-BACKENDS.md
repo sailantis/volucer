@@ -1317,11 +1317,72 @@ The PHP module is built and shipped by the
 and target. Volucer's binary contains no PHP headers, no PHP libraries and no reference to a PHP
 version: it loads a module and asks it what it is.
 
-The loader ? `dlopen` with global visibility, the ABI check, complete symbol resolution and the
-safe request/response types ? is `crates/volucer-module` in this repository. It is
+The loader `dlopen` with global visibility, the ABI check, complete symbol resolution and the
+safe request/response types is `crates/volucer-module` in this repository. It is
 language-neutral by construction: it knows a request, a response and a versioned ABI, and nothing
 about PHP. Its own tests run against a fixture module this workspace builds, so they need no
 interpreter on any platform.
+
+### Saying which interpreter you meant
+
+`module` is a **path**, so by itself it accepts any build placed there. Two failures follow from that,
+and both are silent until a page is broken:
+
+- A plugin directory replaced by a different PHP version loads cleanly and serves traffic with an
+  engine nobody chose, including one left behind by a failed rollback.
+- The right engine beside the wrong extensions. `extension_dir` names a directory of shared objects
+  compiled against **one** Zend module API; an engine built against another will fail to load them,
+  or — for an extension that resolves Zend symbols — load them against the wrong engine.
+
+`expect_version` and `expect_module_api` close both gaps:
+
+```toml
+[backends.app]
+kind = "embedded_language"
+module = "plugins/php-8.5.13/volucer_php.so"
+expect_version = "8.5.13"
+expect_module_api = 20250925
+```
+
+Both are optional, are compared against the module's **own** report from `vm_identity`, and are
+checked **before the engine starts** — `load_expecting`, not `load` followed by a check. That
+ordering is what makes them useful: one engine per process means a wrong one that started cannot be
+replaced without restarting the listener, so a check after `start` would be a check too late.
+
+`expect_version` is an **exact** match, not a prefix. `"8.5"` is refused by `validate`, because it
+would accept `8.5.1` and `8.5.13` alike — the two an extension cannot tell apart, and the reason a
+package pins the full version. `expect_module_api` is the number that actually decides whether an
+extension loads; `php -i` reports it as "Zend Module Api".
+
+A mismatch is a startup failure that names both numbers:
+
+```text
+ERROR volucer: backend "app" is misconfigured: plugins/php-8.5.13/volucer_php.so
+report version "8.4.2", and the configuration expects "8.5.13"
+```
+
+`volucer check` reports which of the two states a deployment is in, because the unarmed one is the
+more useful warning: a configuration that pins nothing loads whatever package is at `module`.
+
+### The crash this backend trades away, and the test that pins it
+
+Every other backend here loses a process and keeps serving: a `worker` slot dies and the pool
+replaces it, an `attach` child dies and the supervisor restarts it. An `embedded_language` backend
+cannot, because the interpreter is inside the listener's address space.
+
+That trade is documented in three places and, until recently, **no test could fail if it stopped
+being true** — the plausible failure is not "the crash stopped crashing" but somebody adding a
+`catch_unwind` at the ABI boundary, which would make every operator-facing warning false while
+leaving the suite green.
+
+`crates/volucer/tests/serve/embedded_crash.rs` therefore spawns `volucer serve` and drives
+`/crash.fixture` through the fixture, which calls `process::abort()` where a real module would be
+returning from a native extension. It asserts three things in order: that a normal request answers
+first (so a server that never started cannot be mistaken for a crash), that no `200` comes back from
+the crashing request, and that the process exits **abnormally** — by signal, on Unix. Both halves were
+verified by sabotage: disabling the crash in the fixture fails it, and *containing* the crash as a
+bailout fails it too, which is the regression the test exists for.
+
 
 ## Worker mode: one boot per lane instead of one per request
 

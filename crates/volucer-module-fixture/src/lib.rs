@@ -243,15 +243,27 @@ pub unsafe extern "C" fn vm_identity(out: *mut VmIdentity) -> c_int {
     // promises for the identity's own strings.
     const LANGUAGE: &str = "fixture";
     const VERSION: &str = "1.0.0";
+    // Leaked on purpose, and only when a test asked for another version: the ABI promises these
+    // pointers outlive every caller, so the storage has to be `'static`. A switch is set once per
+    // process, so this is one allocation rather than a growing one.
+    let version: &'static str = match std::env::var("VOLUCER_FIXTURE_VERSION") {
+        Ok(other) => Box::leak(other.into_boxed_str()),
+        Err(_) => VERSION,
+    };
     let identity = VmIdentity {
         abi_version: vm_abi_version(),
         linked: i32::from(!env_flag("VOLUCER_FIXTURE_UNLINKED")),
         thread_safe: i32::from(!env_flag("VOLUCER_FIXTURE_UNSAFE")),
-        module_api: MODULE_API,
+        // Overridable for the same reason the version is: an expectation check is only proven by a
+        // module that really reports something else.
+        module_api: std::env::var("VOLUCER_FIXTURE_MODULE_API")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(MODULE_API),
         language: LANGUAGE.as_ptr().cast(),
         language_len: LANGUAGE.len(),
-        version: VERSION.as_ptr().cast(),
-        version_len: VERSION.len(),
+        version: version.as_ptr().cast(),
+        version_len: version.len(),
     };
     // SAFETY: the caller promised `out` is writable.
     unsafe { out.write(identity) };
@@ -621,6 +633,18 @@ pub unsafe extern "C" fn vm_execute(request: *const VmRequest, out: *mut VmRespo
     // The script's own name decides how the request ends. A real module decides this from what the
     // interpreter did; the fixture decides it from the path so a host's handling of each outcome can
     // be tested with a file name.
+    //
+    // **`crash.fixture` is the one outcome that does not come back as a response.** It is what a real
+    // module gets from a native extension that segfaults, calls `abort()`, or writes past its own
+    // memory: the process dies and there is no exception to catch, which is the trade this backend
+    // documents. A test needs a request that really does this, from a really separate process, or the
+    // claim that "a crashing extension takes the listener" is only a comment.
+    if script.ends_with("crash.fixture") {
+        // `process::abort` rather than a panic: a panic unwinds, and unwinding through the host's
+        // frames would be a different failure (and a `catch_unwind` at the boundary could survive it).
+        // An abort is what a native crash actually does, and it cannot be caught.
+        std::process::abort();
+    }
     let outcome = if script.ends_with("exit.fixture") {
         VM_OUTCOME_EXIT
     } else if script.ends_with("bailout.fixture") {

@@ -29,7 +29,7 @@ pub mod abi;
 pub mod loader;
 
 pub use abi::{
-    LanguageModule, ModuleStatus, RequestBuilder, RequestView, ResponseHeader, ResponseView,
-    ABI_VERSION, ERR_NOT_STARTED, ERR_NO_ENGINE, OUTCOME_EXIT, OUTCOME_OK,
+    Identified, LanguageModule, ModuleStatus, RequestBuilder, RequestView, ResponseHeader,
+    ResponseView, ABI_VERSION, ERR_NOT_STARTED, ERR_NO_ENGINE, OUTCOME_EXIT, OUTCOME_OK,
 };
-pub use loader::{load, LoadedModule, ModuleError};
+pub use loader::{load, load_expecting, Expected, LoadedModule, ModuleError};

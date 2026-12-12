@@ -32,6 +32,7 @@
 mod harness;
 
 mod cli;
+mod embedded_crash;
 mod listeners;
 mod logging;
 mod origins;

@@ -942,6 +942,20 @@ impl Backend {
         }
     }
 
+    /// Which interpreter an embedded backend is actually running, for a status reader.
+    ///
+    /// `None` for every other kind. This is the module's *own* answer, not the configuration's: the
+    /// `expect_*` keys state what was asked for, and this states what answered. A reader that shows
+    /// both can tell a package swapped underneath a configuration from a configuration that never
+    /// named one, which is the difference between a rollback and a mistake.
+    #[must_use]
+    pub fn embedded_identity(&self) -> Option<&volucer_module::Identified> {
+        match self {
+            Backend::Embedded { pool, .. } => Some(pool.identity()),
+            _ => None,
+        }
+    }
+
     /// Whether this backend runs the application rather than interpreting a path.
     ///
     /// A worker is told the request's `script_filename` but does not switch file on it:
@@ -1331,6 +1345,20 @@ impl Backend {
                     "rr_http_embedded_refused_total",
                     &[("backend", name.as_str())],
                     pool.refused() as u64,
+                );
+                // The module's identity, as a label rather than as a set of gauges: a version is not a
+                // number to chart, it is the fact that explains why every other number on this backend
+                // has the shape it does. Two labels rather than one joined string, so a query can select
+                // by version without parsing.
+                let identity = pool.identity();
+                registry.gauge_set(
+                    "rr_http_embedded_module_api",
+                    &[
+                        ("backend", name.as_str()),
+                        ("language", identity.language.as_str()),
+                        ("version", identity.version.as_str()),
+                    ],
+                    f64::from(identity.module_api),
                 );
             }
             Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Upstream { .. } => {}
