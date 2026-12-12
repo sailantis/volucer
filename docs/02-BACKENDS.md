@@ -1013,17 +1013,15 @@ trade, not a defect, and `volucer check` says so for any deployment that chooses
 WebSocket endpoints are refused on this kind for a related reason: a lane executes one request and
 returns it to the pool, so there is nothing holding a connection's state between frames.
 
-### What the removed hop is worth, measured twice: nothing, because the hop was never the cost
-
-Two hosts, two attempts, one conclusion, and it is negative.
+### What the removed hop is worth, measured three times, and the last answer reversed the first two
 
 **First attempt (12-thread WSL2, throttled laptop) could not separate the arms** — `upstream` and
 this backend both sat at 11–15k rps while ePHPm alone answered 20–34k. That was dismissed as a bad
 host, which it was, but the reason given for dismissing it was wrong: it is not that the host was
-too slow, it is that the **front-end is the bottleneck on any host**.
+too slow, it is that the **front-end was then the bottleneck on any host**.
 
 **Second attempt (12-core Xeon, dedicated 8-core load generator on a separate machine, rounds
-interleaved, warm-up discarded).** Same page, same PHP 8.5.13 build, one difference: the transport.
+interleaved, warm-up discarded)** measured this backend *slower* than the hop it removes:
 
 | | rps @c=32 | rps @c=64 | rps @c=128 | p50 @c=64 |
 |---|---:|---:|---:|---:|
@@ -1031,40 +1029,89 @@ interleaved, warm-up discarded).** Same page, same PHP 8.5.13 build, one differe
 | → ePHPm through `upstream` (one hop) | 39,268 | 45,635 | 50,609 | 1.32 ms |
 | → **this backend** (no hop) | 37,239 | 37,609 | 37,951 | 1.68 ms |
 
-This backend is **0.95, 0.82 and 0.75** of the hop it removes, and p50 is **0.07 / 0.36 / 0.88 ms
-worse**. Deleting the socket made it slower, not faster.
+That was reported here as "deleting the socket made it slower, not faster". **It was wrong, and the
+cause was a defect in this backend's dispatch path rather than anything about in-process PHP.**
 
-**The module is not the slow part, and that is measured rather than argued.** Called directly from C
+`Dispatcher::request_relayed_async` — the only dispatch path the HTTP front-end takes — matches on
+the backend kind and had **no arm for `embedded_language`**. An embedded request therefore fell
+through to `other.request_relayed`, which is *synchronous*: it parked the calling thread on a condvar
+until a lane answered. So the front-end asked `answers_asynchronously` (true for this kind), routed
+the request into the async branch, and the request then blocked inside it, holding a `tokio` runtime
+worker for its whole duration.
+
+**The measurement that exposed it is a shape, not a benchmark.** Vary only `[server] threads` and
+leave `lanes` at 6:
+
+| `[server] threads` | 2 | 4 | 8 | 12 |
+|---|---:|---:|---:|---:|
+| rps, before the fix | 9,258 | 16,024 | 24,744 | 27,501 |
+| rps, after the fix | 34,498 | 32,860 | 30,840 | 31,676 |
+
+A backend that answers asynchronously cannot care how many runtime threads exist. Before the fix
+throughput was almost exactly proportional to that number; after it, the number stops mattering.
+This is worth knowing as a rule: **a backend whose rate tracks the front-end's thread count is
+parking a thread it should be yielding**, whatever its own code looks like.
+
+The fix had two halves: give `request_relayed_async` an `embedded_language` arm that awaits, and
+replace the `mpsc` reply — which can only be received by parking — with a completion that has both a
+blocking `wait` and an awaitable future.
+
+**Third attempt, the same rig, same page, same PHP build, the fix as the only variable.** Interleaved
+round by round, same binary lineage:
+
+| | rps @c=32 | rps @c=64 | rps @c=128 | p50 @c=64 |
+|---|---:|---:|---:|---:|
+| ePHPm `per_request`, **nothing in front** | 42,207 | 45,694 | 45,620 | 1.27 ms |
+| → ePHPm through `upstream` (one hop) | 25,656 | 31,344 | 32,954 | 1.93 ms |
+| → **this backend** (no hop) | **29,418** | **31,931** | **32,655** | 1.87 ms |
+
+This backend is now **1.15, 1.02 and 0.995** of the hop it removes — ahead of it at c=32, level
+after that. The direct A/B of only the embedded arm, three rounds each, all agreeing:
+
+| | c=32 | c=128 | p50 @c=128 |
+|---|---:|---:|---:|
+| before the fix | 22,403 | 22,782 | 5.52 ms |
+| after the fix | 29,611 | 32,765 | 3.74 ms |
+
+**+32% and +44%**, with p50 down 32% and p99 down 34%.
+
+Note the absolute numbers differ between the second and third attempts (ePHPm alone: 83k against
+45k). That is a property of the rig across sessions, not of any arm — which is why every table above
+is only ever compared *within* one run, and why the A/B that isolates the fix reports a ratio rather
+than a rate.
+
+**The module was never the slow part, and that is measured rather than argued.** Called directly from C
 on the same host — one engine, one pre-attached thread per lane, no HTTP and no Volucer — it does
 **256,045 rps at 3.91 µs per request** across six lanes (72k at one, 126k at two, 237k at four). A
 `per_request` PHP request through this ABI costs about four microseconds.
 
-So the 39k is entirely Volucer's per-request work, and three numbers show it is not specific to this
-backend:
+So what was left of the gap was Volucer's per-request work, and the numbers say it was not specific to
+this backend — which is exactly why the missing `request_relayed_async` arm was easy to mistake for
+"the dispatcher is expensive":
 
 | | rps |
 |---|---:|
 | Volucer serving a **static file** (no interpreter, no backend, no dispatch) | ~199,800 |
 | Volucer → **`attach`** (a different backend, different transport, forked children) | ~36,400 |
-| Volucer → **this backend** | ~37,600 |
+| Volucer → **this backend**, before the fix | ~37,600 |
 | Volucer → `upstream` to ePHPm, which alone answers 84,000 | ~45,600 |
 
-`attach` and the embedded backend land within 3% of each other while sharing no code path below the
-dispatcher. The front-end has ~200k of headroom with no backend, and every backend — including one
-that writes its answer straight into a socket instead of a function call — arrives at a 36–50k
-band. That is the dispatcher, not the transport, and it is the thing to fix before any claim about
-in-process PHP can be made.
+`attach` and this backend landing within 3% of each other while sharing no code path below the
+dispatcher was read as proof that the dispatcher bounded both. **It was not** — `attach` does not go
+through `request_relayed_async` at all, so the two numbers agreeing was a coincidence of one
+saturated pool and one parked thread pool happening to land in the same range. Once the parked
+threads were removed this backend moved to 32.7k at c=128 while the same-day `upstream` arm answered
+33.0k: the "36–50k band" was not a ceiling, it was where a saturated pool happened to sit.
 
 **One contribution this backend does make, measured:** a config with `request_timeout_ms` set is
 ~3% slower than one without, because arming the deadline writes a process-global INI entry under a
 mutex (`zend_alter_ini_entry_chars` mutates the shared `ini_directives` hash) plus a
-`zend_set_timeout`. 38.5k against 39.1k at c=128. Real, small, and worth knowing — but it does not
-explain a 45% gap.
+`zend_set_timeout`. 38.5k against 39.1k at c=128. Real, and small.
 
-### Where this backend's own CPU goes, and what it would take to fix
+### Where this backend's own CPU goes
 
-Per-thread `/proc/<pid>/task/*/stat` sampled during a 38k-rps run, split into user and system time
-(CLK_TCK is 100, so one tick is 10 ms):
+Per-thread `/proc/<pid>/task/*/stat` sampled during a 38k-rps run **before** the dispatch fix, split
+into user and system time (CLK_TCK is 100, so one tick is 10 ms):
 
 | | user | system | total |
 |---|---:|---:|---:|
@@ -1072,33 +1119,32 @@ Per-thread `/proc/<pid>/task/*/stat` sampled during a 38k-rps run, split into us
 | everything else (runtime, dispatcher) | 1.04 | **1.09** | 2.13 cores |
 
 Two things stand out. The interpreter does **0.19 µs of user CPU per request** — that is `per_request`
-PHP, including its bootstrap, on this page. And the runtime spends **more system time than user time**,
-which is the signature of threads parking and waking rather than working; the `tokio-rt-worker` threads
-sit at 0.28 cores each, half-idle, which is what contention looks like and not what a busy pool looks
-like.
+PHP, including its bootstrap, on this page, so the interpreter is not the cost. And the runtime spent
+**more system time than user time**, the signature of threads parking and waking rather than working:
+the `tokio-rt-worker` threads sat at 0.28 cores each, half-idle.
 
-The mechanism is visible in this crate: each request `clone()`s the request, parks a runtime thread in
-`spawn_blocking`, takes a `Mutex<Queue>` to enqueue, `notify_one`s a lane, and the lane later sends the
-answer back over an `mpsc` — two thread hand-offs and two futex wakes per request, plus at least three
-allocations (the cloned request, the reply channel, and the response being rendered into a `Vec` of CGI
-bytes and immediately re-parsed because the FastCGI parser owns the "bare `Location` means 302" rule).
+That split was the clue that led to the bug. The mechanism was already written down in this crate —
+each request `clone()`d the request, parked a runtime thread in `spawn_blocking`, took a
+`Mutex<Queue>` to enqueue, `notify_one`d a lane, and the lane sent the answer back over an `mpsc` —
+and the fix was the one part of it that was a defect rather than a design choice: the runtime thread
+was not being parked by `spawn_blocking` at all, it was blocking directly on the condvar because the
+dispatch path never reached this backend's async entry point.
 
-At ~36 µs per request end to end and 0.19 µs of it in the interpreter, that machinery is essentially
-all of the cost. The fix is not a tuning knob: it is to stop crossing threads at all — have the runtime
-thread that received the request call the lane directly, or make the response path write directly into
-the `Response` instead of through a rendered CGI buffer. That work belongs to the dispatcher item, not
-to this backend, because `attach` — which crosses a socket, not threads — lands in the same band and
-would not benefit from it.
+What remains on this path, now that it is correct, is one thread hand-off (the lane) and the response
+being rendered into a CGI buffer and re-parsed by `volucer_fcgi::parse_response`. The latter is
+deliberate — the parser owns the "a bare `Location` means 302" rule, and duplicating it would be a
+second answer to a question that already has one — and it is now measurable: the response round trip
+is the next candidate, but it is no longer competing with a parked thread.
 
-**What this means for choosing a backend today:** do not choose this one for throughput. It
-structurally provides one fewer process and one fewer socket, at the cost of crash isolation, and it
-currently answers ~5% slower than a local hop that is itself limited by the same dispatcher. The
-245,013 rps often quoted beside this feature belongs to ePHPm's worker mode with no front-end in
-front of it.
+**What this means for choosing a backend today:** this backend now matches or beats a local hop to
+ePHPm, at the cost of crash isolation and one interpreter version per process. The 245,013 rps often
+quoted beside this feature still belongs to ePHPm's **worker** mode with no front-end in front of it,
+and this backend does not have that mode yet — so compare `per_request` to `per_request`.
 
-**What to fix next, in order:** the dispatcher's per-request cost (it bounds every backend here,
-not just this one), then a worker-mode lane — a resident application per lane, which is the shape
-ePHPm's 245k comes from and which this backend does not yet have.
+**What to fix next, in order:** a worker-mode lane — a resident application per lane, which is the
+shape ePHPm's 245k comes from and which this backend does not yet have. The dispatcher's remaining
+per-request copies are worth revisiting only after that, and with a measurement rather than an
+assumption, because this page has already been wrong once by assuming where the cost was.
 
 ### How to measure this without repeating the mistakes
 
@@ -1117,6 +1163,18 @@ Each rule below cost a wrong answer:
 5. **Discard the first round**, and report the median of the rest; round one was 30–60% low.
 6. **Give the direct arms their own `BIND`.** An origin *behind* Volucer stays on loopback on purpose
    — routing that hop over the LAN would add a network round trip to the thing under test.
+7. **Vary the front-end's thread count before blaming the backend.** If an arm's rate moves with
+   `[server] threads` while its own concurrency limit is fixed, the backend is parking a runtime
+   thread it should be yielding. That single test — four runs, one variable, no code — is what found
+   the 32–44% regression documented above, after three attempts had explained the same symptom as
+   "the dispatcher is expensive".
+8. **Compare only within one session.** ePHPm alone answered 83k on one day and 45k on another on
+   this rig with nothing changed in either binary. A rate quoted across sessions is not a
+   comparison; a ratio from an interleaved run is.
+9. **Name the binary explicitly.** `~/bench-env.sh` exports `VOLUCER` to a build that predates this
+   backend, and the harness honours `${VOLUCER:-...}` over its own default — so a whole three-arm run
+   silently measured only the two arms that do not need this kind. The embedded arm "failing to
+   start" with `unknown variant 'embedded_language'` in its log was the only sign.
 
 ### Where the module comes from
 

@@ -21,24 +21,26 @@ you can select a different backend for each route in `volucer.toml`.
 | ------------- | ------------------------------------ | ---------------------------------------- | --------------------------------------------------------------- |
 | **Worker**    | Starts once and stays resident       | The application resets its request state | Persistent PHP, Python, or Ruby apps, or any custom worker      |
 | **FastCGI**   | Managed by the FastCGI backend       | Reset by the backend                     | Existing FastCGI apps and apps that need per-request isolation  |
-| **Embedded**  | The interpreter is in this process   | Reset by the interpreter, per request    | One fewer process and socket, not throughput                    |
+| **Embedded**  | The interpreter is in this process   | Reset by the interpreter, per request    | One fewer process and socket, at no cost in throughput          |
+
 **Embedded mode removes the transport hop entirely.** A native module is loaded into the
 Volucer process at startup and a request is handed to it through a versioned C ABI, so there
-is no socket, no pipe and no frame. **Measured on a dedicated 12-core host with the load
-generator on a separate machine, removing the hop made it slower, not faster:** 37,239 rps
-at c=32 against 39,268 through `upstream` to the same origin, and 37,951 against 50,609 at
-c=128 (ratios 0.95, 0.82, 0.75). The hop was never the cost. The module itself is not the
-problem either — called directly from C it does **256,045 rps at 3.91 µs per request** — and
-neither is the transport, because `attach` lands in the same 36k band while sharing no code
-path below the dispatcher. Volucer's own per-request dispatch is what bounds every backend
-here: a static file, which skips dispatch entirely, runs at ~200k. What embedded mode buys
-today is one fewer process and one fewer socket, at the cost of crash isolation — a native
-extension that segfaults takes the listener with it, exactly as it would with `mod_php` —
-and one interpreter version per process, which is a process-level constraint rather than a
-packaging one. The 245,013 rps often quoted beside this feature is ePHPm's own worker-mode
-number with no front-end in front of it. See
+is no socket, no pipe and no frame. Measured on a dedicated 12-core host with the load
+generator on a separate machine, it now **matches or beats the hop it removes**: 29,418 rps at
+c=32 against 25,656 through `upstream` to the same origin, and 32,655 against 32,954 at c=128.
+That is the third measurement, and it is the one that is right. The first two said the
+opposite, because this backend's dispatch path had no arm in `request_relayed_async` and fell
+through to the blocking one, so every request parked a runtime thread for its whole duration.
+Isolating the fix, with all three rounds agreeing: **+32% at c=32, +44% at c=128, p50 down
+32%**. The module itself was never the problem — called directly from C it does **256,045 rps
+at 3.91 µs per request**. What embedded mode buys is one fewer process and one fewer socket,
+at the cost of crash isolation — a native extension that segfaults takes the listener with
+it, exactly as it would with `mod_php` — and one interpreter version per process, which is a
+process-level constraint rather than a packaging one. The 245,013 rps often quoted beside
+this feature is ePHPm's *worker*-mode number with no front-end in front of it; this backend
+has no worker mode yet, so compare `per_request` to `per_request`. See
 [`embedded_language`](docs/02-BACKENDS.md#embedded_language) for the full table, the
-measurement method, and what to fix first.
+measurement method, and the shape that exposed the bug.
 
 **Worker mode is language-agnostic.** Volucer starts a command, completes a protocol
 handshake, and keeps the process available for requests. The command can be
