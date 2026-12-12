@@ -1253,33 +1253,48 @@ impl ServerConfig {
     ///
     /// [`Self::threads`] answers what the deployment asked for, which is the right answer for a
     /// front-end on its own. It is the wrong answer for a process that also runs embedded interpreter
-    /// lanes: those are runnable threads too, they are CPU-bound, and `tokio`'s default counts only the
-    /// machine's cores. Measured on a 12-core host with p99 as the metric, leaving the default alone
-    /// cost **2.07 ms against 1.44 ms** and 154,400 rps against 164,976.
+    /// lanes: those are runnable threads too, and `tokio`'s default counts only the machine's cores.
+    /// Measured on a 12-core host with p99 as the metric, leaving the default alone cost **2.07 ms
+    /// against 1.44 ms** and 154,401 rps against 164,976.
     ///
-    /// **The rule is half the cores, and it is a plateau rather than a point.** At eight lanes on
-    /// twelve cores, every value from six to eight runtime threads beats the default, and six gives the
-    /// best tail in both configurations measured:
+    /// **What the setting actually buys is scheduler delay, not work.** CPU per request is constant at
+    /// every thread count measured (57.6 µs), while the time a request spends *waiting for a CPU* goes
+    /// from 14.4 µs at seven threads to 30.7 µs at twelve. Throughput therefore tracks how many cores
+    /// the process keeps busy — 10.1 of 12 at seven threads, 8.1 of 12 at twelve — and not how much work
+    /// it does. The mechanism is that a request needs a runtime thread *and* a lane resident at the same
+    /// time, so a woken thread queued behind an unrelated runnable thread lengthens the request's
+    /// critical path without occupying a core itself.
     ///
-    /// | threads | 8 lanes: rps | p99 | 6 lanes: rps | p99 |
-    /// |---|---:|---:|---:|---:|
-    /// | `cores - lanes` = 4 | 124,682 | 1.76 ms | — | — |
-    /// | 6 (`cores / 2`) | 164,976 | **1.44 ms** | 164,727 | **1.39 ms** |
-    /// | 7 | **174,182** | 1.45 ms | — | — |
-    /// | 8 | 170,695 | 1.64 ms | **169,192** | 1.70 ms |
-    /// | 10 | 161,845 | 1.91 ms | 157,056 | 2.05 ms |
-    /// | 12 (the old default) | 154,401 | 2.06 ms | 149,724 | 2.19 ms |
+    /// **The rule is half the cores, and it is a plateau rather than a point.** Every value from six to
+    /// eight runtime threads beats the default at four, eight and twelve lanes alike:
+    ///
+    /// | threads | 4 lanes | 8 lanes | 12 lanes |
+    /// |---|---:|---:|---:|
+    /// | `cores - lanes` = 4 at 8 lanes | 141,205 | 116,156 | 121,543 |
+    /// | 6 (`cores / 2`) | **172,817** | 164,489 | 167,334 |
+    /// | 7 | 173,669 (8 lanes) | | |
+    /// | 8 | 170,864 | **169,574** | **170,677** |
+    /// | 12 (the old default) | 141,566 | 157,520 | 162,097 |
     ///
     /// **Why not subtract the lanes one for one.** A runtime thread is not always running: it blocks on
     /// socket I/O and on wake-ups that a lane hands it. Replacing it with a CPU-bound lane starves the
-    /// front-end instead of relieving it — 4 threads cost 25% of throughput even though the total thread
-    /// count is the lowest measured. Half the cores keeps enough front-end parallelism that the lanes
-    /// are fed, which is why the whole plateau is better than either extreme.
+    /// front-end instead of relieving it — `cores - lanes` at eight lanes means four threads, the worst
+    /// configuration measured even though it makes the runnable-thread count match the core count.
     ///
     /// **An explicit `threads` still wins unchanged**: a deployment that sized its runtime from a
     /// measurement knows more than this rule does, and a default that overrode it would be help that is
     /// hard to undo. With no lanes the answer stays `None`, so a front-end-only deployment keeps
     /// `tokio`'s own sizing exactly.
+    ///
+    /// # What is extrapolated
+    ///
+    /// Every figure above is from a **12-core** host. `cores / 2` lands inside the measured plateau only
+    /// between roughly 12 and 16 cores: it picks 2 on a four-core box, 4 on eight, and 32 on a 64-core
+    /// one, which is far outside anything measured here. The plateau's upper edge is plausibly set by the
+    /// number of hand-offs a request makes rather than by the core count — which would mean a large host
+    /// also wants about six to eight runtime threads — but that is an inference. Above 16 cores this
+    /// default is a reasonable guess rather than a validated one, and a deployment that size should set
+    /// `threads` itself.
     #[must_use]
     pub fn threads_for(&self, lane_threads: usize) -> Option<usize> {
         match self.threads {

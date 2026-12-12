@@ -1769,16 +1769,67 @@ and never hold anything while they work). The result was the first half of the a
 own terms — it is why adding *threads* made things worse — but it was not what separated the two stacks'
 p99.
 
-**The actual cause: too many runnable threads.** A phase split of the ring version showed where the
-backend's time went at 8 lanes, c=128: `queue_wait` p50 146 µs → **72 µs** (halved, so the queue did get
-faster), `execute` 15 µs, `wake` 24 → 43 µs, total p50 166 → **92 µs**. Every internal span improved,
-and the client's p99 did not.
+**The actual cause: time spent waiting to be scheduled, not work.** A phase split of the ring version
+showed where the backend's time went at 8 lanes, c=128: `queue_wait` p50 146 µs → **72 µs** (halved, so
+the queue did get faster), `execute` 15 µs, `wake` 24 → 43 µs, total p50 166 → **92 µs**. Every internal
+span improved, and the client's p99 did not — because the internal numbers cannot see the scheduler.
 
-What the internal numbers do not contain is the scheduler. Enumerating the process's threads explains it:
-**12 `tokio-rt-worker` threads plus 8 `app-lane` threads is 20 runnable threads on 12 cores.** A
-runtime thread and a lane are equally CPU-hungry, and every request crosses between them at least twice,
-so under saturation each hand-off waits for a core. ePHPm sidesteps this by construction — one thread per
-connection, 31 threads, no hand-off at all. Sweeping `[server] threads` with the lane count fixed:
+Attributing CPU per thread group explains both the curve and why it is not a capacity problem. **CPU per
+request is constant at every thread count** — 57.6 µs/request of actual execution at both 7 and 12
+threads — so no setting does more or less work. What changes is how long each request waits for a CPU:
+
+| `[server] threads` | rps | on a CPU | **waiting for one** | cores kept busy |
+|---:|---:|---:|---:|---:|
+| 4 | 119,984 | 90% | 10.0% | 6.97 |
+| 6 | 168,546 | 86% | 14.1% | 9.80 |
+| **7** | **173,800** | 80% | **20.1%** | **10.13** |
+| 8 | 171,406 | 75% | 25.2% | 9.95 |
+| 12 | 156,847 | 65% | **34.7%** | 8.14 |
+
+Per completed request that is **14.4 µs of scheduling delay at 7 threads against 30.7 µs at 12**, with the
+same 57.6 µs of work.
+
+**This refutes the explanation this page first gave, and the refutation is the useful part.** The claim
+was "20 runnable threads on 12 cores, so every hand-off waits for a core". If that were the mechanism,
+the process should be *most* efficient when runnable threads ≈ cores — but at **4 threads the process has
+exactly 12 runnable threads on 12 cores and is the worst configuration measured** (112k rps), while at 12
+threads there are 20 runnable threads and the process uses only **8.1 of 12 cores**, leaving four cores
+idle. CPU exhaustion cannot explain leaving capacity unused. What the numbers show is lost *utilisation*:
+a request needs a runtime thread and a lane resident at the same time, and a woken thread that has to
+wait behind an unrelated runnable thread lengthens the request's own critical path without occupying a
+core itself.
+
+Two consequences worth keeping:
+
+- **ePHPm does not face this by construction.** One thread serves one connection end to end, so there is
+  no second thread to be woken and no placement to get wrong — which is why it tolerates 31 threads.
+- **The curve is a plateau, not a peak.** 6, 7 and 8 threads all land within 6% of each other, and the
+  penalty is asymmetric: too few runtime threads starves the front-end (4 threads costs 31%), while too
+  many mostly costs tail latency. A default should sit on the plateau, not at its best point.
+
+Sweeping `[server] threads` with the lane count fixed gives the plateau's shape:
+
+| `[server] threads` | 4 lanes: rps | 8 lanes: rps | 12 lanes: rps |
+|---|---:|---:|---:|
+| 4 | 141,205 | 116,156 | 121,543 |
+| 6 | **172,817** | 164,489 | 167,334 |
+| 8 | 170,864 | **169,574** | **170,677** |
+| 10 | 143,726 | 164,415 | 167,631 |
+| 12 | 141,566 | 157,520 | 162,097 |
+
+**The optimum barely moves with the lane count** — 6 to 8 threads whether there are 4 lanes or 12 — so the
+lane count is not what sets it, and `cores / 2` sits inside the plateau in every configuration measured.
+That is a weaker claim than a fitted formula and it is the one the data supports.
+
+**Where the default is extrapolated, stated plainly.** Everything above was measured on **12 cores**, and
+`cores / 2` lands inside the plateau only for a narrow range of machines: it picks 6 or 8 threads on 12
+to 16 cores, but 2 on four cores, 4 on eight, and **32 on a 64-core host — far outside anything
+measured**. The plateau's upper edge is plausibly a property of the hand-off count rather than of the
+core count, which would mean a large machine also wants roughly 6–8 runtime threads however many cores
+it has, but that is an inference and not a measurement. Treat the default as correct for the hardware it
+was measured on and as *unvalidated* above 16 cores; a deployment on a larger box should set `threads`
+explicitly, which the key exists for. Validating it on a 32- or 64-core host is the obvious next step and
+is recorded as such rather than papered over.
 
 | `[server] threads` | 8 lanes: rps | p99 | 6 lanes: rps | p99 |
 |---|---:|---:|---:|---:|
@@ -1789,10 +1840,11 @@ connection, 31 threads, no hand-off at all. Sweeping `[server] threads` with the
 | 10 | 161,845 | 1.91 ms | 157,056 | 2.05 ms |
 | 12 (the old default) | 154,401 | 2.06 ms | 149,724 | 2.19 ms |
 
-**The optimum is a plateau from six to eight, and `cores / 2` sits in it at both lane counts.** The
-interesting refutation is the first row: subtracting the lanes one-for-one looks right and is *wrong*,
-because a runtime thread also blocks on socket I/O and on wake-ups a lane hands it — replacing it with a
-CPU-bound lane starves the front-end instead of relieving it, at the lowest total thread count measured.
+**The second refutation is the same shape as the first: subtracting the lanes one for one.** At 8 lanes
+that predicts 4 threads, which is the *worst* row in the table — a runtime thread also blocks on socket
+I/O and on wake-ups a lane hands it, so replacing it with a CPU-bound lane starves the front-end instead
+of relieving it. Both wrong rules are arithmetic; the measured answer is a plateau, which is why the
+default is a position inside one rather than a formula.
 
 **So the default changed, in `ServerSettings::threads_for`.** An unset `[server] threads` in a process
 that has embedded lanes is now half the cores instead of `tokio`'s one-per-core; a front-end with no lanes

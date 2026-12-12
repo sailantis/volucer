@@ -1367,8 +1367,8 @@ impl Dispatcher {
 
     /// How many interpreter threads this dispatcher's backends add to the process.
     ///
-    /// **A lane is a runnable thread that is not a runtime thread, and the two compete for the same
-    /// cores.** Measured on a 12-core host with eight lanes in worker mode and p99 as the metric:
+    /// **A lane is a runnable thread that is not a runtime thread, and `tokio` cannot see it.** Measured
+    /// on a 12-core host with eight lanes in worker mode and p99 as the metric:
     ///
     /// | `[server] threads` | rps | p50 | p99 |
     /// |---|---:|---:|---:|
@@ -1378,10 +1378,16 @@ impl Dispatcher {
     /// | 6 | 164,832 | 0.723 ms | 1.45 ms |
     /// | 4 | 119,394 | 1.03 ms | 1.86 ms |
     ///
-    /// Twelve runtime threads plus eight lanes is twenty runnable threads on twelve cores, and every
-    /// hand-off between a runtime thread and a lane then waits for the scheduler. That is why the tail
-    /// improved only marginally when the queue's shared mutex was replaced with a lock-free ring: the
-    /// lock was real but it was not the tail. Sizing the runtime to leave the lanes their cores is.
+    /// **What the number buys is scheduler delay, not work**, and that is worth stating because the
+    /// obvious story is wrong. CPU per request is constant at every thread count (57.6 µs), while a
+    /// request's time *waiting for a CPU* is 14.4 µs at seven threads and 30.7 µs at twelve. A request
+    /// needs a runtime thread and a lane resident at once, so a woken thread queued behind an unrelated
+    /// runnable thread lengthens the request without occupying a core. It is **not** a runnable-thread
+    /// count that should match the core count: at four threads the process has exactly one thread per
+    /// core and is the worst configuration measured.
+    ///
+    /// This is also why the tail improved only marginally when the queue's shared mutex was replaced
+    /// with a lock-free ring: the lock was real but it was not the tail.
     ///
     /// Reported by the dispatcher rather than by each backend because the question is about the
     /// *process* — a deployment may have several embedded backends and they share one runtime.
