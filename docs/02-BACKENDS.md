@@ -1061,6 +1061,35 @@ mutex (`zend_alter_ini_entry_chars` mutates the shared `ini_directives` hash) pl
 `zend_set_timeout`. 38.5k against 39.1k at c=128. Real, small, and worth knowing — but it does not
 explain a 45% gap.
 
+### Where this backend's own CPU goes, and what it would take to fix
+
+Per-thread `/proc/<pid>/task/*/stat` sampled during a 38k-rps run, split into user and system time
+(CLK_TCK is 100, so one tick is 10 ms):
+
+| | user | system | total |
+|---|---:|---:|---:|
+| 6 interpreter lanes | 1.16 | 0.59 | 1.75 cores |
+| everything else (runtime, dispatcher) | 1.04 | **1.09** | 2.13 cores |
+
+Two things stand out. The interpreter does **0.19 µs of user CPU per request** — that is `per_request`
+PHP, including its bootstrap, on this page. And the runtime spends **more system time than user time**,
+which is the signature of threads parking and waking rather than working; the `tokio-rt-worker` threads
+sit at 0.28 cores each, half-idle, which is what contention looks like and not what a busy pool looks
+like.
+
+The mechanism is visible in this crate: each request `clone()`s the request, parks a runtime thread in
+`spawn_blocking`, takes a `Mutex<Queue>` to enqueue, `notify_one`s a lane, and the lane later sends the
+answer back over an `mpsc` — two thread hand-offs and two futex wakes per request, plus at least three
+allocations (the cloned request, the reply channel, and the response being rendered into a `Vec` of CGI
+bytes and immediately re-parsed because the FastCGI parser owns the "bare `Location` means 302" rule).
+
+At ~36 µs per request end to end and 0.19 µs of it in the interpreter, that machinery is essentially
+all of the cost. The fix is not a tuning knob: it is to stop crossing threads at all — have the runtime
+thread that received the request call the lane directly, or make the response path write directly into
+the `Response` instead of through a rendered CGI buffer. That work belongs to the dispatcher item, not
+to this backend, because `attach` — which crosses a socket, not threads — lands in the same band and
+would not benefit from it.
+
 **What this means for choosing a backend today:** do not choose this one for throughput. It
 structurally provides one fewer process and one fewer socket, at the cost of crash isolation, and it
 currently answers ~5% slower than a local hop that is itself limited by the same dispatcher. The
