@@ -69,12 +69,14 @@ struct Handoff {
     content_type: Option<CString>,
     cookie: Option<CString>,
     body: Vec<u8>,
-    /// The strings, kept so the arrays below have something stable to point at. Never read directly:
-    /// their addresses are the point, and dropping them would invalidate every pointer in the view.
-    #[allow(dead_code)]
-    server_strings: Vec<(CString, CString)>,
-    #[allow(dead_code)]
-    header_strings: Vec<(CString, CString)>,
+    /// Every server entry as `name\0value\0`, and every header the same way.
+    ///
+    /// One buffer per list rather than a `CString` per name and per value: the module reads each part by
+    /// its explicit length, but it also passes the name and value to an interpreter that reads them as C
+    /// strings, so the terminators have to be there. Interleaving them costs one allocation per list
+    /// instead of two per entry.
+    server_arena: Vec<u8>,
+    header_arena: Vec<u8>,
     server: Vec<AbiWorkerPair>,
     headers: Vec<AbiWorkerPair>,
     /// Where the answer goes. Taken by `send_response`, which is what makes a second answer impossible
@@ -100,7 +102,11 @@ impl std::fmt::Debug for Handoff {
 impl Handoff {
     /// Build the handoff for one request, taking ownership of its answer route.
     fn build(name: &str, job: Job) -> Result<Self, ServerError> {
-        let request = &job.request;
+        let Job { mut request, reply } = job;
+        // The body is taken out of the request rather than copied: the job is consumed here, and a
+        // `clone` would be a second copy of an upload on every request that carries one.
+        let body = std::mem::take(&mut request.body);
+        let request = &request;
         let (uri, query) = params::uri_and_query(request);
         let path = uri.split('?').next().unwrap_or(uri);
         let (server, dropped) = params::pairs(&request.params);
@@ -117,14 +123,14 @@ impl Handoff {
         // The headers, taken from the `HTTP_` entries the front-end translated. That is the only form this
         // backend has — it never sees a raw header block — and a worker adapter wants them as headers
         // rather than reconstructing them from `$_SERVER`, which loses the original spelling.
-        let headers: Vec<(String, String)> = request
+        let headers: Vec<(&str, &str)> = request
             .params
             .iter()
             .filter_map(|(name, value)| {
                 let rest = name.strip_prefix(b"HTTP_")?;
                 Some((
-                    String::from_utf8(rest.to_vec()).ok()?,
-                    String::from_utf8(value.to_vec()).ok()?,
+                    std::str::from_utf8(rest).ok()?,
+                    std::str::from_utf8(value).ok()?,
                 ))
             })
             .collect();
@@ -153,45 +159,52 @@ impl Handoff {
             None => None,
         };
 
-        let server_strings = server
-            .iter()
-            .map(|(name, value)| Ok((to_c("server name", name)?, to_c("server value", value)?)))
-            .collect::<Result<Vec<_>, ServerError>>()?;
-        let header_strings = headers
-            .iter()
-            .map(|(name, value)| Ok((to_c("header name", name)?, to_c("header value", value)?)))
-            .collect::<Result<Vec<_>, ServerError>>()?;
+        // Both lists go into one arena each, with a NUL after every part. The pair offsets are resolved
+        // after the arenas are in the struct, because a `Vec` that is still being constructed is free to
+        // move.
+        let mut server_arena = Vec::with_capacity(arena_bytes(&server));
+        let mut server_spans = Vec::with_capacity(server.len());
+        for (entry_name, entry_value) in &server {
+            if entry_name.contains('\0') || entry_value.contains('\0') {
+                return Err(bad("server"));
+            }
+            server_spans.push(push_part(&mut server_arena, entry_name));
+            server_spans.push(push_part(&mut server_arena, entry_value));
+        }
+        let mut header_arena = Vec::with_capacity(arena_bytes(&headers));
+        let mut header_spans = Vec::with_capacity(headers.len());
+        for (header_name, header_value) in &headers {
+            if header_name.contains('\0') || header_value.contains('\0') {
+                return Err(bad("header"));
+            }
+            header_spans.push(push_part(&mut header_arena, header_name));
+            header_spans.push(push_part(&mut header_arena, header_value));
+        }
 
-        // The arrays are built from the vectors above and never rebuilt, so their pointers stay valid for
-        // as long as this struct lives — which is the whole contract the ABI asks for.
-        let to_pairs = |strings: &[(CString, CString)]| -> Vec<AbiWorkerPair> {
-            strings
-                .iter()
-                .map(|(name, value)| AbiWorkerPair {
-                    name: name.as_ptr(),
-                    name_len: name.as_bytes().len(),
-                    value: value.as_ptr(),
-                    value_len: value.as_bytes().len(),
-                })
-                .collect()
-        };
-        let server_pairs = to_pairs(&server_strings);
-        let header_pairs = to_pairs(&header_strings);
-
-        Ok(Self {
+        let mut handoff = Self {
             method,
             uri: uri_c,
             path: path_c,
             query: query_c,
             content_type,
             cookie,
-            body: request.body.clone(),
-            server_strings,
-            header_strings,
-            server: server_pairs,
-            headers: header_pairs,
-            reply: Mutex::new(Some(job.reply)),
-        })
+            body,
+            server: Vec::with_capacity(server.len()),
+            headers: Vec::with_capacity(headers.len()),
+            server_arena,
+            header_arena,
+            reply: Mutex::new(Some(reply)),
+        };
+        // Now that both arenas have stable addresses, point the pairs into them. Nothing may resize them
+        // afterwards, and nothing does: they are only ever read from here on.
+        //
+        // SAFETY: both span lists were produced by `push_part` against the arena in `handoff`, which is
+        // now in its final place and is never resized.
+        unsafe {
+            handoff.server = resolve_pairs(handoff.server_arena.as_ptr(), &server_spans);
+            handoff.headers = resolve_pairs(handoff.header_arena.as_ptr(), &header_spans);
+        }
+        Ok(handoff)
     }
 
     /// The borrowed view the module reads.
@@ -233,6 +246,48 @@ impl Handoff {
     fn take_reply(&self) -> Option<Completion> {
         lock(&self.reply).take()
     }
+}
+
+/// How many bytes an arena needs for a list of pairs, including a terminator after every part.
+fn arena_bytes(pairs: &[(&str, &str)]) -> usize {
+    pairs
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 2)
+        .sum()
+}
+
+/// Append one part and its terminator, returning where it starts and how long it is.
+fn push_part(arena: &mut Vec<u8>, part: &str) -> (usize, usize) {
+    let at = arena.len();
+    arena.extend_from_slice(part.as_bytes());
+    arena.push(0);
+    (at, part.len())
+}
+
+/// Resolve a list of spans into the ABI's pairs, given the base address of the arena that holds them.
+///
+/// # Safety
+///
+/// Every span must have been produced by [`push_part`] against the same arena whose base is `base`, and
+/// that arena must not move again.
+unsafe fn resolve_pairs(base: *const u8, spans: &[(usize, usize)]) -> Vec<AbiWorkerPair> {
+    spans
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[name, value]| {
+            let (name_at, name_len) = *name;
+            let (value_at, value_len) = *value;
+            // SAFETY: each offset was recorded while filling this arena, so adding it stays inside the
+            // allocation that the caller promised is still in place.
+            AbiWorkerPair {
+                name: unsafe { base.add(name_at) }.cast(),
+                name_len,
+                value: unsafe { base.add(value_at) }.cast(),
+                value_len,
+            }
+        })
+        .collect()
 }
 
 /// One lane's mutable state: the handoff it is currently lending.

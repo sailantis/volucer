@@ -1171,8 +1171,8 @@ dispatch path never reached this backend's async entry point.
 What remains on this path, now that it is correct, is one thread hand-off (the lane) and the response
 being rendered into a CGI buffer and re-parsed by `volucer_fcgi::parse_response`. The latter is
 deliberate — the parser owns the "a bare `Location` means 302" rule, and duplicating it would be a
-second answer to a question that already has one — and it is now measurable: the response round trip
-is the next candidate, but it is no longer competing with a parked thread.
+second answer to a question that already has one. It has since been measured at **350 ns**, and it
+stays: it is a third of the render and 0.03% of the gap this section is about.
 
 **What this means for choosing a backend today:** in `per_request` this backend matches or beats a
 local hop to ePHPm, at the cost of crash isolation and one interpreter version per process. The
@@ -1184,10 +1184,9 @@ mode too, and it is measured in the next section.
 at c=32) and nothing at c=128 (0.995x), so deleting the socket was never going to be worth much on
 its own. Worker mode is where the larger factor lives — 1.9x to 2.0x over this backend's own
 `per_request`, from one configuration line — and that is a difference in *mode*, not in transport.
-What is still unexplained is the `per_request` gap to ePHPm at matched concurrency, which is a
-dispatcher question rather than a transport one; the response render-and-reparse described above is
-the first candidate, worth measuring rather than assuming, because this page has already been wrong
-once by assuming where the cost was.
+The `per_request` gap to ePHPm at matched concurrency is a host-side one rather than a transport one,
+and it is measured in "What the host spends around the interpreter" below: most of it was the
+request's own marshalling, which the ABI never required.
 
 ### Configuring this backend to be competitive, and why the defaults are not
 
@@ -1559,6 +1558,44 @@ concurrency-scaling defect already described, not a per-request one.
 (startup plus shutdown are 12–14 µs and barely differ between the two pages); and the request
 environment (18 `$_SERVER` entries against ePHPm's 20, 417 bytes against 444 — near-identical, so
 `$_SERVER` construction is not it either).
+
+### What the host spends around the interpreter
+
+Every instrument so far measured *inside* PHP — the shim's phase timer covers
+`php_request_startup`, the script and `php_request_shutdown`, and those sum to about 68 µs of a
+request the two stacks differ on by 48 µs of CPU. So the remaining candidate was never in the
+interpreter: it is the work this server does to hand a request in and take an answer out.
+`crates/volucer-server/tests/embedded_response_cost.rs` measures it, on the release build, with a
+twenty-entry environment:
+
+| stage | allocations | time |
+|---|---:|---:|
+| `Request::clone` into a job | 40 | 1,225 ns |
+| `params::pairs` (borrowed) | 1 | 351 ns |
+| `RequestView::build` | **95 → 51** | **3,358 → 1,831 ns** |
+| `response::render` (10 headers, 12 KB) | — | 1,112 ns |
+| of which the CGI re-parse | — | 350 ns (31%) |
+
+**The re-parse was the documented "first candidate", and it is refuted as the explanation.** It is 350 ns
+— a third of `render`, but 0.03% of a 41 µs gap. It stays, because it is what keeps one answer to
+"a bare `Location` means 302" rather than two.
+
+**The hand-in was the real cost, and most of it was unnecessary.** The ABI carries an explicit length
+beside every name and value — the header says so: *"Not NUL-terminated; `name_len` is authoritative"* —
+so a `CString` allocation per name and per value was buying nothing the contract required. Packing each
+list into one buffer with a terminator after every part is **95 allocations down to 51 and 3,358 ns down
+to 1,831 ns**, measured; the same change is applied to worker mode's `Handoff`, which had the same shape.
+
+The terminators are kept even though the contract does not require them, and that was checked rather
+than assumed: removing them entirely still passes the whole suite, because every consumer reads by
+length. They stay because a C reader expects them and because the cost is two `push` calls.
+
+Verified against real PHP 8.5.13 on the rig, not only the fixture: `every_server_entry_reaches_the_
+interpreter_intact` asserts a plain entry, a value containing spaces and punctuation, a 300-byte value
+and an empty value all arrive as whole lines. It compares **whole lines rather than `contains`**, which
+matters — the first version used `contains` and passed even when every reported length was one byte
+short. Shortening the lengths by one now fails it with `"VOLUCER_A=shor"`, so it is a regression test
+rather than a restatement.
 
 ### A table that was wrong, and how
 
