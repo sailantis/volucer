@@ -101,6 +101,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
 
+## [0.9.0] - 2026-12-13
+
+`volucer-module` is published at a tagged version for the first time, so a host outside this
+repository can depend on the ABI instead of a path inside it. The crate moved here earlier because a
+manifest and an ABI are promises the **host** enforces, but no tag followed the move and the plugin
+could only pin it by path — a pin that resolved from a stale lock and failed on a clean checkout.
+`v0.9.0` is that tag.
+
+This release carries the `embedded_language`, package-manifest and identity-metric work listed under
+`Unreleased`, plus the thread-default correction above. Nothing in it changes the wire protocol or the
+configuration format.
+
 ## [0.8.0] - 2026-12-02
 
 Install from the release archive or with the published container image. This **minor**

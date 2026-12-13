@@ -28,3 +28,6 @@ temp/
 
 # a scratch commit-message file, never a source file
 msg.txt
+
+# Scratch commit-message files
+_re*msg.txt
