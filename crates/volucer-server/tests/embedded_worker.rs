@@ -124,7 +124,7 @@ fn body(response: &volucer_fcgi::Response) -> String {
 fn a_worker_lane_answers_a_request_without_a_script_in_the_request() {
     let backend = require!("a_worker_lane_answers_a_request_without_a_script_in_the_request");
     let response = backend
-        .request(&request("/hello"))
+        .request(request("/hello"))
         .expect("the worker lane answers");
     assert_eq!(volucer_fcgi::parse_response(&response.stdout).0, 200);
     let body = body(&response);
@@ -146,7 +146,7 @@ fn successive_requests_are_answered_by_the_same_lane() {
     let mut counters = Vec::new();
     for index in 0..12 {
         let response = backend
-            .request(&request(&format!("/page-{index}")))
+            .request(request(&format!("/page-{index}")))
             .expect("the worker lane answers");
         let body = body(&response);
         let counter = body
@@ -181,7 +181,7 @@ fn a_worker_lane_answers_concurrent_requests_in_parallel() {
             let backend = Arc::clone(&backend);
             std::thread::spawn(move || {
                 backend
-                    .request(&request(&format!("/concurrent-{index}")))
+                    .request(request(&format!("/concurrent-{index}")))
                     .map(|response| body(&response))
                     .expect("the worker lane answers")
             })

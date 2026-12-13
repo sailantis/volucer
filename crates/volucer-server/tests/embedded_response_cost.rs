@@ -199,15 +199,25 @@ fn trivial_page() -> ResponseView {
 }
 
 #[test]
-fn the_hand_in_copies_the_request_three_times() {
-    // Stage one, and the count is the finding rather than the time: `clone` owns a job, `pairs` collects
-    // the entries as slices, and `RequestView::build` copies each into two `CString`s. Twenty pairs plus
-    // a body is therefore ~2 allocations per pair at two of the three stages.
+fn the_hand_in_copies_the_request_twice() {
+    // Two stages, and the count is the finding rather than the time: `pairs` collects the entries as
+    // slices, and `RequestView::build` copies each into the arena. Twenty pairs is therefore ~2
+    // allocations per pair at the second stage plus the view's fixed overhead.
+    //
+    // **There used to be a third stage and it was the largest.** `EmbeddedPool::request{,_async}` took
+    // `&Request` and cloned it so the queued job could own one: 40 allocations and 1,225 ns on this
+    // request. The queue takes ownership now and the HTTP front-end moves its request in, so that stage
+    // is a memcpy. What this test can still measure is the two that remain, and `clone_count * 0` is not
+    // a thing to assert — a test cannot observe a call it does not make. The guard for the move is
+    // therefore elsewhere, and deliberately:
+    //
+    //   - `embedded.rs::the_awaited_path_answers_the_same_request` builds *two* requests and passes one
+    //     to each path, because neither borrows;
+    //   - `tests/embedded_lane_replacement.rs` and friends pass a request by value and do not touch it
+    //     afterwards, which stops compiling if the signature goes back to `&Request`;
+    //   - this test keeps the remaining two stages from growing back towards the old total.
     let req = request(0);
 
-    let (clone_count, clone_bytes) = allocations(|| {
-        std::hint::black_box(req.clone());
-    });
     let (pairs_count, pairs_bytes) = allocations(|| {
         std::hint::black_box(params::pairs(&req.params));
     });
@@ -239,14 +249,14 @@ fn the_hand_in_copies_the_request_three_times() {
     });
 
     println!(
-        "hand-in: clone {clone_count} allocs / {clone_bytes} B, pairs {pairs_count} / {pairs_bytes} B, \
-         view build {view_count} / {view_bytes} B"
+        "hand-in: pairs {pairs_count} allocs / {pairs_bytes} B, \
+         view build {view_count} / {view_bytes} B (the clone stage of 40 / 1,463 B is gone)"
     );
 
     assert!(
-        clone_count >= 40,
-        "a clone owns every pair — twenty names and twenty values — and an empty body adds none; \
-         got {clone_count}"
+        pairs_count <= 2,
+        "collecting the entries as slices borrows them, so it may allocate the pair vector and nothing \
+         else; got {pairs_count}. A figure near twenty means the entries are being copied here again"
     );
     // **The one this file exists to keep fixed.** Three shapes have been measured for the same
     // twenty-entry request:

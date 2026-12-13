@@ -72,7 +72,7 @@ fn front_end_round_trip(
 
     // Dispatch to the backend.
     let response = dispatcher
-        .dispatch(&incoming.clone().into_backend_request())
+        .dispatch(incoming.clone().into_backend_request())
         .expect("the backend served the request");
 
     // Re-frame it as the front-end would.
@@ -328,7 +328,7 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
     };
 
     let err = dispatcher
-        .dispatch_with_routes(&config.server.routes, &request_with("/api/users"))
+        .dispatch_with_routes(&config.server.routes, request_with("/api/users"))
         .expect_err("nothing listens on either port");
     assert!(
         err.to_string().contains("api_pool"),
@@ -336,7 +336,7 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
     );
 
     let err = dispatcher
-        .dispatch_with_routes(&config.server.routes, &request_with("/other"))
+        .dispatch_with_routes(&config.server.routes, request_with("/other"))
         .expect_err("nothing listens on either port");
     assert!(
         err.to_string().contains("default_pool"),
@@ -603,7 +603,7 @@ fn a_backend_failure_becomes_a_502_rather_than_a_broken_connection() {
 
     // The dispatch fails, so the front-end must answer with an error response.
     let err = dispatcher
-        .dispatch(&incoming.into_backend_request())
+        .dispatch(incoming.into_backend_request())
         .expect_err("nothing is listening");
 
     let kind = match &err {

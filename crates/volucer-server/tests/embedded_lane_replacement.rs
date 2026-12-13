@@ -158,7 +158,7 @@ fn a_lane_that_ends_its_loop_is_replaced_and_the_pool_keeps_serving() {
     let mut counters = Vec::new();
     for index in 0..4 {
         let response = backend
-            .request(&request(&format!("/replacement-{index}")))
+            .request(request(&format!("/replacement-{index}")))
             .unwrap_or_else(|err| {
                 panic!("request {index} must be served by a successor lane: {err:?}")
             });
@@ -201,7 +201,7 @@ fn a_lane_is_replaced_promptly_rather_than_on_the_next_request() {
         return;
     };
     backend
-        .request(&request("/ends-now"))
+        .request(request("/ends-now"))
         .expect("the first request is served");
     let live = wait_for_live(backend, 1, Duration::from_secs(5));
     assert_eq!(

@@ -321,7 +321,7 @@ fn an_external_backend_serves_requests_over_its_socket() {
     assert_eq!(dispatcher.backend_names(), vec!["fpm"]);
 
     let response = dispatcher
-        .dispatch(&request_for(&root, "first"))
+        .dispatch(request_for(&root, "first"))
         .expect("the external backend answered");
     response.check_protocol().expect("completed");
     let stdout = String::from_utf8_lossy(&response.stdout);
@@ -354,7 +354,7 @@ fn an_external_backend_reuses_its_connection_across_requests() {
     // time, and must not fail if the server does close between requests.
     for index in 0..5 {
         let response = dispatcher
-            .dispatch(&request_for(&root, &format!("r{index}")))
+            .dispatch(request_for(&root, &format!("r{index}")))
             .unwrap_or_else(|err| panic!("request {index} failed: {err}"));
         response.check_protocol().expect("completed");
         let stdout = String::from_utf8_lossy(&response.stdout);
@@ -410,7 +410,7 @@ fn a_connection_cap_serialises_requests_instead_of_refusing_them() {
                         keep_conn: true,
                         websocket: None,
                     };
-                    let response = dispatcher.dispatch(&request).expect("served");
+                    let response = dispatcher.dispatch(request).expect("served");
                     // Nothing was refused: a cap that answered 503 would be a different feature.
                     assert_eq!(200, response.parse_status_headers().0);
                 });
@@ -473,7 +473,7 @@ fn the_two_paths_share_one_admission_count() {
         let blocking = Arc::clone(&dispatcher);
         scope.spawn(move || {
             blocking
-                .dispatch(&plain_request())
+                .dispatch(plain_request())
                 .expect("the blocking request is served")
         });
 
@@ -497,8 +497,7 @@ fn the_two_paths_share_one_admission_count() {
 
         let awaited = Arc::clone(&dispatcher);
         let served = scope.spawn(move || {
-            runtime
-                .block_on(async move { awaited.dispatch_to_async("fpm", &plain_request()).await })
+            runtime.block_on(async move { awaited.dispatch_to_async("fpm", plain_request()).await })
         });
 
         // A deferred admission is the only way the shared count can be observed as *shared* rather
@@ -557,8 +556,8 @@ fn an_awaited_request_waits_for_a_permit_without_parking_its_runtime() {
         let (one, two) = (plain_request(), plain_request());
         let served = runtime.block_on(async move {
             tokio::join!(
-                runner.dispatch_to_async("fpm", &one),
-                runner.dispatch_to_async("fpm", &two),
+                runner.dispatch_to_async("fpm", one),
+                runner.dispatch_to_async("fpm", two),
             )
         });
         let _ = tx.send(served);
@@ -606,10 +605,10 @@ fn both_paths_share_one_warm_connection() {
     // Blocking first, so its connection is the one parked; then an awaited request, which would
     // park a second one under a per-mode cap.
     dispatcher
-        .dispatch_to("fpm", &plain_request())
+        .dispatch_to("fpm", plain_request())
         .expect("the blocking request is served");
     runtime
-        .block_on(dispatcher.dispatch_to_async("fpm", &plain_request()))
+        .block_on(dispatcher.dispatch_to_async("fpm", plain_request()))
         .expect("the awaited request is served");
 
     assert_eq!(
@@ -621,10 +620,10 @@ fn both_paths_share_one_warm_connection() {
     // And each path still reuses what is there rather than opening a fresh socket per request, so
     // the single connection is genuinely shared rather than merely counted.
     dispatcher
-        .dispatch_to("fpm", &plain_request())
+        .dispatch_to("fpm", plain_request())
         .expect("a second blocking request is served");
     runtime
-        .block_on(dispatcher.dispatch_to_async("fpm", &plain_request()))
+        .block_on(dispatcher.dispatch_to_async("fpm", plain_request()))
         .expect("a second awaited request is served");
     assert_eq!(
         Some(1),
@@ -654,7 +653,7 @@ fn an_external_backend_reconnects_after_the_server_is_replaced() {
 
     let dispatcher = dispatcher_for(&server.socket(), &root);
     dispatcher
-        .dispatch(&request_for(&root, "before"))
+        .dispatch(request_for(&root, "before"))
         .expect("served before the restart");
 
     // Restart the server on the same port, the way systemd would reload php-fpm.
@@ -681,7 +680,7 @@ fn an_external_backend_reconnects_after_the_server_is_replaced() {
     let mut last_error = None;
     let mut served = false;
     for attempt in 0..3 {
-        match dispatcher.dispatch(&request_for(&root, &format!("after{attempt}"))) {
+        match dispatcher.dispatch(request_for(&root, &format!("after{attempt}"))) {
             Ok(response) => {
                 let stdout = String::from_utf8_lossy(&response.stdout);
                 if stdout.contains(&format!("RC=after{attempt}")) {
@@ -711,7 +710,7 @@ fn a_socket_that_is_not_listening_fails_the_request_not_the_startup() {
     // then belongs to the request.
     let dispatcher = dispatcher_for("127.0.0.1:1", &root);
     let err = dispatcher
-        .dispatch(&request_for(&root, "x"))
+        .dispatch(request_for(&root, "x"))
         .expect_err("nothing is listening on port 1");
     assert!(err.to_string().contains("fpm"), "{err}");
 
@@ -768,7 +767,7 @@ fn concurrent_requests_reach_the_backend_at_the_same_time() {
                     websocket: None,
                 };
                 let outcome = dispatcher
-                    .dispatch(&request)
+                    .dispatch(request)
                     .map(|response| String::from_utf8_lossy(&response.stdout).to_string())
                     .map_err(|err| err.to_string());
                 let _ = tx.send(outcome);
@@ -884,11 +883,7 @@ fn a_backend_that_never_answers_fails_on_the_request_deadline() {
     let budget = Duration::from_secs(10);
     let started = Instant::now();
     let outcome = runtime.block_on(async {
-        tokio::time::timeout(
-            budget,
-            dispatcher.dispatch_to_async("fpm", &plain_request()),
-        )
-        .await
+        tokio::time::timeout(budget, dispatcher.dispatch_to_async("fpm", plain_request())).await
     });
     let elapsed = started.elapsed();
     let err = outcome
@@ -920,7 +915,7 @@ fn a_backend_that_never_answers_fails_on_the_request_deadline() {
         scope.spawn(move || {
             let started = Instant::now();
             let outcome = blocking
-                .dispatch_to("fpm", &plain_request())
+                .dispatch_to("fpm", plain_request())
                 .map_err(|err| err.to_string());
             let _ = tx.send((outcome, started.elapsed()));
         });

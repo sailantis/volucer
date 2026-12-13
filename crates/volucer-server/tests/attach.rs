@@ -995,7 +995,7 @@ fn the_dispatcher_serves_a_route_from_an_attached_backend() {
         .expect("an attach backend builds without a program to resolve");
 
     let response = dispatcher
-        .dispatch(&get("/dispatch"))
+        .dispatch(get("/dispatch"))
         .expect("the attached worker answered through the dispatcher");
     assert_eq!(200, response.parse_status_headers().0);
     assert!(

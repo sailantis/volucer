@@ -676,12 +676,18 @@ impl EmbeddedPool {
 
     /// Execute one request, parking the calling thread until a lane has answered.
     ///
+    /// Takes the request **by value**, and that is not a style choice: [`Job`] owns its `Request`, so a
+    /// `&Request` signature forced a `clone()` per request — measured at 40 allocations and 1,225 ns on a
+    /// twenty-entry request, which was the largest single stage of host work around the interpreter. The
+    /// caller is the dispatcher, which builds the request itself and has nothing left to read from it, so
+    /// handing it over costs a move.
+    ///
     /// # Errors
     ///
     /// [`ServerError::Misconfigured`] when the request carries no script or the pool is shutting down, and
     /// [`ServerError::Embedded`] when the module refused the call.
-    pub fn request(&self, request: &volucer_fcgi::Request) -> Result<Response> {
-        submit(&self.shared, self.timeout, request.clone())?
+    pub fn request(&self, request: volucer_fcgi::Request) -> Result<Response> {
+        submit(&self.shared, self.timeout, request)?
             .wait()
             .unwrap_or_else(|| Err(self.stopped_error()))
     }
@@ -707,8 +713,12 @@ impl EmbeddedPool {
     /// thread â€” see [`Completion`] for the measurement that exposed what the old shape cost, and
     /// [`EmbeddedPool::request`] for the synchronous caller that still needs a parked thread because it
     /// has no runtime to yield to.
-    pub async fn request_async(&self, request: &volucer_fcgi::Request) -> Result<Response> {
-        let waiter = submit(&self.shared, self.timeout, request.clone())?;
+    /// [`EmbeddedPool::request`], awaited rather than parked.
+    ///
+    /// Takes the request by value for the reason given there: the job queue owns it, and the caller has
+    /// already finished with it.
+    pub async fn request_async(&self, request: volucer_fcgi::Request) -> Result<Response> {
+        let waiter = submit(&self.shared, self.timeout, request)?;
         waiter.await.unwrap_or_else(|| Err(self.stopped_error()))
     }
 
@@ -1172,5 +1182,102 @@ mod tests {
             );
         }
         assert_eq!(drain.join().unwrap(), 4);
+    }
+
+    /// The hand-in must not clone the request, and this test fails if it starts to.
+    ///
+    /// # Why this is a counted allocation rather than a signature check
+    ///
+    /// `EmbeddedPool::request` takes its request by value, and `request_async` does too — but a signature
+    /// alone does not prove the clone is gone: `submit(&self.shared, self.timeout, request.clone())`
+    /// compiles just as well as `submit(..., request)`, and it did exactly that until this change. There is
+    /// no `#[deny]` that catches it and no warning, so the only thing that can is a measurement.
+    ///
+    /// # Why it measures a difference rather than a total
+    ///
+    /// A submission allocates one thing that has nothing to do with the request: the `Arc` behind the
+    /// waiter. Asserting zero would therefore fail on a correct implementation, and allowing a fixed number
+    /// would hide a clone small enough to fit under it. So the test submits a two-pair request and a
+    /// twenty-pair request and compares: **a clone makes the difference 36 allocations, a move makes it
+    /// zero.**
+    ///
+    /// # Why the counter is thread-local
+    ///
+    /// A unit test shares its binary with every other test in this crate, and they run concurrently. A
+    /// process-wide counter therefore measures *their* allocations as well as this one's — measured: the
+    /// first version of this test passed alone and failed in a full run, and the difference it reported was
+    /// noise. A thread-local counter counts only the submitting thread, which is the one the hand-in runs
+    /// on. Verified both ways: it passes on a move, and with `request.clone()` put back it fails with 36.
+    #[test]
+    fn the_hand_in_moves_the_request_rather_than_cloning_it() {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        std::thread_local! {
+            static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        struct Counting;
+        // SAFETY: every method forwards to `System` with the layout it was given. The only addition is a
+        // thread-local increment, which is skipped on a thread being torn down.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        // A `#[global_allocator]` is per binary, and this crate has none of its own, so installing one for
+        // this test does not change any other test's behaviour — only the count it can take.
+        #[global_allocator]
+        static COUNTER: Counting = Counting;
+
+        fn request_with_pairs(count: usize) -> volucer_fcgi::Request {
+            let mut req = request("/counted");
+            req.params = (0..count)
+                .map(|i| {
+                    (
+                        format!("HTTP_X_{i}").into_bytes(),
+                        format!("value-{i}").into_bytes(),
+                    )
+                })
+                .collect();
+            req
+        }
+
+        let shared = shared(8);
+
+        // Two runs, one variable. `black_box` keeps the request alive so nothing is optimised out.
+        //
+        // No drain thread: `shared(8)` has room for both submissions, so `submit` never blocks. Popping
+        // afterwards is what lets each `waiter.wait()` return, and doing it after the count is read keeps
+        // the pop out of the measurement.
+        let measure = |count: usize| {
+            let req = request_with_pairs(count);
+            std::hint::black_box(&req);
+            ALLOCATIONS.with(|n| n.set(0));
+            let waiter = submit(&shared, Duration::from_secs(5), req).expect("a submitted job");
+            let allocated = ALLOCATIONS.with(Cell::get);
+            if let Some(job) = shared.queue.pop() {
+                job.reply.send(Ok(Response::default()));
+            }
+            let _ = waiter.wait();
+            allocated
+        };
+        let small = measure(2);
+        let large = measure(20);
+
+        assert_eq!(
+            small, large,
+            "submitting a twenty-pair request must cost the same allocation count as a two-pair one: the \
+             hand-in moves the request, so the pairs are not copied. Got {small} for two pairs and \
+             {large} for twenty — a difference of eighteen pairs' worth (36 allocations, measured at \
+             1,225 ns) means `request.clone()` is back in the hand-in"
+        );
+
+        shared.queue.close();
     }
 }

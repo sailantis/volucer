@@ -134,7 +134,7 @@ fn a_request_reaches_a_lane_and_its_answer_comes_back_as_a_response() {
     let backend = require!("a_request_reaches_a_lane_and_its_answer_comes_back_as_a_response");
 
     let response = backend
-        .request(&request(
+        .request(request(
             "/srv/app/index.fixture",
             &[("FIXTURE_STATUS", "201")],
         ))
@@ -180,7 +180,7 @@ fn every_outcome_the_module_reports_becomes_a_trustworthy_or_untrustworthy_respo
         ),
     ] {
         let response = backend
-            .request(&request(script, &[]))
+            .request(request(script, &[]))
             .expect("every outcome is a response, not an error");
         assert_eq!(body(&response), expected_body, "{script}");
         // The distinction survives into the log-visible application status: a completed script is 0 and
@@ -206,7 +206,7 @@ fn a_request_with_no_script_is_refused_by_name() {
         .retain(|(name, _)| name.as_slice() != b"SCRIPT_FILENAME");
 
     let error = backend
-        .request(&request)
+        .request(request)
         .expect_err("no script is a refusal");
     assert!(
         error.to_string().contains("SCRIPT_FILENAME"),
@@ -239,7 +239,7 @@ fn lanes_serve_concurrently_rather_than_one_after_another() {
                 let backend = Arc::clone(&backend);
                 scope.spawn(move || {
                     let response = backend
-                        .request(&request(
+                        .request(request(
                             "/srv/app/lane.fixture",
                             &[("FIXTURE_SLEEP_MS", "100")],
                         ))
@@ -271,15 +271,15 @@ async fn the_awaited_path_answers_the_same_request() {
     // The two paths are one implementation, so the same request must produce the same answer.
     let backend = require!("the_awaited_path_answers_the_same_request");
 
-    let request = request("/srv/app/async.fixture", &[]);
-    let sync = body(
-        &backend
-            .request(&request)
-            .expect("the blocking path answers"),
-    );
+    let first = request("/srv/app/async.fixture", &[]);
+    let sync = body(&backend.request(first).expect("the blocking path answers"));
+    // A second request, moved into the awaited path: the first was moved into the queue rather than
+    // cloned from it, so reusing it here would be a use-after-move. Named `first`/`second` rather than
+    // `request`, because the local used to shadow the helper of the same name.
+    let second = request("/srv/app/async.fixture", &[]);
     let awaited = body(
         &backend
-            .request_async(&request)
+            .request_async(second)
             .await
             .expect("the awaited path answers"),
     );
@@ -342,7 +342,7 @@ fn the_awaited_path_does_not_hold_a_runtime_thread() {
                 tasks.push(tokio::spawn(async move {
                     backend
                         .request_relayed_async(
-                            &request(
+                            request(
                                 "/srv/app/yield.fixture",
                                 &[("FIXTURE_SLEEP_MS", &LANE_SLEEP_MS.to_string())],
                             ),

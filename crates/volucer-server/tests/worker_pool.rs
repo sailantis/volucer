@@ -1963,7 +1963,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
     let dispatcher =
         Dispatcher::from_config(&configured, Routing::default()).expect("the pool starts");
     let response = dispatcher
-        .dispatch(&get("/"))
+        .dispatch(get("/"))
         .expect("the request is served");
     let (status, _) = response.parse_status_headers();
     assert_eq!(
@@ -2026,7 +2026,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     // The pool still serves afterwards, which is the property that makes a call safe: it is an extra
     // frame in an exchange, not a second exchange.
-    let again = dispatcher.dispatch(&get("/")).expect("a second request");
+    let again = dispatcher.dispatch(get("/")).expect("a second request");
     assert_eq!(again.parse_status_headers().0, 200);
 }
 
@@ -2121,7 +2121,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     let written = json_body(
         &dispatcher
-            .dispatch(&get("/write"))
+            .dispatch(get("/write"))
             .expect("the write is served"),
     );
     assert_eq!(written["stored"], true, "{written}");
@@ -2136,7 +2136,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     let read = json_body(
         &dispatcher
-            .dispatch(&get("/read"))
+            .dispatch(get("/read"))
             .expect("the read is served"),
     );
     assert_eq!(
@@ -2156,7 +2156,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
     std::thread::sleep(Duration::from_millis(1100));
     let after = json_body(
         &dispatcher
-            .dispatch(&get("/read"))
+            .dispatch(get("/read"))
             .expect("the read is served"),
     );
     assert_eq!(
@@ -2239,7 +2239,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
         Dispatcher::from_config(&configured, Routing::default()).expect("the pool starts");
     let answer = json_body(
         &dispatcher
-            .dispatch(&get("/"))
+            .dispatch(get("/"))
             .expect("the request is served"),
     );
 
@@ -2737,7 +2737,7 @@ $worker->run(static function (Request $request, Worker $worker): Response {{
     let dispatcher =
         Dispatcher::from_config(&configured, Routing::default()).expect("the pool starts");
 
-    let pushed = json_body(&dispatcher.dispatch(&get("/")).expect("the push is served"));
+    let pushed = json_body(&dispatcher.dispatch(get("/")).expect("the push is served"));
     assert_eq!(pushed["pushed"], true, "{pushed}");
     assert!(
         pushed["id"].as_str().is_some_and(|id| !id.is_empty()),
@@ -2774,7 +2774,7 @@ $worker->run(static function (Request $request, Worker $worker): Response {{
     // The refusal names both the pipeline asked for and the ones that exist.
     let denied = json_body(
         &dispatcher
-            .dispatch(&get("/denied"))
+            .dispatch(get("/denied"))
             .expect("the refusal is served"),
     );
     assert_eq!(denied["pushed"], serde_json::Value::Null, "{denied}");
@@ -2849,7 +2849,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     let answered = json_body(
         &dispatcher
-            .dispatch(&get("/health"))
+            .dispatch(get("/health"))
             .expect("the request is served"),
     );
 
@@ -2985,7 +2985,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held, &$h
 
     let held = json_body(
         &dispatcher
-            .dispatch(&get("/hold"))
+            .dispatch(get("/hold"))
             .expect("the hold is served"),
     );
     assert_eq!(held["acquired"], true, "{held}");
@@ -3006,7 +3006,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held, &$h
 
     let contended = json_body(
         &dispatcher
-            .dispatch(&get("/contend"))
+            .dispatch(get("/contend"))
             .expect("the contention is served"),
     );
     assert_eq!(
@@ -3026,7 +3026,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held, &$h
 
     let released = json_body(
         &dispatcher
-            .dispatch(&get("/release"))
+            .dispatch(get("/release"))
             .expect("the release is served"),
     );
     assert_eq!(released["released"], true, "{released}");
@@ -3095,7 +3095,7 @@ $worker->run(static function (Request $request, Worker $worker): Response {{
         Dispatcher::from_config(&configured, Routing::default()).expect("the pool starts");
     let answer = json_body(
         &dispatcher
-            .dispatch(&get("/"))
+            .dispatch(get("/"))
             .expect("the request is served"),
     );
 
@@ -3307,7 +3307,7 @@ $worker->run(static function (Request $request, Worker $worker) use ($kv): Respo
             .expect("the first dispatcher starts");
         let written = json_body(
             &dispatcher
-                .dispatch(&get("/write"))
+                .dispatch(get("/write"))
                 .expect("the write is served"),
         );
         assert_eq!(written["written"], true, "{written}");
@@ -3326,7 +3326,7 @@ $worker->run(static function (Request $request, Worker $worker) use ($kv): Respo
         .expect("the second dispatcher starts");
     let read = json_body(
         &dispatcher
-            .dispatch(&get("/read"))
+            .dispatch(get("/read"))
             .expect("the read is served"),
     );
     assert_eq!(
@@ -3416,7 +3416,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     let first = json_body(
         &dispatcher
-            .dispatch(&get("/claim"))
+            .dispatch(get("/claim"))
             .expect("the first claim is served"),
     );
     assert_eq!(
@@ -3426,7 +3426,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     let second = json_body(
         &dispatcher
-            .dispatch(&get("/claim"))
+            .dispatch(get("/claim"))
             .expect("the second claim is served"),
     );
     assert_eq!(
@@ -3440,7 +3440,7 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
 
     let fresh = json_body(
         &dispatcher
-            .dispatch(&get("/fresh"))
+            .dispatch(get("/fresh"))
             .expect("the fresh claim is served"),
     );
     assert_eq!(

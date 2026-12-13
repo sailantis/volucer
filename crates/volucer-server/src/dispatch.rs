@@ -1656,9 +1656,9 @@ impl Dispatcher {
     pub fn dispatch_with_routes(
         &self,
         routes: &[RouteConfig],
-        request: &Request,
+        request: Request,
     ) -> Result<Response> {
-        let name = self.backend_for_routes(routes, request);
+        let name = self.backend_for_routes(routes, &request);
         self.dispatch_to(name, request)
     }
 
@@ -1711,17 +1711,22 @@ impl Dispatcher {
     }
 
     /// Send a request to the backend its route selects.
-    pub fn dispatch(&self, request: &Request) -> Result<Response> {
+    pub fn dispatch(&self, request: Request) -> Result<Response> {
         // The name is borrowed rather than cloned into a `String`. `backend_for` and
         // `dispatch_to` both only read `self`, so the borrow it returns is still live
         // when `dispatch_to` is called; owning the name was an allocation per request
         // that bought nothing.
-        let name = self.backend_for(request);
+        let name = self.backend_for(&request);
         self.dispatch_to(name, request)
     }
 
     /// Send a request to a named backend.
-    pub fn dispatch_to(&self, name: &str, request: &Request) -> Result<Response> {
+    ///
+    /// **Takes the request by value.** Routing is resolved from the request itself, and the only arm
+    /// that can use an owned one is the embedded pool's job queue — which is where the clone this
+    /// replaces used to be. `dispatch_to` is reached from `dispatch`, whose callers build a request and
+    /// hand it over, so ownership costs a move.
+    pub fn dispatch_to(&self, name: &str, request: Request) -> Result<Response> {
         let backend = self.backend_named(name)?;
         backend.request(request)
     }
@@ -1731,7 +1736,7 @@ impl Dispatcher {
     /// The same lookup and the same errors; the difference is only whether this process keeps a
     /// thread for the duration of the exchange. See [`Backend::request_async`] for which backends
     /// can and cannot answer without a parked thread.
-    pub async fn dispatch_to_async(&self, name: &str, request: &Request) -> Result<Response> {
+    pub async fn dispatch_to_async(&self, name: &str, request: Request) -> Result<Response> {
         let backend = self.backend_named(name)?;
         backend.request_async(request).await
     }
@@ -1742,7 +1747,7 @@ impl Dispatcher {
     pub async fn dispatch_to_relayed_async(
         &self,
         name: &str,
-        request: &Request,
+        request: Request,
         buffer: usize,
         relay: volucer_fcgi::Relay,
     ) -> Result<crate::pool::Delivery> {
@@ -1833,7 +1838,7 @@ impl Dispatcher {
     /// An alias used by the listener, where "default" is the meaningful word.
     /// Returns `NoBackend` for a static-only configuration, which is the one case
     /// where a request can arrive with nowhere to go.
-    pub fn dispatch_to_default(&self, request: &Request) -> Result<Response> {
+    pub fn dispatch_to_default(&self, request: Request) -> Result<Response> {
         self.dispatch_to(&self.default, request)
     }
 
@@ -2111,7 +2116,7 @@ mod tests {
 
         // The backend cannot connect, but the routing is what is under test: the
         // failure names the backend we reached, which is the default one.
-        let err = dispatcher.dispatch(&Request::default()).unwrap_err();
+        let err = dispatcher.dispatch(Request::default()).unwrap_err();
         assert!(err.to_string().contains("app"), "{err}");
     }
 
@@ -2178,7 +2183,7 @@ mod tests {
         let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
 
         let err = dispatcher
-            .dispatch_to("nope", &Request::default())
+            .dispatch_to("nope", Request::default())
             .unwrap_err();
         assert!(matches!(err, ServerError::NoWorker { .. }), "{err}");
         assert!(err.to_string().contains("nope"), "{err}");
@@ -2196,7 +2201,7 @@ mod tests {
         let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
 
         let err = dispatcher
-            .dispatch_to_default(&Request::default())
+            .dispatch_to_default(Request::default())
             .unwrap_err();
         assert!(matches!(err, ServerError::NoBackend), "{err}");
         assert!(
@@ -2899,7 +2904,7 @@ url = "redis://127.0.0.1:6379"
         // And the FastCGI path refuses it by *name* rather than trying a connection, so the error
         // says "wrong protocol" instead of "unreachable origin" — two different operator actions.
         let err = dispatcher
-            .dispatch_to("node", &Request::default())
+            .dispatch_to("node", Request::default())
             .unwrap_err();
         assert!(matches!(err, ServerError::WrongProtocol { .. }), "{err}");
         assert!(err.to_string().contains("FastCGI"), "{err}");
@@ -3043,7 +3048,7 @@ url = "redis://127.0.0.1:6379"
         assert!(!dispatcher.is_upstream("nope"));
         assert!(dispatcher.upstream("nope").is_none());
         let err = dispatcher
-            .dispatch_to("nope", &Request::default())
+            .dispatch_to("nope", Request::default())
             .unwrap_err();
         assert!(matches!(err, ServerError::NoWorker { .. }), "{err}");
     }
