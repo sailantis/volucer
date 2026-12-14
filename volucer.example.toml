@@ -523,9 +523,10 @@ fastcgi = "127.0.0.1:9080"
 # max_ttl = "365d"               # a ceiling over every rule and every origin
 # default_ttl = "0s"             # "the application must state freshness", not "cache forever"
 # negative_ttl = "60s"           # a 404/410 gets its own lifetime, because it may come back
-# stale_while_revalidate = "30s"
-# stale_if_error = "60s"
+# stale_while_revalidate = "30s"   # serve a stale entry while one request refreshes it
+# stale_if_error = "60s"          # serve a stale entry when the origin returns 5xx or cannot be reached
 # allow_static = false           # static files use the filesystem path unless this is on
+# diagnostic = false             # write X-Volucer-Cache (HIT/MISS/STALE/REFRESH/ERROR/UNCACHED)
 #
 # The hard deny-list, consulted **before any rule** and impossible to loosen from a
 # site: a site's lists are added to these. `Authorization`, any `Cookie` and `Range`

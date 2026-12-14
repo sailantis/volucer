@@ -386,26 +386,58 @@ same rule `rr_http_*` follows, for the same reason.
 
 | Name                          | Type    | Labels           | What it counts                                  |
 | ----------------------------- | ------- | ---------------- | ----------------------------------------------- |
-| `volucer_cache_lookup_total`  | counter | `pool`, `result` | Lookups, `result` being `hit` or `miss`.         |
-| `volucer_cache_insert_total`  | counter | `pool`           | Responses stored.                                |
-| `volucer_cache_refused_total` | counter | `pool`, `reason` | Responses not stored, `too-large` or `eviction-budget`. |
-| `volucer_cache_eviction_total`| counter | `pool`, `reason` | Entries dropped, `expired`, `lru` or `ttl-first`. |
-| `volucer_cache_entries`       | gauge   | `pool`           | Entries held.                                    |
-| `volucer_cache_bytes`         | gauge   | `pool`           | Bytes accounted for.                             |
-| `volucer_cache_max_bytes`     | gauge   | `pool`           | The bound the pool enforces.                     |
+| `volucer_cache_lookup_total`  | counter | `pool`, `result` | Lookups, `result` being `hit`, `miss`, `stale`, `stale-if-error` or `revalidated`. |
+| `volucer_cache_insert_total`  | counter | `pool`           | Responses stored.                                                       |
+| `volucer_cache_refused_total` | counter | `pool`, `reason` | Responses not stored, `too-large` or `eviction-budget`.                   |
+| `volucer_cache_eviction_total`| counter | `pool`, `reason` | Entries dropped, `expired`, `lru` or `ttl-first`.                         |
+| `volucer_cache_collapse_total`| counter | `pool`, `outcome`| Requests that joined another's fill, `joined` or `timeout`.               |
+| `volucer_cache_entries`       | gauge   | `pool`           | Entries held.                                                             |
+| `volucer_cache_bytes`         | gauge   | `pool`           | Bytes accounted for.                                                      |
+| `volucer_cache_max_bytes`     | gauge   | `pool`           | The bound the pool enforces.                                              |
+| `volucer_cache_filling`       | gauge   | `pool`           | Fills in flight right now.                                                |
 
 `pool` is a deployment-chosen name, so it is a **bounded** label: one series per pool, not one per
-request. No label here is a path, a host or a query string, and `result` and `reason` are closed sets
-— a bypass reason is deliberately *not* a label in this release, because the request path does not yet
-record one.
+request. No label here is a path, a host or a query string, and `result`, `reason` and `outcome` are
+closed sets — a bypass reason is deliberately *not* a label in this release, because the request path
+does not yet record one.
+
+**`stale` and `stale-if-error` are separate series, and that split is the point.** A `stale` serve is a
+busy site working as designed; a `stale-if-error` serve means the origin failed and a client was handed
+an older page. An alert belongs on the second and not the first, and one merged `stale` total would hide
+an outage inside normal traffic.
+
+**The `result` values partition the traffic that reached the cache.** Each request records exactly one
+`hit`, `miss`, `stale`, `stale-if-error`, `revalidated` or `bypass`, so a hit ratio is
+`hit / (hit + miss + stale + ...)` and the terms cannot overlap. That is why the series does not follow the
+store's own hit counter: a `stale-while-revalidate` request *finds* an entry and is *not* answered from it,
+so counting it as a hit — which the store's counter does, correctly, for its own purpose — would report a
+healthy hit rate for a deployment whose every page is stale. `revalidated` is the honest companion: those
+requests reached a backend.
+
+**"Exactly one" is structural, not a discipline.** The outcome is recorded at the single point every
+response passes through, from the last thing the request stated about itself, so a path that changes its mind
+— a request that was going to be a `revalidated` and then served a stale copy under `stale-if-error` — ends
+up counted once, under the label that describes what the client received.
 
 The counters are **absolute process totals**, republished on every scrape rather than incremented by
 it: two scrapes in a row without traffic report the same number, so a counter that climbs is traffic
 and not the scraper.
 
-`result="miss"` counts every lookup that found nothing, **including the one a cold cache cannot even
+`result="miss"` counts every request that reached a producer, **including the one a cold cache cannot even
 reach a shard for** — a URL with no stored variants has no field list to build a key from. Without
 that, a process that had served a thousand requests against an empty cache would report `miss` 0.
+
+One consequence of counting per **request** rather than per shard lookup: a request that waited on another's
+fill and was then answered from the entry the owner stored is a `hit` and not a `miss`, because that is what
+it was from the client's side. A request whose joined fill stored nothing — the owner is allowed to: a
+`no-store` answer is not storable — finds the store still cold and becomes a `miss`, having asked the origin
+itself. The collapse counters below say how often the first happened.
+
+`volucer_cache_collapse_total{outcome="joined"}` is a request that waited and found the fill's result;
+`outcome="timeout"` is one that waited `lock_wait` and then asked the origin itself. **A rising timeout share is
+the reading that diagnoses a slow backend**: the collapse is working, the origin is simply taking longer than the
+deployment said it would tolerate. `volucer_cache_filling` is the same question asked instantaneously — a pool
+whose gauge sits above one for long stretches is one whose origin cannot keep up.
 
 Two readings worth knowing:
 

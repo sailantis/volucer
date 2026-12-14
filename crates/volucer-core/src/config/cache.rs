@@ -140,6 +140,20 @@ pub struct CacheConfig {
     #[serde(default)]
     pub allow_static: bool,
 
+    /// Whether every response carries an `X-Volucer-Cache` outcome header.
+    ///
+    /// Off by default, and server-only. A cache that announced itself on every public response would
+    /// be telling the internet how a deployment is built, and the header is worth having exactly when
+    /// an operator is *investigating* — where it saves the difference between "the cache is not
+    /// working" and "this rule does not match", which otherwise takes a configuration read to
+    /// distinguish.
+    ///
+    /// The value is a closed set — `HIT`, `MISS`, `STALE`, `REFRESH`, `ERROR`, `BYPASS`, `UNCACHED` —
+    /// and never a key, a tag, a pool name or a backend name: see `docs/15-HTTP-CACHE.md` for why the
+    /// last three are one word in a public header.
+    #[serde(default)]
+    pub diagnostic: bool,
+
     /// The hard denial conditions, consulted before any rule.
     #[serde(default)]
     pub bypass: CacheBypassConfig,
@@ -678,6 +692,11 @@ pub const SERVER_ONLY_CACHE_KEYS: &[(&str, &str)] = &[
     (
         "lock_wait",
         "the collapse wait describes this process's pools, not one site's traffic",
+    ),
+    (
+        "diagnostic",
+        "the diagnostic header is a statement about this deployment, not about one site: it exposes \
+         that a cache exists on every response, which is not a per-site policy",
     ),
     (
         "pools",

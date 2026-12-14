@@ -230,17 +230,8 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   or an exact path, so what a rule can match is bounded by what a reader can see.
 - It does not share entries across processes. That needs atomic fill publication and
   distributed invalidation, and it is a later phase.
-- **It does not yet collapse concurrent requests for one key.** Two identical requests
-  that both miss will both reach the backend, and the second fill replaces the first. The
-  store supports the wait (`lock_wait` is validated and planned) but nothing consults it
-  yet, so a slow origin under a burst is asked once per request rather than once. This is
-  the next phase, and it is the one place where the shipped behaviour is deliberately
-  weaker than the configuration suggests.
-- **It does not serve a stale entry.** `stale-while-revalidate` and `stale-if-error` are
-  parsed, stored and printed by `check`, and the freshness arithmetic answers for them,
-  but the request path treats a stale entry as a miss and asks the origin. A stale copy is
-  therefore never served and never refreshed in the background; the entry is left in place
-  so a later phase can use it.
+- **It does not serve a stale entry** outside the windows below: past `stale_if_error` an
+  entry is dead, and the origin's failure is the client's.
 - **It does not purge or ban.** `[server.cache.purge]` is parsed and planned, and
   `Store::purge_primary` and `Store::clear` exist, but no HTTP route or CLI command
   reaches them. Until then the only way to retire an entry is `max_ttl` or a restart.
@@ -252,7 +243,7 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   its status travels in trailers a stored entry has nowhere to put.
 
 A deployment that needs one of these today has one honest option: a short lifetime. The
-next two phases are request collapse with the stale windows, then purge and ban.
+next phase is purge and ban.
 
 ## Where it sits, precisely
 
@@ -317,6 +308,7 @@ suppresses a `HEAD` body itself and would hide the bug.
       stale:           30s while revalidating, 1m if the origin fails
       origin headers:  respected (s-maxage/max-age wins up to max ttl)
       static files:    cached (allow_static is on)
+      diagnostic:      off (no response says whether it was cached)
       key:             host, scheme, raw query
       bypass on:       any cookie; Authorization, Range; status 400, 401, 403, 500, 502, 503, 504
       bypass paths:    /admin/*, /checkout/*, /login
@@ -329,3 +321,106 @@ suppresses a `HEAD` body itself and would hide the bug.
 It prints the resolved values rather than the tables as written, because a rule that
 states no lifetime inherits one and a site that states no rules uses the deployment's —
 and those are exactly the answers an operator cannot get from the file alone.
+
+
+## Concurrent requests, stale copies, and a failing origin
+
+Three behaviours that belong together, because all three answer the same question: what
+happens when the entry cannot simply be served.
+
+**Request collapse.** A miss makes one request the *owner* of the fill. Every other
+request for the same representation waits for it, for at most the pool's `lock_wait`, and
+then re-checks the cache: sixteen concurrent requests for a cold page produce one origin
+request and sixteen answers. A wait that expires is an ordinary origin request — the
+collapse is an optimisation, and an optimisation that can fail has to fail **open**, or the
+cache would convert one slow page into an outage. `lock_wait = "0s"` switches the waiting
+off and leaves the ownership on.
+
+**Only the first wait may wait, and that bound is what makes the whole thing safe.** An
+owner is allowed to store nothing — a `no-store` answer, a `private` one, a body whose
+length it cannot state — so a waiter that re-looks after joining one can find the store
+still cold. It then asks the origin itself, which is the same fail-open direction the
+`lock_wait` expiry takes. Waiting a second time would be waiting for a fill that has
+already finished.
+
+**`stale-while-revalidate`.** An entry past its freshness lifetime but inside this window
+is served **immediately**, while exactly one request refreshes it. That request is a real
+request that was going to reach the origin anyway: it fetches normally and is answered
+with the fresh copy. So `ttl = "15s"` with `stale_while_revalidate = "45s"` means no client
+ever waits on a cold fill after the first one, and a page that changes every twenty seconds
+is still served from memory.
+
+There is no synthetic request and no background task. The refresh is a normal request
+whose answer replaces the entry, which is why rate limits, the access list, the access log
+and request ids keep describing requests somebody actually made. The cost is that the
+owner pays the origin's latency; the benefit is that nobody else does.
+
+**`stale-if-error`.** A stale entry inside this window is served *instead of* an origin
+failure — a `500`, `502`, `503` or `504`, or a connection that could not be made at all.
+RFC 5861 §4 names exactly these, and the window is re-checked when the failure arrives, so
+an entry that has aged out is not rescued by a break that happened later.
+
+The two windows are separate numbers and separate metrics (`result="stale"` versus
+`result="stale-if-error"`), because they describe opposite situations: the first is a busy
+site working as designed, the second is an outage someone should be paged for.
+
+```toml
+[server.cache]
+enabled = true
+lock_wait = "1s"
+stale_while_revalidate = "30s"
+stale_if_error = "60s"
+
+[[server.cache.rules]]
+name = "html"
+paths = ["/*"]
+ttl = "15s"
+stale_while_revalidate = "45s"
+stale_if_error = "120s"
+```
+
+**The diagnostic header.** `diagnostic = true` writes `X-Volucer-Cache` on every response:
+
+| Value      | Meaning                                                             |
+|------------|---------------------------------------------------------------------|
+| `HIT`      | a fresh entry answered                                              |
+| `REFRESH`  | the entry was stale, this request refreshed it from the origin      |
+| `STALE`    | the entry was stale, another request was already refreshing it      |
+| `ERROR`    | the entry was stale and was served because the origin failed         |
+| `MISS`     | nothing usable was cached; a producer answered                      |
+| `UNCACHED` | this site has no cache, or a bypass table refused the request        |
+
+**Every response gets one**, including the ones a cache cannot hold: a redirect, a relayed
+body of unknown length, a `5xx`, a gRPC reply, an error page. That is by construction rather
+than by care — the header is settled once, at the single point every response passes
+through, from what the request recorded on its way there. A producer that had to remember
+to write it would be a list that is incomplete, and the response that was forgotten would
+carry no header at all, which reads as a request the cache never saw.
+
+`MISS` therefore covers more than "the origin answered": it also means "a producer answered
+and this cache could not hold the result". The distinction is in the metrics — an insert
+that was refused is `refused_total` — not in a word that is visible to the public internet.
+
+**The same settlement counts the outcome, once.** Each request records exactly one of
+`hit`, `miss`, `stale`, `stale-if-error`, `revalidated` or `bypass`, whatever path it took,
+so the series sum to the traffic and a hit ratio is `hit / (hit + miss + ...)`. Two
+consequences worth knowing:
+
+- a request that was past every window, reached the origin and was then answered from a
+  stale copy under `stale-if-error` is `stale-if-error`, not `revalidated`: the label
+  describes what the client received;
+- a request that waited for another's fill and was answered from the result is a `hit`, and
+  one that waited, found the store still cold — an owner is allowed to store nothing — and
+  then asked the origin itself is a `miss`. Neither ever counts twice.
+
+It is **off by default** and server-only. A cache that announced itself on every public
+response would tell the internet how a deployment is built; the header is worth having
+exactly while an operator is investigating, where it saves the difference between "the
+cache is not working" and "this rule does not match". The value is a closed set and never
+names a key, a pool, a tag or a backend.
+
+**What is still missing.** The refresh is not detached: the owner waits for the origin.
+A deployment where even one client must never wait needs a response the origin has already
+produced, which is a short `ttl` and a long `stale_while_revalidate` rather than a
+background task. A true detached refresh, with every rule below suppressed for a request
+nobody made, is a later phase.

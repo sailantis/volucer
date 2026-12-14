@@ -143,6 +143,34 @@ pub struct PoolStats {
     pub refused_too_large: AtomicU64,
     /// Inserts refused because evicting room would have exceeded the eviction budget.
     pub refused_eviction_budget: AtomicU64,
+    /// Entries served past their freshness lifetime.
+    ///
+    /// Two causes, counted apart because they describe opposite situations: a `while_revalidate` serve is
+    /// the happy path of a busy site, and an `if_error` serve means the origin is failing. A deployment
+    /// alerting on staleness wants the second and not the first.
+    pub stale_while_revalidate: AtomicU64,
+    /// Entries served because the origin failed and `stale-if-error` permitted it.
+    pub stale_if_error: AtomicU64,
+    /// Lookups that found a stale entry and had to ask the origin, because no window permitted serving it.
+    ///
+    /// The number that says "this cache is not answering": every one of these reached a backend.
+    pub revalidations: AtomicU64,
+    /// Requests that waited for another request's fill and found its result.
+    pub collapsed: AtomicU64,
+    /// Requests whose wait for another request's fill expired, and which then asked the origin themselves.
+    pub collapse_timeouts: AtomicU64,
+    /// Lookups answered from an entry inside its lifetime.
+    ///
+    /// **The five outcome counters — `served`, `missed`, `stale_*`, `revalidations` and `bypassed` — are a
+    /// partition.** Each request that reaches the cache records exactly one, at the point the decision is made,
+    /// which is why they are separate from [`PoolStats::hits`] and [`PoolStats::misses`]: those describe what a
+    /// *shard* found, and a refresh both finds an entry and is not answered from it. A ratio computed from
+    /// `hits` would count a refresh as a hit and flatter the cache.
+    pub served: AtomicU64,
+    /// Lookups that found nothing usable and reached a producer.
+    pub missed: AtomicU64,
+    /// Lookups refused by a bypass table or a disabled site.
+    pub bypassed: AtomicU64,
 }
 
 impl PoolStats {
@@ -226,6 +254,15 @@ pub struct Store {
     /// stored — one for every crawler hit since boot — and those bytes were outside `used_bytes`, so an
     /// operator sizing a pool could not see them.
     vary_fields: RwLock<HashMap<Vec<u8>, VaryRecord>>,
+    /// The fills in flight in this pool.
+    ///
+    /// Per pool rather than per process, because a site in its own pool must not have its fills held up by
+    /// another site's — the same isolation `max_bytes` exists for. Sharded exactly like the entries, so a
+    /// burst on one key does not stop a lookup for another.
+    ///
+    /// **Here rather than in the request path**, because which requests share a fill is a fact about the
+    /// store: two requests own one fill exactly when they would have been answered by one entry.
+    collapse: Arc<crate::collapse::Collapse>,
     stats: PoolStats,
 }
 
@@ -258,8 +295,24 @@ impl Store {
             used_bytes: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
             vary_fields: RwLock::new(HashMap::new()),
+            // The same count as the shards, so the two structures shard together and neither is the one
+            // that turned into a bottleneck.
+            collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
             stats: PoolStats::default(),
         })
+    }
+
+    /// The fills in flight in this pool.
+    pub fn collapse(&self) -> &Arc<crate::collapse::Collapse> {
+        &self.collapse
+    }
+
+    /// How long a request may wait for another request's fill of the same key.
+    ///
+    /// Read from the plan, so it is the pool's answer rather than the caller's: a pool declared with a
+    /// longer `lock_wait` is one an operator expects to hold waiters longer.
+    pub fn lock_wait(&self) -> std::time::Duration {
+        self.plan.lock_wait.as_duration()
     }
 
     /// The pool this store implements.
@@ -754,5 +807,58 @@ impl Store {
         if let Some(primary) = removed {
             self.adjust_vary(std::slice::from_ref(&primary), None);
         }
+    }
+
+    /// Count one request's cache outcome, which is the label a hit ratio should be built from.
+    ///
+    /// Called once per request, at the point the decision is final, so the outcomes partition the traffic that
+    /// reached the cache. See [`PoolStats::served`] for why this is not the same number as [`PoolStats::hits`].
+    pub fn count_outcome(&self, outcome: crate::metrics::Result) {
+        use crate::metrics::Result;
+        let counter = match outcome {
+            Result::Hit => &self.stats.served,
+            Result::Miss => &self.stats.missed,
+            Result::Stale => &self.stats.stale_while_revalidate,
+            Result::StaleIfError => &self.stats.stale_if_error,
+            Result::Revalidated => &self.stats.revalidations,
+            Result::Bypass => &self.stats.bypassed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one stale entry served, and which window permitted it.
+    ///
+    /// Called by the request path only where the serve *is* the outcome — see [`Store::count_outcome`]. A
+    /// `stale-if-error` serve is reached after the request counted a revalidation on its way to the origin, and it is
+    /// re-settled here as the outcome it turned out to be, so one request records one counter either way.
+    pub fn count_stale(&self, cause: crate::freshness::StaleCause) {
+        match cause {
+            crate::freshness::StaleCause::WhileRevalidate => {
+                self.count_outcome(crate::metrics::Result::Stale);
+            }
+            crate::freshness::StaleCause::IfError => {
+                self.count_outcome(crate::metrics::Result::StaleIfError);
+            }
+        }
+    }
+
+    /// Count a request that joined another's fill, and how the wait ended.
+    pub fn count_collapse(&self, waited: crate::collapse::Waited) {
+        match waited {
+            crate::collapse::Waited::Joined => {
+                self.stats.collapsed.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::collapse::Waited::TimedOut => {
+                self.stats.collapse_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            // Nothing was in flight: the request that would have been the owner. Not a collapse, and not a
+            // timeout — counting it as either would make a quiet cache look contended.
+            crate::collapse::Waited::NotFilling => {}
+        }
+    }
+
+    /// How many fills are running in this pool right now.
+    pub fn filling(&self) -> usize {
+        self.collapse.in_flight()
     }
 }

@@ -306,6 +306,12 @@ pub struct ResolvedSiteCache {
     pub respect_origin_headers: bool,
     /// Whether a rule may store a file from this site's document root.
     pub allow_static: bool,
+    /// Whether every response on this site carries an `X-Volucer-Cache` outcome header.
+    ///
+    /// **Server-only in configuration, inherited here.** A site may not *state* it — it is a statement
+    /// about the deployment, not about one site's policy — but it is resolved per site so that the
+    /// request path asks one object instead of reaching past its policy to the server table.
+    pub diagnostic: bool,
     /// The hard denial conditions, with the server's and this site's merged.
     ///
     /// Public because a fill has to consult [`ResolvedBypass::refuses_status`] once the response exists: the
@@ -388,6 +394,9 @@ impl ResolvedSiteCache {
             allow_static: site
                 .and_then(|site| site.allow_static)
                 .unwrap_or(cache.allow_static),
+            // **Not overridable by a site**, which is why it reads the server table alone: a site key for it is
+            // refused by name rather than silently ignored. See `SERVER_ONLY_CACHE_KEYS`.
+            diagnostic: cache.diagnostic,
             bypass,
             key,
             rules: compiled_rules,

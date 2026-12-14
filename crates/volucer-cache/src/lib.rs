@@ -16,6 +16,13 @@
 //! is what lets the store and the freshness arithmetic be tested with no socket, no clock and no allocator —
 //! and it is why phase 2 lands behind a decision phase 1 already proved.
 //!
+//! # What stampede control adds, and where it lives
+//!
+//! [`collapse`] is the one piece that is asynchronous, and it is still not a request: it knows a key, a limit
+//! and a gate. The decision to serve a stale entry rather than wait is made by the caller's policy, so this
+//! crate only ever records what the caller then did ([`store::PoolStats`]) — which is what keeps the two
+//! fresh/stale questions in one place, [`freshness`], instead of one per producer.
+//!
 //! # Where the cache sits
 //!
 //! After the response exists and before it is written: the stored bytes are what the client would have
@@ -27,6 +34,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod collapse;
 pub mod freshness;
 pub mod key;
 pub mod metrics;
@@ -34,8 +42,10 @@ pub mod pools;
 pub mod store;
 pub(crate) mod value;
 
+pub use collapse::{Collapse, Flight, Waited};
 pub use freshness::{age_value, Entry, EntryTiming, Freshness, StaleCause};
 pub use key::{hex, KeyRequest, MethodClass, PrimaryKey, VariantKey};
+pub use metrics::Result;
 pub use pools::Pools;
 pub use store::{Eviction, Lookup, PoolStats, Refusal, Store};
 pub use value::{CachingMetadata, StoredResponse};

@@ -13,13 +13,43 @@
 //! the client would have received. That is what lets one rule set govern a FastCGI pool and an `upstream` origin
 //! identically, and it is the property the plan calls "policy is a pure function of the request".
 //!
+//! # Stampede control, and why the refresh owner is a normal request
+//!
+//! A miss and a stale hit are both answered by asking the origin, so both are places where a hundred concurrent
+//! clients become a hundred backend requests. [`collapse`] makes exactly one of them the **owner** of the fill;
+//! the rest join it. That is the whole of request collapse.
+//!
+//! `stale-while-revalidate` needs one more decision, and this module makes it the plain one: the owner is a real
+//! request that was going to reach the origin anyway, so it refreshes by being answered normally and returning the
+//! **fresh** response, while every other request is answered from the stale entry immediately. Nothing is
+//! fabricated — no synthetic request, no invented peer address, no second access-log line — which is why this is
+//! one branch here rather than a task that has to re-enter `prepare` while suppressing everything that would
+//! judge a client. The cost is that the owner pays the origin's latency; the benefit is that nobody else does, and
+//! that every log line still describes a request somebody made.
+//!
+//! `stale-if-error` is the other half: the stale entry is carried on the fill, and served instead of the origin's
+//! answer when that answer is a failure. See [`CacheFill::serve_stale`].
+//!
+//! # One outcome per request, settled at the front-end
+//!
+//! A request's outcome is not decided in one place — the lookup knows it is going to a producer, the producer knows
+//! whether it failed, and a `stale-if-error` serve replaces the answer afterwards. So nothing counts where it
+//! decides: each step *states* what it knows into a [`Report`], and [`Report::finish`] records the last statement
+//! once, at the single point every response passes through.
+//!
+//! That is what makes `volucer_cache_lookup_total` a partition rather than a tally of decisions, and it is also why
+//! the diagnostic header reaches responses a cache cannot hold. A relayed body, a `5xx`, a gRPC reply and an error
+//! page never call [`CacheFill::store`], so a word written there would be missing from exactly the responses an
+//! operator is looking at.
+//!
 //! # What is not here
 //!
-//! Request collapse (one fill for concurrent identical requests), `stale-while-revalidate` and `stale-if-error`
-//! are phase 3. Until then a stale entry is simply not served and the origin is asked: correct, and slower than it
-//! will be. Nothing in this module depends on them arriving.
+//! Nothing yet: phases 1–3 of the plan are implemented. A detached refresh — one that produces a fresh copy without
+//! any client waiting for it — is not, and is the one piece the `stale-while-revalidate` notes above explain.
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -31,12 +61,186 @@ use hyper::header::{
 use hyper::{Response, StatusCode as HyperStatus};
 
 use volucer_cache::{
-    CachingMetadata, Entry, EntryTiming, Freshness, KeyRequest, MethodClass, Pools, PrimaryKey,
-    StoredResponse, VariantKey,
+    CachingMetadata, Entry, EntryTiming, Flight, Freshness, KeyRequest, MethodClass, Pools,
+    PrimaryKey, StaleCause, StoredResponse, VariantKey, Waited,
 };
 use volucer_core::cache::{CacheDecision, CacheRequest, ResolvedSiteCache};
 
 use crate::listener::{body_of, ResponseBody};
+
+/// The name of the diagnostic header, written only when `[server.cache] diagnostic = true`.
+///
+/// A header rather than a log line because the question it answers — "is *this* response cached, and by which
+/// path" — is asked from a browser's network panel or a `curl -I`, where a log is not.
+pub(crate) const DIAGNOSTIC_HEADER: &str = "x-volucer-cache";
+
+/// What the cache did with this request, as the diagnostic header reports it.
+///
+/// **A closed set, and deliberately coarse.** It never names a key, a pool, a tag or a backend: the header is
+/// public, and each of those is either unbounded or a disclosure. `UNCACHED` covers both a site with no cache and
+/// a request a bypass table refused, because an operator asking "why is this not cached" is answered by the
+/// `volucer check` output for their rule table, not by a word in a public header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// A fresh entry answered the request.
+    Hit,
+    /// A stale entry answered while this request refreshed it: this request was the owner.
+    Refresh,
+    /// A stale entry answered immediately because another request was already refreshing it.
+    Stale,
+    /// A stale entry answered because the origin failed.
+    Error,
+    /// Nothing usable was cached; the origin answered.
+    Miss,
+    /// A bypass table refused the request, or this site has no cache.
+    Uncached,
+}
+
+impl Outcome {
+    /// The header value.
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Hit => "HIT",
+            Outcome::Refresh => "REFRESH",
+            Outcome::Stale => "STALE",
+            Outcome::Error => "ERROR",
+            Outcome::Miss => "MISS",
+            Outcome::Uncached => "UNCACHED",
+        }
+    }
+
+    /// This outcome as the number [`Diagnostic`] carries across an `await`.
+    ///
+    /// Deliberately **not** `NONE` for the first variant: the number is stored in a flag whose zero means "nothing is
+    /// owed", so a variant numbering from zero would make `HIT` indistinguishable from no debt. The mapping is
+    /// internal to this module and both directions are tested against each other.
+    fn number(self) -> u8 {
+        match self {
+            Outcome::Hit => 1,
+            Outcome::Refresh => 2,
+            Outcome::Stale => 3,
+            Outcome::Error => 4,
+            Outcome::Miss => 5,
+            Outcome::Uncached => 6,
+        }
+    }
+
+    /// The inverse of [`Outcome::number`], with `UNCACHED` for the "nothing is owed" zero.
+    fn from_number(number: u8) -> Outcome {
+        match number {
+            1 => Outcome::Hit,
+            2 => Outcome::Refresh,
+            3 => Outcome::Stale,
+            4 => Outcome::Error,
+            5 => Outcome::Miss,
+            _ => Outcome::Uncached,
+        }
+    }
+}
+
+/// What the cache did with one request: the word its response carries, and the counter its traffic belongs to.
+///
+/// **A property of the request, not of a producer.** A response can be produced by a redirect, a static file, an
+/// origin, a worker, a gRPC reply or an error page, and several of those never reach a fill — so asking each producer
+/// to remember the header is a list that will be incomplete, and the response that was forgotten then carries no
+/// header at all. That is the worst reading available, because it is indistinguishable from a request the cache never
+/// saw.
+///
+/// So one question is asked, at the one point every response passes through: *what did the cache do for this
+/// request?* Producers do not answer it; they **state** it, as often as they learn something better, and
+/// [`Report::finish`] records the last statement. A request that counted a revalidation on its way to the origin and
+/// was then answered from a stale copy says `STALE` in the end, because that is what happened.
+///
+/// Keeping the counter here rather than at each decision is what makes the metric a partition: one request, one
+/// counter, whatever path it took.
+///
+/// Everything is an atomic rather than a `Cell` because a [`CacheFill`] carrying this crosses an `await`, and a
+/// future holding a `&Cell` is not `Send`.
+pub(crate) struct Report {
+    /// The pool this request's outcome belongs to, or `None` when the site's assignment has no store.
+    ///
+    /// `None` is not "not yet"; it is the answer for a site with no pool, and it makes the counting a no-op rather
+    /// than a second question every call site has to ask. Set once, before the lookup, so nothing downstream has to —
+    /// which is why this is a `OnceLock` and not a plain field: it is written through a shared reference that was
+    /// created before the site existed.
+    ///
+    /// `OnceLock<Option<_>>` rather than `OnceLock<_>` so that "this site has no pool" is a recorded answer too, and
+    /// not a state that reads like a request still deciding.
+    store: OnceLock<Option<Arc<volucer_cache::Store>>>,
+    /// Set as soon as the site's policy is known, so a response that predates the lookup is still stamped.
+    enabled: AtomicBool,
+    /// The word this request's response owes, as an [`Outcome::number`].
+    word: AtomicU8,
+    /// The counter this request's traffic belongs to, as a [`volucer_cache::Result::number`], or [`NOT_COUNTED`].
+    counter: AtomicU8,
+    /// Set by [`Report::finish`]. A second settlement would count one request twice.
+    settled: AtomicBool,
+}
+
+/// A request whose outcome is not counted, because it never reached a pool or never reached the cache.
+const NOT_COUNTED: u8 = 0;
+
+impl Report {
+    /// A request that has not been answered by the cache, on a site whose policy is not yet known.
+    pub(crate) fn new() -> Self {
+        Report {
+            store: OnceLock::new(),
+            enabled: AtomicBool::new(false),
+            word: AtomicU8::new(Outcome::Uncached.number()),
+            counter: AtomicU8::new(NOT_COUNTED),
+            settled: AtomicBool::new(false),
+        }
+    }
+
+    /// Ask for the header on this request's response.
+    ///
+    /// Called as soon as the site's policy is known, which is *before* the cache is consulted: the answers that never
+    /// reach the cache — a route redirect, a site that serves only files — are exactly the ones an operator needs a
+    /// word for, and they would be missed by enabling this at the lookup.
+    pub(crate) fn enable(&self) {
+        self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Attach the pool this request's outcome belongs to.
+    ///
+    /// Called once, as soon as the site is known. A second call is ignored, because the pool a request belongs to is
+    /// a property of which site answered it.
+    pub(crate) fn attach(&self, store: Option<Arc<volucer_cache::Store>>) {
+        let _ = self.store.set(store);
+    }
+
+    /// State what this request did, if nothing better has been stated since.
+    ///
+    /// **The last statement wins**, which is why this is an assignment and not a comparison: each caller knows more
+    /// than the one before it — a lookup knows it is going to a producer, the producer knows whether it failed — and
+    /// the response is the place the final answer belongs.
+    fn state(&self, word: Outcome, counter: volucer_cache::Result) {
+        self.word.store(word.number(), Ordering::Relaxed);
+        self.counter.store(counter.number(), Ordering::Relaxed);
+    }
+
+    /// Record this request's outcome and write its word, at the end of the only path every response takes.
+    ///
+    /// **The counter and the header are settled here together but independently**, which matters: a deployment that
+    /// does not want a public header still wants its hit ratio, and settling them as one would make the metrics of
+    /// such a deployment vanish.
+    pub(crate) fn finish(&self, response: &mut Response<ResponseBody>) {
+        if self.settled.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(store) = self.store.get().and_then(Option::as_ref) {
+            if let Some(counter) =
+                volucer_cache::Result::from_number(self.counter.load(Ordering::Relaxed))
+            {
+                store.count_outcome(counter);
+            }
+        }
+        if self.enabled.load(Ordering::Relaxed) {
+            let word = Outcome::from_number(self.word.load(Ordering::Relaxed));
+            stamp(response, word);
+        }
+    }
+}
 
 /// What the cache decided about this request, and what it needs to answer it later.
 ///
@@ -51,13 +255,13 @@ pub(crate) struct CacheFill<'a> {
     /// The policy in force, borrowed from the resolved site of this generation.
     policy: volucer_core::cache::EffectiveCachePolicy<'a>,
     /// The pool this site's entries live in, or `None` when the assignment has no store for it.
-    store: Option<std::sync::Arc<volucer_cache::Store>>,
+    store: Option<Arc<volucer_cache::Store>>,
     /// The URL this request names.
     primary: PrimaryKey,
     /// The key policy, for the configured `vary_headers` that augment the response's own `Vary`.
     key: &'a volucer_core::config::CacheKeyConfig,
     /// The deployment's cap on any entry's lifetime.
-    max_ttl: std::time::Duration,
+    max_ttl: Duration,
     /// The hard denial conditions, so a response's status can be refused after it exists.
     ///
     /// **`[server.cache.bypass] status_codes` is a response condition and cannot be asked at request time**, which
@@ -73,6 +277,45 @@ pub(crate) struct CacheFill<'a> {
     /// produces an entry which answers the next `GET` with a truncated body and the file's full length: a
     /// corruption with no visible cause, and one this flag exists to make unrepresentable.
     may_fill: bool,
+    /// This request's outcome, shared with the lookup that built the fill.
+    ///
+    /// Shared rather than copied because the same value crosses the whole request: the lookup states what it knows,
+    /// the fill states what *it* knows, and `finish` records whichever statement came last. A `&Report` also keeps
+    /// this a `Send` future, which a `Cell` inside it would not.
+    report: &'a Report,
+    /// The ownership of the fill this request is making, when it is the owner.
+    ///
+    /// Held rather than dropped after the lookup because the **fill is what ends it**: the guard releases the
+    /// waiters when this value is dropped, and that must happen after the entry is stored. Its placement here is
+    /// therefore the whole ordering of a collapsed fill.
+    flight: Option<Flight>,
+    /// The stale entry this request may answer with if the origin fails.
+    ///
+    /// Carried from a `stale-if-error` lookup, which is the case where the entry is not servable *now* — the
+    /// request must ask the origin, and this is the answer if asking goes wrong. `None` for a fresh miss, where
+    /// there is nothing old to fall back to.
+    stale: Option<Stale>,
+    /// What this fill is, so the diagnostic can say so.
+    kind: FillKind,
+}
+
+/// An entry that may be served if the origin fails.
+struct Stale {
+    /// The entry, with the timing `Age` is computed from.
+    ///
+    /// The age is *not* captured here: it is recomputed at the moment the fallback is served, from the same two
+    /// readings a normal hit uses, so a fallback served a minute later reports a minute more — and so the
+    /// `stale-if-error` window can be re-checked against the same clock. See [`CacheFill::serve_stale`].
+    entry: Arc<Entry>,
+}
+
+/// Which kind of fill a request is making.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillKind {
+    /// A cold or expired key: nothing was served, and this request asks the origin.
+    Miss,
+    /// A stale entry is being replaced while other requests are served from it.
+    Refresh,
 }
 
 impl CacheFill<'_> {
@@ -84,18 +327,124 @@ impl CacheFill<'_> {
     pub(crate) fn allows_static(&self) -> bool {
         self.policy.allow_static
     }
+
+    /// Serve the stale entry, if this request has one and the origin failed.
+    ///
+    /// RFC 5861 §4: `stale-if-error` permits a stale response when the origin returns `500`, `502`, `503` or `504`,
+    /// or when the connection fails. Both arrive here as the same question — "did asking the origin work" — and both
+    /// are answered by the same entry, which is why the network failure path in the listener and the `5xx` path
+    /// below call this one function.
+    ///
+    /// `None` when there is nothing to fall back to or the window has closed since the lookup, which is the honest
+    /// answer: a stale entry that has since aged out of `stale-if-error` must not be served, and the origin's
+    /// failure becomes the client's.
+    fn serve_stale(&self) -> Option<Response<ResponseBody>> {
+        let stale = self.stale.as_ref()?;
+        // A stale entry is only carried by a request that has a pool; the `?` keeps that invariant at the type
+        // level rather than trusting it.
+        self.store.as_ref()?;
+        // **The window is re-checked against a fresh clock read.** The lookup's reading is one request earlier, and
+        // an entry at the edge of `stale-if-error` must not be served past it — a fallback is a tolerance, not a
+        // licence.
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(stale.entry.timing.stored_at);
+        if elapsed > stale.entry.lifetime + stale.entry.metadata.stale_if_error.unwrap_or_default()
+        {
+            return None;
+        }
+        // **The word this request actually ended on**, overwriting the `MISS` it owed on its way to the origin. The
+        // counter moves with it: this request was a revalidation, and it is a `stale-if-error` serve because the
+        // origin failed — the honest label for what the client received, and still exactly one outcome for one
+        // request, which is what keeps the series a partition.
+        self.report
+            .state(Outcome::Error, volucer_cache::Result::StaleIfError);
+        // **An empty header map, not the request's.** A `304` is decided from the client's validators, and a stale
+        // fallback is served because the origin failed — answering a conditional request with a `304` here would tell
+        // a client its copy is current when the entry is precisely the one this server could not refresh.
+        let empty = hyper::HeaderMap::new();
+        Some(answer(
+            &stale.entry,
+            stale.entry.timing.client_age(now),
+            &empty,
+        ))
+    }
+}
+
+/// The response a request gets, and the fill it should offer its answer to.
+pub(crate) struct Decision<'a> {
+    /// The answer, when the cache already had one. The caller returns it as it stands.
+    pub(crate) served: Option<Response<ResponseBody>>,
+    /// The fill to offer whatever the caller produces, when this request may fill.
+    pub(crate) fill: Option<CacheFill<'a>>,
+}
+
+impl<'a> Decision<'a> {
+    /// Nothing served, nothing to fill: the cache is not involved in this request.
+    ///
+    /// **`UNCACHED` is an outcome with no fill**, because every other outcome describes something a fill did and there
+    /// is nothing left to offer after a bypass or a hit. The header is therefore written by
+    /// [`crate::cache_path::stamp_uncached`], which the listener calls on the response it produced — the only place
+    /// that knows whether this deployment asked for the header.
+    fn uncached() -> Self {
+        Decision {
+            served: None,
+            fill: None,
+        }
+    }
+
+    /// The caller must produce the response, and this request owns the fill.
+    fn fill(fill: CacheFill<'a>) -> Self {
+        Decision {
+            served: None,
+            fill: Some(fill),
+        }
+    }
+}
+/// What one look at the store found.
+///
+/// The four answers [`EntryTiming::freshness`] can give, plus "nothing is stored", each carrying the entry the
+/// caller needs. Split from the decision because the decision involves the collapse, which is `async` and must not
+/// hold a store guard across an await.
+enum Reading {
+    /// Inside the freshness lifetime.
+    Fresh { entry: Arc<Entry>, age: Duration },
+    /// Inside `stale-while-revalidate`.
+    WhileRevalidate { entry: Arc<Entry>, age: Duration },
+    /// Inside `stale-if-error` only.
+    ///
+    /// The age is deliberately not carried: a `stale-if-error` serve recomputes it from the entry when the origin
+    /// fails, so the value must not be frozen at lookup time. An entry reached here is only usable if the origin
+    /// breaks, which may be seconds later.
+    IfError { entry: Arc<Entry> },
+    /// Past every window.
+    Expired,
+    /// Nothing is stored for this URL, or not for this representation of it.
+    Cold,
 }
 
 /// Build the cache decision for a request, and look the answer up.
 ///
-/// Returns `Some(response)` when an entry answers the request, and `None` when the caller must produce a response —
-/// carrying a [`CacheFill`] it should offer the result to on the way out.
+/// Returns a [`Decision`] whose `served` field is `Some` when an entry answers the request, and whose `fill` field
+/// is `Some` when the caller should offer its own answer to the cache on the way out.
 ///
 /// **Only `site_policy` outlives the call.** The request's own fields are consumed into the key here and are not kept,
 /// which is what lets `prepare` later move `parts` into a dispatch task: a `CacheFill` that borrowed the request's
 /// `Host` would make that move impossible, and the compiler is right to refuse it.
+///
+/// # Why this loops exactly twice
+///
+/// A miss becomes a fill, and a fill may be somebody else's. After joining one, the answer it produced may be in the
+/// store, so the look is repeated — once. Two attempts is the whole protocol: either this request owns the fill, or
+/// it has looked twice and goes to the origin, which is the fail-open direction a cache owes its site. A loop with no
+/// bound would be a request that a struggling origin could hold for ever.
+///
+/// **Only the first pass may wait.** An owner may legitimately store nothing — a `no-store` answer, a `private` one,
+/// an unknown-length body — so the second look can find the store still cold, and by then the fill it joined has
+/// finished. Waiting again would be waiting for an event that already happened; a third request may even hold the key
+/// by then, which would make it a wait with nothing to join. The second pass therefore asks the origin itself, which
+/// is the same direction the bound on the first wait fails in.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lookup<'a>(
+pub(crate) async fn lookup<'a>(
     site_policy: Option<&'a ResolvedSiteCache>,
     pools: &Pools,
     site: &str,
@@ -106,28 +455,45 @@ pub(crate) fn lookup<'a>(
     path: &str,
     query: &str,
     headers: &hyper::HeaderMap,
-) -> (Option<Response<ResponseBody>>, Option<CacheFill<'a>>) {
+    report: &'a Report,
+) -> Decision<'a> {
     let Some(policy_source) = site_policy else {
-        return (None, None);
+        return Decision::uncached();
     };
     // The matcher needs a `HeaderLookup` and the method as text. Both borrowed from what the caller already has.
+    //
+    // **Everything the matcher borrows is consumed before the first `await`.** `CacheRequest` holds a
+    // `&dyn HeaderLookup`, which is not `Sync`, so a future that kept it alive across a suspension point would not
+    // be `Send` — and `hyper`'s connection future requires one. The decision is therefore taken here, into an owned
+    // policy, and the request value dies at the end of this statement.
     let method_text = method.as_str();
-    let lookup = crate::listener::HttpHeaders::new(headers);
-    let request = CacheRequest {
-        // **Without its query string**, which the matcher's own documentation requires: a rule matches a path, and
-        // an extension tested against `"/a.css?v=1"` would find none.
-        path,
-        method: method_text,
-        host,
-        headers: &lookup,
+    let request_policy = {
+        let lookup = crate::listener::HttpHeaders::new(headers);
+        let request = CacheRequest {
+            // **Without its query string**, which the matcher's own documentation requires: a rule matches a path,
+            // and an extension tested against `"/a.css?v=1"` would find none.
+            path,
+            method: method_text,
+            host,
+            headers: &lookup,
+        };
+        policy_source.decide(&request)
     };
-    let CacheDecision::Cache(policy) = policy_source.decide(&request) else {
+    let decision = match request_policy {
+        CacheDecision::Cache(policy) => policy,
         // Disabled or bypassed: no store is consulted and nothing will be filled, which is the whole cost of a
-        // deployment that does not cache.
-        return (None, None);
+        // deployment that does not cache. **Stated as `bypass`**, because it is a member of the partition and a
+        // deployment whose bypass table refuses everything must be distinguishable from one that serves hits.
+        _ => {
+            report.state(Outcome::Uncached, volucer_cache::Result::Bypass);
+            return Decision::uncached();
+        }
     };
+    let policy = decision;
+    // The `Vary` header values are needed again for every variant key, including the second look after a joined
+    // fill, so the lookup trait is rebuilt where it is used rather than borrowed across an await.
     let Some(store) = pools.for_site(site).cloned() else {
-        return (None, None);
+        return Decision::uncached();
     };
 
     let key_request = KeyRequest {
@@ -141,52 +507,201 @@ pub(crate) fn lookup<'a>(
         rule: policy.rule,
     };
     let primary = PrimaryKey::build(&key_request, &policy_source.key);
-    let key = &policy_source.key;
-    let max_ttl = policy_source.max_ttl.as_duration();
-    let fill = CacheFill {
+    let make_fill = |kind| CacheFill {
         policy,
-        store: Some(store.clone()),
+        store: Some(Arc::clone(&store)),
         primary: primary.clone(),
-        key,
-        max_ttl,
+        key: &policy_source.key,
+        max_ttl: policy_source.max_ttl.as_duration(),
         bypass: &policy_source.bypass,
         // **Only a `GET` may create an entry.** See the field's documentation: a stored `HEAD` answers the next
         // `GET` with an empty body and the file's full length.
         may_fill: method == hyper::Method::GET,
+        report,
+        flight: None,
+        stale: None,
+        kind,
     };
+    let while_revalidate = policy.stale_while_revalidate.as_duration();
+    let if_error = policy.stale_if_error.as_duration();
 
-    // **Which fields this URL varies by is a property of what was stored**, so it is asked of the store before a
-    // variant key can be built. `None` means nothing is stored for the URL, which is a miss without a shard lookup —
-    // and a miss that must still be counted, or a cold cache reports `miss` 0.
-    let Some(vary) = store.vary_fields(&primary) else {
-        store.count_miss();
-        return (None, Some(fill));
-    };
-    // The response's own `Vary` plus the policy's `vary_headers`, which is what a fill will store and therefore what
-    // a lookup must ask for.
-    let fields = with_configured_vary(vary, &fill.key.vary_headers);
-    let variant = VariantKey::build(&primary, &fields, &lookup);
-    let now = Instant::now();
+    // **Two passes, and only the first may wait** — see the function's documentation. The second is a single look at a
+    // store the request already waited for, so a cold answer there goes straight to the origin.
+    let mut may_wait = true;
 
-    let volucer_cache::Lookup::Hit(entry) = store.lookup(&variant, now) else {
-        return (None, Some(fill));
-    };
+    for _ in 0..2 {
+        // **Which fields this URL varies by is a property of what was stored**, so it is asked of the store before a
+        // variant key can be built. The *variant* key is what a collapse is keyed on, so a URL with no field list
+        // yet has no variant key — see the cold arm.
+        let reading = match store.vary_fields(&primary) {
+            Some(vary) => {
+                let fields = with_configured_vary(vary, &policy_source.key.vary_headers);
+                // Rebuilt here rather than borrowed from above: the matcher's lookup must not outlive its statement,
+                // or the whole future stops being `Send`. This one is used and dropped inside the iteration.
+                let variant = VariantKey::build(
+                    &primary,
+                    &fields,
+                    &crate::listener::HttpHeaders::new(headers),
+                );
+                let now = Instant::now();
+                let reading = match store.lookup(&variant, now) {
+                    volucer_cache::Lookup::Hit(entry) => match entry.timing.freshness(
+                        now,
+                        entry.lifetime,
+                        &entry.metadata,
+                        while_revalidate,
+                        if_error,
+                    ) {
+                        Freshness::Fresh { age } => Reading::Fresh { entry, age },
+                        Freshness::Stale {
+                            permitted_by: StaleCause::WhileRevalidate,
+                            age,
+                        } => Reading::WhileRevalidate { entry, age },
+                        // A `stale-if-error` answer is reachable here only because the entry is past
+                        // `stale-while-revalidate`; the origin must still be asked, and this is the fallback.
+                        Freshness::Stale {
+                            permitted_by: StaleCause::IfError,
+                            ..
+                        } => Reading::IfError { entry },
+                        Freshness::Expired => Reading::Expired,
+                    },
+                    volucer_cache::Lookup::Miss => Reading::Cold,
+                };
+                (reading, variant.as_bytes().to_vec())
+            }
+            None => {
+                store.count_miss();
+                // **A cold miss collapses per URL**, because no variant key can be built until a representation has
+                // been stored. That is the right granularity: every concurrent request for this URL would have
+                // produced the same origin request, and the owner's answer is stored under whichever representation
+                // it turned out to be. A waiter whose `Vary` headers need a different representation misses again
+                // and fetches its own.
+                (Reading::Cold, primary.as_bytes().to_vec())
+            }
+        };
+        let (reading, collapse_key) = reading;
+        // **What this turn owes the outcome partition if it ends up reaching the origin.** A cold key is a `miss`; an
+        // entry that expired with no window permitting it is a `revalidation`. Deferred to the one point where the
+        // request is certainly going to a producer, because a request that waits for a fill and is then answered from
+        // it is a `hit` and must not have counted anything.
+        let mut owed = volucer_cache::Result::Miss;
 
-    let freshness = entry.timing.freshness(
-        now,
-        entry.lifetime,
-        &entry.metadata,
-        policy.stale_while_revalidate.as_duration(),
-        policy.stale_if_error.as_duration(),
-    );
-    let Freshness::Fresh { age } = freshness else {
-        // Stale or expired. Phase 3 will serve a stale copy while one request refreshes it; until then the origin
-        // is asked, and the entry is left in place so a later request can still be answered if it becomes valid.
-        return (None, Some(fill));
-    };
+        match reading {
+            Reading::Fresh { entry, age } => {
+                report.state(Outcome::Hit, volucer_cache::Result::Hit);
+                let response = answer(&entry, age, headers);
+                // **No fill is offered.** A hit is a complete answer: `prepare` returns on `served` before it would
+                // ever look at a fill, so one offered here could only be dropped. The `Vary` case that once seemed to
+                // need it is not this one — a second representation of the same URL is a *miss*, because the store
+                // could not compute this request's variant key and therefore took the cold arm.
+                return Decision {
+                    served: Some(response),
+                    fill: None,
+                };
+            }
+            // **Serve the stale copy; let one request do the fetching.** This is the whole of
+            // `stale-while-revalidate`, and the branch that matters is the ownership one: the owner returns the
+            // origin's answer, everyone else returns this.
+            Reading::WhileRevalidate { entry, age } => {
+                let mut fill = make_fill(FillKind::Refresh);
+                fill.stale = Some(Stale {
+                    entry: Arc::clone(&entry),
+                });
+                // `may_fill` gates ownership because a `HEAD` must not create an entry: owning a refresh would end
+                // the fill with nothing stored and wake the waiters for nothing.
+                if fill.may_fill {
+                    if let Some(flight) = store.collapse().try_own(&collapse_key) {
+                        fill.flight = Some(flight);
+                        // **The owner reached a backend**, which is what `revalidated` records — and it records it
+                        // here, once, because nothing after this point states the outcome again by accident.
+                        report.state(Outcome::Refresh, volucer_cache::Result::Revalidated);
+                        return Decision::fill(fill);
+                    }
+                }
+                // Somebody else is refreshing, or this is a `HEAD`. Serve the copy at once — waiting here is the
+                // one thing `stale-while-revalidate` exists to avoid, which is why this arm never consults
+                // `lock_wait`.
+                report.state(Outcome::Stale, volucer_cache::Result::Stale);
+                // **No fill offered, because there is nothing to fill.** The refresh is running; offering this
+                // response would be a second insert for one key, and the entry is already the one being replaced.
+                return Decision {
+                    served: Some(answer(&entry, age, headers)),
+                    fill: None,
+                };
+            }
+            // **Not servable now, but still servable if the origin fails**, so the origin is asked and the entry
+            // rides along as a fallback. Counted as a revalidation because that is what it is: a request that
+            // reached a backend.
+            Reading::IfError { entry } => {
+                let mut fill = make_fill(FillKind::Miss);
+                fill.stale = Some(Stale { entry });
+                if fill.may_fill {
+                    if let Some(flight) = store.collapse().try_own(&collapse_key) {
+                        fill.flight = Some(flight);
+                    }
+                }
+                // **A revalidation, which is what a request past every window is.** Stated before the fill because
+                // the fill may serve the stale entry instead — `serve_stale` states `ERROR` over this if it does.
+                report.state(Outcome::Miss, volucer_cache::Result::Revalidated);
+                return Decision::fill(fill);
+            }
+            // **An expired entry is a revalidation**, not a miss: an entry existed, and a hit ratio for a deployment
+            // whose pages are always just-past-expiry must not read as if nothing were cached.
+            Reading::Expired => {
+                owed = volucer_cache::Result::Revalidated;
+            }
+            Reading::Cold => {}
+        }
 
-    let response = answer(&entry, age, headers);
-    (Some(response), Some(fill))
+        // From here the origin must be asked. One request may own the fill; the request that joined one and found the
+        // store still cold asks the origin itself.
+        let mut fill = make_fill(FillKind::Miss);
+        if fill.may_fill {
+            if let Some(flight) = store.collapse().try_own(&collapse_key) {
+                fill.flight = Some(flight);
+                // **Stated exactly once, and only now that this request is certainly reaching the origin.** A waiter
+                // that turns out to be answered from the owner's entry states a `HIT` on the next pass instead, and
+                // must never have stated anything before.
+                report.state(Outcome::Miss, owed);
+                return Decision::fill(fill);
+            }
+            // A fill is running, and only the first pass may wait for it — see the function's documentation. The
+            // bound is what makes this an optimisation rather than a dependency.
+            if may_wait {
+                let waited = store
+                    .collapse()
+                    .wait(&collapse_key, store.lock_wait())
+                    .await;
+                store.count_collapse(waited);
+                match waited {
+                    // **The fill finished, so the look is worth repeating.** A waiter that is answered from the
+                    // entry the owner stored is a `HIT`, and nothing has been counted yet, so the partition stays
+                    // exact.
+                    Waited::Joined => {
+                        // The second pass may not wait: the fill it would join has finished, and an owner that
+                        // legitimately stored nothing leaves the store cold. See the function's documentation.
+                        may_wait = false;
+                        continue;
+                    }
+                    // It finished between the two calls, or `lock_wait = "0s"` said not to wait. Either way there is
+                    // nothing to wait for and this request asks the origin itself.
+                    Waited::NotFilling | Waited::TimedOut => {}
+                }
+            }
+        }
+        // A `HEAD` cannot fill, so it waits for nothing: joining would leave it dependent on a request it cannot
+        // help, for an answer it would then have to re-read. The same is true of a request whose only wait has
+        // already been spent.
+        report.state(Outcome::Miss, owed);
+        return Decision::fill(fill);
+    }
+
+    // **Unreachable in practice, and written as a plain answer rather than a panic.** Both passes have returned by
+    // now — the only `continue` is guarded by `may_wait`, which it clears — but a request must never take a
+    // connection task down because of a cache invariant. A miss with no collapse is exactly what the fall-through
+    // above would have produced.
+    report.state(Outcome::Miss, volucer_cache::Result::Miss);
+    Decision::fill(make_fill(FillKind::Miss))
 }
 
 impl CacheFill<'_> {
@@ -207,13 +722,53 @@ impl CacheFill<'_> {
         status: u16,
         headers: &hyper::HeaderMap,
     ) -> Response<ResponseBody> {
-        // A `HEAD` reads an entry but never creates one: its body is empty while its `Content-Length` describes bytes
-        // that were not sent.
-        if !self.may_fill {
-            return response;
+        // **A `5xx` never reaches the store on the way in.** It is the one status the directive turns from a
+        // response into a decision — "was the origin reachable" — and it must be answered before any of the
+        // admission rules below, or a deployment whose rule names `500` would store the error and serve it for the
+        // rest of the lifetime.
+        if is_origin_failure(status) {
+            if let Some(stale) = self.serve_stale() {
+                return stale;
+            }
+        }
+        let (response, word) = self.offer(response, status, headers).await;
+        // **What the fill actually did**, stated over the miss it owed. A response it could not hold is still a miss
+        // — that is what `offer` returns for every refusal — and a refresh that could not replace its entry is still
+        // a refresh, because the origin was reached *because* the entry was stale.
+        let counter = match word {
+            Outcome::Refresh => volucer_cache::Result::Revalidated,
+            _ => volucer_cache::Result::Miss,
+        };
+        self.report.state(word, counter);
+        response
+    }
+
+    /// The answer for a request whose backend could not be reached at all.
+    ///
+    /// The other half of `stale-if-error`: RFC 5861 §4 covers a server error *and* a connection failure, and the two
+    /// reach this module from different places — a `5xx` from the ordinary exit of the fill, and a transport failure
+    /// as an `Err` from the producer, before any response exists. Both are answered from the same carried entry,
+    /// which is why this is a separate call rather than a variant of [`CacheFill::store`].
+    pub(crate) fn stale_on_failure(&self) -> Option<Response<ResponseBody>> {
+        self.serve_stale()
+    }
+
+    /// The fill itself: decide, store, and say what happened.
+    async fn offer(
+        &self,
+        response: Response<ResponseBody>,
+        status: u16,
+        headers: &hyper::HeaderMap,
+    ) -> (Response<ResponseBody>, Outcome) {
+        // **A fill that is not owned must not race the owner.** A `stale-if-error` wait joined another request's fill
+        // and timed out, so this request is asking the origin as well; `Store::insert` replaces the key, and doing so
+        // here would discard bytes the owner has just stored. The guard is dropped when it is not held, so holding one
+        // is exactly "this request is the owner".
+        if self.flight.is_none() {
+            return (response, self.kind_outcome());
         }
         let Some(store) = self.store.as_ref() else {
-            return response;
+            return (response, self.kind_outcome());
         };
         // **The second half of the policy, decided where the status finally exists.** Two things come from it and
         // both would be silently wrong if computed from the request-stage policy instead:
@@ -227,10 +782,10 @@ impl CacheFill<'_> {
         // the one condition in that table that describes a response rather than a request.
         let response_policy = self.policy.for_status(status);
         if !response_policy.stores || self.bypass.refuses_status(status) {
-            return response;
+            return (response, self.kind_outcome());
         }
         let Some(exact) = response.body().size_hint().exact() else {
-            return response;
+            return (response, self.kind_outcome());
         };
         let limit = store.plan().max_object_bytes.as_usize();
         if exact as usize > limit {
@@ -240,7 +795,7 @@ impl CacheFill<'_> {
                 max_object_bytes = limit,
                 "a response was not cached because it is larger than the pool's object bound"
             );
-            return response;
+            return (response, self.kind_outcome());
         }
 
         // Taken apart so the body can be read and the head rebuilt. A `Response` cannot be polled once it has been
@@ -249,17 +804,21 @@ impl CacheFill<'_> {
         let collected = match body.collect().await {
             Ok(collected) => collected,
             // The body failed while being read for the cache. The bytes are gone, so the honest answer is an error
-            // rather than a truncated response.
+            // rather than a truncated response — unless a stale entry can stand in for it, which is the one case
+            // where the failure is survivable.
             Err(err) => {
                 tracing::debug!(%err, "a response body failed while it was being read for the cache");
-                return error_response();
+                if let Some(stale) = self.serve_stale() {
+                    return (stale, Outcome::Error);
+                }
+                return (error_response(), Outcome::Miss);
             }
         };
         // A trailer section has nowhere to go in a stored entry, so an answer that carries one is relayed whole and
         // not kept. Refusing is the only way to keep both the promise the trailers make and the entry's shape.
         if collected.trailers().is_some() {
             let bytes = collected.to_bytes();
-            return rebuild(parts, bytes);
+            return (rebuild(parts, bytes), self.kind_outcome());
         }
         let bytes = collected.to_bytes();
 
@@ -270,7 +829,19 @@ impl CacheFill<'_> {
                 // A refusal is a decision, and the store has already counted it and logged the reason.
             }
         }
-        rebuild(parts, bytes)
+        (rebuild(parts, bytes), self.kind_outcome())
+    }
+
+    /// What the diagnostic says for a response this fill could not replace.
+    ///
+    /// A refresh that failed to store is still a `REFRESH`: the request did go to the origin because the entry was
+    /// stale, and an operator reading the header wants to know why the origin was reached, not whether the new copy
+    /// fitted.
+    fn kind_outcome(&self) -> Outcome {
+        match self.kind {
+            FillKind::Miss => Outcome::Miss,
+            FillKind::Refresh => Outcome::Refresh,
+        }
     }
 
     /// Turn a response's head and body into an entry, or say why it is not storable.
@@ -507,6 +1078,26 @@ fn not_modified(entry: &Entry, request_headers: &hyper::HeaderMap) -> bool {
     };
     // Not newer than what the client has, so it is the same representation.
     modified <= since
+}
+
+/// Whether a status means the origin failed, for `stale-if-error`.
+/// RFC 5861 §4 permits a stale response when the origin "generates a server error", which RFC 9110 §15.6 defines as
+/// `500`, `502`, `503` and `504`. `501` and `505` are deliberately absent: they mean this server asked the origin
+/// something it does not implement, which a stale copy would hide rather than survive — and a `501` from a
+/// misconfigured backend would then be served as a working page for as long as the window lasts.
+fn is_origin_failure(status: u16) -> bool {
+    matches!(status, 500 | 502 | 503 | 504)
+}
+
+/// Write the diagnostic header onto a finished response.
+///
+/// **Inserted, not appended**, so a response carrying its own copy of the name — an application that happened to
+/// emit one, or a value stored before this was turned on — cannot end up with two values and an ambiguous reading.
+fn stamp(response: &mut Response<ResponseBody>, outcome: Outcome) {
+    let name = HeaderName::from_static(DIAGNOSTIC_HEADER);
+    response
+        .headers_mut()
+        .insert(name, HeaderValue::from_static(outcome.as_str()));
 }
 
 /// The response's own `Vary` fields plus the policy's, canonicalised and de-duplicated.

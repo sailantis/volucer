@@ -28,3 +28,8 @@ hyper = { version = "1", default-features = false }
 # One line per eviction storm and per refused fill is the only way an operator learns a pool is too
 # small; nothing here logs on the hit path.
 tracing.workspace = true
+# **`sync` and `time` only**, and both are the collapse's: a [`volucer_cache::collapse::Collapse`] is a
+# `Semaphore` per in-flight fill and a waiter puts a `timeout` around it. Nothing in this crate touches a
+# socket, a file or a task, so `rt` is deliberately absent — a store that could spawn would be a store that
+# could decide something on its own.
+tokio = { version = "1", features = ["sync", "time"] }

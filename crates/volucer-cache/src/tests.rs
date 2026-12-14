@@ -1017,8 +1017,12 @@ fn a_scrape_republishes_totals_rather_than_adding_them_again() {
     store
         .insert(&variant, entry(100, Duration::from_secs(60)), now)
         .expect("it fits");
-    let _ = store.lookup(&variant, now);
-    let _ = store.lookup(&key("/absent"), now);
+    // **The outcomes are the request path's decision, not the shard's**, so a test standing in for a request records
+    // them itself. `lookup` still moves the shard's own counters, which is what `PoolStats::hits` is for and what the
+    // published series deliberately does *not* use: a refresh finds an entry and is not answered from it, so a ratio
+    // built from shard hits would flatter the cache.
+    store.count_outcome(crate::metrics::Result::Hit);
+    store.count_outcome(crate::metrics::Result::Miss);
 
     let pools = crate::pools::Pools::for_test("test", Arc::clone(&store));
     let registry = volucer_metrics::Registry::new();
@@ -1072,4 +1076,156 @@ fn an_entry_whose_policy_permits_stale_survives_its_expiry_in_the_store() {
         .lookup(&variant, now + Duration::from_secs(61))
         .is_hit());
     assert_eq!(store.len(), 0, "and its bytes go with it");
+}
+
+/// The outcome labels are a closed set, and their numeric encoding is what [`Report`](volucer_http) carries across an
+/// `await` — so the two directions of the mapping must agree.
+#[test]
+fn the_outcome_number_and_its_label_are_the_same_closed_set() {
+    use crate::metrics::Result;
+    for outcome in [
+        Result::Hit,
+        Result::Miss,
+        Result::Stale,
+        Result::StaleIfError,
+        Result::Revalidated,
+        Result::Bypass,
+    ] {
+        assert_eq!(
+            Result::from_number(outcome.number()),
+            Some(outcome),
+            "a number that round-trips to a different outcome would record the wrong counter"
+        );
+        assert_ne!(
+            outcome.number(),
+            0,
+            "zero is the \"not counted\" sentinel, so no outcome may claim it"
+        );
+    }
+    assert_eq!(
+        Result::from_number(0),
+        None,
+        "zero is a request nothing counted, not an outcome"
+    );
+}
+
+#[test]
+fn the_stale_and_collapse_counters_tell_the_two_situations_apart() {
+    // Two stale causes that mean opposite things must not be one number: a `while_revalidate` serve is a busy site
+    // working, and an `if_error` serve is an outage nobody was paged for. A dashboard that merged them would hide the
+    // second inside the first.
+    let store = Store::new(&plan(64 * 1024, 8 * 1024, CacheEviction::Lru));
+    store.count_stale(StaleCause::WhileRevalidate);
+    store.count_stale(StaleCause::WhileRevalidate);
+    store.count_stale(StaleCause::IfError);
+    store.count_outcome(crate::metrics::Result::Revalidated);
+    store.count_collapse(crate::collapse::Waited::Joined);
+    store.count_collapse(crate::collapse::Waited::TimedOut);
+    // A request that found nothing in flight is neither a collapse nor a timeout.
+    store.count_collapse(crate::collapse::Waited::NotFilling);
+
+    let stats = store.stats();
+    assert_eq!(
+        stats
+            .stale_while_revalidate
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        stats
+            .stale_if_error
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        stats
+            .revalidations
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        stats.collapsed.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        stats
+            .collapse_timeouts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn a_pool_reports_the_fills_it_has_in_flight() {
+    // The gauge a slow deployment is diagnosed with. It reads the pool's own registry rather than a process-wide
+    // counter, so a site in its own pool sees only its own fills.
+    let store = Store::new(&plan(64 * 1024, 8 * 1024, CacheEviction::Lru));
+    assert_eq!(store.filling(), 0);
+    let flight = store.collapse().try_own(b"a key").expect("an owner");
+    assert_eq!(store.filling(), 1);
+    assert_eq!(store.lock_wait(), Duration::from_secs(1));
+    drop(flight);
+    assert_eq!(
+        store.filling(),
+        0,
+        "dropping the guard must release the key"
+    );
+}
+
+#[test]
+fn the_outcomes_partition_traffic_and_a_refresh_is_not_a_hit() {
+    // **The invariant a hit ratio depends on**, and the reason the published series is not the shard's own `hits`
+    // counter. A refresh finds an entry in the store — so `Store::lookup` counts a hit — and is *not* answered from
+    // it: the request reached a backend. A ratio computed from shard hits would count it twice over, once as a hit
+    // and once as the revalidation it actually was, and a deployment whose pages are always stale would report a
+    // healthy hit rate.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let variant = key("/stale");
+    store
+        .insert(&variant, entry(100, Duration::from_secs(1)), now)
+        .expect("it fits");
+    // Ten lookups of a live entry: the shard sees ten hits.
+    for _ in 0..10 {
+        let _ = store.lookup(&variant, now);
+    }
+    assert_eq!(
+        store
+            .stats()
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed),
+        10
+    );
+
+    // The request path records what each request actually got. Six were served from the entry, three were refreshes
+    // and one was a cold miss — so a caller computing `hit / (hit + miss + ...)` gets 0.6, not 1.0.
+    for _ in 0..6 {
+        store.count_outcome(crate::metrics::Result::Hit);
+    }
+    for _ in 0..3 {
+        store.count_outcome(crate::metrics::Result::Revalidated);
+    }
+    store.count_outcome(crate::metrics::Result::Miss);
+
+    let pools = crate::pools::Pools::for_test("test", Arc::clone(&store));
+    let registry = volucer_metrics::Registry::new();
+    crate::metrics::describe(&registry);
+    pools.publish_metrics(&registry);
+    let page = registry.render();
+
+    assert!(
+        page.contains("volucer_cache_lookup_total{pool=\"test\",result=\"hit\"} 6"),
+        "a hit is a request answered from an entry, and only six of the ten were: {page}"
+    );
+    assert!(
+        page.contains("volucer_cache_lookup_total{pool=\"test\",result=\"revalidated\"} 3"),
+        "every refresh reached a backend and is counted as a revalidation: {page}"
+    );
+    assert!(
+        page.contains("volucer_cache_lookup_total{pool=\"test\",result=\"miss\"} 1"),
+        "{page}"
+    );
+    // Ten requests, ten outcomes: the partition is complete, which is what makes the ratio meaningful.
+    let total: u64 = [6, 3, 1].iter().sum();
+    assert_eq!(total, 10, "the outcomes must account for every request");
 }

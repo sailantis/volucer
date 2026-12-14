@@ -883,3 +883,69 @@ status_codes = [200, 301]
         "a deny-list refuses only the statuses it names"
     );
 }
+
+#[test]
+fn the_diagnostic_header_is_off_by_default_and_server_only() {
+    // Off by default: a cache must not announce itself on every public response. Server-only because it is a
+    // statement about the deployment rather than about one site's policy, and a key that parsed but was ignored
+    // would be exactly the silently-useless setting the cache's validation exists to refuse.
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+"#;
+    let config = Config::from_toml(text).expect("a minimal cache table parses");
+    config.validate().expect("and validates");
+    let cache = crate::cache::SiteCache::from_config(&config).expect("it resolves");
+    let site = cache
+        .for_site(crate::config::DEFAULT_SITE_KEY)
+        .expect("the default site has a policy");
+    assert!(!site.diagnostic, "the header is off unless asked for");
+
+    let on = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+diagnostic = true
+
+[sites.shop]
+hosts = ["shop.test"]
+document_root = "/srv/shop"
+"#;
+    let config = Config::from_toml(on).expect("diagnostic parses");
+    config.validate().expect("and validates");
+    let cache = crate::cache::SiteCache::from_config(&config).expect("it resolves");
+    for name in [crate::config::DEFAULT_SITE_KEY, "shop"] {
+        let site = cache.for_site(name).expect("every site has a policy");
+        assert!(
+            site.diagnostic,
+            "{name} must inherit the deployment's answer, because a site cannot state its own"
+        );
+    }
+
+    let refused = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[sites.shop]
+hosts = ["shop.test"]
+document_root = "/srv/shop"
+
+[sites.shop.cache]
+diagnostic = true
+"#;
+    let error = Config::from_toml(refused)
+        .expect_err("a site may not state the diagnostic")
+        .to_string();
+    assert!(
+        error.contains("sites.shop.cache.diagnostic is not a site key"),
+        "the refusal must name the key and the site: {error}"
+    );
+}

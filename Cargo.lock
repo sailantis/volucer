@@ -2203,6 +2203,7 @@ dependencies = [
  "bytes",
  "httpdate",
  "hyper",
+ "tokio",
  "tracing",
  "volucer-core",
  "volucer-metrics",

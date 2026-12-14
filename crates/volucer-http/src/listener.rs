@@ -3404,6 +3404,7 @@ async fn handle_over(
     let referer = active.then(|| header_str(request.headers(), "referer").map(str::to_owned));
 
     let mut hsts: Option<volucer_core::config::HstsPolicy> = None;
+    let cache_report = cache_path::Report::new();
     // **The method, before `prepare` consumes the request.** A `HEAD` must be answered with the header section and
     // no body on every transport, and only HTTP/1.1 enforces that for us: `hyper`'s h1 role drops the frames itself
     // (`proto/h1/role.rs`), and its h2 role does not — it forwards every data frame the body produces. So a `HEAD`
@@ -3425,6 +3426,7 @@ async fn handle_over(
         local,
         cleartext,
         &mut hsts,
+        &cache_report,
         &mut resolved_error_pages,
         // The request's identity, taken in `handle` before anything could fail. Passed rather than
         // recomputed: a second `begin` would mint a second span id, and the header a backend
@@ -3547,6 +3549,13 @@ async fn handle_over(
     if head_request {
         response = discard_body(response);
     }
+
+    // **The cache's word, when this deployment asked for one.** Written here for the same reason
+    // `Strict-Transport-Security` and the id echo are: this is the one point every response passes through, so the
+    // word reaches a redirect, a static file, a worker's answer, a relayed body, a gRPC reply and an error page alike.
+    // A response the cache already spoke for keeps that word; every other one is settled from what the request
+    // recorded, and a request that recorded nothing is `UNCACHED` — the honest answer rather than an absent header.
+    cache_report.finish(&mut response);
 
     // The server span, when a `[telemetry]` table asked for one. **After the id echo and before the
     // access log**, so the exported span's status is the one the client sees — the same value the
@@ -3823,6 +3832,10 @@ async fn prepare(
     local: Option<std::net::IpAddr>,
     cleartext: bool,
     hsts: &mut Option<volucer_core::config::HstsPolicy>,
+    // This request's cache outcome and diagnostic header, filled in as each becomes known. A shared handle
+    // beside `hsts` and for the same reason: the header has to reach the response `handle_over` returns,
+    // including the ones built from an `Err`, and `handle_over` is the one point every response passes through.
+    report: &cache_path::Report,
     // Which site answered **and the generation it was resolved from**, filled in as soon as it is
     // known, for the same reason `hsts` is a parameter rather than a return value: `handle` renders
     // the errors this function returns as `Err`, and a 404 a *site* produced has to be the page that
@@ -4075,7 +4088,22 @@ async fn prepare(
     // The decision is computed from the request alone — method, path, host, headers — so it does not depend on which
     // producer answers. That is what lets one rule set govern a worker, a FastCGI pool and an `upstream` origin
     // identically, and why the static layer is the only producer with a condition of its own (`allow_static`).
-    let (cached, cache_fill) = cache_path::lookup(
+    //
+    // **Awaited, because request collapse waits here.** A miss joins an in-flight fill of the same key for at most
+    // the pool's `lock_wait`, and that wait is the only place in this path where a request can be held on the cache's
+    // behalf — bounded, and failing open to the origin, which is what makes it an optimisation rather than a
+    // dependency.
+    // **The pool and the header's policy are taken here, before the lookup.** Both are properties of the site, so a
+    // request answered by a route redirect or by a file the policy refuses is counted and stamped like any other —
+    // and neither of those reaches the lookup at all, which is exactly why this cannot be decided there.
+    report.attach(state.pools().for_site(&site.name).cloned());
+    if state
+        .site_cache(&site.name)
+        .is_some_and(|policy| policy.diagnostic)
+    {
+        report.enable();
+    }
+    let decision = cache_path::lookup(
         state.site_cache(&site.name),
         state.pools(),
         &site.name,
@@ -4086,10 +4114,13 @@ async fn prepare(
         parts.uri.path(),
         parts.uri.query().unwrap_or(""),
         &parts.headers,
-    );
-    if let Some(response) = cached {
+        report,
+    )
+    .await;
+    if let Some(response) = decision.served {
         return Ok(response);
     }
+    let cache_fill = decision.fill;
 
     if serves_files {
         let static_request = static_files::Request {
@@ -4244,6 +4275,14 @@ async fn prepare(
                 let status = status_u16(&response);
                 Ok(fill.store(response, status, &cache_headers).await)
             }
+            // **The origin could not be reached at all.** RFC 5861 §4's other half: `stale-if-error` covers a
+            // connection failure as well as a `5xx`, and this is where that arrives — before any response exists,
+            // so there is nothing for `store` to have been given. The entry the lookup carried is the answer, and
+            // if it has aged out of its window the origin's failure stands.
+            (Err(failure), Some(fill)) => match fill.stale_on_failure() {
+                Some(stale) => Ok(stale),
+                None => Err(failure),
+            },
             (response, _) => response,
         };
     }

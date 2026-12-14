@@ -1068,10 +1068,19 @@ and the store implements the two primitives they need, but no route or command r
 that lands, `max_ttl` and a restart are the only ways to retire an entry — which is worth knowing before
 giving a page an hour-long lifetime.
 
-**Nothing in this release collapses concurrent requests either.** Ten simultaneous requests for a page
-that is not cached will all reach the backend, and nine of the ten fills will be discarded as the next
-one replaces them. That is a stampede, and it is the next phase; the honest mitigation until then is a
-lifetime long enough that a burst is rare.
+**A burst is collapsed, and the burst is bounded.** Ten simultaneous requests for an uncached page produce
+one backend request: the first becomes the fill owner and the other nine wait for it, for at most the
+pool's `lock_wait`, then re-check. A wait that expires asks the backend too, because a cache must not be
+able to make a site unavailable — so `lock_wait` is the knob between "one backend request" and "no request
+ever waits on another", and `"0s"` chooses the second. `volucer_cache_collapse_total` with
+`outcome="timeout"` is the reading that says a slow backend is exceeding the wait.
+
+**A stale copy may be served, briefly, and the reason is worth checking before an alert.** An entry past
+its lifetime but inside `stale_while_revalidate` is served immediately while one request refreshes it, which
+is the intended behaviour of a busy site. An entry served inside `stale_if_error` means the backend returned
+`500`/`502`/`503`/`504` or could not be reached at all — the site is serving an older page rather than an
+error, and the two are separate series precisely so the second one can be alerted on.
+
 
 A cache never makes a site unavailable: a storage failure, an expired collapse wait or an entry too
 large to hold is an ordinary origin request, and the failure is counted rather than surfaced.

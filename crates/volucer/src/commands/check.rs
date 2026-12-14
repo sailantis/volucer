@@ -1288,6 +1288,14 @@ pub(crate) fn check(
                 "not cached (allow_static is off, and the filesystem path is unchanged)"
             }
         );
+        println!(
+            "      diagnostic:      {}",
+            if policy.diagnostic {
+                "X-Volucer-Cache is written on every response (diagnostic = true)"
+            } else {
+                "off (no response says whether it was cached)"
+            }
+        );
         let mut key = Vec::new();
         key.push(if policy.key.include_host {
             "host"

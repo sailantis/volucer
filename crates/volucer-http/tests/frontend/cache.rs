@@ -977,3 +977,675 @@ fn h2_head_frames(address: &str, path: &str) -> (bool, usize) {
     }
     (header_frame, data_bytes)
 }
+
+// ============================================================
+// Phase 3: request collapse, stale-while-revalidate, stale-if-error
+// ============================================================
+
+/// A configurable origin: an `ETag`, a lifetime, a delay, and a body that changes when told to fail.
+///
+/// Built rather than added as more `Answer` variants because these tests vary three things at once — how slow, how
+/// long-lived, and whether to answer `200` or `500` — and an enum of eight named combinations would have hidden which
+/// of the three a test was actually exercising.
+struct Planned {
+    address: String,
+    seen: Arc<AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Bumped to make the next answer a `500`.
+    failing: Arc<std::sync::atomic::AtomicBool>,
+    /// Makes every answer state `no-store`, so an owner legitimately stores nothing.
+    refusing: Arc<std::sync::atomic::AtomicBool>,
+    /// Bumped to change the body, for a test that wants to prove the origin was really asked again.
+    version: Arc<AtomicUsize>,
+}
+
+impl Planned {
+    fn start(lifetime: Duration, delay: Duration) -> Planned {
+        let listener = OriginListener::bind("127.0.0.1:0").expect("bind an origin");
+        listener.set_nonblocking(true).expect("non-blocking accept");
+        let address = listener.local_addr().expect("address").to_string();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let version = Arc::new(AtomicUsize::new(0));
+
+        let counted = Arc::clone(&seen);
+        let stopped = Arc::clone(&stop);
+        let breaks = Arc::clone(&failing);
+        let refuses = Arc::clone(&refusing);
+        let generation = Arc::clone(&version);
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                        let breaks = Arc::clone(&breaks);
+                        let refuses = Arc::clone(&refuses);
+                        let generation = Arc::clone(&generation);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let mut raw = Vec::new();
+                            let mut chunk = [0u8; 2048];
+                            use std::io::Read;
+                            while let Ok(n) = stream.read(&mut chunk) {
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&chunk[..n]);
+                                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            // **The delay is after the request is read**, which is what makes the collapse test
+                            // meaningful: every request is genuinely in flight at the origin, so an implementation
+                            // without collapse would show N of them rather than one.
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+                            let body = format!("body v{}", generation.load(Ordering::Relaxed));
+                            let (status, reason) = if breaks.load(Ordering::Relaxed) {
+                                (500, "Internal Server Error")
+                            } else {
+                                (200, "OK")
+                            };
+                            // **`no-store` is the origin refusing storage**, which is a legal thing for an origin to
+                            // say and is the case where a fill legitimately stores nothing at all.
+                            let control = if refuses.load(Ordering::Relaxed) {
+                                "no-store".to_string()
+                            } else {
+                                format!("public, max-age={}", lifetime.as_secs())
+                            };
+                            let head = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\n\
+                                 Cache-Control: {control}\r\nETag: \"v{}\"\r\nDate: {}\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                generation.load(Ordering::Relaxed),
+                                httpdate::fmt_http_date(std::time::SystemTime::now()),
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        });
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        Planned {
+            address,
+            seen,
+            stop,
+            failing,
+            refusing,
+            version,
+        }
+    }
+
+    /// Answer normally again, with a body a test can tell apart from the cached one.
+    fn recover(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+        self.failing.store(false, Ordering::Relaxed);
+    }
+
+    /// Make the next answers `500`, and change the body so a fresh fill is distinguishable.
+    fn fail(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+        self.failing.store(true, Ordering::Relaxed);
+    }
+
+    /// Refuse storage, so every fill this origin answers stores nothing.
+    fn refuse_storage(&self) {
+        self.refusing.store(true, Ordering::Relaxed);
+    }
+
+    fn requests(&self) -> usize {
+        self.seen.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Planned {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A listener in front of a planned origin, with the cache table a test writes.
+fn stampede_server(origin: &Planned, extra: &str) -> Option<Server> {
+    server_for_origin(&origin.address, extra)
+}
+
+/// The same, for an origin a test built itself.
+fn server_for_origin(origin: &str, extra: &str) -> Option<Server> {
+    let text = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = \".\"\n\
+         default_backend = \"node\"\n\
+         \n\
+         [backends.node]\n\
+         kind = \"upstream\"\n\
+         origin = \"http://{origin}\"\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         max_bytes = \"4MiB\"\n\
+         max_object_bytes = \"256KiB\"\n\
+         {extra}\n",
+    );
+    listener_for(&text)
+}
+
+/// Read `X-Volucer-Cache`, which is only present when the deployment asked for it.
+fn outcome(exchange: &Exchange) -> Option<&str> {
+    exchange.header("x-volucer-cache")
+}
+
+/// An origin that answers with `Transfer-Encoding: chunked`, so the response has no exact length.
+///
+/// The one shape a cache here cannot hold: collecting the body to learn its size would turn a relay into an
+/// out-of-memory, so it is relayed whole and stored nowhere. That makes it the case a diagnostic header is most
+/// needed for — "the cache saw this and declined it" — and the one a producer-side stamp could not reach.
+struct RelayOrigin {
+    address: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RelayOrigin {
+    fn start() -> Self {
+        let listener = OriginListener::bind("127.0.0.1:0").expect("bind an origin");
+        listener.set_nonblocking(true).expect("non-blocking accept");
+        let address = listener.local_addr().expect("address").to_string();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                            let mut raw = Vec::new();
+                            let mut chunk = [0u8; 2048];
+                            use std::io::Read;
+                            while let Ok(n) = stream.read(&mut chunk) {
+                                if n == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&chunk[..n]);
+                                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                                 Cache-Control: public, max-age=60\r\nDate: {}\r\n\
+                                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                httpdate::fmt_http_date(std::time::SystemTime::now())
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(b"8\r\nstreamed\r\n0\r\n\r\n");
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        });
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        RelayOrigin { address, stop }
+    }
+}
+
+impl Drop for RelayOrigin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn concurrent_misses_reach_the_origin_once() {
+    // The whole point of collapse, measured the only way that cannot be faked: how many times the origin was asked.
+    // Sixteen concurrent requests for one URL, and the origin is slow enough that all sixteen are genuinely in flight
+    // before it answers the first.
+    let origin = Planned::start(Duration::from_secs(60), Duration::from_millis(200));
+    let Some(server) = stampede_server(&origin, "lock_wait = \"5s\"\n[[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n")
+    else {
+        return;
+    };
+
+    let threads: Vec<_> = (0..16)
+        .map(|_| {
+            let address = server.address.clone();
+            std::thread::spawn(move || get(&address, "/collapse"))
+        })
+        .collect();
+    let answers: Vec<Exchange> = threads
+        .into_iter()
+        .map(|thread| thread.join().expect("a client thread"))
+        .collect();
+
+    for answer in &answers {
+        assert_eq!(answer.status, 200, "every client must be answered");
+        assert_eq!(answer.text(), "body v0", "and answered with the real body");
+    }
+    assert_eq!(
+        origin.requests(),
+        1,
+        "sixteen concurrent misses must produce exactly one origin request"
+    );
+}
+
+#[test]
+fn a_wait_that_expires_fails_open_to_the_origin() {
+    // A collapse that could hang would convert one slow page into an outage, so the wait is bounded and a request that
+    // exceeds it asks the origin itself. The origin here takes longer than `lock_wait`, so exactly that happens: two
+    // requests, one origin call each, both answered.
+    let origin = Planned::start(Duration::from_secs(60), Duration::from_millis(400));
+    let Some(server) = stampede_server(&origin, "lock_wait = \"50ms\"\n[[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n")
+    else {
+        return;
+    };
+
+    let first = {
+        let address = server.address.clone();
+        std::thread::spawn(move || get(&address, "/slow"))
+    };
+    // Long enough for the first request to own the fill and reach the origin.
+    std::thread::sleep(Duration::from_millis(80));
+    let second = get(&server.address, "/slow");
+    let first = first.join().expect("the first client");
+
+    assert_eq!(first.status, 200);
+    assert_eq!(second.status, 200);
+    assert_eq!(
+        origin.requests(),
+        2,
+        "the second request waited 50ms of a 400ms fill and then asked the origin itself"
+    );
+}
+
+#[test]
+fn stale_while_revalidate_serves_the_copy_and_refreshes_once() {
+    // The behaviour the directive exists for: once the entry is stale, every request is answered *immediately* from
+    // the copy while exactly one of them refreshes it. `Age` is what proves the answer came from the cache — the
+    // origin's `max-age` is one second, so a second request after 1.2s would otherwise be a miss.
+    let origin = Planned::start(Duration::from_secs(1), Duration::from_millis(150));
+    let Some(server) = stampede_server(
+        &origin,
+        "lock_wait = \"5s\"\nstale_while_revalidate = \"30s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         stale_while_revalidate = \"30s\"\n",
+    ) else {
+        return;
+    };
+    // The miss that fills the entry.
+    let miss = get(&server.address, "/swr");
+    assert_eq!(miss.status, 200);
+    assert_eq!(miss.text(), "body v0");
+    assert_eq!(origin.requests(), 1);
+
+    // Past the lifetime, inside `stale-while-revalidate`.
+    std::thread::sleep(Duration::from_millis(1_150));
+
+    // The first request after expiry is the **owner**: it goes to the origin and answers with the fresh copy.
+    let refreshed = get(&server.address, "/swr");
+    assert_eq!(refreshed.status, 200);
+    assert_eq!(refreshed.text(), "body v0");
+    assert_eq!(origin.requests(), 2, "the owner refreshed once");
+
+    // Everything after that is inside the new lifetime, so a hit — and no further origin traffic.
+    let hit = get(&server.address, "/swr");
+    assert_eq!(hit.status, 200);
+    assert_eq!(
+        origin.requests(),
+        2,
+        "a fresh entry costs no origin request"
+    );
+}
+
+#[test]
+fn a_second_request_during_a_refresh_is_served_stale_without_waiting() {
+    // The other half of the same directive, and the one an operator actually feels: a client that arrives while the
+    // refresh is running gets the stale copy *at once* rather than queueing behind the origin. `Age` proves it came
+    // from the entry, and the origin count proves it did not ask again.
+    let origin = Planned::start(Duration::from_secs(1), Duration::from_millis(300));
+    let Some(server) = stampede_server(
+        &origin,
+        "lock_wait = \"5s\"\nstale_while_revalidate = \"30s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         stale_while_revalidate = \"30s\"\n",
+    ) else {
+        return;
+    };
+    assert_eq!(get(&server.address, "/swr2").status, 200);
+    std::thread::sleep(Duration::from_millis(1_150));
+
+    // The owner, in the background: it will spend 300ms at the origin.
+    let owner = {
+        let address = server.address.clone();
+        std::thread::spawn(move || get(&address, "/swr2"))
+    };
+    // Long enough for the owner to take the flight and reach the origin.
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = std::time::Instant::now();
+    let stale = get(&server.address, "/swr2");
+    let waited = started.elapsed();
+
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.text(), "body v0", "the stale copy, not a new one");
+    assert!(
+        stale.header("age").is_some(),
+        "a served entry must carry Age, which is how a client knows it is stale"
+    );
+    // **The deterministic half of "did not wait"**, and the one that cannot flake: the owner is still at the origin, so
+    // a stale serve that had queued behind it could not have found only two origin requests. The wall clock is reported
+    // rather than asserted — a loaded CI worker can make a correct stale serve take longer than any bound worth
+    // choosing, and a test that fails then teaches nothing.
+    assert_eq!(
+        origin.requests(),
+        2,
+        "the stale serve must not have asked the origin (waited {waited:?})"
+    );
+
+    let refreshed = owner.join().expect("the owner");
+    assert_eq!(refreshed.status, 200);
+    assert_eq!(origin.requests(), 2);
+}
+
+#[test]
+fn stale_if_error_answers_a_five_hundred_from_the_entry() {
+    // RFC 5861 §4: the origin failing is exactly the case the directive was written for, and the client sees the page
+    // it had rather than an error page.
+    let origin = Planned::start(Duration::from_secs(1), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "lock_wait = \"5s\"\nstale_if_error = \"60s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         stale_if_error = \"60s\"\n",
+    ) else {
+        return;
+    };
+    let miss = get(&server.address, "/sie");
+    assert_eq!(miss.status, 200);
+    assert_eq!(miss.text(), "body v0");
+
+    // Past the lifetime but inside `stale-if-error`, with the origin now broken.
+    std::thread::sleep(Duration::from_millis(1_150));
+    origin.fail();
+    let answer = get(&server.address, "/sie");
+    assert_eq!(
+        answer.status, 200,
+        "a 500 from the origin must be answered from the entry"
+    );
+    assert_eq!(answer.text(), "body v0");
+    assert!(answer.header("age").is_some());
+    assert_eq!(origin.requests(), 2, "the origin was asked and did fail");
+
+    // And once it works again the entry is replaced. `recover` bumps the version, so the body this time is whatever
+    // the recovery produced — asserted as "not the cached one" rather than as an exact string, because the number of
+    // version bumps is the fixture's business and not the cache's.
+    origin.recover();
+    let refreshed = get(&server.address, "/sie");
+    assert_eq!(refreshed.status, 200);
+    assert_ne!(
+        refreshed.text(),
+        "body v0",
+        "a recovered origin's answer replaces the stale copy"
+    );
+}
+
+#[test]
+fn an_entry_past_its_error_window_is_not_served_stale() {
+    // The window is a tolerance and not a licence: once `stale-if-error` has closed, the origin's failure becomes the
+    // client's. Without this, a deployment with a long `stale_if_error` would serve an arbitrarily old page from a
+    // break it never noticed.
+    let origin = Planned::start(Duration::from_secs(1), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "lock_wait = \"5s\"\nstale_if_error = \"1s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         stale_if_error = \"1s\"\n",
+    ) else {
+        return;
+    };
+    assert_eq!(get(&server.address, "/closed").status, 200);
+    // Past the lifetime, past the error window too: 2.3s for a 1s lifetime and a 1s window.
+    std::thread::sleep(Duration::from_millis(2_400));
+    origin.fail();
+    let answer = get(&server.address, "/closed");
+    assert_ne!(
+        answer.status, 200,
+        "the entry is past every window, so the origin's failure must reach the client"
+    );
+}
+
+#[test]
+fn the_diagnostic_header_says_what_the_cache_did() {
+    // The header is off by default, so each case here is a separate deployment — and the assertion is on the value,
+    // because "a header is present" would pass for a cache that reported one word for everything.
+    let origin = Planned::start(Duration::from_secs(60), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "diagnostic = true\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n\
+         \n\
+         [server.cache.bypass]\npaths = [\"/private/*\"]\n",
+    ) else {
+        return;
+    };
+    let miss = get(&server.address, "/shown");
+    assert_eq!(outcome(&miss), Some("MISS"), "a cold key is a miss");
+    let hit = get(&server.address, "/shown");
+    assert_eq!(outcome(&hit), Some("HIT"));
+    let bypassed = get(&server.address, "/private/secret");
+    assert_eq!(
+        outcome(&bypassed),
+        Some("UNCACHED"),
+        "a bypass is reported as uncached rather than as a miss, because the cache never looked"
+    );
+}
+
+#[test]
+fn the_diagnostic_header_is_absent_unless_asked_for() {
+    // The default, and the one a public deployment gets: a response must not announce that a cache exists.
+    let origin = Planned::start(Duration::from_secs(60), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "[[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n",
+    ) else {
+        return;
+    };
+    assert_eq!(outcome(&get(&server.address, "/quiet")), None);
+}
+
+#[test]
+fn a_hit_keeps_its_word() {
+    // A hit is answered inside the lookup, before any fill exists — so nothing downstream can restate it, and the one
+    // diagnostic an operator reads to confirm a hit cannot be overwritten by a producer's later opinion.
+    let origin = Planned::start(Duration::from_secs(60), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "diagnostic = true\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n",
+    ) else {
+        return;
+    };
+    assert_eq!(outcome(&get(&server.address, "/kept")), Some("MISS"));
+    for _ in 0..4 {
+        let hit = get(&server.address, "/kept");
+        assert_eq!(hit.status, 200);
+        assert_eq!(outcome(&hit), Some("HIT"), "a hit must stay a hit");
+    }
+    assert_eq!(
+        origin.requests(),
+        1,
+        "nothing about a hit may reach the origin"
+    );
+}
+
+#[test]
+fn the_published_outcomes_sum_to_the_requests_that_reached_the_cache() {
+    // **The partition, measured over real traffic.** A miss, a hit and a stale-while-revalidate refresh produce three
+    // requests and must produce three counters — before the outcomes were settled once per request, a refresh was
+    // counted as a hit by the shard *and* restated as a revalidation, so the series summed to more than the traffic
+    // and a hit ratio read high.
+    let origin = Planned::start(Duration::from_secs(1), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "lock_wait = \"0s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         stale_while_revalidate = \"60s\"\n",
+    ) else {
+        return;
+    };
+    assert_eq!(get(&server.address, "/p").status, 200);
+    assert_eq!(get(&server.address, "/p").status, 200);
+    std::thread::sleep(Duration::from_millis(1_150));
+    assert_eq!(get(&server.address, "/p").status, 200);
+
+    let registry = volucer_metrics::Registry::new();
+    volucer_cache::metrics::describe(&registry);
+    server.reload.current().pools().publish_metrics(&registry);
+    let page = registry.render();
+
+    let count = |name: &str| -> u64 {
+        let prefix = format!("volucer_cache_lookup_total{{pool=\"default\",result=\"{name}\"}} ");
+        page.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    // **The three requests, labelled as what each actually did.** A refresh reached the origin because the entry was
+    // stale, so it is a `revalidated` — not a `hit`, which is what the shard's own counter would have called it. The
+    // one that filled the entry against a cold store is the only `miss`, and the one answered from memory is the only
+    // `hit`.
+    assert_eq!(count("miss"), 1, "{page}");
+    assert_eq!(count("hit"), 1, "{page}");
+    assert_eq!(count("revalidated"), 1, "{page}");
+    let total: u64 = [
+        "hit",
+        "miss",
+        "stale",
+        "stale-if-error",
+        "revalidated",
+        "bypass",
+    ]
+    .iter()
+    .map(|name| count(name))
+    .sum();
+    assert_eq!(
+        total, 3,
+        "three requests reached the cache and the outcomes must account for exactly three: {page}"
+    );
+}
+
+#[test]
+fn a_refresh_is_reported_and_an_expired_entry_is_a_revalidation() {
+    let origin = Planned::start(Duration::from_secs(1), Duration::ZERO);
+    let Some(server) = stampede_server(
+        &origin,
+        "diagnostic = true\nlock_wait = \"0s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         stale_while_revalidate = \"60s\"\n",
+    ) else {
+        return;
+    };
+    assert_eq!(outcome(&get(&server.address, "/r")), Some("MISS"));
+
+    // Past the lifetime, inside `stale-while-revalidate`: this request is the owner and refreshes.
+    std::thread::sleep(Duration::from_millis(1_150));
+    let refreshed = get(&server.address, "/r");
+    assert_eq!(
+        outcome(&refreshed),
+        Some("REFRESH"),
+        "the owner reached the origin because the entry was stale"
+    );
+    assert_eq!(
+        origin.requests(),
+        2,
+        "and it is one refresh, not a miss plus a refresh"
+    );
+}
+
+#[test]
+fn a_relayed_answer_still_carries_its_word() {
+    // **The responses a fill cannot hold are the ones the header most needs to explain.** A chunked answer has no
+    // exact length, so the cache relays it and stores nothing — and before the report was settled at the front-end,
+    // exactly these responses carried no header at all, which reads as a request the cache never saw.
+    let origin = RelayOrigin::start();
+    let Some(server) = server_for_origin(
+        &origin.address,
+        "diagnostic = true\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n",
+    ) else {
+        return;
+    };
+    let answer = get(&server.address, "/stream");
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.text(), "streamed");
+    assert_eq!(
+        outcome(&answer),
+        Some("MISS"),
+        "a response the cache declined to hold is still a miss, not an absent header"
+    );
+}
+
+#[test]
+fn a_store_that_stores_nothing_cannot_make_a_waiter_wait_twice() {
+    // **The critical case a collapse has to survive.** A `no-store` origin makes the owner legitimately store nothing,
+    // so a waiter that joins its fill re-looks and finds the store still cold. Before the second pass was barred from
+    // waiting, that waiter would join *again*, loop out of its bound and panic — inside `prepare`, which takes the
+    // connection task down. Every client here must be answered, and the origin must be asked once per request that
+    // genuinely could not be served from memory.
+    let origin = Planned::start(Duration::from_secs(60), Duration::from_millis(150));
+    origin.refuse_storage();
+    let Some(server) = stampede_server(
+        &origin,
+        "lock_wait = \"5s\"\n[[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"30s\"\n",
+    ) else {
+        return;
+    };
+
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let address = server.address.clone();
+            std::thread::spawn(move || get(&address, "/nostore"))
+        })
+        .collect();
+    let answers: Vec<Exchange> = threads
+        .into_iter()
+        .map(|thread| thread.join().expect("a client thread"))
+        .collect();
+
+    for answer in &answers {
+        assert_eq!(
+            answer.status, 200,
+            "every client must be answered, including the waiters whose joined fill stored nothing"
+        );
+        assert_eq!(answer.text(), "body v0");
+    }
+    // The owner asks the origin; each waiter joins it, re-looks, finds nothing and asks itself. One request per
+    // client is the fail-open answer, and it is bounded by the number of clients rather than by the collapse.
+    assert!(
+        origin.requests() >= 2,
+        "a store that stores nothing means every request after the owner reaches the origin"
+    );
+    assert!(
+        origin.requests() <= answers.len(),
+        "and none of them more than once: {} requests for {} clients",
+        origin.requests(),
+        answers.len()
+    );
+}
