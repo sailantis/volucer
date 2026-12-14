@@ -405,7 +405,10 @@ It still does not justify forking Volucer, for three reasons that are about safe
   `attach` lands within 1.5% of `worker` at `c=384` (89,604 against 88,250), which is worth stating
   plainly rather than reading as a win for either: the two differ in boot model *and* in the fact
   that an `attach` child inherits a booted engine and an OPcache segment. **Neither closes the gap to
-  `embedded_language`, and that gap is the transport.**
+  `embedded_language`, and that gap is a *per-request* transport cost** — a distinction that only
+  became visible once somebody else's server was measured; see
+  [the Swoole control](#the-hop-is-per-request-not-per-process-a-control-measured-on-swooles-server)
+  below.
 
 #### The closest existing experiment to forking Volucer: `--serve`, and what it actually costs
 
@@ -487,6 +490,73 @@ in the master for its children to inherit it.
 
 RSS would have said the opposite for both forking arms, which is why it is not used here: summing
 resident pages over a tree of forks counts the interpreter and the OPcache segment once per child.
+
+#### The hop is per *request*, not per *process*: a control measured on Swoole's server
+
+Every arm above is this project's code, which means this section can show that *these* multi-process
+designs are slower but cannot separate "multi-process is slow" from "volucer's transport is slow".
+Swoole separates them, because it is a warm multi-process PHP server written by somebody else and
+packaged as an extension — `apt install php8.5-swoole`, no PHP build.
+
+Measured as three further arms in the same run, same application, same 59-byte body, same host and
+client, `c=384`:
+
+| arm | what the process model is | rps | vs ePHPm | cores | µs/req | PSS |
+|---|---|---:|---:|---:|---:|---:|
+| `embedded_language` (this backend) | interpreter inside the server | 157,271 | 1.013 | 9.09 | 57.8 | 64 MB |
+| Swoole `SWOOLE_PROCESS` | reactors `accept()`, **fd handed to a worker once per connection** | 158,932 | **1.024** | 8.04 | 50.6 | 78 MB |
+| ePHPm direct | no front, no hop | 155,236 | 1.000 | 10.78 | 69.4 | 169 MB |
+| Swoole `SWOOLE_BASE` | each worker `accept()`s and serves in-process | 151,140 | 0.974 | **4.92** | **32.6** | 78 MB |
+| Swoole `BASE` **behind volucer** | `kind = "upstream"` — one volucer hop per request | 110,001 | 0.709 | 9.27 | 84.3 | 122 MB |
+| `kind = "attach"` (this backend) | CLI supervisor forks, one transport round trip per request | 90,983 | 0.586 | 9.56 | 105.1 | 108 MB |
+| `kind = "worker"` (this backend) | one PHP process per slot, pipe round trip per request | 87,949 | 0.567 | 10.32 | 117.3 | 1,040 MB |
+
+Three things follow, and the second one cost this document a claim.
+
+**A warm multi-process server reaches `embedded_language` without an in-process interpreter.** 48
+ordinary forked PHP processes, `apt`-installed extension, 151k. So "the interpreter must live inside
+the server process" was never the reason `embedded_language` is fast, and a deployment that wants
+process isolation is not forced to accept half the throughput — provided it does not pay a
+per-request transport.
+
+**`SWOOLE_PROCESS` is not a per-request hop, and predicting that it would be was wrong.** Before
+measuring, the expectation recorded here was 90–110k, on the reasoning that `PROCESS` routes requests
+through the master like `worker` does. It measured 142–159k, level with `BASE`. The mechanism was then
+established rather than assumed: with a diagnostic entrypoint reporting `getmypid()`, **20 requests on
+one kept-alive connection were answered 20 times by the same worker**, in both modes. The master
+passes the connection's **file descriptor** to a worker once (`SCM_RIGHTS`) and the worker then serves
+that connection directly.
+
+So the variable is not "multi-process". It is **how many times a request crosses a process boundary**:
+
+| shape | boundary crossings per request |
+|---|---|
+| `embedded_language` | 0 |
+| Swoole `BASE` | 0 |
+| Swoole `PROCESS` | ~0 (one `SCM_RIGHTS` per *connection*; keep-alive makes that ~1 per 48 requests at 48 slots) |
+| `attach`, `worker`, `serve`, `serve-resident` | **1, on the measured path, for every request** |
+
+**The handover is not free, it is just not per-request.** `PROCESS` spends 7.7–8.1 cores where `BASE`
+spends 4.7–5.1 for the same rate — about 60% more CPU — because reactor threads and the handover are
+real work. `BASE` at 32.6 µs/req is the cheapest arm measured here, below `embedded_language`'s 57.8
+and less than half of ePHPm's 69.4. Its rate is capped by the front end's own overhead; its CPU is not.
+
+**And volucer's hop is more expensive than that handover.** `swoole-upstream` pays volucer's
+per-request hop on a `BASE` origin: 110k, 0.709 of direct, against the origin's own 151k. That is the
+same origin, the same application, the same bytes — and a 27% cut for being proxied. `attach` pays
+105.1 µs/req and `worker` 117.3, both far above `PROCESS`'s 50.6. **That is the actionable finding: a
+`worker` slot is not a cheap way to get isolation from this project — it is the most expensive
+per-request path measured on this rig, in CPU and in memory (1,040 MB, 8.4× `attach`).** A design that
+wanted both isolation and throughput would have to hand over a descriptor rather than relay a request,
+which is what Swoole does and what `attach` cannot (a PHP process cannot send a descriptor to another
+one — `ext/sockets` has no `SCM_RIGHTS`) and what `worker` does not.
+
+What this does **not** say: Swoole is not a candidate backend. A Swoole server owns its listening
+socket, so the volucer shape is `kind = "upstream"` — the `swoole-upstream` row — and that pays the hop
+like any other origin. The standalone rows are controls. Coroutines were disabled
+(`enable_coroutine => false`) so each worker answers one request at a time, matching `worker` and
+`attach`; with them on, this table would be measuring a different concurrency model. Full method,
+`meta.txt` and the raw TSV are in `volucer-competition/benchmarks/languages/hop/RESULTS-swoole.md`.
 
 #### Socket or pipe for `worker`: the preference this repository recorded does not reproduce
 
@@ -1298,6 +1368,13 @@ WebSocket endpoints are refused on this kind for a related reason: a lane execut
 returns it to the pool, so there is nothing holding a connection's state between frames.
 
 ### What the removed hop is worth, measured three times, and the last answer reversed the first two
+
+> **Re-measured since, on the rig this page's main table uses, and the answer is larger than the
+> 1.15 / 1.02 / 0.995 below.** Those three numbers come from a 12-core Xeon session where ePHPm alone
+> answered 42–45k; on the current rig it answers 155k and the same comparison separates the arms by
+> 1.75×. The *ordering* this section establishes held; the *magnitude* did not travel between hosts,
+> which is why every table here is read within a run. The current numbers and the mechanism are in
+> "The hop is per *request*, not per *process*" above.
 
 **First attempt (12-thread WSL2, throttled laptop) could not separate the arms** — `upstream` and
 this backend both sat at 11–15k rps while ePHPm alone answered 20–34k. That was dismissed as a bad

@@ -35,6 +35,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The hop's cost is per *request*, not per *process* — a control measured on Swoole's server, and
+  it refuted a claim this page was about to make.** Every other arm in `02-BACKENDS.md` is this
+  project's code, so the tables could show that *these* multi-process designs are slower but could not
+  separate "multi-process is slow" from "volucer's transport is slow". Three Swoole arms settle it,
+  measured in the same run and on the same application: `SWOOLE_BASE` (each worker `accept()`s and
+  serves in-process) **151,140 rps at 32.6 µs/req and 4.92 cores**, `SWOOLE_PROCESS` (reactors
+  `accept()`, hand the connection to a worker) **158,932 at 50.6 µs/req**, and `SWOOLE_BASE` behind
+  volucer `kind = "upstream"` **110,001 at 84.3 µs/req**. At `c=384` with `ephpm-direct` at 155,236
+  and `embedded_language` at 157,271.
+
+  **A warm multi-process PHP server reaches `embedded_language`'s throughput without an in-process
+  interpreter**, so "the interpreter must live inside the server" was never what made this backend
+  fast. And `SWOOLE_PROCESS` is not a per-request hop, which had been predicted at 90–110k before it
+  was measured: with a diagnostic entrypoint reporting `getmypid()`, **20 requests on one kept-alive
+  connection were answered 20 times by the same worker**, in both modes. The master passes the
+  connection's **file descriptor** once (`SCM_RIGHTS`); the worker then serves the connection
+  directly. `worker` relays *every request* over a pipe or socket. That is the whole difference:
+  ~0 boundary crossings per request against exactly one.
+
+  The handover is not free — `PROCESS` spends 7.7–8.1 cores where `BASE` spends 4.7–5.1 for the same
+  rate — it is just not per request. So the ordering this page already had is right and its stated
+  cause was too narrow: `attach` at 105.1 µs/req and `worker` at 117.3 are the most expensive
+  per-request paths measured here, and a proxied origin loses ~27% to volucer's front end on a server
+  that otherwise does 151k. Swoole is a control, not a candidate backend: its server owns the
+  listening socket, so the volucer shape is `kind = "upstream"` and pays the hop. Method, raw TSV and
+  `meta.txt` in `volucer-competition/benchmarks/languages/hop/RESULTS-swoole.md`.
+
 - **`--serve` now has a `resident` mode, and it is the default: one PHP request per child instead of
   one per HTTP request.** The per-request mode ran `php_request_startup()` → script →
   `php_request_shutdown()` for every request, so an application's bootstrap — autoload, framework
@@ -64,7 +91,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The language grid had `php-attach` and `php-upstream` but no `worker` backend arm and no
   `embedded_language` arm at all, which is why the numbers above could not be re-derived from this
   repository. The new harness serves one application over every shape — ePHPm direct, `worker`,
-  `attach`, both `--serve` modes and `embedded_language` — gates every arm on the response **bytes**
+  `attach`, both `--serve` modes, `embedded_language` and three Swoole controls — gates every arm on
+  the response **bytes**
   rather than a 200, puts
   `wrk` on a sibling VM, rotates the arm order per round, and prints each arm's own core count so an
   unsaturated cell is visible. Two independent harnesses agree on the shared arm to the request
