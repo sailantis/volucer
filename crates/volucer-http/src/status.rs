@@ -267,6 +267,17 @@ pub struct StatusServices {
     /// pool, which `workers` already encodes. `None` means the gate is permanently shut, which is what
     /// a listener built by a caller that never mentioned it gets.
     pub reset_gate: Option<Arc<WorkerResetGate>>,
+    /// The cache-control routes' implementation, or `None` to serve none of them.
+    ///
+    /// `None` exactly when the process has no HTTP cache configured — there is nothing to purge, and `GET /cache`
+    /// would be an empty object that looks like a cache holding nothing. Distinct from the gate, which answers "may a
+    /// caller reach it now"; this answers "is there anything to reach".
+    pub cache_control: Option<Arc<dyn CacheControl>>,
+    /// Which cache-control routes answer.
+    ///
+    /// Separated from [`StatusServices::cache_control`] for the reason `reset_gate` is separated from `workers`: a
+    /// reload may change `[status] allow` without dropping the handler.
+    pub cache_gate: Option<Arc<CacheControlGate>>,
 }
 
 impl Default for StatusServices {
@@ -280,6 +291,8 @@ impl Default for StatusServices {
             unavailable_status: 503,
             workers: None,
             reset_gate: None,
+            cache_control: None,
+            cache_gate: None,
         }
     }
 }
@@ -394,6 +407,432 @@ impl WorkerResetGate {
     pub fn set(&self, routes: WorkerGrant) -> WorkerGrant {
         *self.open.replace(routes)
     }
+}
+
+/// Whether each cache-control route answers at all.
+///
+/// **Its own gate rather than a field of [`WorkerGrant`]**, because it is a different surface with a different
+/// authority: a purge is not a lever on the process, it is a statement about what the process will serve next. The
+/// three methods are separable for the reason the worker three are — a deploy script that purges what it just
+/// published should not also be able to empty the cache — and `read` is separately grantable because an answer about
+/// pool occupancy is not a mutation at all.
+///
+/// **A cache route with no cache configured does not exist**, the same way `/workers` does not exist without a pool:
+/// its handler is `None`, and that is a different answer from "not granted".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheGrant {
+    /// `GET /cache` — pool names, bounds, occupancy and counters.
+    pub read: bool,
+    /// `POST /cache/purge` — invalidate one URL, every variant of it.
+    pub purge: bool,
+    /// `POST /cache/ban` and `POST /cache/clear` — invalidate by selector, and the whole namespace.
+    pub ban: bool,
+}
+
+impl CacheGrant {
+    /// Every route, which is what a grant of the whole namespace means.
+    pub const ALL: Self = CacheGrant {
+        read: true,
+        purge: true,
+        ban: true,
+    };
+
+    /// None, which is what a deployment that never wrote `[status] allow` gets.
+    pub const NONE: Self = CacheGrant {
+        read: false,
+        purge: false,
+        ban: false,
+    };
+
+    /// Whether any route exists.
+    pub fn any(self) -> bool {
+        self.read || self.purge || self.ban
+    }
+}
+
+/// The live [`CacheGrant`], in a form a reload can replace.
+///
+/// A separate gate from [`WorkerResetGate`] for the reason `CacheGrant` is a separate type: a reload may change
+/// either without the other, and one gate holding both would make every write to one a write to the other.
+#[derive(Debug)]
+pub struct CacheControlGate {
+    open: Swappable<CacheGrant>,
+}
+
+impl CacheControlGate {
+    /// A gate with these routes open.
+    pub fn open(routes: CacheGrant) -> Self {
+        CacheControlGate {
+            open: Swappable::new(routes),
+        }
+    }
+
+    /// A gate with no route, which is every deployment until one asks.
+    pub fn closed() -> Self {
+        CacheControlGate {
+            open: Swappable::new(CacheGrant::NONE),
+        }
+    }
+
+    /// Which routes answer right now.
+    pub fn routes(&self) -> CacheGrant {
+        *self.open.load()
+    }
+
+    /// Replace the granted routes, returning what they were.
+    #[must_use]
+    pub fn set(&self, routes: CacheGrant) -> CacheGrant {
+        *self.open.replace(routes)
+    }
+}
+
+/// The HTTP cache's control surface, behind the cache routes.
+///
+/// **Every method is infallible in the sense that matters**: a purge of a URL that was never cached is `0`, not an
+/// error, because "nothing to remove" is the answer rather than a failure. What each returns is the count it actually
+/// removed or marked, so the operation's answer is a fact rather than a claim.
+///
+/// The trait is here rather than in `volucer-server` because the cache is an HTTP front-end concern — unlike
+/// [`WorkerControl`], whose pools are built by the server and whose handle the listener only borrows.
+pub trait CacheControl: Send + Sync {
+    /// One entry per pool: its name, byte bound, occupancy and the counters an operator reads after a purge.
+    fn describe(&self) -> serde_json::Value;
+
+    /// Remove every variant of one URL.
+    ///
+    /// `soft` leaves the entry in place and makes the next request revalidate it, which is what
+    /// `[server.cache.purge] soft_purge = true` — or an explicit `"mode": "soft"` — asks for.
+    fn purge(&self, url: &str, soft: bool) -> CacheOutcome;
+
+    /// Remove every entry carrying one of `tags`.
+    fn ban_tags(&self, tags: &[String]) -> CacheOutcome;
+
+    /// Remove every entry whose path starts with one of `prefixes`.
+    fn ban_prefixes(&self, prefixes: &[String]) -> CacheOutcome;
+
+    /// Empty the HTTP cache namespace, across every pool.
+    ///
+    /// **Only this namespace**, never `volucer-kv`: the two are different stores with different lifetimes, and a
+    /// `cache.ban` grant is not authority over an application's sessions.
+    fn clear(&self) -> CacheOutcome;
+}
+
+/// What one invalidation did, as the routes and the CLI report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheOutcome {
+    /// How many entries the operation removed or marked.
+    pub matched: usize,
+    /// The invalidation generation the operation produced.
+    ///
+    /// Reported because it is the part a caller can act on: a fill already at the origin when this was raised will
+    /// refuse to publish, and the number is what correlates a purge with a `refused_total{reason="invalidated"}`
+    /// climb.
+    pub generation: u64,
+}
+
+impl CacheOutcome {
+    /// The JSON the status listener answers with.
+    ///
+    /// **No URL inventory and no object bodies**, which is the plan's rule: an operator needs to know that a purge
+    /// happened and how much it touched, and a body of URLs on a listener that is unauthenticated by default would be
+    /// a list of everything the deployment serves.
+    pub fn describe(&self, operation: &str, completion: &str) -> serde_json::Value {
+        serde_json::json!({
+            "operation": operation,
+            "matched": self.matched,
+            "generation": self.generation,
+            "completion": completion,
+        })
+    }
+}
+
+/// The `CacheControl` a status listener is built with, over the process's pools.
+///
+/// **`None` for an empty pool set**, which is the honest answer for a deployment that configured no cache: the
+/// surface does not exist, rather than existing and reporting nothing.
+pub struct PoolCacheControl {
+    pools: Arc<volucer_cache::Pools>,
+    /// Whether a purge marks rather than removes when the caller states no mode.
+    soft_purge: bool,
+}
+
+impl PoolCacheControl {
+    /// Build the control surface, or `None` when this deployment has no pools.
+    pub fn new(pools: &Arc<volucer_cache::Pools>, soft_purge: bool) -> Option<Self> {
+        pools.iter().next()?;
+        Some(PoolCacheControl {
+            pools: Arc::clone(pools),
+            soft_purge,
+        })
+    }
+}
+
+impl CacheControl for PoolCacheControl {
+    fn describe(&self) -> serde_json::Value {
+        let pools: Vec<serde_json::Value> = self
+            .pools
+            .iter()
+            .map(|(name, store)| {
+                let stats = store.stats();
+                serde_json::json!({
+                    "name": name,
+                    "entries": store.len(),
+                    "bytes": store.used_bytes(),
+                    "max_bytes": store.plan().max_bytes.as_usize(),
+                    "invalidation": store.invalidation(),
+                    // The counter an operator reads *after* a purge, which is the question a purge raises: did it work,
+                    // and did anything in flight get refused because of it.
+                    "refused_invalidated": stats
+                        .refused_invalidated
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                })
+            })
+            .collect();
+        serde_json::json!({ "pools": pools })
+    }
+
+    fn purge(&self, url: &str, soft: bool) -> CacheOutcome {
+        let Some(selector) = volucer_cache::UrlSelector::parse(url) else {
+            return CacheOutcome {
+                matched: 0,
+                generation: 0,
+            };
+        };
+        let (matched, generation) = self
+            .pools
+            .purge_selector(&selector, soft || self.soft_purge);
+        CacheOutcome {
+            matched,
+            generation,
+        }
+    }
+
+    fn ban_tags(&self, tags: &[String]) -> CacheOutcome {
+        let (matched, generation) = self.pools.ban_tags(tags);
+        CacheOutcome {
+            matched,
+            generation,
+        }
+    }
+
+    fn ban_prefixes(&self, prefixes: &[String]) -> CacheOutcome {
+        let (matched, generation) = self.pools.ban_prefixes(prefixes);
+        CacheOutcome {
+            matched,
+            generation,
+        }
+    }
+
+    fn clear(&self) -> CacheOutcome {
+        let (matched, generation) = self.pools.clear();
+        CacheOutcome {
+            matched,
+            generation,
+        }
+    }
+}
+
+/// The cache-control routes, for the methods the deployment granted.
+///
+/// `None` means "this path is not mine" and the caller falls through, exactly as [`worker_route`] does. A path this
+/// function owns but was not granted answers **404, not 403**: a route the file did not grant does not exist, and a
+/// 403 would tell a caller it does. That is the same rule the worker surface follows.
+///
+/// **The body is read before the purge runs**, because a purge names a URL and the URL travels in the JSON. The
+/// request is taken by value here; no route below reads a body, so nothing downstream depends on it.
+async fn cache_route(
+    method: &hyper::Method,
+    path: &str,
+    control: Option<&Arc<dyn CacheControl>>,
+    grant: CacheGrant,
+    request: Request<hyper::body::Incoming>,
+) -> Option<Response<Full<Bytes>>> {
+    let owned = matches!(
+        path,
+        CacheRoutes::PATH | CacheRoutes::PURGE | CacheRoutes::BAN | CacheRoutes::CLEAR
+    );
+    let Some(control) = control else {
+        // No cache configured: the surface does not exist. Not a 405 and not an empty object — a `GET /cache` that
+        // answered `{}` would look like a cache holding nothing rather than a deployment that caches nothing.
+        return owned.then(not_found);
+    };
+    if !owned {
+        return None;
+    }
+
+    if path == CacheRoutes::PATH {
+        if !grant.read {
+            return Some(not_found());
+        }
+        return Some(match *method {
+            hyper::Method::GET => json(StatusCode::OK, &control.describe()),
+            hyper::Method::HEAD => text(
+                StatusCode::OK,
+                String::new(),
+                "application/json; charset=utf-8",
+            ),
+            _ => method_not_allowed(),
+        });
+    }
+
+    // Every remaining route is a mutation, and a mutation is a `POST`. A `GET` on one is a 405 rather than a 404
+    // because the path does exist — just not for that method.
+    if *method != hyper::Method::POST {
+        return Some(method_not_allowed());
+    }
+    // A route that exists but was not granted is a 404, the same as one with no handler: the file did not open it, so
+    // it does not exist.
+    match path {
+        CacheRoutes::PURGE if !grant.purge => return Some(not_found()),
+        CacheRoutes::BAN | CacheRoutes::CLEAR if !grant.ban => return Some(not_found()),
+        _ => {}
+    }
+
+    let request_body = match read_json(request).await {
+        Ok(value) => value,
+        Err(reason) => return Some(bad_request(&reason)),
+    };
+
+    match path {
+        CacheRoutes::PURGE => {
+            let Some(url) = request_body.get("url").and_then(|value| value.as_str()) else {
+                return Some(bad_request(
+                    "a purge names the URL to invalidate, as {\"url\": \"https://example.test/page\"}",
+                ));
+            };
+            // **The mode is per operation**, which is what lets an operator override `soft_purge` for one call rather
+            // than editing the file and reloading. Absent means "whatever the deployment configured".
+            let soft = match request_body.get("mode").and_then(|value| value.as_str()) {
+                Some("soft") => true,
+                Some("hard") | None => false,
+                Some(other) => {
+                    return Some(bad_request(&format!(
+                        "a purge mode is \"soft\" or \"hard\", not {other:?}"
+                    )))
+                }
+            };
+            let outcome = control.purge(url, soft);
+            Some(json(
+                StatusCode::OK,
+                &outcome.describe(
+                    if soft { "purge (soft)" } else { "purge" },
+                    // Synchronous because it has already happened: the answer is only built after the store has been
+                    // walked, so a caller that receives it knows the entry is gone rather than that it soon will be.
+                    "synchronous",
+                ),
+            ))
+        }
+        CacheRoutes::BAN => {
+            let kind = request_body.get("kind").and_then(|value| value.as_str());
+            let values: Vec<String> = match request_body.get("values").and_then(|v| v.as_array()) {
+                Some(list) => list
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+                None => Vec::new(),
+            };
+            // A ban may name several at once, which is what a deploy script invalidating a category and a product
+            // together wants without two round trips.
+            let selectors: Vec<String> = request_body
+                .get("value")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .into_iter()
+                .chain(values)
+                .collect();
+            if selectors.is_empty() {
+                return Some(bad_request(
+                    "a ban names what to invalidate: {\"kind\": \"tag\", \"value\": \"product:7\"} or \
+                     {\"kind\": \"url-prefix\", \"value\": \"/products/\"}",
+                ));
+            }
+            let outcome = match kind {
+                Some("tag") => control.ban_tags(&selectors),
+                // **Literal prefixes, not patterns**, which is the plan's decision and the right one: an operator
+                // writes what they see in an access log, and no selector can be written that makes a ban cost more
+                // than the string comparison it is.
+                Some("url-prefix") => control.ban_prefixes(&selectors),
+                Some(other) => {
+                    return Some(bad_request(&format!(
+                        "a ban kind is \"tag\" or \"url-prefix\", not {other:?}"
+                    )))
+                }
+                None => {
+                    return Some(bad_request(
+                        "a ban names its kind: \"tag\" for a cache tag, \"url-prefix\" for a path prefix",
+                    ))
+                }
+            };
+            Some(json(
+                StatusCode::OK,
+                &outcome.describe(
+                    &format!("ban ({})", kind.unwrap_or_default()),
+                    "synchronous",
+                ),
+            ))
+        }
+        CacheRoutes::CLEAR => {
+            // A confirmation, because an accidental clear is the most expensive mistake on this surface: an
+            // unauthenticated request that emptied every pool would turn one typo into a thundering herd.
+            if request_body
+                .get("confirm")
+                .and_then(|value| value.as_bool())
+                != Some(true)
+            {
+                return Some(bad_request(
+                    "a clear empties every pool, so it must be confirmed: {\"confirm\": true}",
+                ));
+            }
+            Some(json(
+                StatusCode::OK,
+                &control.clear().describe("clear", "synchronous"),
+            ))
+        }
+        _ => Some(not_found()),
+    }
+}
+
+/// The paths the cache-control surface owns.
+struct CacheRoutes;
+
+impl CacheRoutes {
+    /// `GET /cache` — aggregate state.
+    const PATH: &'static str = "/cache";
+    /// `POST /cache/purge` — one URL, every variant.
+    const PURGE: &'static str = "/cache/purge";
+    /// `POST /cache/ban` — by tag or path prefix.
+    const BAN: &'static str = "/cache/ban";
+    /// `POST /cache/clear` — the whole namespace.
+    const CLEAR: &'static str = "/cache/clear";
+}
+
+/// Read a small JSON body, or say why it was refused.
+///
+/// **Bounded**, because a purge body is a URL and a mode: anything approaching a megabyte is a mistake or an attack
+/// rather than an invalidation, and buffering it to find out would be the memory exhaustion the bound exists to
+/// prevent. The cap is generous enough for a list of a hundred tags.
+async fn read_json(
+    request: Request<hyper::body::Incoming>,
+) -> std::result::Result<serde_json::Value, String> {
+    use http_body_util::BodyExt;
+    const LIMIT: usize = 64 * 1024;
+    let collected = match request.into_body().collect().await {
+        Ok(collected) => collected,
+        Err(err) => return Err(format!("the request body could not be read: {err}")),
+    };
+    let bytes = collected.to_bytes();
+    if bytes.len() > LIMIT {
+        return Err(format!(
+            "the request body is {} bytes, over the {LIMIT}-byte bound for a cache operation",
+            bytes.len()
+        ));
+    }
+    // **An empty body is an empty object**, not a parse error: a caller sending no body should read the same refusal
+    // as one sending `{}`.
+    if bytes.is_empty() {
+        return Ok(serde_json::Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_slice(&bytes).map_err(|err| format!("the request body is not JSON: {err}"))
 }
 
 /// The status listener, running on its own thread.
@@ -554,10 +993,15 @@ async fn answer(
 ) -> Response<Full<Bytes>> {
     // The path only, so `/metrics?x=1` is the same endpoint. A query string is how a scraper adds a
     // cache-buster, and treating it as a different path would answer 404 to a legitimate scrape.
-    let path = request.uri().path();
+    //
+    // **Owned**, because the cache routes need it after their body was taken — see the comment there.
+    let owned_path = request.uri().path().to_string();
+    let method = request.method().clone();
     // The query only, for the worker routes that take a target. Split here rather than in the route so
     // that a future route cannot accidentally see a scraper's cache-buster as a selector.
-    let query = request.uri().query();
+    let owned_query = request.uri().query().map(str::to_string);
+    let path = owned_path.as_str();
+    let query = owned_query.as_deref();
 
     // The worker routes are checked **before** the metrics path and before readiness, and only when
     // they were configured. Order rather than precedence: the three sets of paths do not overlap, but
@@ -579,12 +1023,37 @@ async fn answer(
         .as_ref()
         .map_or(WorkerGrant::NONE, |gate| gate.routes());
     if grant.any() {
-        if let Some(response) = worker_route(
-            request.method(),
-            path,
-            query,
-            services.workers.as_ref(),
-            grant,
+        if let Some(response) =
+            worker_route(&method, path, query, services.workers.as_ref(), grant).await
+        {
+            return response;
+        }
+    }
+
+    // **The cache surface is checked here**, before the read-only routes and before the method guard below.
+    //
+    // Its position relative to the worker routes is arbitrary — the two path sets do not overlap — but it must be
+    // *before* that guard, because `POST /cache/purge` is a `POST` and the guard answers every non-`GET` with a 405.
+    // A mutation route placed after it is a route that can never be reached, which is the mistake the guard's own
+    // comment records from a `POST /metrics`.
+    //
+    // **The request moves in**, because a purge names a URL and the URL is in the body. No route below reads a body,
+    // so nothing downstream depends on it; the branch is entered only for a deployment with a cache, which is why the
+    // move is safe to write here than to thread an `Option<body>` through five call sites.
+    let cache_grant = services
+        .cache_gate
+        .as_ref()
+        .map_or(CacheGrant::NONE, |gate| gate.routes());
+    if cache_grant.any() || services.cache_control.is_some() {
+        // **The path is rebuilt rather than borrowed**, because the request moves in. `cache_route` needs it and the
+        // body, and the body cannot be taken without consuming the request.
+        let cache_path = owned_path.clone();
+        if let Some(response) = cache_route(
+            &method,
+            &cache_path,
+            services.cache_control.as_ref(),
+            cache_grant,
+            request,
         )
         .await
         {
@@ -597,7 +1066,7 @@ async fn answer(
     // exposition — a request that appears to have worked, from a test that caught it. A guard that
     // runs after the first `return` in the function does not guard the paths that return.
 
-    if !matches!(request.method(), &hyper::Method::GET | &hyper::Method::HEAD) {
+    if !matches!(method, hyper::Method::GET | hyper::Method::HEAD) {
         return method_not_allowed();
     }
 

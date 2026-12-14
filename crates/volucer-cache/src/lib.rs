@@ -44,7 +44,7 @@ pub(crate) mod value;
 
 pub use collapse::{Collapse, Flight, Waited};
 pub use freshness::{age_value, Entry, EntryTiming, Freshness, StaleCause};
-pub use key::{hex, KeyRequest, MethodClass, PrimaryKey, VariantKey};
+pub use key::{hex, KeyRequest, MethodClass, PrimaryKey, UrlParts, UrlSelector, VariantKey};
 pub use metrics::Result;
 pub use pools::Pools;
 pub use store::{Eviction, Lookup, PoolStats, Refusal, Store};

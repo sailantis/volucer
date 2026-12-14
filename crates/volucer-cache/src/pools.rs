@@ -154,6 +154,60 @@ impl Pools {
         self.stores.values().map(|store| store.len()).sum()
     }
 
+    /// Remove every entry whose URL matches `selector` — or mark it stale, when `soft`.
+    ///
+    /// **Every pool is asked**, because a URL does not name a pool: the same path may be cached under two sites, and a
+    /// purge that searched only the one the operator was thinking of would leave the other serving the page they asked
+    /// to forget. The comparison is against the URL components each key carries, so nothing has to be reconstructed.
+    ///
+    /// Returns how many entries were removed or marked, and the newest generation.
+    pub fn purge_selector(&self, selector: &crate::key::UrlSelector, soft: bool) -> (usize, u64) {
+        let mut matched = 0;
+        let mut generation = 0;
+        for store in self.stores.values() {
+            matched += if soft {
+                store.expire_matching(selector)
+            } else {
+                store.purge_matching(selector)
+            };
+            generation = generation.max(store.invalidation());
+        }
+        (matched, generation)
+    }
+
+    /// Remove every entry carrying one of `tags`, across every pool.
+    pub fn ban_tags<S: AsRef<str>>(&self, tags: &[S]) -> (usize, u64) {
+        let mut matched = 0;
+        let mut generation = 0;
+        for store in self.stores.values() {
+            matched += store.ban_tags(tags);
+            generation = generation.max(store.invalidation());
+        }
+        (matched, generation)
+    }
+
+    /// Remove every entry whose path starts with one of `prefixes`, across every pool.
+    pub fn ban_prefixes<S: AsRef<str>>(&self, prefixes: &[S]) -> (usize, u64) {
+        let mut matched = 0;
+        let mut generation = 0;
+        for store in self.stores.values() {
+            matched += store.ban_prefixes(prefixes);
+            generation = generation.max(store.invalidation());
+        }
+        (matched, generation)
+    }
+
+    /// Empty every pool.
+    pub fn clear(&self) -> (usize, u64) {
+        let mut matched = 0;
+        let mut generation = 0;
+        for store in self.stores.values() {
+            matched += store.clear();
+            generation = generation.max(store.invalidation());
+        }
+        (matched, generation)
+    }
+
     /// Publish this process's cache numbers into the metric registry.
     ///
     /// Reads every counter once and writes one gauge per pool, which is what a scrape wants: a graph with a

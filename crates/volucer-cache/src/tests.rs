@@ -62,7 +62,6 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
         metadata: CachingMetadata::default(),
         lifetime,
         tags: Vec::new(),
-        path: Arc::from("/test"),
     }
 }
 
@@ -75,12 +74,26 @@ fn expired_entry(bytes: usize) -> Entry {
 }
 
 fn key(path: &str) -> VariantKey {
+    variant_key("<default>", "https", "example.test", path, "")
+}
+
+/// A key for one URL with a query string, which is a separate representation of the same path.
+fn key_with_query(path: &str, query: &str) -> VariantKey {
+    variant_key("<default>", "https", "example.test", path, query)
+}
+
+/// A key for one URL on a named host, which is a separate entry from the same path on another.
+fn key_with_host(path: &str, host: &str) -> VariantKey {
+    variant_key("<default>", "https", host, path, "")
+}
+
+fn variant_key(site: &str, scheme: &str, host: &str, path: &str, query: &str) -> VariantKey {
     let request = KeyRequest {
-        site: "<default>",
-        scheme: "https",
-        host: Some("example.test"),
+        site,
+        scheme,
+        host: Some(host),
         path,
-        query: "",
+        query,
         method: MethodClass::Get,
         generation: 1,
         rule: None,
@@ -1160,6 +1173,122 @@ fn the_stale_and_collapse_counters_tell_the_two_situations_apart() {
 }
 
 #[test]
+fn a_purge_matches_the_whole_url_and_leaves_a_different_query_alone() {
+    // **A purge names one URL**, and "one URL" means the query string too: `/page?lang=de` and `/page?lang=fr` are two
+    // representations, and purging one must not empty the other — otherwise a deployment with a language switch would
+    // lose every language because somebody invalidated one page.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let de = key_with_query("/page", "lang=de");
+    let fr = key_with_query("/page", "lang=fr");
+    let bare = key("/page");
+    for variant in [&de, &fr, &bare] {
+        store
+            .insert(variant, entry(100, Duration::from_secs(60)), now)
+            .expect("it fits");
+    }
+    assert_eq!(store.len(), 3);
+
+    let selector =
+        crate::key::UrlSelector::parse("https://example.test/page?lang=de").expect("parses");
+    assert_eq!(store.purge_matching(&selector), 1, "one representation");
+    assert_eq!(store.len(), 2, "the other language and the bare URL remain");
+    assert!(store.lookup(&fr, now).is_hit());
+    assert!(store.lookup(&bare, now).is_hit());
+}
+
+#[test]
+fn a_path_only_selector_purges_every_host_that_served_it() {
+    // **The common case from a shell**: an operator knows the path and not which of several names a visitor arrived
+    // on. A selector that omits the host matches any, which is the safe direction — the purge finds more than it
+    // needed rather than less.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let one = key_with_host("/page", "a.test");
+    let two = key_with_host("/page", "b.test");
+    for variant in [&one, &two] {
+        store
+            .insert(variant, entry(100, Duration::from_secs(60)), now)
+            .expect("it fits");
+    }
+    assert_eq!(store.len(), 2);
+
+    let selector = crate::key::UrlSelector::parse("/page").expect("parses");
+    assert_eq!(store.purge_matching(&selector), 2, "both hosts");
+
+    // And a selector that states a host purges only that one, which is the narrowing direction.
+    for variant in [&one, &two] {
+        store
+            .insert(variant, entry(100, Duration::from_secs(60)), now)
+            .expect("it fits");
+    }
+    let narrowed = crate::key::UrlSelector::parse("https://a.test/page").expect("parses");
+    assert_eq!(store.purge_matching(&narrowed), 1);
+    assert!(store.lookup(&two, now).is_hit(), "the other host survives");
+}
+
+#[test]
+fn a_selector_parses_an_absolute_url_and_a_path_alone() {
+    use crate::key::UrlSelector;
+    let absolute =
+        UrlSelector::parse("https://Example.TEST/products/7?currency=EUR").expect("parses");
+    assert_eq!(absolute.scheme.as_deref(), Some("https"));
+    assert_eq!(
+        absolute.host.as_deref(),
+        Some("example.test"),
+        "a host is case-insensitive and is lowercased, as a request's `Host` is compared the same way"
+    );
+    assert_eq!(absolute.path, "/products/7");
+    assert_eq!(absolute.query.as_deref(), Some("currency=EUR"));
+
+    let path_only = UrlSelector::parse("/products/7").expect("parses");
+    assert_eq!(path_only.scheme, None);
+    assert_eq!(path_only.host, None, "a bare path states no host");
+    assert_eq!(path_only.path, "/products/7");
+
+    assert_eq!(
+        UrlSelector::parse("https://example.test").map(|s| s.path),
+        Some("/".to_string()),
+        "a host alone names the root rather than nothing"
+    );
+    assert_eq!(
+        UrlSelector::parse(""),
+        None,
+        "an empty selector names nothing"
+    );
+    assert_eq!(
+        UrlSelector::parse("?a=1"),
+        None,
+        "a query alone names no path"
+    );
+}
+
+#[test]
+fn a_soft_selector_purge_marks_rather_than_removes() {
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let variant = key("/soft-url");
+    let mut soft = entry(100, Duration::from_secs(300));
+    soft.metadata.stale_while_revalidate = Some(Duration::from_secs(60));
+    store.insert(&variant, soft, now).expect("it fits");
+
+    let selector = crate::key::UrlSelector::parse("/soft-url").expect("parses");
+    assert_eq!(store.expire_matching(&selector), 1);
+    assert_eq!(store.len(), 1, "a soft purge keeps the entry");
+    match store.lookup(&variant, Instant::now()) {
+        Lookup::Hit(entry) => {
+            assert_eq!(entry.lifetime, Duration::ZERO);
+            assert_eq!(
+                entry.metadata.stale_while_revalidate,
+                Some(Duration::from_secs(60)),
+                "and the window survives, so the next request refreshes rather than waits"
+            );
+        }
+        Lookup::Miss => panic!("the entry must still be held"),
+    }
+}
+
+#[test]
 fn a_purge_refuses_a_fill_that_was_at_the_origin_when_it_landed() {
     // **The race a purge has to win.** A fill reads the store, goes to the origin, and a purge lands while it is
     // there: storing the answer anyway would undo the purge, and the operator who purged a page and then saw the old
@@ -1290,10 +1419,12 @@ fn a_url_prefix_ban_matches_the_path_and_not_the_whole_key() {
     // see.
     let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
     let now = Instant::now();
+    // **The path travels in the key**, which is where a ban reads it — so the key the test builds is the same call a
+    // fill makes, and there is no second place a path can be recorded and disagree.
     for path in ["/products/1", "/products/2", "/about", "/products"] {
-        let mut entry = entry(100, Duration::from_secs(60));
-        entry.path = Arc::from(path);
-        store.insert(&key(path), entry, now).expect("it fits");
+        store
+            .insert(&key(path), entry(100, Duration::from_secs(60)), now)
+            .expect("it fits");
     }
     assert_eq!(store.len(), 4);
 
@@ -1304,6 +1435,37 @@ fn a_url_prefix_ban_matches_the_path_and_not_the_whole_key() {
     assert!(
         store.lookup(&key("/about"), now).is_hit(),
         "a path outside the prefix is untouched"
+    );
+}
+
+#[test]
+fn a_tag_header_is_read_only_when_ingestion_is_on() {
+    // **Off by default, and the switch is what decides the header is also stripped before a client sees it.** A tag
+    // nothing can purge by is a string stored and indexed for nothing — and a control header silently removed from a
+    // response on a deployment that never asked for any of it.
+    let pairs = headers(&[
+        ("cache-control", "public, max-age=60"),
+        ("surrogate-key", "product:7 category:shoes"),
+    ]);
+    let off = CachingMetadata::parse(&pairs, SystemTime::now(), false);
+    assert!(
+        off.tags.is_empty(),
+        "a tag is not read unless the deployment asked for tags"
+    );
+    let on = CachingMetadata::parse(&pairs, SystemTime::now(), true);
+    assert_eq!(
+        on.tags,
+        vec!["category:shoes".to_string(), "product:7".to_string()],
+        "and read in sorted order, so a ban is a comparison rather than a scan"
+    );
+
+    // `Cache-Tag`'s comma spelling is accepted, because it is the one most applications already emit.
+    let commas = headers(&[("cache-tag", "a,b,a")]);
+    let parsed = CachingMetadata::parse(&commas, SystemTime::now(), true);
+    assert_eq!(
+        parsed.tags,
+        vec!["a".to_string(), "b".to_string()],
+        "and de-duplicated"
     );
 }
 

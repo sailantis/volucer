@@ -87,13 +87,126 @@ pub struct KeyRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrimaryKey {
     bytes: Vec<u8>,
-    /// The request path, kept beside the bytes rather than recovered from them.
+    /// The URL's components, kept beside the bytes rather than recovered from them.
     ///
-    /// **A URL-prefix ban is written the way an operator reads their access log**, and the key also carries the
-    /// site, the scheme, the method class, the query, the generation and the rule — so a prefix tested against the
-    /// bytes would match or miss for reasons nobody could predict from what they wrote. One `Arc<str>` per URL,
-    /// cloned into each variant's entry rather than repeated per representation.
-    path: Arc<str>,
+    /// **A purge and a ban are written the way an operator reads a URL and an access log**, while the key also
+    /// carries the site, the generation and the rule — so a selector tested against the bytes would match or miss for
+    /// reasons nobody could predict from what they wrote. Keeping the components is what lets
+    /// [`Store::purge_matching`](crate::Store::purge_matching) compare exactly what a fill wrote, instead of
+    /// reconstructing a set of candidate keys and hoping it enumerated the same policy the fill did.
+    ///
+    /// One `Arc<str>` per component per URL, shared by every variant rather than repeated per representation.
+    pub url: Arc<UrlParts>,
+}
+
+/// The parts of a request URL a selector can name.
+///
+/// One struct rather than four fields, so a comparison is one call and a new component cannot be added to the key
+/// without being added here — which is what stops a purge from silently ignoring a dimension.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct UrlParts {
+    /// The scheme, as it entered the key.
+    pub scheme: String,
+    /// The host, or empty when the key policy excludes it or the request had none.
+    pub host: String,
+    /// The path, exactly as requested.
+    pub path: String,
+    /// The query string after canonicalisation, which is what the key stored.
+    pub query: String,
+}
+
+impl UrlParts {
+    /// Whether this URL could be the one `selector` names.
+    ///
+    /// **Every component the selector states must match, and a component it omits matches anything** — which is what
+    /// lets an operator purge `/products/7` without knowing whether it was stored over TLS, and also lets them state
+    /// the host when two sites share a path.
+    pub fn matches(&self, selector: &UrlSelector) -> bool {
+        let same = |wanted: &Option<String>, actual: &str| match wanted {
+            // Absent from the selector means "any". That is a deliberate convenience for the common case and it is
+            // safe: purging a URL that turns out to be a different host's is a cache miss at the origin, while
+            // *refusing* to purge one because the operator omitted a scheme would be a purge that quietly did nothing.
+            None => true,
+            Some(wanted) => wanted == actual,
+        };
+        // **Only the scheme and the host may be empty in a key**, because a policy may exclude them; a path is always
+        // present and a query is empty exactly when the request had none. So an empty actual component means "the key
+        // does not carry this dimension" for the first two and "the URL had none" for the last two — and a selector
+        // that states a value must not match a key that left the dimension out, or a purge of `https://host/a` would
+        // silently also hit `/a` on a deployment that does not separate schemes.
+        let dimension = |wanted: &Option<String>, actual: &str| match wanted {
+            None => true,
+            Some(_) if actual.is_empty() => true,
+            Some(wanted) => wanted == actual,
+        };
+        dimension(&selector.scheme, &self.scheme)
+            && dimension(&selector.host, &self.host)
+            && self.path == selector.path
+            && same(&selector.query, &self.query)
+    }
+}
+
+/// What a purge names, parsed from the URL an operator wrote.
+///
+/// **A closed set of comparisons rather than a pattern**: a purge names one URL, and a ban names a path prefix or a
+/// tag. No selector exists that can make an invalidation cost more than the comparisons it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlSelector {
+    /// The scheme, when the URL stated one.
+    pub scheme: Option<String>,
+    /// The host, when the URL stated one.
+    pub host: Option<String>,
+    /// The path, always required.
+    pub path: String,
+    /// The query, when the URL stated one.
+    pub query: Option<String>,
+}
+
+impl UrlSelector {
+    /// Parse an absolute or path-only URL.
+    ///
+    /// **A path-only selector is legal and is the common case**, because an operator purging from a shell usually
+    /// knows the path and not which of several names a visitor arrived on. `https://example.test/a?b=1` and `/a?b=1`
+    /// therefore both parse, and only the second leaves the host unstated.
+    ///
+    /// `None` for an empty path, which is a selector that could name nothing.
+    pub fn parse(url: &str) -> Option<Self> {
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let (scheme, rest) = match url.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+            None => (None, url),
+        };
+        // An authority is present exactly when the URL had a scheme: `example.test/a` without one is ambiguous with
+        // a path, and treating it as a host would make `/a` a host named "".
+        let (host, path_and_query) = match scheme {
+            // A scheme is present exactly when the URL was absolute, and an authority is present exactly then.
+            Some(_) => {
+                let (host, rest) = match rest.find('/') {
+                    Some(index) => (&rest[..index], &rest[index..]),
+                    // `host` alone: the URL names the root.
+                    None => (rest, "/"),
+                };
+                (Some(host.to_ascii_lowercase()), rest)
+            }
+            None => (None, rest),
+        };
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((path, query)) => (path, Some(query.to_string())),
+            None => (path_and_query, None),
+        };
+        if path.is_empty() {
+            return None;
+        }
+        Some(UrlSelector {
+            scheme,
+            host,
+            path: path.to_string(),
+            query,
+        })
+    }
 }
 
 impl PrimaryKey {
@@ -129,7 +242,24 @@ impl PrimaryKey {
         push_component(&mut bytes, request.rule.unwrap_or_default().as_bytes());
         PrimaryKey {
             bytes,
-            path: Arc::from(request.path),
+            url: Arc::new(UrlParts {
+                // **These record what the key records, not what the request contained.** A component the policy
+                // excludes is empty here too, so a purge compares exactly the dimensions the entry was stored under.
+                // Otherwise a selector stating `https://` would match nothing on a deployment whose keys leave the
+                // scheme out, and the purge would report success while changing nothing.
+                scheme: if policy.include_scheme {
+                    request.scheme.to_string()
+                } else {
+                    String::new()
+                },
+                host: if policy.include_host {
+                    request.host.unwrap_or_default().to_string()
+                } else {
+                    String::new()
+                },
+                path: request.path.to_string(),
+                query,
+            }),
         }
     }
 
@@ -138,9 +268,9 @@ impl PrimaryKey {
         &self.bytes
     }
 
-    /// The request path this URL names, as an operator writes it.
-    pub fn path(&self) -> &str {
-        &self.path
+    /// The URL this key names.
+    pub fn url(&self) -> &UrlParts {
+        &self.url
     }
 
     /// A human-readable rendering, for `X-Volucer-Cache` diagnostics and for a test's message.

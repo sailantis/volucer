@@ -888,6 +888,52 @@ impl Store {
         marked
     }
 
+    /// Remove every entry whose URL matches `selector`.
+    ///
+    /// **The comparison is against the key's own URL components**, not against a set of candidate keys. Reconstructing
+    /// the keys a URL could have been stored under would mean enumerating every rule and every policy a fill might
+    /// have used, and any rule added later would silently not be purged. Comparing what the fill actually wrote cannot
+    /// drift, because there is one copy of the fact.
+    pub fn purge_matching(&self, selector: &crate::key::UrlSelector) -> usize {
+        self.advance_invalidation();
+        self.remove_matching(|slot| slot.primary.url.matches(selector))
+    }
+
+    /// Mark every entry whose URL matches `selector` stale instead of removing it.
+    ///
+    /// The soft form of [`Store::purge_matching`], and implemented the same way
+    /// [`Store::expire_primary`] is: the entry's lifetime becomes zero, which the request path already treats as
+    /// "stale, serve it while one request refreshes". The stale window survives, which is what makes the next request
+    /// a refresh rather than a wait.
+    pub fn expire_matching(&self, selector: &crate::key::UrlSelector) -> usize {
+        self.advance_invalidation();
+        let now = Instant::now();
+        let mut marked = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for slot in guard.entries.values_mut() {
+                if !slot.primary.url.matches(selector) || slot.expires_at <= now {
+                    continue;
+                }
+                let mut entry = (*slot.entry).clone();
+                entry.lifetime = std::time::Duration::ZERO;
+                slot.entry = Arc::new(entry);
+                slot.expires_at = now;
+                let stale = slot
+                    .entry
+                    .metadata
+                    .stale_while_revalidate
+                    .unwrap_or_default()
+                    .max(slot.entry.metadata.stale_if_error.unwrap_or_default());
+                slot.dead_at = now + stale;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     /// Remove every entry carrying one of `tags`.
     ///
     /// A ban is a set intersection rather than a key match, which is the whole reason tags exist: a deployment that
@@ -924,7 +970,7 @@ impl Store {
         self.remove_matching(|slot| {
             prefixes
                 .iter()
-                .any(|prefix| slot.entry.path.starts_with(prefix.as_ref()))
+                .any(|prefix| slot.primary.url.path.starts_with(prefix.as_ref()))
         })
     }
 

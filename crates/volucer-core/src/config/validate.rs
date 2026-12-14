@@ -245,6 +245,10 @@ impl Config {
                 }
             }
             if let Some(allow) = &status.allow {
+                // The verbs of the `cache` namespace this listener actually serves. Named here rather than read from
+                // the catalogue's `verbs_of("cache")` because that would accept a verb no route answers — the same
+                // drift the `workers` arm is written to avoid.
+                const CACHE_STATUS_VERBS: &[&str] = &["read", "purge", "ban"];
                 // An empty list is a line an operator wrote expecting an endpoint. Answering 404 to
                 // the route it configured would be the "looks supported and cannot work" failure,
                 // and the fix is either a name or no key at all.
@@ -261,18 +265,24 @@ impl Config {
                     // Checked against the same catalogue a backend's `services` is, so the two
                     // surfaces cannot drift about what a method is called — and so a method the call
                     // plane gained without a route here is refused rather than silently published as
-                    // a name this listener does not serve. The routes this listener has are the
-                    // `workers` namespace's methods, which is the intersection that matters.
+                    // a name this listener does not serve.
+                    //
+                    // **Two namespaces, because this listener serves two surfaces.** `workers` is the pool's; `cache`
+                    // is the HTTP cache's invalidation plane. Both are named in the catalogue so the spelling an
+                    // operator learns is the same one a `services` entry would use, but only the verbs that have a
+                    // route are accepted: a `cache.get` would be a grant of an answer nobody wrote.
                     match Grant::parse(method) {
                         Some(Grant::Method { namespace, verb })
-                            if namespace == "workers"
-                                && Method::verbs_of("workers").contains(&verb.as_str()) =>
+                            if (namespace == "workers"
+                                && Method::verbs_of("workers").contains(&verb.as_str()))
+                                || (namespace == "cache"
+                                    && CACHE_STATUS_VERBS.contains(&verb.as_str())) =>
                         {
                             // The name is kept, not just a flag, because the refusal below has to
                             // say *which* route it is about. It used to say `workers.reset`
                             // unconditionally, which was true while that was the only mutation and
                             // became a misleading message the moment a second one existed.
-                            if verb != "list" && mutating.is_none() {
+                            if verb != "list" && verb != "read" && mutating.is_none() {
                                 mutating = Some(method.as_str());
                             }
                         }
@@ -280,8 +290,10 @@ impl Config {
                             return Err(Error::Config(format!(
                                 "status.allow contains {method:?}, which is not a route this \
                                  listener serves; they are \"workers.list\" (GET /workers), \
-                                 \"workers.reset\" (POST /workers/{{index}}/reset) and \
-                                 \"workers.restart\" (POST /workers/restart)"
+                                 \"workers.reset\" (POST /workers/{{index}}/reset), \
+                                 \"workers.restart\" (POST /workers/restart), \
+                                 \"cache.read\" (GET /cache), \"cache.purge\" (POST /cache/purge) and \
+                                 \"cache.ban\" (POST /cache/ban, POST /cache/clear)"
                             )));
                         }
                     }

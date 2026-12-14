@@ -877,6 +877,19 @@ impl CacheFill<'_> {
         body: Bytes,
         policy: volucer_core::cache::ResponsePolicy<'_>,
     ) -> Option<Entry> {
+        // **The control headers are taken before they are stripped**, because the strip is what keeps them off the
+        // public response and the parse is what reads them — one pass cannot do both. Reading them afterwards would
+        // find nothing, which is exactly the bug this ordering exists to prevent.
+        let tag_headers: Vec<(HeaderName, HeaderValue)> = if self.policy.enable_tags {
+            parts
+                .headers
+                .iter()
+                .filter(|(name, _)| matches!(name.as_str(), "surrogate-key" | "cache-tag"))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut pairs: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(parts.headers.len());
         for (name, value) in &parts.headers {
             // Four headers a cache handles by rule rather than replaying — see `volucer_cache::value`. The
@@ -897,10 +910,10 @@ impl CacheFill<'_> {
             }
         }
         let wall_now = std::time::SystemTime::now();
-        // **Tags are accepted only when the deployment asked for them**, and the same switch is what decides the
-        // headers are stripped from the stored pair list below — a tag recorded but still sent to the client would
-        // hand every visitor the handle used to invalidate the object.
-        let metadata = CachingMetadata::parse(&pairs, wall_now, self.policy.enable_tags);
+        // **Tags are accepted only when the deployment asked for them**, and the same switch is what decided the
+        // headers were stripped above — otherwise a tag would be recorded and still sent to every client.
+        let mut metadata = CachingMetadata::parse(&pairs, wall_now, self.policy.enable_tags);
+        metadata.absorb_extra_tags(&tag_headers);
         if !metadata.may_be_stored(&pairs) {
             return None;
         }
@@ -924,7 +937,6 @@ impl CacheFill<'_> {
         // downstream cache sees the same representation boundary this one uses. Without the rewrite, a client could
         // be sent a variant it did not ask for and could not tell apart.
         let vary = with_configured_vary(metadata.vary.clone(), &self.key.vary_headers);
-        let mut metadata = metadata;
         metadata.vary = vary.clone();
 
         let lifetime = metadata.effective_lifetime(
@@ -935,6 +947,10 @@ impl CacheFill<'_> {
         if lifetime.is_zero() {
             return None;
         }
+        // **Taken before the metadata moves into the entry.** The tag list is what a ban compares against, and the
+        // pair list above has already had `surrogate-key`/`cache-tag` stripped as storage metadata — so reading the
+        // headers again here would find nothing to read.
+        let metadata_tags = metadata.tags.clone();
         // The rewritten `Vary`, in the pair list that is about to be stored. Applied after the parse so the stored
         // list is what a lookup will ask for.
         if !vary.is_empty() {
@@ -979,13 +995,12 @@ impl CacheFill<'_> {
                 stored_wall: wall_now,
                 date,
             },
-            metadata,
+            // **The tags the metadata parsed**, taken here rather than re-read from the header list, because the pair
+            // list has already had `surrogate-key`/`cache-tag` stripped as storage metadata — a tag recorded and still
+            // sent to the client would hand every visitor the handle used to invalidate the object.
+            tags: metadata_tags,
             lifetime,
-            tags: Vec::new(),
-            // **The path, not the key**, because a URL-prefix ban is written the way an operator reads their
-            // access log. The key also carries the site, the scheme, the method class, the query, the generation and
-            // the rule, so a prefix tested against it would match or miss for reasons they could not see.
-            path: Arc::from(self.primary.path()),
+            metadata,
         })
     }
 }

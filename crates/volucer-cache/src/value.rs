@@ -208,6 +208,21 @@ impl CachingMetadata {
         self.absorb_tags(text);
     }
 
+    /// Absorb tags from headers that were taken out of the stored pair list.
+    ///
+    /// `Surrogate-Key` and `Cache-Tag` are stripped from a stored entry because they are this server's control
+    /// metadata, so [`CachingMetadata::parse`] never sees them when it is handed the pair list a fill is about to
+    /// store. This is how the fill tells it about the ones it set aside — and it is a separate call rather than a
+    /// second parse so the two orderings cannot disagree about *whether* tags are read: the switch is asked once, at
+    /// the strip.
+    pub fn absorb_extra_tags(&mut self, headers: &[(HeaderName, HeaderValue)]) {
+        for (_, value) in headers {
+            if let Ok(text) = value.to_str() {
+                self.absorb_tags(text);
+            }
+        }
+    }
+
     /// Absorb one `Surrogate-Key`/`Cache-Tag` value into the tag set.    ///
     /// Space-separated, which is what both headers use, and `Cache-Tag`'s commas are accepted because Cloudflare's
     /// spelling is the one most applications already emit. **Bounded twice**: a tag longer than

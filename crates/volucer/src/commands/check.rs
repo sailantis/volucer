@@ -1296,6 +1296,27 @@ pub(crate) fn check(
                 "off (no response says whether it was cached)"
             }
         );
+        // **The invalidation story, printed because it is what an operator cannot see otherwise.** A tag that is
+        // never read, or a purge route that was never granted, is a feature that looks configured and does nothing —
+        // the failure mode this whole command exists to make audible.
+        println!(
+            "      tags:            {}",
+            if policy.enable_tags {
+                "Surrogate-Key / Cache-Tag are read and stripped before the client \
+                 (purge.enable_tags = true)"
+            } else {
+                "off (an origin's Surrogate-Key is passed through and cannot be purged by)"
+            }
+        );
+        println!(
+            "      purge routes:    {}",
+            match granted_cache_routes(&config) {
+                None => {
+                    "none (add cache.read / cache.purge / cache.ban to [status] allow)".to_string()
+                }
+                Some(routes) => routes,
+            }
+        );
         let mut key = Vec::new();
         key.push(if policy.key.include_host {
             "host"
@@ -1851,13 +1872,30 @@ fn names(list: &volucer_core::Extensions) -> String {
     list.suffixes().join(", ")
 }
 
-/// A byte bound in the largest unit that divides it, for the cache report.
+/// The cache-control routes `[status] allow` opens, or `None` when it opens none.
 ///
+/// A one-line summary rather than a flag each, because the useful question is "can I purge at all", and the answer
+/// that a deployment has no cache routes is the one an operator needs to read before wondering why their `POST`
+/// returns 404.
+fn granted_cache_routes(config: &volucer_core::config::Config) -> Option<String> {
+    let allow = config.status.as_ref()?.allow.as_ref()?;
+    let granted: Vec<&str> = allow
+        .iter()
+        .map(String::as_str)
+        .filter(|name| matches!(*name, "cache.read" | "cache.purge" | "cache.ban"))
+        .collect();
+    if granted.is_empty() {
+        return None;
+    }
+    Some(granted.join(", "))
+}
+
+/// A byte bound in the largest unit that divides it, for the cache report.///
 /// The same rendering `volucer check` uses for a stream threshold: a bound an operator wrote as
 /// `"256MiB"` should be readable back as `256 MiB` rather than as `268435456`, because the number in
 /// the file is what they will compare against. The exact integer is printed beside it by
 /// [`human_bytes`]'s callers where the precision matters, which for a cache bound it does not.
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     const UNITS: [(&str, u64); 4] = [
         ("GiB", 1024 * 1024 * 1024),
         ("MiB", 1024 * 1024),

@@ -358,6 +358,43 @@ enum Command {
         action: WorkersAction,
     },
 
+    /// Invalidate the HTTP cache: purge one URL, ban a selector, or clear every pool.
+    ///
+    /// **A client of the `[status]` routes, not a second implementation of them.** The routes are where the pools are,
+    /// so the server must have granted `cache.purge` / `cache.ban` in `[status] allow`; one that did not answers 404,
+    /// which is the same answer an ungranted worker route gives. This exists so a deploy script needs no `curl`, no
+    /// JSON and no address computed from a TOML file — exactly why `workers restart` exists beside
+    /// `POST /workers/restart`.
+    ///
+    /// ```text
+    /// volucer cache purge https://example.test/products/7
+    /// volucer cache purge /products/7 --soft      # mark stale, refresh on the next request
+    /// volucer cache ban --tag product:7
+    /// volucer cache ban --prefix /products/
+    /// volucer cache clear --yes                   # empties every pool; --yes is required
+    /// volucer cache show                          # pools, occupancy, invalidation generation
+    /// ```
+    Cache {
+        #[command(subcommand)]
+        action: commands::cache::CacheAction,
+
+        /// The status listener to talk to, when it is not the one in `--config`.
+        #[arg(long = "status-url", global = true)]
+        status_url: Option<String>,
+
+        /// Path to the configuration file, to find the status listener and its grants.
+        #[arg(short, long, global = true)]
+        config: Option<PathBuf>,
+
+        /// Print the server's JSON rather than a summary.
+        #[arg(long, global = true)]
+        json: bool,
+
+        /// How long to wait for the answer, in milliseconds.
+        #[arg(long, default_value_t = 5_000, global = true)]
+        timeout: u64,
+    },
+
     /// Install, control and run volucer as a Windows service.
     ///
     /// Windows has no signals and no `systemd`, so a Windows deployment is hosted by the Service
@@ -715,6 +752,80 @@ fn main() -> ExitCode {
                 reason: err.to_string(),
             }),
         },
+        Command::Cache {
+            action,
+            status_url,
+            config,
+            json,
+            timeout,
+        } => {
+            let operation = match action {
+                commands::cache::CacheAction::Purge { url, soft } => Ok((
+                    commands::cache::CacheOperation::Purge,
+                    Some(url),
+                    None,
+                    soft,
+                    false,
+                )),
+                commands::cache::CacheAction::Ban { tag, prefix } => {
+                    // One of the two is required, and clap cannot express "exactly one of these two options" while
+                    // still naming the fix — so the message here is the one an operator reads.
+                    match (tag, prefix) {
+                        (Some(tag), None) => Ok((
+                            commands::cache::CacheOperation::Ban,
+                            Some(tag),
+                            Some("tag".to_string()),
+                            false,
+                            false,
+                        )),
+                        (None, Some(prefix)) => Ok((
+                            commands::cache::CacheOperation::Ban,
+                            Some(prefix),
+                            Some("url-prefix".to_string()),
+                            false,
+                            false,
+                        )),
+                        _ => Err(ServerError::Probe {
+                            reason:
+                                "a ban names one selector: --tag product:7 or --prefix /products/"
+                                    .to_string(),
+                        }),
+                    }
+                }
+                commands::cache::CacheAction::Clear { yes } => Ok((
+                    commands::cache::CacheOperation::Clear,
+                    None,
+                    None,
+                    false,
+                    yes,
+                )),
+                commands::cache::CacheAction::Show => Ok((
+                    commands::cache::CacheOperation::Show,
+                    None,
+                    None,
+                    false,
+                    false,
+                )),
+            };
+            let (operation, value, kind, soft, yes) = match operation {
+                Ok(fields) => fields,
+                Err(err) => return finish(Err(err)),
+            };
+            commands::cache::cache(commands::cache::CacheRequest {
+                operation,
+                value,
+                kind,
+                yes,
+                soft,
+                url: status_url,
+                config,
+                json,
+                timeout,
+            })
+            .map_err(|err| ServerError::Probe {
+                reason: err.to_string(),
+            })
+        }
         Command::Service { action } => service_command(action),
 
         Command::Version => {
@@ -723,6 +834,17 @@ fn main() -> ExitCode {
         }
     };
 
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => finish(Err(err)),
+    }
+}
+
+/// Turn a run's result into the process's exit code, reporting a failure once.
+///
+/// Extracted from `main` so an arm of the command match can report its own failure without returning from the middle of
+/// the dispatch — which is what the cache `ban` arm needs when neither selector was given.
+fn finish(result: Result<(), ServerError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -881,6 +1003,9 @@ enum HealthError {
         reason: String,
         body: String,
     },
+
+    #[error("the server answered {status}: {body}")]
+    Refused { status: u16, body: String },
 
     #[error(
         "the rolling restart was accepted but is not complete: {reason}{advice}",

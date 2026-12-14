@@ -492,7 +492,309 @@ fn an_absent_gate_leaves_no_worker_route() {
     running.stop();
 }
 
-/// **An ungranted method makes its route stop existing, and a granted one brings it back.**
+/// A cache control that records what it was asked, so a route test can prove the handler ran.
+struct FakeCache {
+    purges: Mutex<Vec<(String, bool)>>,
+    tags: Mutex<Vec<Vec<String>>>,
+    prefixes: Mutex<Vec<Vec<String>>>,
+    clears: Mutex<usize>,
+}
+
+impl FakeCache {
+    fn new() -> Self {
+        FakeCache {
+            purges: Mutex::new(Vec::new()),
+            tags: Mutex::new(Vec::new()),
+            prefixes: Mutex::new(Vec::new()),
+            clears: Mutex::new(0),
+        }
+    }
+}
+
+impl volucer_http::CacheControl for FakeCache {
+    fn describe(&self) -> serde_json::Value {
+        serde_json::json!({ "pools": [{ "name": "default", "entries": 0 }] })
+    }
+
+    fn purge(&self, url: &str, soft: bool) -> volucer_http::CacheOutcome {
+        self.purges
+            .lock()
+            .expect("not poisoned")
+            .push((url.to_string(), soft));
+        volucer_http::CacheOutcome {
+            matched: 1,
+            generation: 7,
+        }
+    }
+
+    fn ban_tags(&self, tags: &[String]) -> volucer_http::CacheOutcome {
+        self.tags.lock().expect("not poisoned").push(tags.to_vec());
+        volucer_http::CacheOutcome {
+            matched: 2,
+            generation: 8,
+        }
+    }
+
+    fn ban_prefixes(&self, prefixes: &[String]) -> volucer_http::CacheOutcome {
+        self.prefixes
+            .lock()
+            .expect("not poisoned")
+            .push(prefixes.to_vec());
+        volucer_http::CacheOutcome {
+            matched: 3,
+            generation: 9,
+        }
+    }
+
+    fn clear(&self) -> volucer_http::CacheOutcome {
+        *self.clears.lock().expect("not poisoned") += 1;
+        volucer_http::CacheOutcome {
+            matched: 4,
+            generation: 10,
+        }
+    }
+}
+
+/// One request with a body, for the JSON the cache routes take.
+fn post_json(address: std::net::SocketAddr, path: &str, body: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(address).expect("connect to the listener");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("write the request");
+    stream.flush().expect("flush");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read the response");
+    let raw = String::from_utf8(raw).expect("the response is UTF-8");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("a header/body split");
+    (head.to_string(), body.to_string())
+}
+
+/// A status listener with the cache surface and the grants a test names.
+fn cache_listener(control: &Arc<FakeCache>, grant: volucer_http::CacheGrant) -> RunningStatus {
+    RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            cache_control: Some(Arc::clone(control) as Arc<dyn volucer_http::CacheControl>),
+            cache_gate: Some(Arc::new(volucer_http::CacheControlGate::open(grant))),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start")
+}
+
+#[test]
+fn a_purge_names_a_url_and_reports_what_it_touched() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    let (head, body) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        body.contains("\"matched\":1"),
+        "the answer says how many entries were touched: {body}"
+    );
+    assert!(
+        body.contains("\"generation\":7"),
+        "and the generation, which is what correlates a purge with a refused in-flight fill: {body}"
+    );
+    assert!(
+        !body.contains("example.test"),
+        "the answer must not echo the URL back: a private listener is not a place to build a URL \
+         inventory: {body}"
+    );
+    assert_eq!(
+        control.purges.lock().expect("not poisoned").as_slice(),
+        &[("https://example.test/page".to_string(), false)],
+        "and the handler saw the URL and a hard mode"
+    );
+
+    // The explicit soft mode reaches the handler as soft.
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page", "mode": "soft"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.purges.lock().expect("not poisoned")[1],
+        ("https://example.test/page".to_string(), true)
+    );
+
+    // And a mode that is neither is refused rather than ignored, because a purge that quietly ran the
+    // wrong way is the failure an operator cannot see.
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page", "mode": "sometimes"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    running.stop();
+}
+
+#[test]
+fn a_ban_names_a_tag_or_a_prefix_and_refuses_a_kind_it_does_not_know() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    let (head, body) = post_json(
+        running.local_addr(),
+        "/cache/ban",
+        r#"{"kind": "tag", "value": "product:7"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("\"matched\":2"), "{body}");
+    assert_eq!(
+        control.tags.lock().expect("not poisoned").as_slice(),
+        &[vec!["product:7".to_string()]]
+    );
+
+    // Several at once, which is what a deploy script invalidating a category and a product together
+    // wants without two round trips.
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/ban",
+        r#"{"kind": "tag", "values": ["a", "b"]}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.tags.lock().expect("not poisoned")[1],
+        vec!["a".to_string(), "b".to_string()]
+    );
+
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/ban",
+        r#"{"kind": "url-prefix", "value": "/products/"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.prefixes.lock().expect("not poisoned").as_slice(),
+        &[vec!["/products/".to_string()]]
+    );
+
+    // An unknown kind is a 400 rather than a silent no-op: a ban that matched nothing would be
+    // indistinguishable from one that matched everything the operator meant.
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/ban",
+        r#"{"kind": "regex", "value": ".*"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert!(
+        control.tags.lock().expect("not poisoned").len() == 2,
+        "and no handler was reached"
+    );
+    running.stop();
+}
+
+#[test]
+fn a_clear_must_be_confirmed_and_an_ungranted_route_does_not_exist() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(
+        &control,
+        volucer_http::CacheGrant {
+            read: true,
+            purge: true,
+            ban: false,
+        },
+    );
+
+    // Granted and confirmed: it runs.
+    let (head, body) = post_json(running.local_addr(), "/cache/clear", r#"{"confirm": true}"#);
+    assert!(
+        head.starts_with("HTTP/1.1 404"),
+        "a clear is granted by `cache.ban`, which this listener withheld: {head}"
+    );
+    assert!(
+        *control.clears.lock().expect("not poisoned") == 0,
+        "and the handler must not have run"
+    );
+
+    // Ungranted entirely: the whole surface is a 404, not a 403.
+    let gate_closed = cache_listener(&control, volucer_http::CacheGrant::NONE);
+    let (head, _) = get(gate_closed.local_addr(), "/cache");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    gate_closed.stop();
+    let _ = body;
+    running.stop();
+}
+
+#[test]
+fn a_clear_without_a_confirmation_is_refused() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    // An accidental clear is the most expensive mistake on this surface, so it has to be stated.
+    let (head, body) = post_json(running.local_addr(), "/cache/clear", "{}");
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert!(body.contains("confirm"), "{body}");
+    assert_eq!(*control.clears.lock().expect("not poisoned"), 0);
+
+    let (head, body) = post_json(running.local_addr(), "/cache/clear", r#"{"confirm": true}"#);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("\"matched\":4"), "{body}");
+    assert_eq!(*control.clears.lock().expect("not poisoned"), 1);
+    running.stop();
+}
+
+#[test]
+fn a_cache_surface_with_no_cache_does_not_exist() {
+    // **`None` is not the same answer as "not granted"**, and neither is the same as "the route is there but empty".
+    // A deployment with no `[server.cache]` must not answer `{}` to `GET /cache`: that reads as a cache holding
+    // nothing rather than a deployment that caches nothing.
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            cache_control: None,
+            cache_gate: Some(Arc::new(volucer_http::CacheControlGate::open(
+                volucer_http::CacheGrant::ALL,
+            ))),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+    for path in ["/cache", "/cache/purge", "/cache/ban", "/cache/clear"] {
+        let (head, _) = if path == "/cache" {
+            get(running.local_addr(), path)
+        } else {
+            post_json(running.local_addr(), path, "{}")
+        };
+        assert!(
+            head.starts_with("HTTP/1.1 404"),
+            "{path} must not exist without a cache: {head}"
+        );
+    }
+    running.stop();
+}
+
+#[test]
+fn a_get_on_a_mutation_route_is_a_method_refusal_rather_than_a_missing_route() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+    let (head, _) = get(running.local_addr(), "/cache/purge");
+    assert!(
+        head.starts_with("HTTP/1.1 405"),
+        "the path exists, just not for GET — which is the distinction an operator needs: {head}"
+    );
+    assert!(
+        control.purges.lock().expect("not poisoned").is_empty(),
+        "and no purge ran"
+    );
+    running.stop();
+}
+
 ///
 /// The reloadable half of `[status] allow`. Both directions are asserted, and the
 /// *ungranted* answer is a 404/405 rather than a 403 — the property that stops an attacker

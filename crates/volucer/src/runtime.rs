@@ -262,6 +262,16 @@ pub(crate) fn build_status(
         // enumerating them.
         workers: workers_control(dispatcher),
         reset_gate: Some(Arc::clone(reset_gate)),
+        // **The cache routes exist only when a cache does.** `pools` is empty for a deployment that configured none,
+        // so `CacheControl::for_pools` returns `None` and the surface does not exist — the same answer `/workers`
+        // gives a deployment with no pool, and a different answer from "not granted".
+        //
+        // The gate is the second question, as it is for the workers: the handler says whether there is a cache to
+        // reach, the gate says whether a caller may reach it now.
+        cache_control: cache_control(config, pools),
+        cache_gate: Some(Arc::new(volucer_http::CacheControlGate::open(cache_grant(
+            config,
+        )))),
     };
 
     RunningStatus::start(&status.listen, services)
@@ -301,6 +311,53 @@ pub(crate) fn worker_grant(
         }
     }
     grant
+}
+
+/// The cache-control methods a deployment's `[status] allow` grants.
+///
+/// The same seam as [`worker_grant`], and the same reason: `volucer-core` cannot know about the listener's grant type.
+/// An unknown name is ignored rather than panicking, for the reason given there — validation refuses one before a
+/// running server exists, but a hand-built `Config` in a test can still reach this.
+pub(crate) fn cache_grant(config: &Config) -> volucer_http::CacheGrant {
+    let mut grant = volucer_http::CacheGrant::NONE;
+    let Some(allow) = config
+        .status
+        .as_ref()
+        .and_then(|status| status.allow.as_ref())
+    else {
+        return grant;
+    };
+    for method in allow {
+        match method.as_str() {
+            "cache.read" => grant.read = true,
+            "cache.purge" => grant.purge = true,
+            "cache.ban" => grant.ban = true,
+            _ => {}
+        }
+    }
+    grant
+}
+
+/// The cache-control routes' implementation, when this deployment has a cache to invalidate.
+///
+/// **Not gated on the grant**, for the reason `workers_control` is not: the handle has to exist before a method can be
+/// granted, because a reload must not have to rebuild a listener. Whether a caller may reach a route is
+/// [`CacheControlGate`](volucer_http::CacheControlGate)'s answer, asked per request.
+///
+/// The key closure carries the whole difficulty of a purge. A URL an operator writes is absolute — scheme, host,
+/// path, query — while a key also names the site and the generation, so one URL may be several keys. Each candidate
+/// site's policy builds its own, which is the *same* call a fill makes; a purge that built keys its own way would be
+/// a second implementation of what "this URL" means, and the two would eventually disagree.
+pub(crate) fn cache_control(
+    config: &Config,
+    pools: &Arc<volucer_cache::Pools>,
+) -> Option<Arc<dyn volucer_http::CacheControl>> {
+    let soft = config.server.cache.purge.soft_purge;
+    // **Nothing per-site is needed**, because the store compares a selector against the URL components every key
+    // already carries — see `UrlSelector`. A purge therefore does not have to guess which site or rule a URL was
+    // stored under, which is the whole difficulty a key-reconstruction approach had.
+    volucer_http::PoolCacheControl::new(pools, soft)
+        .map(|control| Arc::new(control) as Arc<dyn volucer_http::CacheControl>)
 }
 
 /// The worker-control routes' implementation, when this deployment has a backend a sweep could roll.

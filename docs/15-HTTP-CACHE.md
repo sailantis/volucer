@@ -419,6 +419,94 @@ exactly while an operator is investigating, where it saves the difference betwee
 cache is not working" and "this rule does not match". The value is a closed set and never
 names a key, a pool, a tag or a backend.
 
+## Purge and ban
+
+A TTL is a promise that an entry will *eventually* be replaced. An invalidation is a statement that it must be replaced
+**now**, and the two are not the same feature: a deployment whose pages are correct for 30 seconds still needs a way to
+make them correct immediately after an edit. That is what the control plane is for.
+
+It lives on the **private status listener**, never the public one, and a route exists only when the deployment granted
+it:
+
+```toml
+[status]
+listen = "127.0.0.1:2114"
+allow = ["cache.read", "cache.purge", "cache.ban"]
+
+[server.cache.purge]
+enable_tags = true      # accept Surrogate-Key / Cache-Tag from the origin
+soft_purge = false      # what a purge does when the request states no mode
+```
+
+| Grant         | Routes                                                         |
+|---------------|----------------------------------------------------------------|
+| `cache.read`  | `GET /cache` — pool names, bounds, occupancy, invalidation generation |
+| `cache.purge` | `POST /cache/purge` — one URL, every variant of it              |
+| `cache.ban`   | `POST /cache/ban`, `POST /cache/clear`                          |
+
+**An ungranted route answers 404, not 403.** A route the file did not open does not exist, and a 403 would tell a
+caller one does. That is the same rule the worker routes follow, and the same reason: an endpoint an attacker can
+enumerate is an endpoint worth probing.
+
+### Purging one URL
+
+```bash
+curl -X POST http://127.0.0.1:2114/cache/purge -d '{"url": "https://example.test/products/7?currency=EUR"}'
+# {"completion":"synchronous","generation":4,"matched":1,"operation":"purge"}
+```
+
+`matched` is how many entries were removed — every variant of the URL, across every pool, because a URL does not name a
+pool. `generation` is the invalidation counter, and it is the number that matters for the reason below.
+
+**The URL is compared against what the key actually stored**, so a selector that omits the scheme or the host matches
+any, and a selector that states one the key policy leaves out also matches. That is the safe direction: purging a
+different host's copy is a miss at the origin, while refusing to purge because an operator copied a URL from a browser
+against default settings would be a purge that silently did nothing.
+
+`"mode": "soft"` (or `soft_purge = true` in the file) **marks instead of removing**: the entry's lifetime becomes zero
+and the next request is answered from the copy while one request refreshes it. Use it when a thundering herd at the
+origin is worse than serving one stale page.
+
+### Banning by selector
+
+```bash
+curl -X POST http://127.0.0.1:2114/cache/ban -d '{"kind": "tag", "value": "product:7"}'
+curl -X POST http://127.0.0.1:2114/cache/ban -d '{"kind": "url-prefix", "value": "/products/"}'
+curl -X POST http://127.0.0.1:2114/cache/ban -d '{"kind": "tag", "values": ["product:7", "category:shoes"]}'
+```
+
+A **tag** comes from the origin's `Surrogate-Key` or `Cache-Tag`, read only when `enable_tags = true`. Both headers are
+this server's control metadata, so they are stripped before the response reaches a client — an invalidation handle in a
+public response is a handle anybody can use.
+
+A **URL prefix** is a literal prefix, not a pattern, and it is matched against the request path — what an operator reads
+in an access log. No selector can be written that makes a ban cost more than the string comparison it is.
+
+`POST /cache/clear` empties every pool and **must be confirmed** with `{"confirm": true}`. An accidental clear is the
+most expensive mistake on this surface, and a default that empties a warm cache on a typo would turn one request into a
+thundering herd.
+
+### Why a purge cannot be undone by a fill already in flight
+
+The race that makes an invalidation trustworthy. A request that missed reads the store, goes to the origin, and stores
+what it gets. A purge that lands while that request is at the origin would be undone by its answer — the operator who
+purged a page and then saw the old one would have to purge twice, with nothing anywhere saying so.
+
+So the store keeps a monotonic **invalidation generation**. A fill reads it *before* it reaches a producer, and refuses
+to store an answer whose reading has moved:
+
+- the refusal is `refused_total{reason="invalidated"}`, which is the number that says a deployment is purging more than
+  its TTLs suggest it needs to;
+- it costs a request or two at the origin and cannot be wrong, which is why a purge invalidates every concurrent fill
+  rather than only the ones it named.
+
+### This is one process
+
+Two Volucer processes do not share invalidation. A purge reaches the pools of the process that answered `POST`, and
+nothing else — there is no gossip, no shared generation, no notification. A deployment running several instances behind
+a load balancer must purge each of them, or use short TTLs. `[server.cache.purge] propagation` accepts only
+`immediate`, which is the honest answer rather than a narrow one.
+
 **What is still missing.** The refresh is not detached: the owner waits for the origin.
 A deployment where even one client must never wait needs a response the origin has already
 produced, which is a short `ttl` and a long `stale_while_revalidate` rather than a

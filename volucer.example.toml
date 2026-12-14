@@ -559,6 +559,20 @@ fastcgi = "127.0.0.1:9080"
 # soft_purge = false             # mark stale and revalidate rather than remove at once
 # propagation = "immediate"      # the only value: one process has nobody to tell
 #
+# **Invalidation lives on the private status listener, and each route must be
+# granted by name.** A route the file does not open does not exist — it answers
+# 404, not 403 — so an ungranted surface cannot be enumerated.
+#
+# [status]
+# listen = "127.0.0.1:2114"
+# allow = ["cache.read", "cache.purge", "cache.ban"]
+#
+#   GET  /cache         pool names, bounds, occupancy, invalidation generation
+#   POST /cache/purge   {"url": "https://example.test/page"} or {"mode": "soft"}
+#   POST /cache/ban     {"kind": "tag", "value": "product:7"}
+#                       {"kind": "url-prefix", "value": "/products/"}
+#   POST /cache/clear   {"confirm": true} — empties every pool
+#
 # Ordered rules. Specific first: `static-assets` claims `/assets/*`, so a later rule
 # naming only an extension is partly unreachable — which `check` reports.
 #

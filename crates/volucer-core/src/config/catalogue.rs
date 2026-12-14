@@ -165,6 +165,18 @@ pub const METHODS: &[Method] = &[
     // registry has to learn it so that another connection's `publish` can reach it.
     flat("websocket.join", "websocket", "join", true),
     flat("websocket.leave", "websocket", "leave", true),
+    // The HTTP cache's control surface. `read` answers about this process's pools; `purge` invalidates one URL;
+    // `ban` invalidates by selector and clears the namespace. Separable because they are separable in authority: an
+    // operator may reasonably let a deploy script purge what it just published without also letting it empty the
+    // cache, and a read grant is not a mutation at all.
+    //
+    // **Not a `kv` storage.** The HTTP cache is not reachable through the call plane — it has no `kv.cache` entry —
+    // because an invalidation is an operator action against a private listener, not something an application calls
+    // in the middle of a request. `kv.cache.*` names the key-value storage that happens to be called `cache`, which
+    // is a different thing wearing the same word.
+    flat("cache.read", "cache", "read", false),
+    flat("cache.purge", "cache", "purge", true),
+    flat("cache.ban", "cache", "ban", true),
 ];
 
 impl Method {
