@@ -10,4 +10,8 @@ repository.workspace = true
 [dependencies]
 volucer-core.workspace = true
 volucer-fcgi.workspace = true
+# The cache's policy and its stores. The policy is configuration and moves with each generation; the stores own
+# bytes and are restart-only, which is exactly the distinction `Reloaded` exists to express. `volucer-cache`
+# depends on `volucer-core` only, so naming it here adds no cycle.
+volucer-cache.workspace = true
 arc-swap.workspace = true

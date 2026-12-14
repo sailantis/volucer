@@ -379,6 +379,48 @@ series, and rendering a dozen headers about machinery the process does not run w
 on every scrape. A name in `collect` is one the deployment asked for; a name in `rr_http_*` is
 one this server publishes only when it applies.
 
+### The cache's families
+
+`volucer_cache_*` appears when a cache is configured, and is omitted entirely otherwise — the
+same rule `rr_http_*` follows, for the same reason.
+
+| Name                          | Type    | Labels           | What it counts                                  |
+| ----------------------------- | ------- | ---------------- | ----------------------------------------------- |
+| `volucer_cache_lookup_total`  | counter | `pool`, `result` | Lookups, `result` being `hit` or `miss`.         |
+| `volucer_cache_insert_total`  | counter | `pool`           | Responses stored.                                |
+| `volucer_cache_refused_total` | counter | `pool`, `reason` | Responses not stored, `too-large` or `eviction-budget`. |
+| `volucer_cache_eviction_total`| counter | `pool`, `reason` | Entries dropped, `expired`, `lru` or `ttl-first`. |
+| `volucer_cache_entries`       | gauge   | `pool`           | Entries held.                                    |
+| `volucer_cache_bytes`         | gauge   | `pool`           | Bytes accounted for.                             |
+| `volucer_cache_max_bytes`     | gauge   | `pool`           | The bound the pool enforces.                     |
+
+`pool` is a deployment-chosen name, so it is a **bounded** label: one series per pool, not one per
+request. No label here is a path, a host or a query string, and `result` and `reason` are closed sets
+— a bypass reason is deliberately *not* a label in this release, because the request path does not yet
+record one.
+
+The counters are **absolute process totals**, republished on every scrape rather than incremented by
+it: two scrapes in a row without traffic report the same number, so a counter that climbs is traffic
+and not the scraper.
+
+`result="miss"` counts every lookup that found nothing, **including the one a cold cache cannot even
+reach a shard for** — a URL with no stored variants has no field list to build a key from. Without
+that, a process that had served a thousand requests against an empty cache would report `miss` 0.
+
+Two readings worth knowing:
+
+- **`refused_total{reason="too-large"}` climbing while `insert_total` stays flat** means
+  `max_object_bytes` is below the size of the pages the deployment serves. Raise it, or accept that
+  those pages are never cached.
+- **`refused_total{reason="eviction-budget"}` above zero** means the pool is too small for its working
+  set by enough that one insert cannot find room within its eviction budget — and the entry is then
+  *not stored*, so the pool does not flush a shard for one object. The fix is a larger `max_bytes` or a
+  second pool, not a larger budget.
+
+`volucer_cache_bytes` divided by `volucer_cache_max_bytes` is the ratio that tells an operator whether a
+pool is sized for its working set. A pool that sits at 100% and evicts continuously is thrashing, and a
+cache that thrashes is slower than none.
+
 ## Trace context
 
 Volucer parses and continues the W3C `traceparent` header. When a valid header is present,

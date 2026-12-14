@@ -299,6 +299,11 @@ cache_control = "public, max-age=60"
 Site settings inherit each key independently. For example, a site that sets
 `precompressed = true` still inherits the server's `cache_control`.
 
+**This header is what an HTTP cache reads.** With `[server.cache]` enabled and its default
+`respect_origin_headers = true`, `max-age=3600` here would outlast a cache rule's shorter
+`ttl`. A rule that must decide how long a file lives states `respect_origin_headers =
+false`; see [The HTTP cache](15-HTTP-CACHE.md#the-static-file-overlap-which-needs-one-key).
+
 ## Static-file and response compression
 
 Static-file compression and response compression are separate:

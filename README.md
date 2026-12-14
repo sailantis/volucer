@@ -197,6 +197,7 @@ The [documentation guide](docs/README.md) links to the full reference. Start wit
 - [Routing and Sites](docs/03-ROUTING-AND-SITES.md) — many applications, one process
 - [Static Files](docs/04-STATIC-FILES.md) — serve files from the document root
 - [TLS and ACME](docs/05-TLS-AND-ACME.md) — configure TLS and automatic certificates
+- [The HTTP cache](docs/15-HTTP-CACHE.md) — store cacheable responses in memory, per site and per pool
 - [Observability](docs/06-OBSERVABILITY.md) — access logs, metrics, tracing, rate limiting
 - [Worker Applications](docs/07-WORKER-APPLICATIONS.md) — write a resident worker
 - [Services](docs/08-SERVICES.md) — key-value, locks, queues and gRPC from inside a request

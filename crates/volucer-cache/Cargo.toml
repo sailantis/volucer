@@ -1,0 +1,30 @@
+[package]
+name = "volucer-cache"
+description = "The HTTP cache's storage and metadata: keys, variants, freshness and a bounded sharded store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The configuration model, for the pool plan and the key policy the caller resolved. This crate
+# never reads a `Config` of its own: it is handed the answers, which is what keeps the store
+# testable with no file and no validation.
+volucer-core.workspace = true
+# The `volucer_cache_*` families. A leaf crate with one dependency, and the same arrangement
+# `volucer-worker` uses for the `rr_http_*` set: the names live beside the code that moves them, so
+# a `describe` call and its writer cannot drift apart.
+volucer-metrics.workspace = true
+bytes.workspace = true
+# `Expires`, `Date` and `Last-Modified` are HTTP dates, and parsing one by hand is the kind of code
+# that is wrong once a year.
+httpdate.workspace = true
+# `HeaderName`/`HeaderValue` are the stored header pairs. Named directly rather than through
+# `volucer-upstream`'s re-export: a stored entry outlives any connection, and depending on the
+# client half to describe bytes that are already in memory would be a dependency with no reason.
+# `default-features = false` because nothing here needs a runtime or a client.
+hyper = { version = "1", default-features = false }
+# One line per eviction storm and per refused fill is the only way an operator learns a pool is too
+# small; nothing here logs on the hit path.
+tracing.workspace = true

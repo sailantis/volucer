@@ -1,0 +1,758 @@
+//! The store: a sharded, byte-bounded map whose eviction policy is part of the design.
+//!
+//! # Why not `DashMap`, and why not `volucer-kv`
+//!
+//! `volucer-kv` cannot be reused, for a reason unrelated to its quality: its trait is
+//! `get`/`set`/`delete`/`ttl`/`clear` over one opaque blob. A cache entry stored as a blob would have
+//! to be re-parsed on every hit — a deserialization in front of every served byte, which is precisely
+//! the cost that crate is proudest of avoiding.
+//!
+//! `DashMap` is a `HashMap` with per-shard `RwLock`s, which is the shape this needs, and it is **still**
+//! the wrong tool: an HTTP cache's byte bound is not a limit bolted onto a map, it *is* the data
+//! structure. Every insert must answer "does this fit", which means the byte total and the shard holding
+//! the entry must move under one lock, and eviction must choose a victim that is not the entry being
+//! read. `DashMap::insert` offers no hook that makes "check the budget, evict, then insert" atomic.
+//!
+//! # Read guards on the hit path
+//!
+//! A hit is a read and takes a read guard, so two hits on different shards never contend and two hits on
+//! one shard contend only with a fill. A `Mutex` on the hit path would serialise exactly the traffic a
+//! cache exists to speed up.
+//!
+//! Recency is stamped lazily: a hit takes the **write** guard only when its entry's stamp has fallen
+//! behind the shard's latest mutation. Under a burst of hits — the shape a cache is for — that is no
+//! writes at all. The cost is that eviction order is coarse *between* bursts, which is the trade every
+//! sharded cache makes; exact per-hit ordering would turn reads into writes.
+//!
+//! # The bound, stated honestly
+//!
+//! Each shard is bounded at its share of `max_bytes`, so the pool can never exceed `max_bytes` and an
+//! eviction always takes exactly one lock. The cost is approximate fairness — a hot shard evicts while a
+//! cold one keeps entries — which is the reason a pool wants a shard count proportional to its traffic
+//! rather than to its byte bound.
+//!
+//! The total is an [`AtomicUsize`] adjusted **while the shard lock is held**, so it agrees with the shards
+//! taken together even though two shards can be written at once. It is what a metric reports, not what the
+//! bound is enforced against — each insert is checked against its own shard's share.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use volucer_core::cache::CachePoolPlan;
+use volucer_core::config::CacheEviction;
+
+use crate::freshness::Entry;
+use crate::key::{PrimaryKey, VariantKey};
+
+/// How many entries one insert may evict before it gives up and is not cached.
+///
+/// **This is the ceiling that keeps an LRU from becoming a flush.** Without it, admitting one 1 MiB
+/// object could evict a hundred hot 10 KiB pages, and the failure follows exactly: one expensive response
+/// empties a shard. Sixty-four is larger than any plausible burst of expired entries beside the new one
+/// and far smaller than a shard's capacity.
+const EVICTION_BUDGET: usize = 64;
+
+/// The outcome of a lookup.
+#[derive(Debug)]
+pub enum Lookup {
+    /// An entry is present and was not past every window at the moment it was read.
+    ///
+    /// Freshness itself is *not* decided here: the entry carries the metadata that decision needs, and a
+    /// caller deciding between "serve" and "revalidate" must also consider what the origin may return. The
+    /// store's job is to hand over the bytes it has.
+    Hit(Arc<Entry>),
+    /// Nothing is stored under this key.
+    Miss,
+}
+
+impl Lookup {
+    /// Whether this was a hit.
+    pub fn is_hit(&self) -> bool {
+        matches!(self, Lookup::Hit(_))
+    }
+}
+
+/// Why an entry was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eviction {
+    /// Its last servable instant had passed.
+    Expired,
+    /// It was the least recently used entry in its shard.
+    LeastRecentlyUsed,
+    /// Its freshness ended soonest in its shard, under `eviction = "ttl-first"`.
+    SoonestToExpire,
+}
+
+impl Eviction {
+    /// The label a metric uses. A closed set, because it is a Prometheus label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Eviction::Expired => "expired",
+            Eviction::LeastRecentlyUsed => "lru",
+            Eviction::SoonestToExpire => "ttl-first",
+        }
+    }
+}
+
+/// Why an insert did not happen.
+///
+/// Distinct from [`Eviction`] because the two answer different questions: an eviction is something that was
+/// dropped to make room, a refusal is something that was not stored at all. A metric that merged them would
+/// report a cache that is too small as one that is evicting a lot, which is the opposite diagnosis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The entry is larger than the pool's `max_object_bytes`.
+    TooLarge,
+    /// Making room would have needed more than [`EVICTION_BUDGET`] evictions.
+    EvictionBudget,
+}
+
+impl Refusal {
+    /// The label a metric uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::TooLarge => "too-large",
+            Refusal::EvictionBudget => "eviction-budget",
+        }
+    }
+}
+
+/// What a pool has done, so far.
+///
+/// Plain counters rather than metric calls in the store: this is exercised by unit tests with no registry,
+/// and [`volucer_metrics::Registry`] is not `Clone`. [`crate::metrics`] reads these at scrape time.
+#[derive(Debug, Default)]
+pub struct PoolStats {
+    /// Entries served from memory.
+    pub hits: AtomicU64,
+    /// Lookups that found nothing usable.
+    pub misses: AtomicU64,
+    /// Entries stored, whether replacing an older one or not.
+    pub inserts: AtomicU64,
+    /// Entries dropped because their last servable instant had passed.
+    pub evicted_expired: AtomicU64,
+    /// Dropped by the recency policy.
+    pub evicted_lru: AtomicU64,
+    /// Dropped by the expiry policy.
+    pub evicted_ttl_first: AtomicU64,
+    /// Entries replaced by a newer one for the same key.
+    pub replaced: AtomicU64,
+    /// Inserts refused because the entry was larger than the pool's object bound.
+    pub refused_too_large: AtomicU64,
+    /// Inserts refused because evicting room would have exceeded the eviction budget.
+    pub refused_eviction_budget: AtomicU64,
+}
+
+impl PoolStats {
+    /// How many evictions of any kind.
+    pub fn evictions(&self) -> u64 {
+        self.evicted_expired.load(Ordering::Relaxed)
+            + self.evicted_lru.load(Ordering::Relaxed)
+            + self.evicted_ttl_first.load(Ordering::Relaxed)
+    }
+}
+
+/// One shard: a map, its recency clock, and the bytes it holds.
+///
+/// A `std::collections::HashMap` rather than an ordered map plus an LRU list. Recency is a `u64` stamp on
+/// each entry and eviction scans for the smallest, which is O(n) — but it happens only when a shard is
+/// full, takes a write guard that was needed anyway, and is a single pass with no pointer surgery. An
+/// intrusive list would need an `unsafe` arena or `Rc` to make an operation nobody measures cheaper.
+#[derive(Default)]
+struct Shard {
+    entries: HashMap<Vec<u8>, Slot>,
+    /// The bytes this shard accounts for, kept in step with `entries` under this shard's lock.
+    bytes: usize,
+    /// A tick handed out on every mutation, so recency comparisons need no clock read.
+    tick: u64,
+}
+
+/// One stored entry, with what the store needs to order and expire it.
+struct Slot {
+    entry: Arc<Entry>,
+    /// The tick of the last hit, which is the LRU ordering.
+    last_used: u64,
+    /// When the entry stops being fresh, which is the `ttl-first` ordering.
+    expires_at: Instant,
+    /// When it stops being servable at all — freshness plus the longest stale window its policy permits.
+    ///
+    /// Precomputed so a sweep is one comparison rather than the freshness arithmetic. Past this instant an
+    /// entry cannot be served under any policy, which is the only condition under which the store may drop
+    /// it without being asked.
+    dead_at: Instant,
+    /// The URL this variant belongs to, so a purge can find siblings.
+    primary: PrimaryKey,
+}
+
+/// One URL's `Vary` field list, and how many stored entries still carry it.
+///
+/// The count is what makes the index self-limiting: a record is removed when its last entry leaves, so the index
+/// can hold no more records than the pool holds entries. See [`Store::vary_fields`].
+struct VaryRecord {
+    /// The canonicalised field names, sorted.
+    fields: Vec<String>,
+    /// How many entries in the shards were stored under this list.
+    ///
+    /// Approximate by construction, exactly like the shards' own fairness: it counts the entries this store put
+    /// there, so an entry removed by an eviction on one shard and a purge on another still settles at zero. Every
+    /// path that removes an entry decrements it once, which is the only property the pruning needs.
+    entries: usize,
+}
+
+/// A sharded, bounded cache store for one pool.
+pub struct Store {
+    plan: CachePoolPlan,
+    shards: Box<[RwLock<Shard>]>,
+    /// The accounted bytes across every shard.
+    used_bytes: AtomicUsize,
+    /// How many entries are live.
+    entries: AtomicUsize,
+    /// The `Vary` field names each URL was last stored with, and how many entries still carry it.
+    ///
+    /// **A lookup cannot compute a variant key without this**, and that is the whole reason it exists: which
+    /// representations exist is a property of what was *stored*, so a lookup has to ask the same question the
+    /// fill answered. Without an index the only alternatives are to try every field name in the request — which
+    /// is every header — or to store the entry under the primary key and check `Vary` afterwards, which would
+    /// mean two entries for one URL could not coexist.
+    ///
+    /// A `RwLock` of its own rather than a shard's, because it is consulted once per lookup and written only on
+    /// a fill that changes a URL's field list, which is rare — `Vary` is a property of the route, not of the
+    /// request.
+    ///
+    /// **The count is what bounds it.** A URL's field list is dropped when its last entry leaves, so the index
+    /// can hold no more records than the pool holds entries: without the count it kept one record per URL ever
+    /// stored — one for every crawler hit since boot — and those bytes were outside `used_bytes`, so an
+    /// operator sizing a pool could not see them.
+    vary_fields: RwLock<HashMap<Vec<u8>, VaryRecord>>,
+    stats: PoolStats,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("pool", &self.plan.name)
+            .field("shards", &self.shards.len())
+            .field("max_bytes", &self.plan.max_bytes)
+            .field("used_bytes", &self.used_bytes())
+            .field("entries", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// A store for one planned pool.
+    ///
+    /// The shard count comes from the plan, which divided the process's budget across pools — so ten pools
+    /// do not multiply the lock count. The planner guarantees at least one shard, and `max(1)` here means a
+    /// hand-built plan cannot produce a store that caches nothing.
+    pub fn new(plan: &CachePoolPlan) -> Arc<Self> {
+        let shards = (0..plan.shards.max(1))
+            .map(|_| RwLock::new(Shard::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Arc::new(Store {
+            plan: plan.clone(),
+            shards,
+            used_bytes: AtomicUsize::new(0),
+            entries: AtomicUsize::new(0),
+            vary_fields: RwLock::new(HashMap::new()),
+            stats: PoolStats::default(),
+        })
+    }
+
+    /// The pool this store implements.
+    pub fn plan(&self) -> &CachePoolPlan {
+        &self.plan
+    }
+
+    /// The pool's name.
+    pub fn name(&self) -> &str {
+        &self.plan.name
+    }
+
+    /// The bytes currently accounted for.
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    /// How many entries are live, including any that have expired but not yet been found.
+    ///
+    /// Not a defect: an expired entry still holds its bytes until something looks at it, and a count that
+    /// hid them would disagree with [`Store::used_bytes`], the number an operator sizes a pool by.
+    pub fn len(&self) -> usize {
+        self.entries.load(Ordering::Relaxed)
+    }
+
+    /// Whether the store holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The counters a scrape reads.
+    pub fn stats(&self) -> &PoolStats {
+        &self.stats
+    }
+
+    /// How many URLs the `Vary` index holds a field list for.
+    ///
+    /// Exposed because the index's size is a claim — "no more records than live entries" — and a claim nothing
+    /// can read is a claim nobody checks. It is also the number an operator would need if a pool's resident size
+    /// ever came up short of `used_bytes`.
+    pub fn tracked_urls(&self) -> usize {
+        self.vary_fields
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// The `Vary` field names this URL was last stored with, or `None` if it has never been stored.
+    ///
+    /// A caller builds its variant key from this: `None` means a lookup cannot match anything, so it is a miss
+    /// without touching a shard. The `Vec` is cloned rather than borrowed because the caller needs it after the
+    /// lock is released, and it is a handful of short strings.
+    pub fn vary_fields(&self, primary: &PrimaryKey) -> Option<Vec<String>> {
+        self.vary_fields
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(primary.as_bytes())
+            .map(|record| record.fields.clone())
+    }
+
+    /// Record removals and one addition in the `Vary` index, under one lock.
+    ///
+    /// **Called only after every shard guard is released**, which is what keeps the lock order one-way: a lookup
+    /// reads this index and then a shard, so nothing may hold a shard while taking this.
+    ///
+    /// Decrements happen before the addition so that replacing a URL's last entry with a fresh one cannot
+    /// momentarily drop the record — an interval in which a concurrent lookup would miss a URL that is stored.
+    fn adjust_vary(&self, removed: &[PrimaryKey], added: Option<(&PrimaryKey, Vec<String>)>) {
+        if removed.is_empty() && added.is_none() {
+            return;
+        }
+        let mut index = self
+            .vary_fields
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for primary in removed {
+            let key = primary.as_bytes();
+            // The borrow of the record ends before the removal, which the compiler requires of a map edited
+            // while an entry of it is still in scope.
+            let emptied = match index.get_mut(key) {
+                Some(record) => {
+                    record.entries = record.entries.saturating_sub(1);
+                    record.entries == 0
+                }
+                // An entry removed without a record: it was stored before this index counted, or a purge already
+                // dropped the record. Nothing to prune and nothing wrong.
+                None => false,
+            };
+            if emptied {
+                index.remove(key);
+            }
+        }
+        if let Some((primary, fields)) = added {
+            index
+                .entry(primary.as_bytes().to_vec())
+                .and_modify(|record| {
+                    record.fields = fields.clone();
+                    record.entries += 1;
+                })
+                .or_insert(VaryRecord { fields, entries: 1 });
+        }
+    }
+
+    /// What one shard may hold, so the pool as a whole cannot exceed `max_bytes`.
+    ///
+    /// `max_bytes / shards` would lose the remainder and leave a pool holding less than it was given, so
+    /// the remainder goes to the last shard: 100 bytes over 3 shards is 33/33/34. The difference is a few
+    /// bytes, but a bound an operator wrote and a bound the store honours being different is exactly what
+    /// turns up in a memory investigation.
+    fn share_of(&self, index: usize) -> usize {
+        let shards = self.shards.len();
+        let total = self.plan.max_bytes.as_usize();
+        let even = total / shards;
+        if index + 1 == shards {
+            total - even * (shards - 1)
+        } else {
+            even
+        }
+    }
+
+    /// The index of the shard a key belongs to.
+    ///
+    /// `DefaultHasher` rather than a hand-rolled FNV, for the reason `volucer-kv`'s memory store gives: the
+    /// hash decides only *which lock* is taken, so an adversary who can pick colliding keys makes the store
+    /// slower and not wrong. SipHash is already here with no dependency of its own.
+    fn shard_of(&self, key: &[u8]) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() as usize) % self.shards.len()
+    }
+
+    /// Look one representation up, recording the hit or miss.
+    ///
+    /// The read guard covers the lookup and the clone of an `Arc`. An entry past its last servable instant is
+    /// not served and is dropped on sight — the one removal the store performs without being asked, because
+    /// such an entry cannot be served under any policy.
+    pub fn lookup(&self, key: &VariantKey, now: Instant) -> Lookup {
+        let index = self.shard_of(key.as_bytes());
+        let shard = &self.shards[index];
+        let mut dead = false;
+        let found = {
+            let guard = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.entries.get(key.as_bytes()) {
+                Some(slot) if slot.dead_at > now => Some(Arc::clone(&slot.entry)),
+                Some(_) => {
+                    dead = true;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(entry) = found {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            self.touch(key.as_bytes(), shard);
+            return Lookup::Hit(entry);
+        }
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        if dead {
+            // Removed under the write guard the caller would have needed to store anyway, so a lookup that
+            // finds a dead entry leaves the shard as it found it minus one unusable entry.
+            self.drop_key(index, key.as_bytes(), Eviction::Expired);
+        }
+        Lookup::Miss
+    }
+
+    /// Refresh the recency stamp, if this entry has not already been stamped at the shard's latest
+    /// mutation.
+    ///
+    /// The cheap case — an entry already at the current tick — is decided under a **read** guard, so a shard
+    /// being hit and not written performs no writes at all. Only a stamp behind the shard's tick takes the
+    /// write guard, which happens at most once per entry per mutation. Recency is therefore exact within a
+    /// burst of hits and coarse between bursts.
+    fn touch(&self, key: &[u8], shard: &RwLock<Shard>) {
+        {
+            let guard = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.entries.get(key) {
+                Some(slot) if slot.last_used < guard.tick => {}
+                // Already stamped, or gone: either way there is nothing to write.
+                _ => return,
+            }
+        }
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tick = guard.tick;
+        if let Some(slot) = guard.entries.get_mut(key) {
+            slot.last_used = tick;
+        }
+    }
+
+    /// Store an entry, making room first.
+    ///
+    /// `Ok(evicted)` names the reason the last entry was dropped to make room, or `None` when none was.
+    /// `Err` is a refusal, and every refusal is a *decision* rather than an error: a cache that could not
+    /// make room still serves the response, it simply does not keep a copy.
+    ///
+    /// The order inside the shard's write guard is the whole of the policy:
+    ///
+    /// 1. **the object is larger than the pool's bound** → refuse, *before anything is evicted*: emptying a
+    ///    shard to store something that will not fit is the failure the object bound exists to prevent;
+    /// 2. **an entry for this key already exists** → remove it, and the accounting moves by the difference;
+    /// 3. **sweep entries past every window**, which is the cheapest room there is;
+    /// 4. **evict by the pool's policy**, within [`EVICTION_BUDGET`], refusing if that is not enough.
+    pub fn insert(
+        &self,
+        key: &VariantKey,
+        entry: Entry,
+        now: Instant,
+    ) -> std::result::Result<Option<Eviction>, Refusal> {
+        let counted = entry.counted_bytes();
+        // **The `Vary` field list, taken from the entry itself.** It is the only authoritative answer — the
+        // response said what it varies by — and it is what a later lookup must be told before it can build its
+        // variant key. Captured before the entry moves into an `Arc`.
+        let vary = entry.metadata.vary.clone();
+        if counted > self.plan.max_object_bytes.as_usize() {
+            self.stats.refused_too_large.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                pool = %self.plan.name,
+                bytes = counted,
+                max_object_bytes = self.plan.max_object_bytes.as_usize(),
+                "a response was not cached because it is larger than the pool's object bound"
+            );
+            return Err(Refusal::TooLarge);
+        }
+        let stale = entry
+            .metadata
+            .stale_while_revalidate
+            .unwrap_or_default()
+            .max(entry.metadata.stale_if_error.unwrap_or_default());
+        let expires_at = now + entry.lifetime;
+        let dead_at = expires_at + stale;
+
+        let index = self.shard_of(key.as_bytes());
+        let share = self.share_of(index);
+        let shard = &self.shards[index];
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tick = guard.tick + 1;
+        guard.tick = tick;
+
+        // Replacing: the new bytes take the old ones' place, so no eviction is needed unless the new entry
+        // is larger than what was free.
+        //
+        // **Every removal's URL is collected**, so the `Vary` index can be told after the shard is released.
+        // Recording it here rather than re-deriving it afterwards is what keeps the index exact: the shard is
+        // the only place that knows an entry has gone.
+        let mut removed: Vec<PrimaryKey> = Vec::new();
+        let mut stored = false;
+        // **One labelled block so every exit path reaches the index.** A `return` from beside an eviction would
+        // skip the pruning, and the URL whose entries it had just dropped would keep its field list for ever —
+        // which is the leak this exists to prevent, reintroduced by the error path.
+        let outcome = 'admit: {
+            if let Some(slot) = guard.entries.remove(key.as_bytes()) {
+                let bytes = slot.entry.counted_bytes();
+                guard.bytes = guard.bytes.saturating_sub(bytes);
+                self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                self.stats.replaced.fetch_add(1, Ordering::Relaxed);
+                removed.push(slot.primary);
+            }
+
+            // Sweep the dead before evicting a live entry: they are free to remove and their bytes are exactly
+            // what is not coming back.
+            if guard.bytes + counted > share {
+                let dead: Vec<Vec<u8>> = guard
+                    .entries
+                    .iter()
+                    .filter(|(_, slot)| slot.dead_at <= now)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in dead {
+                    if guard.bytes + counted <= share {
+                        break;
+                    }
+                    if let Some(slot) = guard.entries.remove(&key) {
+                        let bytes = slot.entry.counted_bytes();
+                        guard.bytes = guard.bytes.saturating_sub(bytes);
+                        self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                        self.entries.fetch_sub(1, Ordering::Relaxed);
+                        self.stats.evicted_expired.fetch_add(1, Ordering::Relaxed);
+                        removed.push(slot.primary);
+                    }
+                }
+            }
+
+            // Then the pool's own victim, within the budget.
+            let mut evicted = 0usize;
+            let mut last = None;
+            while guard.bytes + counted > share {
+                if evicted >= EVICTION_BUDGET {
+                    // **The refusal that protects the rest of the shard.** The entry this one replaced is
+                    // already gone and cannot be restored, but the new one is not stored, so the shard keeps
+                    // every other entry instead of being flushed for one object.
+                    self.stats
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        pool = %self.plan.name,
+                        bytes = counted,
+                        budget = EVICTION_BUDGET,
+                        "a response was not cached because evicting room for it would have cost more than the \
+                         eviction budget"
+                    );
+                    break 'admit Err(Refusal::EvictionBudget);
+                }
+                let Some(victim) = self.victim(&guard) else {
+                    // The shard holds nothing and the entry still does not fit, which the object bound should
+                    // have caught. Refused rather than stored over the bound.
+                    self.stats
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    break 'admit Err(Refusal::EvictionBudget);
+                };
+                let Some(slot) = guard.entries.remove(&victim) else {
+                    continue;
+                };
+                let bytes = slot.entry.counted_bytes();
+                guard.bytes = guard.bytes.saturating_sub(bytes);
+                self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                removed.push(slot.primary);
+                let reason = match self.plan.eviction {
+                    CacheEviction::Lru => {
+                        self.stats.evicted_lru.fetch_add(1, Ordering::Relaxed);
+                        Eviction::LeastRecentlyUsed
+                    }
+                    CacheEviction::TtlFirst => {
+                        self.stats.evicted_ttl_first.fetch_add(1, Ordering::Relaxed);
+                        Eviction::SoonestToExpire
+                    }
+                };
+                evicted += 1;
+                last = Some(reason);
+            }
+
+            guard.bytes += counted;
+            guard.entries.insert(
+                key.as_bytes().to_vec(),
+                Slot {
+                    entry: Arc::new(entry),
+                    last_used: tick,
+                    expires_at,
+                    dead_at,
+                    primary: key.primary().clone(),
+                },
+            );
+            self.used_bytes.fetch_add(counted, Ordering::Relaxed);
+            self.entries.fetch_add(1, Ordering::Relaxed);
+            self.stats.inserts.fetch_add(1, Ordering::Relaxed);
+            stored = true;
+            break 'admit Ok(last);
+        };
+        drop(guard);
+
+        // **The `Vary` index is written after the shard is released**, and that ordering is deliberate: the
+        // index is consulted before a shard is even chosen, so a lookup reads it and then a shard's, while a
+        // fill would take a shard's and then this one. Two orders for two locks is a deadlock waiting for two
+        // threads; releasing first makes the only order "index, then shard".
+        //
+        // A stale field list is not a correctness bug: a later fill overwrites it, and an entry stored under
+        // the old list is unreachable under the new one — which is the same answer a changed `Vary` should
+        // give.
+        self.adjust_vary(
+            &removed,
+            if stored {
+                Some((key.primary(), vary))
+            } else {
+                None
+            },
+        );
+        outcome
+    }
+
+    /// Count one lookup that found nothing, for a caller that could not even build a variant key.
+    ///
+    /// **[`Store::lookup`] counts its own misses; this is for the miss that happens before it.** A URL with no
+    /// stored field list has no representation to look up, so the caller returns early — and before this existed
+    /// that early return was invisible, which made `misses` a count of misses *on URLs already cached*. A cold
+    /// cache reported `miss` 0, which is the precise moment an operator looks at it and the worst moment to lie.
+    pub fn count_miss(&self) {
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The entry to drop, by the pool's policy.
+    ///
+    /// `lru` takes the oldest recency stamp; `ttl-first` takes the earliest `expires_at`. Both are one pass
+    /// over the shard's map, under a write guard that was already needed.
+    fn victim(&self, shard: &Shard) -> Option<Vec<u8>> {
+        match self.plan.eviction {
+            CacheEviction::Lru => shard
+                .entries
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(key, _)| key.clone()),
+            CacheEviction::TtlFirst => shard
+                .entries
+                .iter()
+                .min_by_key(|(_, slot)| slot.expires_at)
+                .map(|(key, _)| key.clone()),
+        }
+    }
+
+    /// Drop everything stored for one primary key, whatever its variants.
+    ///
+    /// What a purge of one URL needs. It lives here rather than in the control plane because the mapping
+    /// from a URL to its variants is the shards' — a purge that did not walk them would be a full scan under
+    /// contention.
+    ///
+    /// Returns how many entries were removed. Purging a URL that was never cached is `0`, which is the honest
+    /// answer rather than an error.
+    pub fn purge_primary(&self, primary: &PrimaryKey) -> usize {
+        let mut removed = 0;
+        // Counted removals, so the `Vary` record is decremented by exactly as many as were taken — a purge that
+        // dropped the record wholesale would lose the count of a variant a concurrent fill had just stored.
+        let mut drained: Vec<PrimaryKey> = Vec::new();
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let doomed: Vec<Vec<u8>> = guard
+                .entries
+                .iter()
+                .filter(|(_, slot)| &slot.primary == primary)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in doomed {
+                if let Some(slot) = guard.entries.remove(&key) {
+                    let bytes = slot.entry.counted_bytes();
+                    guard.bytes = guard.bytes.saturating_sub(bytes);
+                    self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                    self.entries.fetch_sub(1, Ordering::Relaxed);
+                    drained.push(slot.primary);
+                    removed += 1;
+                }
+            }
+        }
+        self.adjust_vary(&drained, None);
+        removed
+    }
+
+    /// Empty the pool. Returns how many entries were dropped.
+    pub fn clear(&self) -> usize {
+        let mut removed = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            removed += guard.entries.len();
+            guard.entries.clear();
+            guard.bytes = 0;
+            guard.tick = 0;
+        }
+        self.used_bytes.store(0, Ordering::Relaxed);
+        self.entries.store(0, Ordering::Relaxed);
+        self.vary_fields
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        removed
+    }
+
+    /// Remove one key from one shard, adjusting the accounting if it was there.
+    ///
+    /// Used by the lookup path when it finds an entry past its last servable instant, which is the one removal
+    /// the store performs without being asked. The `Vary` record is decremented **after** the shard guard is
+    /// released, so the one lock order holds on this path too.
+    fn drop_key(&self, index: usize, key: &[u8], reason: Eviction) {
+        let removed = {
+            let mut guard = self.shards[index]
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.entries.remove(key) {
+                Some(slot) => {
+                    let bytes = slot.entry.counted_bytes();
+                    guard.bytes = guard.bytes.saturating_sub(bytes);
+                    self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                    self.entries.fetch_sub(1, Ordering::Relaxed);
+                    if reason == Eviction::Expired {
+                        self.stats.evicted_expired.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(slot.primary)
+                }
+                None => None,
+            }
+        };
+        if let Some(primary) = removed {
+            self.adjust_vary(std::slice::from_ref(&primary), None);
+        }
+    }
+}

@@ -1422,6 +1422,12 @@ impl volucer_http::Readiness for DispatcherReadiness {
 /// instead of being a rule the listener has to remember.
 struct DispatcherMetrics {
     dispatcher: Arc<Dispatcher>,
+    /// The process's cache stores, so a scrape reports them.
+    ///
+    /// Held here rather than reached through the dispatcher because the stores are the front-end's: a
+    /// `Dispatcher` knows nothing about caching, and giving it a field for one would be the coupling this
+    /// arrangement exists to avoid.
+    pools: Arc<volucer_cache::Pools>,
     registry: &'static volucer_metrics::Registry,
     path: String,
     prefix: Option<String>,
@@ -1430,6 +1436,11 @@ struct DispatcherMetrics {
 impl volucer_http::MetricsSource for DispatcherMetrics {
     fn refresh(&self) {
         self.dispatcher.publish_metrics(self.registry);
+        // **The only place the cache numbers are written**, and the reason they were absent from the page
+        // before: `describe` alone registers a family, and the registry omits a published family with no
+        // series. A deployment that cached nothing and one whose counters were never published rendered the
+        // same empty page.
+        self.pools.publish_metrics(self.registry);
     }
 
     fn render(&self) -> String {
@@ -1463,6 +1474,16 @@ static METRICS: std::sync::LazyLock<volucer_metrics::Registry> = std::sync::Lazy
     volucer_metrics::http::describe(&registry);
     registry
 });
+
+/// The process's metric registry, for a caller outside this module.
+///
+/// `serve` describes the `volucer_cache_*` families before it has a listener to scrape them, and the registry is a
+/// `static` private to this module. A one-line accessor rather than making the static `pub`, so the names it holds
+/// stay a property of this file — which is the whole reason [`DispatcherMetrics`] takes a `&'static Registry` rather
+/// than building one.
+pub(crate) fn metrics_registry() -> &'static volucer_metrics::Registry {
+    &METRICS
+}
 /// [`volucer_http::WorkerControl`] over the dispatcher the request path already goes through.
 ///
 /// A newtype rather than implementing the trait on `Dispatcher`, so the HTTP crate depends on a trait
@@ -1892,9 +1913,27 @@ impl Reloader {
                 self.sendfile.load().as_ref().as_ref().cloned()
             }
         };
-        let _previous =
-            self.registry
-                .apply_with_sendfile(sites, grpc_grants, error_pages, sendfile.clone());
+        // **The cache policy, rebuilt from the same file — and a file that fails to resolve it keeps the previous
+        // policy.** The stores are not touched: they are the process's, allocated once, and this only moves which rules
+        // govern them. A refused policy is reported rather than passed through, because `None` would silently turn
+        // caching off as a side effect of an unrelated edit.
+        let cache = match volucer_core::cache::SiteCache::from_config(&config) {
+            Ok(cache) => Some(cache),
+            Err(reason) => {
+                tracing::error!(
+                    %reason,
+                    "the cache policy was not replaced; the previous one is still in force"
+                );
+                None
+            }
+        };
+        let _previous = self.registry.apply_with_cache(
+            sites,
+            grpc_grants,
+            error_pages,
+            sendfile.clone(),
+            cache,
+        );
         let _replaced = self.sendfile.replace(sendfile);
         tracing::info!(
             generation,
@@ -2022,6 +2061,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: [server.http3] listen, idle_timeout_ms and max_field_section_size (the QUIC endpoint and the h3 settings are built once, so a new address, timeout or header cap is a new socket)",
         "a reload does not change: [server.proxy] (whose forwarded headers are believed is a statement about this deployment's topology, not about a request)",
         "a reload does not change: [server.access_log] path, format and request_id_header (SIGHUP closes and reopens the log a rotation moved, but the destination is chosen at startup)",
+        "a reload does not change: [server.cache.pools], max_bytes, driver and shards (the stores are allocated once and own bytes, so replacing one would empty it — the cache *rules* and bypass tables are reloadable, and `volucer check` reports which pool each site uses)",
         "a reload does not change: [status] listen (the listener is bound, so a new address is a new socket)",
     ]
 }

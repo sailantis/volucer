@@ -97,6 +97,23 @@ Volucer rejects `policy = "static"` when the route has no backend and the site h
 `default_backend`. Requests outside the route, including a missing `/assets/missing.png`,
 would otherwise have no backend.
 
+### Cache policy is not a route property
+
+A route decides **which layer or backend serves a request**. It never carries a TTL, a
+bypass list or a cache key — nothing about caching is written on a route.
+
+Cache policy lives in `[server.cache]` instead, and the overlap on paths is expected
+rather than a sign that one table should own the other:
+
+- a cache rule may match a path no route mentions, because the default backend serves it;
+- a route may name a backend whose responses a rule caches, without the rule naming the
+  backend;
+- a backend can change without touching a TTL, and a TTL can change without touching
+  routing.
+
+That split is what lets an operator review caching without reading the route table. See
+[The HTTP cache](15-HTTP-CACHE.md).
+
 ## Sites
 
 Sites let one process serve multiple hosts with separate document roots and settings.

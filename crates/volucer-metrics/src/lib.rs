@@ -487,6 +487,26 @@ impl Registry {
         }
     }
 
+    /// Set a counter to an absolute value.
+    ///
+    /// **This is the only correct way to publish a counter a source already totals.** [`Registry::counter_add`] takes
+    /// an increment, so a publisher that reads a process-lifetime total and passes it to `counter_add` on every
+    /// scrape adds the total again each time: a counter that has served 100 requests reports 100, then 200, then
+    /// 300, and the graph's slope is the scrape interval rather than the traffic. That bug is invisible in a test
+    /// that scrapes once, which is why the primitive exists rather than a comment asking publishers to be careful.
+    ///
+    /// Prometheus requires a counter never to decrease; a source total only grows, and the store's counters are
+    /// never reset, so a decrease here means a caller passed something that is not a total.
+    pub fn counter_set(&self, name: &str, labels: &[(&str, &str)], value: u64) {
+        match self.metric_for(name, owned(labels)) {
+            Ok(metric) => match &*metric {
+                Metric::Counter(slot) => slot.store(value, Ordering::Relaxed),
+                _ => self.refuse_mismatch(name),
+            },
+            Err(refusal) => self.refuse(name, refusal),
+        }
+    }
+
     /// Set a gauge. The value is stored as `f64` bits, because there is no `AtomicF64`.
     pub fn gauge_set(&self, name: &str, labels: &[(&str, &str)], value: f64) {
         match self.metric_for(name, owned(labels)) {

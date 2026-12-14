@@ -163,6 +163,14 @@ impl Config {
         if let Some((path, entry, raw)) = crate::quantity::find_legacy_unit_key(&table) {
             return Err(Error::Config(entry.refusal(&path, &raw)));
         }
+        // **A site may not size a pool.** The same kind of key, and the same reason for refusing it
+        // here: `deny_unknown_fields` would say `unknown field 'max_bytes'`, which is true and
+        // explains nothing to an operator whose file says exactly what they meant — the key exists,
+        // it simply belongs to `[server.cache]`. One scan for the whole file, so it covers every site
+        // however many there are.
+        if let Some(refusal) = crate::config::find_server_only_site_cache_key(&table) {
+            return Err(Error::Config(refusal));
+        }
         Ok(toml::Value::Table(table).try_into()?)
     }
 

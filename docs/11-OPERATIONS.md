@@ -164,6 +164,9 @@ These settings can be reloaded:
 - `[server.rate_limit]`, with every tracked caller's bucket carried across when the `key` and
   `header` are unchanged
 - `[status] allow`, in both directions
+- `[server.cache]` and `[sites.*.cache]` **policy**: the rules, the bypass tables, the key policy and
+  the TTLs. Every reload moves the generation counter, which is part of the cache key, so entries
+  stored under the old policy become unreachable rather than wrong
 
 These settings require a restart; Volucer reports them during reload:
 
@@ -175,6 +178,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.tls]` `min_version` and `alpn`                 | They are baked into the `rustls` server config the acceptor holds                                                              |
 | `[server.proxy]`                                        | Whose forwarded headers are believed is a statement about this deployment's topology                                           |
 | `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
+| `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver`, `shards` | The stores are allocated once and own bytes, so replacing one would empty it. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
 
 ### A reload is whole-or-nothing
@@ -1034,6 +1038,43 @@ Measure actual process threads as well as `TOKIO_WORKER_THREADS`: runtime counts
 listeners. Use `ps -o nlwp` or `Get-Process | Select-Object Threads`. On a 12-core host with
 only HTTP, the process used 18 threads by default and 10 with `TOKIO_WORKER_THREADS=4`; adding
 `[status]` raised those counts to 21 and 13.
+
+## The HTTP cache
+
+`[server.cache]` stores cacheable responses in this process's memory, so a hit reaches neither a
+backend nor the disk. It is off unless a deployment writes `enabled = true`; see [The HTTP
+cache](15-HTTP-CACHE.md) for the policy and [`[server.cache]`](01-CONFIGURATION.md#servercache) for
+every key.
+
+Three operational facts matter more than the configuration:
+
+- **Sizing is per pool, and `check` reports it.** `max_bytes` counts body bytes plus a metadata
+  estimate, and the map's own overhead is roughly two to three times the counted figure — so
+  `"256MiB"` is a process that may hold substantially more heap. `volucer check` prints each pool's
+  bound, its shard count and the sites assigned to it, and reports a pool no site names as memory
+  nothing will fill.
+- **Invalidation is local to this process.** Two Volucer processes do not share a cache, and a purge
+  on one does not reach the other. Behind a load balancer the honest options are a short lifetime, or
+  a purge sent to every process by whatever knows the process list. Shared storage is a later phase,
+  and the documentation will say so when it exists.
+- **A configuration change does not retroactively purge, but it does make old entries unreachable.**
+  The reload counter and the matching rule's name are both part of every cache key, so a reload lands
+  on a new generation and no request can be answered from an entry stored under the previous one. What
+  a reload does *not* do is free those bytes — `max_ttl` is what eventually does — and `[server.cache.pools]`
+  is restart-only, because replacing a store would drop every entry in it.
+
+**Nothing in this release purges.** `purge`, `ban` and `clear` are planned, their configuration keys parse,
+and the store implements the two primitives they need, but no route or command reaches them yet. Until
+that lands, `max_ttl` and a restart are the only ways to retire an entry — which is worth knowing before
+giving a page an hour-long lifetime.
+
+**Nothing in this release collapses concurrent requests either.** Ten simultaneous requests for a page
+that is not cached will all reach the backend, and nine of the ten fills will be discarded as the next
+one replaces them. That is a stampede, and it is the next phase; the honest mitigation until then is a
+lifetime long enough that a burst is rare.
+
+A cache never makes a site unavailable: a storage failure, an expired collapse wait or an entry too
+large to hold is an ordinary origin request, and the failure is counted rather than surfaced.
 
 ## Scaling a single process
 

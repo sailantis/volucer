@@ -396,6 +396,15 @@ fn the_example_configuration_parses_and_validates() {
         "# [telemetry]",
         "# [server.env]",
         "# include = [",
+        // The cache's five blocks. Every one is commented out, because caching is off unless a
+        // deployment says otherwise — so the assertion is on the documentation surviving.
+        "# [server.cache]",
+        "# [server.cache.bypass]",
+        "# [server.cache.key]",
+        "# [server.cache.purge]",
+        "# [[server.cache.rules]]",
+        "# [server.cache.pools.assets]",
+        "# [sites.shop.cache]",
     ] {
         assert!(
             text.contains(table),

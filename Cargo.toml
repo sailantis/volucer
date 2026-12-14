@@ -6,6 +6,11 @@ members = [
     "crates/volucer-fcgi",
     "crates/volucer-server",
     "crates/volucer-http",
+    # The HTTP cache: a bounded sharded store and the freshness/validator arithmetic over it.
+    # A crate of its own for the reason `volucer-websocket` is one — its rules are checkable
+    # against RFC 9111 with no socket, no listener and no configuration file, and the two
+    # front-ends that will eventually consult it must not each grow a copy.
+    "crates/volucer-cache",
     "crates/volucer-watch",
     "crates/volucer-reload",
     "crates/volucer-observe",
@@ -85,6 +90,12 @@ volucer-reload = { version = "0.9.0", path = "crates/volucer-reload" }
 volucer-observe = { version = "0.9.0", path = "crates/volucer-observe" }
 volucer-metrics = { version = "0.9.0", path = "crates/volucer-metrics" }
 volucer-kv = { version = "0.9.0", path = "crates/volucer-kv" }
+# The HTTP cache's store. Deliberately **not** built on `volucer-kv`: that crate's trait is
+# `get`/`set`/`delete`/`ttl`/`clear` over one opaque blob, and a cache entry needs a stored
+# status, an ordered header list, validators, a variant index and generation-checked publication.
+# Storing one as a blob would put a deserialization on every hit, which is the cost that crate is
+# proudest of avoiding. The Redis *client* may be shared later; the trait will not be.
+volucer-cache = { version = "0.9.0", path = "crates/volucer-cache" }
 volucer-lock = { version = "0.9.0", path = "crates/volucer-lock" }
 volucer-jobs = { version = "0.9.0", path = "crates/volucer-jobs" }
 # The OTLP/HTTP trace exporter. A crate of its own for the same reason `volucer-upstream` is: it is

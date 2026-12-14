@@ -96,6 +96,7 @@ configuration came from a file or started empty:
 | Rule | Why |
 |---|---|
 | Values use TOML literal syntax. | `-o workers=8` sets a number. `127.0.0.1:8080` is read as a string. Quote values that could be interpreted as numbers or booleans. |
+| A value that is not TOML is a string, and a size or span parses from that string. | `-o cache.max_bytes=128MiB` works, and so does the quoted `="128MiB"`: both reach the same parser and produce the same number. A mistyped or wrong-family unit is refused by name with the spelling that would work. |
 | Unknown keys are rejected. | Overrides use the same strict validation as files, so `-o server.htpp=…` fails at startup and identifies the invalid key. |
 | Environment variables are expanded first. | Overrides use the same expansion as the file, so `-o 'server.http=${HOST:-127.0.0.1}:8080'` works. |
 
@@ -404,6 +405,13 @@ Some features are enabled by declaring their table, even when it is empty:
 For TLS and ACME, table presence enables the feature without a separate, potentially
 conflicting flag.
 
+**`[server.cache]` is the exception.** Its presence turns nothing on: `enabled` has no
+default and must be written. A cache changes which responses reach a backend and how
+old a client's copy may be, so it is a statement a deployment makes rather than one it
+discovers — a table whose other keys were written while an operator was still deciding
+must not begin storing responses because it parses. See [The HTTP
+cache](#servercache).
+
 ## `[server]`
 
 | Key | Type | Default | What it does |
@@ -616,6 +624,153 @@ serving while retaining the other inherited settings.
 
 With `dotfiles = "deny"`, requests for hidden files return **404**, not 403. This avoids
 revealing whether a hidden file exists.
+
+## `[server.cache]`
+
+An HTTP cache for cacheable responses, so a hit reaches neither a backend nor the disk.
+Caching is **off unless `enabled = true`**; every other key has a default, so an
+upgrading deployment is unchanged. The chapter [The HTTP cache](15-HTTP-CACHE.md) covers
+the policy, the TTL guidance and the single-process limitation; this is the reference.
+
+**Cache policy is independent of the route table.** A route answers "which layer or
+backend serves this request"; a rule below answers "may this response be stored, and for
+how long". The two overlap on paths constantly and that is expected: a rule may match a
+path no route mentions, a route may be changed without touching a TTL, and a TTL may
+change without touching routing.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `enabled` | bool | **required** | Whether this deployment caches at all. |
+| `driver` | string | `"memory"` | The storage driver. `memory` is the only one that exists. |
+| `max_bytes` | size | `"256MiB"` | The bound on held bytes, body plus a metadata estimate. |
+| `max_object_bytes` | size | `"2MiB"` | The largest single response stored; a larger one is streamed and never committed. |
+| `eviction` | string | `"lru"` | `"lru"` or `"ttl-first"`: what to evict when an entry does not fit. |
+| `lock_wait` | duration | `"1s"` | How long a request waits for an identical in-flight fill. `0s` disables collapse. |
+| `respect_origin_headers` | bool | `true` | Whether the origin's `s-maxage`/`max-age` may set the lifetime. |
+| `max_ttl` | duration | `"365d"` | A ceiling over every rule and every origin. |
+| `default_ttl` | duration | `"0s"` | The lifetime of a response whose origin states none and no rule states one. |
+| `negative_ttl` | duration | *(none)* | The lifetime of a cached `404`/`410`. |
+| `stale_while_revalidate` | duration | `"30s"` | How long a stale entry may be served while one request refreshes it. |
+| `stale_if_error` | duration | `"60s"` | How long a stale entry may be served when the origin fails. |
+| `allow_static` | bool | `false` | Whether a rule may store a file the static layer served. |
+| `bypass` | table | *(none)* | The hard deny-list. See below. |
+| `key` | table | *(none)* | The primary and variant key. See below. |
+| `purge` | table | *(none)* | Tag ingestion and purge behaviour. |
+| `rules` | array of tables | *(empty)* | The ordered cache rules. |
+| `pools` | table of tables | *(empty)* | Additional pools, with the same storage keys. |
+
+`default_ttl = "0s"` means **"the application must state freshness"**, not "cache
+forever": heuristic freshness is never applied. `max_bytes = 0` and `max_object_bytes = 0`
+are refused, and so is an object bound larger than the pool bound.
+
+`max_bytes` counts body bytes plus an estimate for the metadata beside them. The map's
+own overhead is roughly two to three times the counted bytes, so `"256MiB"` is a process
+that may hold substantially more heap.
+
+### `[server.cache.bypass]`
+
+Consulted **before any rule**, and impossible to loosen from a site: a site's lists are
+added to these. `Authorization`, any `Cookie` and `Range` are refused whatever the table
+says.
+
+| Key | Type | What it does |
+|---|---|---|
+| `methods` | list | Request methods never stored. Only `GET`/`HEAD` are stored at all, so this documents rather than decides. |
+| `status_codes` | list of ints | Response statuses never stored. **A deny-list**, unlike a rule's key of the same name. |
+| `headers_present` | list | Request headers whose presence bypasses. |
+| `cookies_present` | list | The only legal value is `["*"]`, which is already the default. A name list is refused: it fails open the day an application adds a cookie. |
+| `paths` | list | Request paths. A trailing `*` is a prefix on a segment boundary; no `*` is an exact match. |
+
+### `[server.cache.key]`
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `include_scheme` | bool | `true` | Distinguish `http` from `https`. |
+| `include_host` | bool | `true` | Distinguish `Host` names. |
+| `query_sort` | bool | `false` | Sort query parameters before keying. |
+| `query_ignore` | list | *(empty)* | Parameters dropped before keying, e.g. `utm_source`. |
+| `vary_headers` | list | *(empty)* | Request headers that separate variants, in addition to the response's `Vary`. |
+
+### `[server.cache.purge]`
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `enable_tags` | bool | `false` | Accept `Surrogate-Key`/`Cache-Tag` from a backend as a tag source; the header is stripped before a client sees it. |
+| `soft_purge` | bool | `false` | Mark an entry stale rather than removing it, so one request revalidates. |
+| `propagation` | string | `"immediate"` | The only value: one process has nobody to tell. |
+
+### `[[server.cache.rules]]`
+
+Scanned in order; **the first rule whose selectors all match wins**. Every selector that
+is written must match.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `name` | string | **required** | The rule's identity. Part of the cache key, so a changed rule cannot serve an entry stored under the old one. |
+| `description` | string | *(none)* | Printed by `volucer check`. |
+| `paths` | list | *(empty)* | Path patterns, as in `bypass.paths`. |
+| `extensions` | list | *(none)* | File extensions, case-insensitively and with the leading dot optional. |
+| `hosts` | list | *(empty)* | Host patterns, in a site's `hosts` spelling. |
+| `methods` | list | `["GET", "HEAD"]` | Methods this rule matches. |
+| `status_codes` | list of ints | the default set | Which statuses this rule may store. **An allow-list**, unlike the bypass key. |
+| `ttl` | duration | inheritance | The lifetime for a response whose origin states none. |
+| `stale_while_revalidate` | duration | inheritance | This rule's window. |
+| `stale_if_error` | duration | inheritance | This rule's window. |
+| `require_public` | bool | `false` | Store only a response that says `public` or carries `s-maxage`. |
+| `respect_origin_headers` | bool | inheritance | Whether the origin may state a longer lifetime. |
+| `allow_static` | bool | inheritance | Whether this rule may store a static file. |
+
+The storability set is `200, 203, 204, 301, 308, 404, 410`. `206` is deliberately absent:
+a partial response is a fragment of a representation, and storing one under the URL that
+denotes the whole is a correctness bug with no visible cause.
+
+**A rule that names only `status_codes` selects by response, not by request,** so it is
+an *overlay*: it decides the lifetime of the statuses it names and leaves every other
+request to the rule that matched. That is what makes its position in the file irrelevant
+instead of load-bearing, and `volucer check` prints it as "by response status".
+
+**A rule serving static files must state `respect_origin_headers = false`.**
+`[server.static_files]` emits `public, max-age=3600` by default, which with the default
+`true` would cache a `.html` rule's 15 s pages for an hour.
+
+### `[server.cache.pools.<name>]`
+
+A second pool, stating **storage only** and inheriting whatever it omits: `driver`,
+`max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`. A site selects one with
+`[sites.<name>.cache] pool = "<name>"`; a pool no site names is reported by `volucer
+check` as memory nothing will fill. The shard budget is divided across pools, so ten
+pools do not multiply the lock count.
+
+`[server.cache]` **is** the default pool. A deployment cannot declare a pool called
+`default`, because then one name would be two tables.
+
+### `[sites.<name>.cache]`
+
+This site's own policy. The keys that describe *this process* stay server-only, and a
+site that states one is refused by name with a sentence saying where it belongs —
+`driver`, `max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`, `pools` and `purge`.
+
+| Key | What it does |
+|---|---|
+| `pool` | Which pool holds this site's entries. |
+| `enabled` | Whether this site caches at all. |
+| `default_ttl`, `negative_ttl`, `max_ttl` | This site's content lifetimes. |
+| `stale_while_revalidate`, `stale_if_error` | This site's tolerance for staleness. |
+| `respect_origin_headers` | Whether this site's origin may state a lifetime. |
+| `allow_static` | Whether this site's rules may store files. |
+| `bypass` | **Added to** the server's conditions, never subtracted from them. |
+| `key` | **Inherited key by key** from the server's. |
+| `rules` | **Replaces** the server's list for this site only. |
+
+The three table-valued blocks differ deliberately, and the difference is the point: a
+bypass is a safety statement, so a site can tighten it and cannot loosen it; a rule list
+is a site's order, so it replaces; and a key is a set of independent answers, so it
+inherits each.
+
+The one consequence worth knowing before it surprises you: **a site that writes any rule
+loses the server's whole list.** A server rule for `/assets/*` no longer applies there,
+and that site's `/assets/logo.png` falls to its own `default_ttl`. `volucer check` prints
+each site's resolved rule list so it is visible before traffic finds it.
 
 ## `[server.reload]`
 

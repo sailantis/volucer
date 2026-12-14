@@ -492,6 +492,134 @@ fastcgi = "127.0.0.1:9080"
 # `skip` composes with either. See docs/04-STATIC-FILES.md.
 
 # ---------------------------------------------------------------------------
+# The HTTP cache: store cacheable responses so a hit reaches neither a backend nor
+# the disk.
+#
+# **Off unless `enabled = true`**, which is the one table here whose presence does not
+# turn it on: a cache changes which responses reach a backend and how old a client's
+# copy may be, so it is a statement a deployment makes rather than one it discovers.
+#
+# Cache policy is **independent of the route table**. A route answers "which layer or
+# backend serves this request"; a rule here answers "may this response be stored, and
+# for how long". The two overlap on paths constantly, and that is expected: a rule may
+# match a path no route mentions, a route may be changed without touching a TTL, and a
+# TTL may change without touching routing.
+#
+# A table with no selector at all would match everything, so a catch-all is written as
+# `paths = ["/*"]`. Rules are scanned in order and **the first whose selectors all
+# match wins**. A rule that names only `status_codes` selects by *response*, not by
+# request, so it is an overlay: it decides the lifetime of the statuses it names and
+# leaves every other request to the rule that matched. `volucer check` prints each
+# site's resolved rule list, every effective TTL and any rule nothing can reach.
+#
+# [server.cache]
+# enabled = true
+# driver = "memory"              # the only driver; one per process
+# max_bytes = "256MiB"           # body bytes plus metadata, not the map's own overhead
+# max_object_bytes = "2MiB"      # a larger response is streamed and never committed
+# eviction = "lru"               # or "ttl-first"; what to evict when an entry does not fit
+# lock_wait = "1s"               # how long a request waits for an identical in-flight fill
+# respect_origin_headers = true  # an origin's s-maxage/max-age wins, up to max_ttl
+# max_ttl = "365d"               # a ceiling over every rule and every origin
+# default_ttl = "0s"             # "the application must state freshness", not "cache forever"
+# negative_ttl = "60s"           # a 404/410 gets its own lifetime, because it may come back
+# stale_while_revalidate = "30s"
+# stale_if_error = "60s"
+# allow_static = false           # static files use the filesystem path unless this is on
+#
+# The hard deny-list, consulted **before any rule** and impossible to loosen from a
+# site: a site's lists are added to these. `Authorization`, any `Cookie` and `Range`
+# are refused whatever this table says, which is why `cookies_present` may only be
+# `["*"]` — a name list fails open the day an application adds a cookie.
+#
+# [server.cache.bypass]
+# methods = ["POST", "PUT", "PATCH", "DELETE"]
+# status_codes = [400, 401, 403, 500, 502, 503, 504]
+# headers_present = ["Authorization"]
+# cookies_present = ["*"]
+# paths = ["/admin/*", "/api/private/*", "/checkout/*", "/account/*", "/login", "/logout"]
+#
+# The key. The defaults are the safe ones: host and scheme are part of it, and the
+# query string is taken exactly as it arrived, because parameter order and repeated
+# parameters can be significant.
+#
+# [server.cache.key]
+# include_scheme = true
+# include_host = true
+# query_sort = false
+# query_ignore = ["utm_source", "utm_medium", "utm_campaign", "fbclid", "gclid"]
+# vary_headers = ["Accept-Encoding"]
+#
+# Tag ingestion and purge. `enable_tags` is what makes a backend's `Surrogate-Key`
+# accepted, and the header is stripped before a client sees it.
+#
+# [server.cache.purge]
+# enable_tags = true
+# soft_purge = false             # mark stale and revalidate rather than remove at once
+# propagation = "immediate"      # the only value: one process has nobody to tell
+#
+# Ordered rules. Specific first: `static-assets` claims `/assets/*`, so a later rule
+# naming only an extension is partly unreachable — which `check` reports.
+#
+# [[server.cache.rules]]
+# name = "static-assets"
+# description = "Versioned and ordinary static assets"
+# paths = ["/static/*", "/assets/*", "/media/*", "/dist/*"]
+# extensions = ["css", "js", "mjs", "png", "jpg", "webp", "avif", "svg", "woff2", "ico"]
+# ttl = "30d"
+#
+# [[server.cache.rules]]
+# name = "html-semi-dynamic"
+# description = "Ordinary HTML pages"
+# paths = ["/*"]
+# extensions = ["html", "htm"]
+# ttl = "15s"
+# stale_while_revalidate = "45s"
+# stale_if_error = "120s"
+# require_public = true          # only store a response whose origin says `public`
+# respect_origin_headers = false # a rule's ttl wins; static_files.cache_control would otherwise
+#
+# [[server.cache.rules]]
+# name = "negative-caching"
+# status_codes = [404, 410]      # an overlay: decided by the response, not the request
+# ttl = "60s"
+#
+# A second pool of its own, so one site's working set cannot evict another's. A pool
+# states **storage** only — `driver`, `max_bytes`, `max_object_bytes`, `eviction`,
+# `lock_wait` — and inherits whatever it omits. A site selects one with `pool`.
+#
+# [server.cache.pools.assets]
+# max_bytes = "4GiB"
+# max_object_bytes = "64MiB"
+# eviction = "ttl-first"
+#
+# A site states its own policy, and may not state a pool's bound: `driver`, `max_bytes`,
+# `max_object_bytes`, `eviction`, `lock_wait`, `pools` and `purge` are refused by name
+# with a sentence saying where they belong. Three blocks inherit differently, and each
+# difference is deliberate: `rules` **replaces** the server's list (like `routes`),
+# `bypass` **merges additively** (a safety statement can be tightened, not loosened),
+# and `key` **inherits key by key**.
+#
+# [sites.shop.cache]
+# pool = "assets"
+# default_ttl = "15s"
+# stale_while_revalidate = "45s"
+#
+# [sites.shop.cache.bypass]
+# paths = ["/cart/*"]            # added to the server's, never subtracted from them
+#
+# [sites.shop.cache.key]
+# query_ignore = ["utm_source"]  # include_host and include_scheme are inherited
+#
+# [[sites.shop.cache.rules]]
+# name = "shop-pages"
+# paths = ["/*"]
+# ttl = "15s"
+#
+# See docs/15-HTTP-CACHE.md for the TTL guidance, the sizing trade-offs and the
+# single-process limitation.
+
+# ---------------------------------------------------------------------------
 # Re-run the workers when source files change: a development convenience.
 #
 # Present means on. `on_change = "roll"` is exactly SIGUSR2; "reload" is exactly

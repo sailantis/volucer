@@ -29,6 +29,10 @@ volucer-observe.workspace = true
 # The registry behind the metrics endpoint. A leaf crate, and the only new dependency this step
 # adds; see its manifest for why the exposition encoder is written by hand.
 volucer-metrics.workspace = true
+# The cache's stores and the `volucer_cache_*` metric families, named by `serve` when it allocates a pool and by
+# nothing else. A separate entry rather than reached through `volucer-http`'s re-export, because `serve` calls the
+# planner and the metric description directly and a re-export would be a second import path for one type.
+volucer-cache.workspace = true
 # The loader, for `check`'s package verification: a manifest is only worth declaring because the
 # host compares it against what the module reports, and `check` is where an operator asks that.
 volucer-module.workspace = true

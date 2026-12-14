@@ -424,6 +424,19 @@ pub struct ServerConfig {
     /// `redirect_to_https` and `hsts` follow.
     #[serde(default)]
     pub trace_context: PropagationMode,
+
+    /// The HTTP cache: storage, bounds, default policy, ordered rules and the control plane.
+    ///
+    /// Absent means no cache at all, and **`enabled` inside it has no default** — the one place this
+    /// file departs from presence-is-the-switch. See [`CacheConfig`] for why: a cache changes which
+    /// responses reach a backend and how old a client's copy may be, so it is a statement a
+    /// deployment makes rather than one it discovers.
+    ///
+    /// This table **is** the default pool: a site that names no `pool` in its own
+    /// `[sites.<name>.cache]` keeps its entries here. Additional pools are
+    /// `[server.cache.pools.<name>]`, and the policy applies to every pool.
+    #[serde(default)]
+    pub cache: CacheConfig,
 }
 
 /// One rate-limit policy, applied by every front-end.

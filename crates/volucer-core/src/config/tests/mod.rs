@@ -4,6 +4,7 @@ use super::*;
 
 mod access_log;
 mod acme;
+mod cache;
 mod endpoints;
 mod grpc;
 mod grpc_proto;

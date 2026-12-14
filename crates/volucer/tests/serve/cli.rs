@@ -1203,3 +1203,203 @@ fn an_https_only_configuration_starts_a_listener() {
 // Unix only, because there is no unix socket on Windows. The *configuration* half is asserted on
 // both platforms in `volucer-core`'s own tests, which is the half a Windows deployment can get wrong.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The HTTP cache's report.
+//
+// The configuration half is asserted in `volucer-core`, where every rule and every inheritance path
+// is a pure function of a file. What only the binary can answer is whether the *report* is a
+// faithful statement of the resolved values — and a report that disagreed with the request path is
+// the failure `check` exists to prevent, so this asserts the one number an operator compares against
+// their own line.
+// ---------------------------------------------------------------------------
+
+/// `check` reports a site's cache as resolved, names an unused pool, and says a rule is unreachable.
+///
+/// Three things that appear nowhere in the file: the effective TTL a rule that states none inherits,
+/// the shard count a pool got, and the fact that a pool no site names is memory nothing will fill.
+#[test]
+fn check_reports_the_cache_as_resolved() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-check-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("shop")).expect("create a site root");
+    std::fs::create_dir_all(root.join("blog")).expect("create a site root");
+
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+document_root = {root}
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+
+[server.cache]
+enabled = true
+max_bytes = "128MiB"
+max_object_bytes = "1MiB"
+default_ttl = "30s"
+negative_ttl = "45s"
+
+[server.cache.pools.tenant]
+max_bytes = "64MiB"
+
+[server.cache.pools.unused_pool]
+max_bytes = "16MiB"
+
+[sites.shop]
+hosts = ["shop.test"]
+document_root = {shop}
+default_backend = "app"
+
+[sites.shop.cache]
+pool = "tenant"
+default_ttl = "15s"
+
+[[sites.shop.cache.rules]]
+name = "catch-all"
+paths = ["/*"]
+ttl = "15s"
+
+[[sites.shop.cache.rules]]
+name = "never-reached"
+paths = ["/assets/*"]
+ttl = "1h"
+
+[[sites.shop.cache.rules]]
+name = "negative-caching"
+status_codes = [404, 410]
+ttl = "20s"
+
+[sites.blog]
+hosts = ["blog.test"]
+document_root = {blog}
+default_backend = "app"
+"#,
+        root = toml_string(&root.display().to_string()),
+        shop = toml_string(&root.join("shop").display().to_string()),
+        blog = toml_string(&root.join("blog").display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let output = Command::new(&binary)
+        .arg("check")
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("the check command runs");
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    // The pools, with the bound each resolved to and the site each carries.
+    assert!(text.contains("cache:"), "{text}");
+    assert!(
+        text.contains("pool default: 128 MiB"),
+        "a bound is read back in the unit it was written in: {text}"
+    );
+    assert!(
+        text.contains("pool tenant: 64 MiB"),
+        "a second pool is its own line: {text}"
+    );
+    assert!(
+        text.contains("no site selects this pool"),
+        "a pool nothing fills is reported rather than sized silently: {text}"
+    );
+
+    // A site's own cache, with the inherited values it did not state made explicit.
+    assert!(
+        text.contains("shop.test") || text.contains("shop:"),
+        "the site table names every site: {text}"
+    );
+    // The site's default_ttl, not the server's: this is the line that proves inheritance ran.
+    assert!(
+        text.contains("default ttl:     15s"),
+        "a site's own default_ttl has to be what is reported: {text}"
+    );
+    assert!(
+        text.contains("negative ttl:    45s"),
+        "and a key the site did not state is inherited from the deployment: {text}"
+    );
+    // The status-only rule is described as such rather than as matching every request, which would
+    // read as the opposite policy.
+    assert!(
+        text.contains("by response status"),
+        "an overlay has to be described as one: {text}"
+    );
+    assert!(
+        text.contains("UNREACHABLE"),
+        "a rule an earlier one shadows must be reported: {text}"
+    );
+    assert!(text.contains("never-reached"), "and named: {text}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A site that states a pool's bound is refused by name, before a type is built.
+///
+/// `deny_unknown_fields` would say `unknown field 'max_bytes'`, which is true and explains nothing:
+/// the key exists, it belongs to the pool table. Asserted through the binary because the refusal is
+/// what an operator sees, and a message is the whole value of this check.
+#[test]
+fn check_refuses_a_pool_bound_on_a_site() {
+    require_binary!(binary);
+    let root =
+        std::env::temp_dir().join(format!("volucer-check-cache-site-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("shop")).expect("create a site root");
+
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+document_root = {root}
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+
+[server.cache]
+enabled = true
+
+[sites.shop]
+hosts = ["shop.test"]
+document_root = {shop}
+default_backend = "app"
+
+[sites.shop.cache]
+max_bytes = "1GiB"
+"#,
+        root = toml_string(&root.display().to_string()),
+        shop = toml_string(&root.join("shop").display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let output = Command::new(&binary)
+        .arg("check")
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("the check command runs");
+    assert!(!output.status.success(), "the file must not be accepted");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("sites.shop.cache.max_bytes is not a site key"),
+        "the refusal has to name the site's own key: {text}"
+    );
+    assert!(
+        text.contains("[server.cache]"),
+        "and say where the key belongs: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -49,6 +49,7 @@
 //! `an_http_2_request_with_only_an_authority_serves_the_named_site` sends a real `:authority`
 //! request over `h2` rather than only checking that the connection opens.
 
+mod cache_path;
 pub mod compress;
 pub mod error;
 #[cfg(feature = "http3")]

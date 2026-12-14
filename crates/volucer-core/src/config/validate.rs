@@ -971,6 +971,10 @@ impl Config {
         self.validate_websockets()?;
         self.validate_acme()?;
 
+        // The cache, after the site table because it resolves each site's policy over the
+        // deployment's, so a site naming a pool is reported against a pool list that is complete.
+        self.validate_cache()?;
+
         // Last, because two of its rules read the answers above: a `[server.http3]` refused for
         // having no `[server.tls]` must not be reported before a TLS table that is itself broken.
         self.validate_http3()?;

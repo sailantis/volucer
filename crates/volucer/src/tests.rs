@@ -71,6 +71,102 @@ fn an_override_builds_tables_and_refuses_to_replace_a_value() {
     );
 }
 
+/// A unit value works unquoted on the command line, and the *parser* is what refuses a bad one.
+///
+/// `max_bytes=128MiB` is not TOML, so [`literal`] falls back to a string, and the string is exactly
+/// what `ByteSize`/`TimeSpan` deserialize — so the unquoted form and `'max_bytes="128MiB"'` reach one
+/// parser and produce one answer. That equivalence is what this test pins, because the alternative
+/// (refusing the unquoted form so that an operator must quote) would make `=128` succeed while
+/// `=128MiB` failed, contradicting the rule every other non-TOML value follows: a listener and a
+/// `unix:` path are strings for the same reason.
+///
+/// The four refusals are asserted too, and each is the *quantity parser's* message rather than
+/// `invalid type: string`. That distinction is the whole value of the fallback: `"128MB"` quoted
+/// would have been refused identically, so quoting was never what protected anybody.
+#[test]
+fn a_unit_value_is_read_unquoted_and_a_bad_one_is_named_by_the_parser() {
+    let parse = |pairs: &[&str]| {
+        let mut table = toml::Table::new();
+        for pair in pairs {
+            apply_override(&mut table, pair).expect("the grammar accepts the pair");
+        }
+        Config::from_table(table)
+    };
+
+    // The unquoted form, and the quoted one, are one value.
+    let unquoted = parse(&[
+        "server.http=127.0.0.1:8080",
+        "server.cache.enabled=true",
+        "server.cache.max_bytes=128MiB",
+    ])
+    .expect("an unquoted unit value is a string, and a byte size is a string");
+    assert_eq!(
+        unquoted.server.cache.max_bytes.as_u64(),
+        128 * 1024 * 1024,
+        "the fallback must still be parsed as a size, not stored as text"
+    );
+    let quoted = parse(&[
+        "server.http=127.0.0.1:8080",
+        "server.cache.enabled=true",
+        r#"server.cache.max_bytes="128MiB""#,
+    ])
+    .expect("the quoted form is the same value");
+    assert_eq!(
+        unquoted.server.cache.max_bytes, quoted.server.cache.max_bytes,
+        "two spellings of one setting cannot be two numbers"
+    );
+
+    // A bare integer is still bytes, exactly as in a file.
+    let bytes = parse(&[
+        "server.http=127.0.0.1:8080",
+        "server.cache.enabled=true",
+        "server.cache.max_bytes=134217728",
+        "server.cache.max_object_bytes=1048576",
+    ])
+    .expect("a bare integer is the canonical spelling");
+    assert_eq!(bytes.server.cache.max_bytes.as_u64(), 134_217_728);
+
+    // And the refusals are the parser's, naming what to write instead.
+    let refusal = |pair: &str| {
+        let mut table = toml::Table::new();
+        apply_override(&mut table, "server.http=127.0.0.1:8080").expect("a listener");
+        apply_override(&mut table, "server.cache.enabled=true").expect("the switch");
+        apply_override(&mut table, pair).expect("the grammar accepts any text");
+        Config::from_table(table)
+            .expect_err("a value the parser refuses must not reach a request path")
+            .to_string()
+    };
+
+    let si = refusal("server.cache.max_bytes=128MB");
+    assert!(
+        si.contains("decimal SI unit MB") && si.contains("\"128MiB\""),
+        "an SI unit is refused by name with the exact conversion: {si}"
+    );
+    // Quoting it would have produced this identical message, which is why the unquoted form is
+    // not the hazard the plan was worried about.
+    assert_eq!(si, refusal(r#"server.cache.max_bytes="128MB""#));
+
+    let typo = refusal("server.cache.max_bytes=128Mib");
+    assert!(
+        typo.contains("unknown unit \"Mib\""),
+        "a mistyped unit is named rather than silently read: {typo}"
+    );
+
+    let bare_duration = refusal("server.cache.default_ttl=15");
+    assert!(
+        bare_duration.contains("must state its unit") && bare_duration.contains("\"15s\""),
+        "a bare duration names both readings, because some old keys meant ms and some s: \
+         {bare_duration}"
+    );
+
+    let wrong_family = refusal("server.cache.max_bytes=2m");
+    assert!(
+        wrong_family.contains("a time unit (minutes)") && wrong_family.contains("`2M`"),
+        "a duration unit in a byte field is refused by the name of what it means there: \
+         {wrong_family}"
+    );
+}
+
 /// A bracketed index reaches into an array of tables, which is what a dotted key cannot do.
 ///
 /// The case that motivated it: `-o 'server.routes=[…]'` replaces the whole array, so amending
@@ -992,6 +1088,7 @@ fn the_restart_only_list_names_what_cannot_be_replaced_and_nothing_else() {
         "server.http3",
         "server.proxy",
         "server.access_log",
+        "server.cache.pools",
         "status] listen",
     ] {
         assert!(

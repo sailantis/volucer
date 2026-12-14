@@ -111,6 +111,37 @@ pub(crate) fn serve(
     for name in dispatcher.backend_names() {
         tracing::info!(backend = %name, "backend ready");
     }
+
+    // **The cache, resolved and allocated once — before any listener binds.**
+    //
+    // `Pools::from_config` compiles every rule of every site, so a bad selector is a startup failure naming the line
+    // rather than a request that silently caches under a rule nobody could read. It is the same call `volucer check`
+    // makes and the same one a test harness makes, so what a report said and what this process does cannot disagree.
+    //
+    // The stores are allocated here and **never replaced by a reload**: they own bytes, and an emptied cache after
+    // every `SIGHUP` would be a stampede nobody asked for. The *policy* travels with each generation through
+    // `Reloaded::with_cache`, which is why `[server.cache.pools]` is restart-only and `check` says so.
+    let (site_cache, cache_pools) =
+        volucer_cache::Pools::from_config(&config).map_err(|reason| {
+            ServerError::Misconfigured {
+                backend: "<server.cache>".to_string(),
+                reason,
+            }
+        })?;
+    if !cache_pools.is_empty() {
+        volucer_cache::metrics::describe(crate::metrics_registry());
+        println!(
+            "  cache:            {} pool(s), {} shard(s), {} bytes bound",
+            site_cache.pools().len(),
+            site_cache.pools().total_shards(),
+            site_cache
+                .pools()
+                .iter()
+                .map(|pool| pool.max_bytes.as_u64())
+                .sum::<u64>(),
+        );
+    }
+    let site_cache = Arc::new(site_cache);
     // The same rule `check` prints, enforced where it matters. `serve` builds the backend — so a
     // bad origin or an unreadable CA is already a startup failure — but until the HTTP front-end
     // gains its branch for an upstream there is no request path for one, and a server that started
@@ -562,6 +593,9 @@ pub(crate) fn serve(
             .with_error_pages(resolve_error_pages(&sites, &source.dir()))
             .with_rate_limit(Arc::clone(&rate_limit))
             .with_access(Arc::clone(&access))
+            // The cache's policy and its stores. Both are the *process's* one instance: the stores are allocated once
+            // above and never replaced, and the policy is what a reload moves through the registry.
+            .with_cache((*Arc::clone(&site_cache)).clone(), Arc::clone(&cache_pools))
             // The policy resolved above, not a second resolution: a relative root must mean the same
             // directory for every front-end, and resolving per closure call would be two answers to
             // one question.
@@ -588,7 +622,10 @@ pub(crate) fn serve(
         None => volucer_http::WorkerResetGate::closed(),
     });
 
-    let status = start_status(&config, &dispatcher, &reset_gate)?;
+    // The cache stores are handed over as well, because a scrape is the one place they are read: the front-ends
+    // write the counters and nothing else publishes them, so a process that did not pass them here would describe
+    // a family of meters that never appears on the page.
+    let status = start_status(&config, &dispatcher, &reset_gate, &cache_pools)?;
 
     // The consumer side of the queues, when the deployment consumes anything. **Started before the
     // listeners**, so a consumer pool that cannot boot its processes is a startup failure rather than a

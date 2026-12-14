@@ -53,6 +53,7 @@ use volucer_fcgi::{cgi, RequestInfo, Route, Routing};
 use volucer_server::{Dispatcher, ServerError};
 use volucer_watch::{RegisteredFrontEnd, Registry, SharedState, Swappable};
 
+use crate::cache_path;
 use crate::error::{HttpError, Result};
 use crate::static_files;
 
@@ -77,6 +78,21 @@ pub fn body_of(bytes: Bytes) -> ResponseBody {
     Full::new(bytes)
         .map_err(|never: std::convert::Infallible| match never {})
         .boxed_unsync()
+}
+
+/// The same response with its body dropped and its head untouched.
+///
+/// What a `HEAD` answer needs, and the reason it is a helper rather than three lines at the call site is that the
+/// subtlety is easy to get wrong: the head must survive *verbatim*, `Content-Length` included, because RFC 9110
+/// §9.3.2 makes the `HEAD` response the `GET` response's header section. Only the bytes go.
+///
+/// **Not `mem::take` on the parts**, because a response can carry an extension this must preserve — an `OnUpgrade`
+/// that a granted `CONNECT` left for [`serve_connection`] to await — and rebuilding the response from a builder
+/// drops it.
+fn discard_body(response: Response<ResponseBody>) -> Response<ResponseBody> {
+    let (parts, _) = response.into_parts();
+    // `from_parts` moves the head, extensions included, so there is nothing left to copy back.
+    Response::from_parts(parts, body_of(Bytes::new()))
 }
 
 /// A request body, in whichever shape the transport that accepted it delivered it.
@@ -1688,6 +1704,17 @@ pub struct ReloadHandles {
     /// its first generation from this and a reload replaces it. `None` means the feature is off, and
     /// an `X-Sendfile` is then stripped and logged rather than honoured.
     pub sendfile: Option<volucer_core::SendfilePolicy>,
+    /// Every site's cache policy, and the process's pools.
+    ///
+    /// **Both, and neither alone.** A listener's first generation needs the policy it is to serve under and the stores
+    /// its sites were assigned to; a policy without pools would consult a store no site names, and pools without a
+    /// policy would hold memory nothing reads. Requiring the pair here is what makes the half-configured listener
+    /// unrepresentable — the same reason [`Reloaded::with_cache`] takes both.
+    ///
+    /// The policy is replaced by every reload, through the registry. The **pools are not**, deliberately: they own bytes,
+    /// and a reload that emptied the cache would be a stampede nobody asked for. `[server.cache.pools]` is
+    /// restart-only, which is what this split expresses.
+    pub cache: Option<(volucer_core::cache::SiteCache, Arc<volucer_cache::Pools>)>,
 }
 
 impl ReloadHandles {
@@ -1704,7 +1731,22 @@ impl ReloadHandles {
             grpc_grants: Arc::new(volucer_watch::GrpcGrantsMap::new()),
             error_pages: std::collections::BTreeMap::new(),
             sendfile: None,
+            cache: None,
         }
+    }
+
+    /// The same, with a generation's cache policy and the process's pools.
+    ///
+    /// A builder beside the others, so every existing caller keeps working with no cache — which is also
+    /// the correct default: a deployment that wrote no `[server.cache]` must not cache anything.
+    #[must_use]
+    pub fn with_cache(
+        mut self,
+        cache: volucer_core::cache::SiteCache,
+        pools: Arc<volucer_cache::Pools>,
+    ) -> Self {
+        self.cache = Some((cache, pools));
+        self
     }
 
     /// The same, with the directories a backend may serve a file from.
@@ -2447,13 +2489,23 @@ impl HttpListener {
         } else {
             Arc::clone(&handles.grpc_grants)
         };
-        let state = Arc::new(Swappable::new(Reloaded::from_sites_with_sendfile(
+        let mut state = Reloaded::from_sites_with_sendfile(
             handles.shared.sites(),
             local.port,
             grpc_grants,
             handles.error_pages.clone(),
             handles.sendfile.clone(),
-        )));
+        );
+        // **The cache, when this deployment configured one.** Both halves move together, so a listener either has a
+        // policy and the stores it names or has neither — the same reason `with_cache` takes a pair.
+        if let Some((cache, pools)) = &handles.cache {
+            state = state.with_cache(
+                cache.clone(),
+                Arc::clone(pools),
+                handles.registry.generation(),
+            );
+        }
+        let state = Arc::new(Swappable::new(state));
         handles
             .registry
             .register(RegisteredFrontEnd::new(Arc::clone(&state), local.port));
@@ -3352,6 +3404,13 @@ async fn handle_over(
     let referer = active.then(|| header_str(request.headers(), "referer").map(str::to_owned));
 
     let mut hsts: Option<volucer_core::config::HstsPolicy> = None;
+    // **The method, before `prepare` consumes the request.** A `HEAD` must be answered with the header section and
+    // no body on every transport, and only HTTP/1.1 enforces that for us: `hyper`'s h1 role drops the frames itself
+    // (`proto/h1/role.rs`), and its h2 role does not — it forwards every data frame the body produces. So a `HEAD`
+    // answered by a producer that supplies a body (a static file's `GET` path, an origin's reply, a cache entry)
+    // wrote that body over HTTP/2 and HTTP/3, where the client either discards it or reports a protocol error.
+    // Taken here rather than in `prepare` because this is the one point every response passes through.
+    let head_request = request.method() == hyper::Method::HEAD;
     // Which site answered, and the generation it was resolved from. Both are filled in by `prepare`
     // once the table is resolved, so the page for an error this request produced is that site's —
     // from that *same* snapshot, rather than from whatever `FrontEnd::state()` holds when the error
@@ -3472,6 +3531,21 @@ async fn handle_over(
                 .entry(ALT_SVC)
                 .or_insert_with(|| value.clone());
         }
+    }
+
+    // **A `HEAD` answer carries no body, whatever the producer supplied.** RFC 9110 §9.3.2: the response must be
+    // the `GET` response's header section, and the payload is omitted entirely. HTTP/1.1 enforces this in the
+    // protocol layer — `hyper`'s h1 role counts the bytes and drops them — but HTTP/2 and HTTP/3 do not, so before
+    // this the body went out as data frames on both. A client either discards it (wasting the bytes the request
+    // existed to avoid) or, for h3, reports a protocol error.
+    //
+    // **`Content-Length` is left as it is**, and that is the whole point of the header section being identical: it
+    // describes the bytes a `GET` would have returned. The static layer's own `head_response` does the same, and
+    // this is the backstop for every other producer.
+    //
+    // Placed before the span and the access log so the byte count those record is the one actually sent.
+    if head_request {
+        response = discard_body(response);
     }
 
     // The server span, when a `[telemetry]` table asked for one. **After the id echo and before the
@@ -3668,7 +3742,14 @@ fn set_cgi_param(request: &mut volucer_fcgi::Request, name: &str, value: &str) {
 /// A newtype rather than an `impl` on `HeaderMap`, because `HeaderMap` is `hyper`'s type and the
 /// trait is ours: the orphan rule would refuse it, and wrapping keeps the resolution rule in
 /// `volucer-core` with one set of tests covering both front-ends.
-struct HttpHeaders<'a>(&'a hyper::HeaderMap);
+pub(crate) struct HttpHeaders<'a>(&'a hyper::HeaderMap);
+
+impl<'a> HttpHeaders<'a> {
+    /// The lookup for one request's headers.
+    pub(crate) fn new(headers: &'a hyper::HeaderMap) -> Self {
+        HttpHeaders(headers)
+    }
+}
 
 impl volucer_core::HeaderLookup for HttpHeaders<'_> {
     fn header(&self, name: &str) -> Option<&str> {
@@ -3982,6 +4063,34 @@ async fn prepare(
     let serves_files = policy.serves_files() && site.serve_only.serves_files();
     let serves_backend = policy.serves_backend() && site.serve_only.serves_backend();
 
+    // **The cache is consulted here**, and the position is the whole of its contract:
+    //
+    // - *after* the site is resolved, because a cache key names the site — one entry must never be served across two
+    //   sites that happen to share a path;
+    // - *after* the route redirect above, because a redirect is a complete answer that sets its own `Cache-Control`
+    //   and must not be replaced by an entry stored under a rule the operator has since changed;
+    // - *before* the static layer's `stat` and before a backend is chosen, because a hit must reach neither. That is
+    //   the entire benefit: a page answered in memory costs no `open`, no pipe and no interpreter.
+    //
+    // The decision is computed from the request alone — method, path, host, headers — so it does not depend on which
+    // producer answers. That is what lets one rule set govern a worker, a FastCGI pool and an `upstream` origin
+    // identically, and why the static layer is the only producer with a condition of its own (`allow_static`).
+    let (cached, cache_fill) = cache_path::lookup(
+        state.site_cache(&site.name),
+        state.pools(),
+        &site.name,
+        if cleartext { "http" } else { "https" },
+        host,
+        state.generation(),
+        &parts.method,
+        parts.uri.path(),
+        parts.uri.query().unwrap_or(""),
+        &parts.headers,
+    );
+    if let Some(response) = cached {
+        return Ok(response);
+    }
+
     if serves_files {
         let static_request = static_files::Request {
             method: &parts.method,
@@ -4007,7 +4116,20 @@ async fn prepare(
             // (every error it returns is a complete answer) and puts the decision where the
             // generation being served is in hand.
             return match answer {
-                Ok(response) => Ok(with_error_page(response, site_error_pages)),
+                Ok(response) => {
+                    // **A static answer is offered to the cache only when the policy opted in.** With
+                    // `allow_static = false` — the default — the file layer keeps its existing behaviour entirely: the
+                    // same `stat`, the same ETag, the same precompressed variant, and no entry that could outlive the
+                    // deploy that replaced the file.
+                    let response = with_error_page(response, site_error_pages);
+                    match cache_fill.filter(|fill| fill.allows_static()) {
+                        Some(fill) => {
+                            let status = status_u16(&response);
+                            Ok(fill.store(response, status, &parts.headers).await)
+                        }
+                        None => Ok(response),
+                    }
+                }
                 Err(err) => Err(err),
             };
         }
@@ -4097,7 +4219,14 @@ async fn prepare(
     // has to be a `Vec` because the environment carries its length, and an origin's must not be
     // touched at all.
     if front_end.dispatcher.is_upstream(&backend) {
-        return upstream(
+        // **The origin's answer is offered to the cache**, and only after the response exists: policy is decided
+        // from the request, but storability depends on the status and the headers. An unknown-length answer was
+        // never a candidate — `CacheFill::store` checks the size hint and returns a relayed body untouched.
+        //
+        // The request headers are cloned before `parts` moves into `upstream`, which is one map clone on a path
+        // that already copies the body.
+        let cache_headers = parts.headers.clone();
+        let response = upstream(
             front_end,
             &backend,
             parts,
@@ -4110,6 +4239,13 @@ async fn prepare(
             upgrade,
         )
         .await;
+        return match (response, cache_fill) {
+            (Ok(response), Some(fill)) => {
+                let status = status_u16(&response);
+                Ok(fill.store(response, status, &cache_headers).await)
+            }
+            (response, _) => response,
+        };
     }
 
     // **A backend that cannot answer asynchronously keeps the blocking path, and it is decided
@@ -4370,13 +4506,15 @@ async fn prepare(
                         "backend wrote to STDERR"
                     );
                 }
+                // A relayed response is never stored: its length is unknown, which is the property that put it on
+                // this path, and reading it to find out would turn a stream into an out-of-memory.
                 return relayed_response(relayed, site_compression);
             }
             Err(BackendFailure::Request(err)) => return Err(err),
             Err(BackendFailure::Backend(err)) => return Err(map_backend_failure(err, is_grpc)),
         };
 
-        return finish_response(
+        let answered = finish_response(
             response,
             is_grpc,
             &sendfile_front_end,
@@ -4387,7 +4525,16 @@ async fn prepare(
             static_host.as_deref(),
             site_compression,
         )
-        .await;
+        .await?;
+        return match cache_fill {
+            // A gRPC reply is refused here rather than inside the cache: its encoding is negotiated inside the
+            // protocol, and its status travels in trailers a stored entry has nowhere to put.
+            Some(fill) if !is_grpc => {
+                let status = status_u16(&answered);
+                Ok(fill.store(answered, status, &request_headers).await)
+            }
+            _ => Ok(answered),
+        };
     }
 
     let blocking =
@@ -4507,7 +4654,7 @@ async fn prepare(
         }
     };
 
-    finish_response(
+    let answered = finish_response(
         response,
         is_grpc,
         &sendfile_front_end,
@@ -4518,7 +4665,24 @@ async fn prepare(
         static_host.as_deref(),
         site_compression,
     )
-    .await
+    .await?;
+    match cache_fill {
+        // A gRPC reply is refused here rather than inside the cache: its encoding is negotiated inside the
+        // protocol, and its status travels in trailers a stored entry has nowhere to put.
+        Some(fill) if !is_grpc => {
+            let status = status_u16(&answered);
+            Ok(fill.store(answered, status, &request_headers).await)
+        }
+        _ => Ok(answered),
+    }
+}
+
+/// An HTTP status as the number a cache rule names.
+///
+/// A free function because it is used at four call sites and a `StatusCode` conversion written four times is four
+/// chances to write `as_str().parse()` and pay for it.
+fn status_u16(response: &Response<ResponseBody>) -> u16 {
+    response.status().as_u16()
 }
 
 /// The tail both dispatch paths share: diagnostics, gRPC, `X-Sendfile`, then the response.

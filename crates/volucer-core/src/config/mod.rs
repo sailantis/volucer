@@ -24,6 +24,7 @@ pub use crate::quantity::{ByteSize, LegacyUnit, TimeSpan};
 
 mod attach;
 mod backend;
+mod cache;
 mod catalogue;
 mod embedded;
 mod grpc;
@@ -47,6 +48,7 @@ mod upstream;
 mod validate;
 mod validate_acme;
 mod validate_backend;
+mod validate_cache;
 mod validate_http3;
 mod validate_sites;
 mod validate_tls;
@@ -56,6 +58,7 @@ mod worker;
 
 pub use attach::*;
 pub use backend::*;
+pub use cache::*;
 pub use catalogue::*;
 pub use embedded::*;
 pub use grpc::*;

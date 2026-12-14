@@ -6,6 +6,15 @@
 
 use super::*;
 
+/// The name `[server]` is stored under in every table keyed by site name.
+///
+/// A name that cannot collide with a site's own, because a site name comes from a TOML table key and
+/// `<>` is not valid in a bare TOML key. Declared here rather than only in `volucer-watch`, which
+/// re-exports it for the maps it builds, so a leaf like [`crate::cache`] can key by a site without
+/// depending on the crate that compiles per-site routings — `volucer-watch` depends on this one, and
+/// the reverse edge would be a cycle.
+pub const DEFAULT_SITE_KEY: &str = "<default>";
+
 /// One site: a document root, and optionally its own routing and static layer.
 ///
 /// Every key except `hosts` and `document_root` falls back to the `[server]`
@@ -203,6 +212,20 @@ pub struct SiteConfig {
     /// rather than an audit of the ordering above it.
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,
+
+    /// This site's own cache policy, and which pool holds its entries.
+    ///
+    /// **This site's traffic's keys, not this process's.** `pool` chooses where the entries live;
+    /// `driver`, `max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`, `pools` and `purge` stay
+    /// on `[server.cache]`, because each describes a pool or the control plane and both are process
+    /// decisions. A site that states one is refused by name with a sentence saying where it belongs
+    /// — see [`SERVER_ONLY_CACHE_KEYS`] — rather than by `deny_unknown_fields`.
+    ///
+    /// The three table-valued blocks inherit differently, and each difference is deliberate:
+    /// `rules` **replaces** the server's list (like `routes`), `bypass` **merges additively** (a
+    /// safety statement can be tightened and not loosened), and `key` **inherits key by key**.
+    #[serde(default)]
+    pub cache: Option<CacheOverrides>,
 }
 
 /// What a deployment serves.

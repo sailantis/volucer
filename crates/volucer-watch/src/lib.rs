@@ -301,9 +301,9 @@ static EMPTY_PAGES: std::sync::LazyLock<BTreeMap<u16, PathBuf>> =
 
 /// The key the default site's routing is stored under.
 ///
-/// A name that cannot collide with a site's own, because a site name comes from a TOML
-/// table key and `<>` is not valid in a bare TOML key.
-pub const DEFAULT_SITE_KEY: &str = "<default>";
+/// Re-exported from `volucer-core`, which is where the name is written once: the cache keys sites
+/// by the same name, and that crate is a leaf `volucer-watch` depends on rather than the reverse.
+pub use volucer_core::config::DEFAULT_SITE_KEY;
 
 /// The static layer's configuration and document root.
 ///
@@ -425,6 +425,35 @@ pub struct Reloaded {
     /// [`volucer_core::RouteLimits`] holds the policies themselves while the site table holds only
     /// the configuration they were built from.
     route_limits: volucer_core::RouteLimits,
+    /// Every site's cache policy for this generation, and the pools they select.
+    ///
+    /// In `Reloaded` for the reason everything else here is: a request must be answered by one
+    /// generation. A cache rule is policy, so a reload that changes a TTL must move with the site
+    /// table — otherwise a request would be routed by one configuration and cached by another.
+    ///
+    /// **The default is "no cache", and that is what keeps a reload safe.** `SiteCache::default()`
+    /// has no pools and no per-site policy, so a caller that builds a generation without a cache
+    /// serves one that caches nothing rather than one that caches with a configuration nobody
+    /// validated.
+    cache: volucer_core::cache::SiteCache,
+    /// The stores every site's entries live in, shared with the *process* rather than rebuilt per
+    /// generation.
+    ///
+    /// **Separate from `cache` because the two have different lifetimes.** The policy is
+    /// configuration and is replaced on every reload; a store owns bytes and is deliberately
+    /// restart-only, because replacing it would drop every entry — a reload that emptied the cache
+    /// would be a stampede nobody asked for. `[server.cache.pools]` is therefore in the
+    /// restart-only list, and `volucer check` says so.
+    pools: Arc<volucer_cache::Pools>,
+    /// Which reload produced this generation, from the registry's counter.
+    ///
+    /// Part of every cache key. Without it, a rule that was narrowed from `/*` to `/blog/*` would keep serving every
+    /// page it had ever cached until the entry expired, and the operator would have no way to see why. With it, the
+    /// old entries become unreachable the moment the generation moves and `max_ttl` is what frees their bytes.
+    ///
+    /// `0` for a generation nobody numbered — a `Reloaded` built directly by a test — which is the same value the
+    /// process's first generation has, and harmless because a test builds one generation and asks about it.
+    generation: u64,
 }
 
 impl Reloaded {
@@ -517,6 +546,13 @@ impl Reloaded {
             // no per-site or per-route limit, rather than no service — and `volucer check` is where
             // the reason is reported.
             route_limits: volucer_core::RouteLimits::from_sites(&sites).unwrap_or_default(),
+            // **No cache and no pools**, which is the correct generation for every caller that did not
+            // build one: a test, the FastCGI front end, and a `Reloaded` a caller constructed directly.
+            // `with_cache` is how a caller that does have one says so, and the two are one value because a
+            // request must not see one generation's rules over another's bytes.
+            cache: volucer_core::cache::SiteCache::default(),
+            pools: Arc::new(volucer_cache::Pools::default()),
+            generation: 0,
             sites,
         }
     }
@@ -527,6 +563,56 @@ impl Reloaded {
     #[must_use]
     pub fn route_limits(&self) -> &volucer_core::RouteLimits {
         &self.route_limits
+    }
+
+    /// Attach a generation's cache policy and the process's pools.
+    ///
+    /// Builder-shaped, like [`ReloadHandles::with_sendfile`], because most callers have no cache and must not have
+    /// to say so: the FastCGI front end, every test, and `Reloaded::from_sites` all keep serving a generation that
+    /// caches nothing.
+    ///
+    /// **Both values, in one call**, and that is the whole reason it is not two setters: a policy without its pools
+    /// would consult a store no site was assigned to, and pools without a policy would allocate memory nothing
+    /// reads. Requiring them together makes the half-configured generation unrepresentable.
+    ///
+    /// `generation` is the registry's counter for this configuration, and it is part of every cache key — see
+    /// [`Reloaded::generation`].
+    #[must_use]
+    pub fn with_cache(
+        mut self,
+        cache: volucer_core::cache::SiteCache,
+        pools: Arc<volucer_cache::Pools>,
+        generation: u64,
+    ) -> Self {
+        self.cache = cache;
+        self.pools = pools;
+        self.generation = generation;
+        self
+    }
+
+    /// One site's cache policy, or `None` when this generation has no cache for it.
+    ///
+    /// `None` is a real answer and not an error: it means "do not cache", which is what a generation built without a
+    /// cache says and also what a site name this deployment does not serve says.
+    #[must_use]
+    pub fn site_cache(&self, site: &str) -> Option<&volucer_core::cache::ResolvedSiteCache> {
+        self.cache.for_site(site)
+    }
+
+    /// The stores, for the request path and for a scrape.
+    #[must_use]
+    pub fn pools(&self) -> &Arc<volucer_cache::Pools> {
+        &self.pools
+    }
+
+    /// Which reload produced this generation.
+    ///
+    /// Part of every cache key, so a reload which changes a policy cannot serve an entry stored under the previous
+    /// one — and so an old entry becomes unreachable rather than wrong. `0` for the generation a process starts
+    /// with, which is what a hand-built `Reloaded` in a test gets.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Give this generation a successor's buckets, where a policy is unchanged.
@@ -852,6 +938,27 @@ impl Registry {
         error_pages: BTreeMap<String, BTreeMap<u16, PathBuf>>,
         sendfile: Option<volucer_core::SendfilePolicy>,
     ) -> Option<Arc<Reloaded>> {
+        self.apply_with_cache(sites, grpc_grants, error_pages, sendfile, None)
+    }
+
+    /// [`Registry::apply`], with this generation's cache policy.
+    ///
+    /// A third entry point rather than a fifth argument, for the reason the other two exist: most callers have no
+    /// cache and should not have to say so. A caller that passes `None` here turns caching off for this generation,
+    /// which is why the reload path passes what the configuration resolved rather than leaving the argument out.
+    ///
+    /// **The pools are carried across from the generation being replaced**, not rebuilt. They own bytes, and a reload
+    /// that dropped every entry would be a stampede nobody asked for; this is why `[server.cache.pools]` is
+    /// restart-only and why the stores are allocated once by `serve`.
+    #[must_use]
+    pub fn apply_with_cache(
+        &self,
+        sites: Sites,
+        grpc_grants: Arc<GrpcGrantsMap>,
+        error_pages: BTreeMap<String, BTreeMap<u16, PathBuf>>,
+        sendfile: Option<volucer_core::SendfilePolicy>,
+        cache: Option<volucer_core::cache::SiteCache>,
+    ) -> Option<Arc<Reloaded>> {
         let _replaced = self.shared.replace(sites);
         // Read back through the handle rather than from the argument: `SharedState::replace`
         // returns the table it *replaced*, so rebuilding from its return value would build the
@@ -864,6 +971,7 @@ impl Registry {
             .lock()
             .expect("the registry mutex is not poisoned by anything but a panic in register");
 
+        let generation = self.generation() + 1;
         let mut previous = None;
         for front_end in front_ends.iter() {
             // The *front-end's own* port, not the one in the shared table: a redirect has to name
@@ -885,6 +993,12 @@ impl Registry {
             let current = front_end.state.load();
             if !next.route_limits().is_empty() && !current.route_limits().is_empty() {
                 let _carried = next.adopt_route_limit_buckets(&current);
+            }
+            // **The cache policy moves; the stores do not.** The policy is configuration and this is a new
+            // configuration; the stores own bytes, and emptying them on every `SIGHUP` would be a stampede. The
+            // generation number is what makes the old entries unreachable rather than wrong.
+            if let Some(cache) = &cache {
+                next = next.with_cache(cache.clone(), Arc::clone(current.pools()), generation);
             }
             let replaced = front_end.state.replace(next);
             previous = previous.or(Some(replaced));

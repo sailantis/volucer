@@ -1195,9 +1195,212 @@ pub(crate) fn check(
         }
     }
 
-    // `[reload]`, per site, with **exactly which backends its roll would reach** — including a
-    // backend two sites share, which is legal and would otherwise be a surprise the first time a
-    // save in one tree rolled a pool the other was serving.
+    // The HTTP cache: the pools it will allocate, and each site's resolved policy.
+    //
+    // Printed as *resolved* values rather than as the tables written, for the reason the site table is:
+    // a rule that states no lifetime inherits one, and a site that states no rules uses the
+    // deployment's. An operator asking "what will happen to a `404` on this host" cannot answer it from
+    // the file alone.
+    //
+    // Nothing here prints a URL, a tag or an entry: `check` describes the *configuration*, and the
+    // cache's own state is the status listener's business.
+    let cache =
+        volucer_core::SiteCache::from_config(&config).map_err(volucer_core::Error::Config)?;
+    println!("  cache:");
+    if cache.is_empty() {
+        println!(
+            "    (disabled: server.cache.enabled is false or the table is absent; nothing is \
+             stored, and no request is delayed)"
+        );
+    } else {
+        let pools = cache.pools();
+        println!(
+            "    enabled: {} pool(s), {} shard(s) in total",
+            pools.len(),
+            pools.total_shards()
+        );
+        for pool in pools.iter() {
+            let assigned = if pool.sites.is_empty() {
+                "no site names it".to_string()
+            } else {
+                pool.sites.join(", ")
+            };
+            println!(
+                "    pool {}: {}, {} max object, {} shard(s), eviction {}",
+                pool.name,
+                human_bytes(pool.max_bytes.as_u64()),
+                human_bytes(pool.max_object_bytes.as_u64()),
+                pool.shards,
+                pool.eviction.as_str()
+            );
+            println!("      sites:           {assigned}");
+            if !pool.is_used() {
+                println!(
+                    "      UNUSED:          no site selects this pool, so its bound is memory \
+                     nothing will fill"
+                );
+            }
+        }
+    }
+
+    for (name, policy) in cache.iter() {
+        // With no pool at all the block above already said caching is off, so a per-site row would
+        // only restate it once per host — and `cache.iter()` always has an entry, because the
+        // unnamed site is resolved whether or not a table was written.
+        if cache.is_empty() {
+            continue;
+        }
+        println!("    {name}:");
+        if !policy.enabled {
+            println!("      enabled:         no (server.cache is on, but this site turned it off)");
+            continue;
+        }
+        println!("      pool:            {}", policy.pool);
+        println!(
+            "      default ttl:     {} (a response whose origin states no lifetime)",
+            policy.default_ttl
+        );
+        println!(
+            "      negative ttl:    {}",
+            match policy.negative_ttl {
+                Some(ttl) => ttl.to_string(),
+                None => "(none: a 404 is stored only if the origin states a lifetime)".to_string(),
+            }
+        );
+        println!("      max ttl:         {}", policy.max_ttl);
+        println!(
+            "      stale:           {} while revalidating, {} if the origin fails",
+            policy.stale_while_revalidate, policy.stale_if_error
+        );
+        println!(
+            "      origin headers:  {}",
+            if policy.respect_origin_headers {
+                "respected (s-maxage/max-age wins up to max ttl)"
+            } else {
+                "ignored (a rule's ttl decides)"
+            }
+        );
+        println!(
+            "      static files:    {}",
+            if policy.allow_static {
+                "cached (allow_static is on)"
+            } else {
+                "not cached (allow_static is off, and the filesystem path is unchanged)"
+            }
+        );
+        let mut key = Vec::new();
+        key.push(if policy.key.include_host {
+            "host"
+        } else {
+            "no host"
+        });
+        key.push(if policy.key.include_scheme {
+            "scheme"
+        } else {
+            "no scheme"
+        });
+        let query = if policy.key.query_sort {
+            "sorted query"
+        } else {
+            "raw query"
+        };
+        key.push(query);
+        println!("      key:             {}", key.join(", "));
+        if !policy.key.query_ignore.is_empty() {
+            println!(
+                "      ignored params:  {}",
+                policy.key.query_ignore.join(", ")
+            );
+        }
+        if !policy.key.vary_headers.is_empty() {
+            println!(
+                "      vary headers:    {}",
+                policy.key.vary_headers.join(", ")
+            );
+        }
+
+        let bypass = &policy.bypass;
+        let mut bypassed = Vec::new();
+        if bypass.any_cookie() {
+            bypassed.push("any cookie".to_string());
+        }
+        let mut headers: Vec<String> = vec!["Authorization".to_string(), "Range".to_string()];
+        headers.extend(bypass.header_names().iter().cloned());
+        bypassed.push(headers.join(", "));
+        let statuses: Vec<String> = bypass.refused_statuses().map(|s| s.to_string()).collect();
+        if !statuses.is_empty() {
+            bypassed.push(format!("status {}", statuses.join(", ")));
+        }
+        println!("      bypass on:       {}", bypassed.join("; "));
+        let patterns: Vec<String> = bypass.path_patterns().collect();
+        if !patterns.is_empty() {
+            println!("      bypass paths:    {}", patterns.join(", "));
+        }
+
+        if policy.rules.is_empty() {
+            println!("      rules:           (none: the scalars above are the whole policy)");
+        } else {
+            println!("      rules, first match wins:");
+            for rule in &policy.rules {
+                let mut selectors = Vec::new();
+                let paths: Vec<String> = rule.path_patterns().collect();
+                if !paths.is_empty() {
+                    selectors.push(format!("paths {}", paths.join(", ")));
+                }
+                if let Some(extensions) = rule.extensions() {
+                    selectors.push(format!("extensions {}", names(extensions)));
+                }
+                if !rule.hosts().is_empty() {
+                    selectors.push(format!("hosts {}", rule.hosts().join(", ")));
+                }
+                if !rule
+                    .methods()
+                    .iter()
+                    .eq(volucer_core::cache::CACHED_METHODS)
+                {
+                    selectors.push(format!("methods {}", rule.methods().join(", ")));
+                }
+                let selector = if rule.is_status_only() {
+                    "by response status".to_string()
+                } else if selectors.is_empty() {
+                    "every request".to_string()
+                } else {
+                    selectors.join("; ")
+                };
+                let statuses = rule.statuses();
+                let statuses = if statuses == volucer_core::cache::DEFAULT_STATUSES {
+                    "default statuses".to_string()
+                } else {
+                    format!(
+                        "statuses {}",
+                        statuses
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                println!(
+                    "        {}: {selector}, ttl {}, {statuses}",
+                    rule.name,
+                    match rule.ttl() {
+                        Some(ttl) => ttl.to_string(),
+                        None => "(inherited)".to_string(),
+                    }
+                );
+                if let Some(description) = &rule.description {
+                    println!("          {description}");
+                }
+            }
+        }
+        for shadowed in policy.unreachable_rules() {
+            println!(
+                "      UNREACHABLE:     rule {} can never match anything rule {} does not",
+                shadowed.name, shadowed.shadowed_by
+            );
+        }
+    }
+
     //
     // Resolved here rather than only in `serve`, so an unknown name in `backends` is reported by the
     // command whose job is to answer "would this file work" — a `serve` that refused alone would
@@ -1638,6 +1841,32 @@ fn inspect_packages(config: &volucer_core::Config, config_dir: Option<&Path>) ->
 /// prevent.
 fn names(list: &volucer_core::Extensions) -> String {
     list.suffixes().join(", ")
+}
+
+/// A byte bound in the largest unit that divides it, for the cache report.
+///
+/// The same rendering `volucer check` uses for a stream threshold: a bound an operator wrote as
+/// `"256MiB"` should be readable back as `256 MiB` rather than as `268435456`, because the number in
+/// the file is what they will compare against. The exact integer is printed beside it by
+/// [`human_bytes`]'s callers where the precision matters, which for a cache bound it does not.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("GiB", 1024 * 1024 * 1024),
+        ("MiB", 1024 * 1024),
+        ("KiB", 1024),
+        ("bytes", 1),
+    ];
+    for (unit, size) in UNITS {
+        if bytes >= size && bytes.is_multiple_of(size) {
+            return format!("{} {unit}", bytes / size);
+        }
+    }
+    for (unit, size) in UNITS {
+        if bytes >= size {
+            return format!("{:.1} {unit}", bytes as f64 / size as f64);
+        }
+    }
+    "0 bytes".to_string()
 }
 
 /// One backend's `services` list, whichever kind it is.

@@ -212,6 +212,7 @@ pub(crate) fn build_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
+    pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
         return Ok(None);
@@ -232,6 +233,11 @@ pub(crate) fn build_status(
 
         let source: Arc<dyn volucer_http::MetricsSource> = Arc::new(DispatcherMetrics {
             dispatcher: Arc::clone(dispatcher),
+            // The caches ride with the dispatcher because both are live process state a scrape reads.
+            // A cache that is not in the scrape is a cache an operator cannot see: the meters are
+            // described, the family renders with no series, and the page looks like a deployment with
+            // caching off.
+            pools: Arc::clone(pools),
             registry: &METRICS,
             path: metrics.path.clone(),
             prefix: metrics.prefix.clone(),
@@ -330,8 +336,9 @@ pub(crate) fn start_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
+    pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
-    let running = build_status(config, dispatcher, reset_gate)?;
+    let running = build_status(config, dispatcher, reset_gate, pools)?;
     if let Some(listener) = &running {
         println!("  status:           {}", listener.local_addr());
     }

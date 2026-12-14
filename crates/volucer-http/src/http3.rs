@@ -260,15 +260,24 @@ impl Http3Listener {
         } else {
             Arc::clone(&handles.grpc_grants)
         };
-        let state = Arc::new(volucer_watch::Swappable::new(
-            volucer_watch::Reloaded::from_sites_with_sendfile(
-                handles.shared.sites(),
-                Some(bound.port()),
-                grpc_grants,
-                handles.error_pages.clone(),
-                handles.sendfile.clone(),
-            ),
-        ));
+        let mut generation = volucer_watch::Reloaded::from_sites_with_sendfile(
+            handles.shared.sites(),
+            Some(bound.port()),
+            grpc_grants,
+            handles.error_pages.clone(),
+            handles.sendfile.clone(),
+        );
+        // **The cache, when this deployment configured one.** Both halves move together, so this listener either has a
+        // policy and the stores it names or has neither — the same rule the TCP listener follows, and the reason both
+        // are taken from `handles` rather than built per listener.
+        if let Some((cache, pools)) = &handles.cache {
+            generation = generation.with_cache(
+                cache.clone(),
+                std::sync::Arc::clone(pools),
+                handles.registry.generation(),
+            );
+        }
+        let state = Arc::new(volucer_watch::Swappable::new(generation));
         handles
             .registry
             .register(volucer_watch::RegisteredFrontEnd::new(
