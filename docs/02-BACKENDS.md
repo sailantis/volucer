@@ -381,11 +381,12 @@ It still does not justify forking Volucer, for three reasons that are about safe
 
   | arm | rps @c=192 | rps @c=384 | p50 @c=384 | p99 @c=384 | total cores |
   |---|---:|---:|---:|---:|---:|
-  | ePHPm direct — no front, no hop | 149,085 | 155,278 | 1.90 ms | 4.88 ms | 10.72 |
-  | this backend, `kind = "worker"` (pipe) | 83,888 | 87,913 | 3.94 ms | 13.10 ms | 10.24 |
-  | this backend, `kind = "attach"` (fork from CLI PHP) | 94,525 | 93,249 | 4.02 ms | 10.61 ms | 9.60 |
-  | this backend, `kind = "attach"` + `--serve` (fork from embedded NTS) | 55,709 | 55,105 | 6.85 ms | 19.06 ms | 10.69 |
-  | this backend, `embedded_language` (no hop) | **156,518** | **152,710** | **1.36 ms** | **3.16 ms** | 8.76 |
+  | ePHPm direct — no front, no hop | 146,831 | 156,731 | 1.91 ms | 4.88 ms | 10.78 |
+  | this backend, `kind = "worker"` (pipe) | 82,314 | 88,250 | 3.96 ms | 13.06 ms | 10.30 |
+  | this backend, `kind = "attach"` (fork from CLI PHP) | 93,187 | 89,604 | 4.17 ms | 10.83 ms | 9.58 |
+  | this backend, `attach` + `--serve --serve-mode per-request` | 54,126 | 54,147 | 6.98 ms | 19.49 ms | 10.61 |
+  | this backend, `attach` + `--serve --serve-mode resident` | 91,532 | 90,793 | 4.04 ms | 10.49 ms | 9.54 |
+  | this backend, `embedded_language` (no hop) | **157,550** | **159,721** | **1.53 ms** | **3.20 ms** | 9.11 |
 
   **The hop costs about half the throughput, not 2.4%.** The cleanest isolation of it is the same
   server with and without a transport — `kind = "worker"` against this same backend at
@@ -401,7 +402,7 @@ It still does not justify forking Volucer, for three reasons that are about safe
   against 47,525 for the real one. **The application is ~6% of that arm's cost; the frame round trip
   is the rest.**
 
-  `attach` lands close to `worker` at `c=384` (93,249 against 87,913, 6%), which is worth stating
+  `attach` lands within 1.5% of `worker` at `c=384` (89,604 against 88,250), which is worth stating
   plainly rather than reading as a win for either: the two differ in boot model *and* in the fact
   that an `attach` child inherits a booted engine and an OPcache segment. **Neither closes the gap to
   `embedded_language`, and that gap is the transport.**
@@ -410,40 +411,54 @@ It still does not justify forking Volucer, for three reasons that are about safe
 
 `--serve` is the design this section keeps being compared with, so it was measured as its own arm:
 `kind = "attach"` with the master changed from a plain CLI PHP supervisor to `volucer-php-host
---serve`, which boots an **embedded NTS engine** and forks a child per accepted connection. It is one
-row in the table above and the answer is unambiguous — **it is 40% slower than `attach`, the shape it
-was supposed to improve** (55,105 against 93,249 rps at `c=384`).
+--serve`, which boots an **embedded NTS engine** and forks a child per accepted connection.
 
-**The engine is not the reason, and that was isolated rather than assumed.** Pointed at a script that
-does nothing — no boot, no dispatch, a constant 59 bytes — `serve` reaches **90,140 rps**, within 2.2%
-of `attach`'s 93,249. The transport is identical on both sides, as it must be: they speak the same
-worker protocol to the same front end. So an embedded NTS engine and a plain CLI PHP reach the same
-rate through the same hop, and the engine's own dispatch cost (2.41 µs NTS against 2.37 µs ZTS,
-measured above) is not visible at all.
+**The first measurement of it was 40% below the CLI supervisor it was meant to improve, and the
+cause turned out to be where the fork was taken relative to the application boot.** That is the most
+useful thing this section produced, so both halves are recorded.
 
-What differs is **what the fork happens to**. `attach` boots the application in the master and *then*
-forks, so every child inherits a built container — that is the property its own docs claim. `--serve`
-forks from a master that never ran the application script, and the embed SAPI gives a script no state
-that outlives one request: probed directly, a global, a `function_exists`-guarded function definition
-and a class static **all reset on every request in the same child**. So `serve` pays one framework
-boot per request, and 55,105 against the 90,140 ceiling is almost exactly that boot.
+`--serve` has two modes, and they sit on opposite sides of PHP's request lifecycle:
 
-The lesson for the question this section asks is not "NTS is slow" — it is that **forking the
-interpreter is not forking the application.** A design that forked Volucer itself would inherit
-nothing either: the child would have to boot PHP's userland state from scratch, exactly as `--serve`
-does, unless the fork were taken *after* an application boot inside Volucer — which is a different
-and much larger change than taking the fork at `accept`. That is the strongest argument in this
-document against the fork, and it is now measured rather than predicted.
+| mode | what a child does | rps @c=384 |
+|---|---|---:|
+| `per-request` | `php_request_startup()` → script → `php_request_shutdown()` for every HTTP request | 54,147 |
+| `resident` | one PHP request per child; the entrypoint loops on `\Volucer\Worker\take_request()` | **90,793** |
 
-The conclusion this section draws does not change, and the third reason above now has to stand on a
-different footing. Forking Volucer would remove the hop, and the hop is worth about half the
-throughput — but the hop is not why `--serve` exists, isolation and a real SAPI are. What the
-measurement refutes is the *motive* once offered for `--serve` ("throughput is nearly free"), not
-the design: `--serve` is chosen for crash isolation and one shared boot, and a deployment that
-cannot afford half its throughput should be using `embedded_language` rather than either process
-model. That ordering — `embedded_language` for speed, `attach` for isolation, `worker` for neither
-— is unchanged, and is now measured rather than inferred from two numbers that had no transport in
-them.
+For reference in the same cell: `attach` with the CLI supervisor is **89,604** and the embedded
+engine's per-request transport ceiling — a null script, no boot, no dispatch — is **90,140**.
+
+So **resident `--serve` is within 1.3% of `attach`**, and it is the smallest process arm as well
+(82 MB summed PSS against `attach`'s 111 MB), because its master carries only the embed engine while
+its children are COW forks that share the application pages they booted.
+
+**The engine was never the problem.** The two arms speak the same worker protocol to the same front
+end, and the null-script ceiling above is within 2.2% of `attach`, so the transport and the engine's
+own dispatch cost — 2.41 µs NTS against 2.37 µs ZTS, measured earlier — are not visible in a rate.
+What the per-request mode paid was `php_request_startup()`/`_shutdown()` per request, which re-runs
+the whole bootstrap — autoload, framework kernel, container — 100,000 times instead of 48.
+
+**The generalisable lesson is the one this section is about.** Prefork's entire value is that the
+fork happens *after* the application boot: `attach`'s master boots the application and then forks, so
+children inherit a built container, and that is why it is fast. `--serve` inherited the interpreter
+and the OPcache segment but not an application boot, because the master that forked had never run
+the application script. `resident` fixes it from the other direction — the child boots once, inside
+one long-lived request, and loops — and lands in the same place, which is a second, independent
+demonstration that the boot placement, not the language or the engine, is what decides this.
+
+**A design that forked Volucer itself would inherit nothing either.** A child forked at `accept`
+would have to boot PHP's userland state from scratch, exactly as per-request `--serve` does, unless
+the fork were taken *after* an application boot inside Volucer — which is a different and much larger
+change than taking the fork at `accept`. That is the strongest argument in this document against the
+fork, and it is now measured rather than predicted: the same code, with only the boot placement
+changed, moves 68%.
+
+The conclusion this section draws does not change. Forking Volucer would remove the hop, and the hop
+is worth about 40% of direct — but the hop is not why `--serve` exists, isolation and a real SAPI are.
+What the measurement refutes is the *motive* once offered for `--serve` ("throughput is nearly free"),
+not the design: `--serve` is chosen for crash isolation and one shared boot, and a deployment that
+cannot afford 40% should be using `embedded_language` rather than either process model. That ordering
+— `embedded_language` for speed, `attach` for isolation, `worker` for neither — is unchanged, and is
+now measured rather than inferred from two numbers that had no transport in them.
 
 #### What `attach` costs in memory, which is what it is actually for
 
@@ -454,17 +469,21 @@ at `c=384`:
 
 | arm | rps | PSS |
 |---|---:|---:|
-| ePHPm direct | 155,278 | 169 MB |
-| `kind = "worker"` (48 PHP processes) | 87,913 | 930 MB |
-| `kind = "attach"` (CLI master, 48 forks) | 93,249 | 107 MB |
-| `kind = "attach"` + `--serve` (embedded NTS, 48 forks) | 55,105 | 75 MB |
-| `embedded_language` (8 lanes, one process) | 152,710 | 61 MB |
+| ePHPm direct | 156,731 | 168 MB |
+| `kind = "worker"` (48 PHP processes) | 88,250 | 934 MB |
+| `kind = "attach"` (CLI master, 48 forks) | 89,604 | 111 MB |
+| `attach` + `--serve --serve-mode per-request` | 54,147 | 81 MB |
+| `attach` + `--serve --serve-mode resident` | 90,793 | **82 MB** |
+| `embedded_language` (8 lanes, one process) | 159,721 | 66 MB |
 
-`attach` uses **8.7× less memory than `worker`** for slightly more throughput: a `worker` slot is a
-whole PHP process carrying its own OPcache segment (19 MB each), while an `attach` child is a fork of
-one booted heap. Against `embedded_language` it is 1.74× more — 46 MB — which is what crash isolation
-and a real SAPI cost when the alternative is loading the interpreter into the server. `--serve` is
-smallest because it keeps one shared engine, and it pays for that in every other column.
+`attach` uses **8.4× less memory than `worker`** for comparable throughput: a `worker` slot is a whole
+PHP process carrying its own OPcache segment (19 MB each), while an `attach` child is a fork of one
+booted heap. Against `embedded_language` it is 1.7× more — 45 MB — which is what crash isolation and a
+real SAPI cost when the alternative is loading the interpreter into the server. **`--serve --serve-mode
+resident` is the smallest process arm** (82 MB against `attach`'s 111 MB) *and* the same rate, because
+its master carries only the embed engine and its children are COW forks that share the application
+pages they booted — a shape the CLI supervisor cannot offer, since it must hold the booted application
+in the master for its children to inherit it.
 
 RSS would have said the opposite for both forking arms, which is why it is not used here: summing
 resident pages over a tree of forks counts the interpreter and the OPcache segment once per child.
@@ -509,19 +528,20 @@ Measured, so it can be stated rather than hoped for: a child inherits an enabled
 contents, one child serves one connection, `PING` is answered so an idle slot is not retired, and the
 forked child's parent is the master. **Memory** is the reason to choose it — Volucer's own figures for
 this shape report 89% less resident memory for the same worker count, and re-measured independently
-here it is **8.7× less summed PSS than `worker`** (107 MB against 930 MB at 48 slots), because a
+here it is **8.4× less summed PSS than `worker`** (111 MB against 934 MB at 48 slots), because a
 `worker` slot carries a whole PHP process and its own OPcache segment while an `attach` child is a
 fork of one booted heap. **Throughput is not**: NTS and ZTS measured 2.41 µs against 2.37 µs per
 dispatch, so the mode must never be sold on speed.
 
 One thing that is easy to assume and is **not** true of this mode: **a child does not inherit the
-master's application objects.** It inherits the process — the interpreter, the loaded classes, the
-OPcache segment, the container the master built before forking — and that is why `supervisor.php`
-boots the application *before* `Supervisor::serve()`. The `--serve` host is the counter-example that
-makes the difference visible: it forks from a master that never ran the application script, and
-because the embed SAPI gives a script no state that outlives one request, it pays a full framework
-boot per request and answers **55,105 rps against this section's 93,249**. The fork has to happen
-after the boot for the boot to be shared — see "Why Volucer does not fork itself instead".
+master's application objects** unless the master happened to build them. It inherits the process — the
+interpreter, the loaded classes, the OPcache segment — and that is why `supervisor.php` boots the
+application *before* `Supervisor::serve()`: the boot has to precede the fork to be shared. The
+`--serve` host is where that distinction became measurable. Its per-request mode forks from a master
+that never ran the application script and answers **54,147 rps**; its `resident` mode boots once
+inside each child and answers **90,793**, level with this section's 89,604. Same engine, same
+transport, same fork-per-connection shape — the boot placement is the whole difference. See "Why
+Volucer does not fork itself instead".
 
 Two things to know before deploying it:
 
@@ -1246,13 +1266,14 @@ argument for NTS, and the fork mode does not claim one.
 - *Cost:* the response has to leave the child to reach the socket, which reintroduces exactly the hop
   this backend exists to remove. That hop is measured in "Why Volucer does not fork itself instead"
   above, and it is **not small**: `kind = "worker"` — the same shape, a process per slot reached over
-  a transport — answers **87,913 rps against this kind's 152,710** at `c=384`, so the transport costs
-  about half the throughput while `embedded_language` stays level with ePHPm. (An earlier version of
-  this bullet said "13–26%", which came from comparing two `embedded_language` *modes* — a comparison
-  in which, by construction, no transport appears.) It also means a transport and a supervisor. And
-  the process model itself is not free on top of the transport: an embedded NTS engine that forks
-  answers **55,105 rps** in the same cell, because it inherits no application boot — see "The closest
-  existing experiment to forking Volucer" above.
+  a transport — answers **88,250 rps against this kind's 159,721** at `c=384`, so the transport costs
+  about 40% of direct while `embedded_language` stays level with ePHPm. (An earlier version of this
+  bullet said "13–26%", which came from comparing two `embedded_language` *modes* — a comparison in
+  which, by construction, no transport appears.) It also means a transport and a supervisor. And the
+  process model itself is not free on top of the transport unless the fork follows the boot: an
+  embedded NTS engine forking **before** it has run the application answers **54,147 rps**, and one
+  whose children boot and then loop answers **90,793** — see "The closest existing experiment to
+  forking Volucer" above.
 - *Reused rather than rebuilt:* the transport and the supervisor are `attach`'s. `--serve` speaks the
   **worker protocol** precisely so the existing supervisor dials it, which is why the mode needed no new
   backend kind.

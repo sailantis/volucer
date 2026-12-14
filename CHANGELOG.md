@@ -35,11 +35,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`--serve` now has a `resident` mode, and it is the default: one PHP request per child instead of
+  one per HTTP request.** The per-request mode ran `php_request_startup()` → script →
+  `php_request_shutdown()` for every request, so an application's bootstrap — autoload, framework
+  kernel, container — ran every time. Measured on the reference rig at `c=384`: **54,147 rps
+  per-request against 90,793 resident**, a 68% improvement that puts it within 1.3% of the CLI
+  supervisor (`attach`, 89,604) it had been 40% behind. The resident mode is the one
+  `embedded_language`'s worker mode already used — `vphp_worker_run` holds a single resident request
+  and the entrypoint loops on `\Volucer\Worker\take_request()` — so this wires `--serve`'s child onto
+  machinery that already existed rather than adding a new mechanism. `--serve-mode per-request`
+  remains available for a one-shot script; the two cannot be confused, because `resident` needs an
+  entrypoint that loops and is refused at startup without one rather than starting a pool that
+  accepts connections and answers nothing. `tests/serve.rs` pins both halves: that the entrypoint is
+  entered **once** for four requests on one connection, and that a resident master with no `--script`
+  refuses to start.
+
+  The engine was never the variable, and that is now measured twice: the per-request arm's null-script
+  ceiling (90,140 rps) is within 2.2% of `attach`, and `resident` lands in the same place. What decides
+  a fork-per-connection model is **where the application boot sits relative to the fork** — prefork's
+  whole value — not which engine does the forking. That is also why `resident` is the smallest process
+  arm as well as the fastest: 82 MB against `attach`'s 111 MB, because its master holds only the embed
+  engine while its children are COW forks sharing the pages they booted.
+
+  This **corrects the entry below**, which recorded per-request `--serve` as a property of the design.
+  It was a property of the mode.
+
 - **`benchmarks/languages/hop/` in `volucer-competition`: the missing arms and the measurement.**
   The language grid had `php-attach` and `php-upstream` but no `worker` backend arm and no
   `embedded_language` arm at all, which is why the numbers above could not be re-derived from this
-  repository. The new harness serves one application over all four shapes — ePHPm direct, `worker`,
-  `attach` and `embedded_language` — gates every arm on the response **bytes** rather than a 200, puts
+  repository. The new harness serves one application over every shape — ePHPm direct, `worker`,
+  `attach`, both `--serve` modes and `embedded_language` — gates every arm on the response **bytes**
+  rather than a 200, puts
   `wrk` on a sibling VM, rotates the arm order per round, and prints each arm's own core count so an
   unsaturated cell is visible. Two independent harnesses agree on the shared arm to the request
   (90,433 rps both), and three settings are argued in the README rather than defaulted: `lanes` is not
@@ -47,27 +73,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   null-entrypoint isolation that separates an arm's application cost from its transport cost.
 
 - **A fifth arm, `serve`, answers the question `attach`'s own documentation kept deferring: does an
-  embedded NTS engine that forks beat a plain CLI PHP that forks? It does not — it is 40% slower — and
-  the reason is the most useful thing the measurement produced.** `kind = "attach"` with the master
-  replaced by `volucer-php-host --serve` answers **55,105 rps at `c=384` against `attach`'s 93,249**.
-  The engine is not the cause: pointed at a null script it reaches **90,140 rps**, within 2.2% of
-  `attach`, so the transport and the engine's own dispatch are identical and the whole gap is the
-  **framework boot**. `attach` boots the application in the master and *then* forks, so its children
-  inherit a built container; `--serve` forks from a master that never ran the application script, and
-  the embed SAPI gives a script no state that outlives one request — a global, a `function_exists`
-  definition and a class static all reset on every request in the same child, measured directly. So it
-  pays one boot per request. **Forking the interpreter is not forking the application**, which is also
-  the strongest measured argument against forking Volucer itself. Reproducing it needs an NTS SDK
+  embedded NTS engine that forks beat a plain CLI PHP that forks?** The first measurement said no —
+  **54,147 rps at `c=384` against `attach`'s 89,604** — and locating the cause produced the fix in the
+  entry above. The engine was not the cause: pointed at a null script the arm reached **90,140 rps**,
+  within 2.2% of `attach`, so the transport and the engine's own dispatch were identical. The gap was
+  the **framework boot**, because that mode forked from a master that had never run the application
+  script — and the embed SAPI gives a script no state that outlives one request, so a global, a
+  `function_exists` definition and a class static all reset per request in the same child, measured
+  directly. **Forking the interpreter is not forking the application**, which is also the strongest
+  measured argument against forking Volucer itself; with the mode fixed, the same code with only the
+  boot placement changed moves 68%. Reproducing any of it needs an NTS SDK
   (`build-php-sdk.sh … shared nts`) and `--features host,serve`; the arm is opt-in via `SERVE_HOST` so
   a missing prerequisite cannot silently become a missing row.
 
 - **Memory was added to the same harness, as summed PSS rather than RSS, and it settles the ordering
-  question that throughput alone gets backwards.** At `c=384`: `worker` 930 MB, `attach` 107 MB
-  (**8.7× less**), `embedded_language` 61 MB, `serve` 75 MB. `attach`'s advantage is exactly what its
-  documentation claims and is now independently measured rather than quoted; against
-  `embedded_language` it is 1.74× more, which is the price of crash isolation and a real SAPI. RSS
-  would have inverted the first two rows, because summing resident pages over a tree of forks counts
-  the interpreter and the OPcache segment once per child.
+  question that throughput alone gets backwards.** At `c=384`: `worker` 934 MB, `attach` 111 MB
+  (**8.4× less**), `serve` per-request 81 MB, `serve` resident 82 MB, `embedded_language` 66 MB.
+  `attach`'s advantage is exactly what its documentation claims and is now independently measured
+  rather than quoted; against `embedded_language` it is 1.7× more, which is the price of crash
+  isolation and a real SAPI. RSS would have inverted the first two rows, because summing resident
+  pages over a tree of forks counts the interpreter and the OPcache segment once per child.
 
 - **An `attach` backend can serve a booted PHP engine from a `fork()`ed child per connection, with no
   new backend kind.** `volucer-php-host --serve` (in `volucer-php-plugin`) boots the engine once, binds
