@@ -7,7 +7,97 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The hop's cost was misquoted in `02-BACKENDS.md`, and the corrected figure is roughly half the
+  throughput rather than 2.4%.** The section compared 151,735 against 155,468 and labelled them
+  "`worker` mode (the hop, over a pipe)" against "`embedded_language` (no hop)". Both are real, and
+  neither is either thing: `394b7e6` introduced 151,735 as **ePHPm's** `worker` arm beside this
+  project's at 150,882, and `b3f3556` introduced 155,468 as this project's `worker` arm after the lane
+  queue became a lock-free ring. The conflation is between `mode = "worker"` — an
+  `embedded_language` memory model with no transport — and `kind = "worker"` — a separate process per
+  slot reached over a pipe or socket, which *is* the hop. Re-measured on the rig with one client VM,
+  medians of three rotated rounds, 48 slots for the process arms and 8 lanes for
+  `embedded_language`: at `c=192`/`c=384` — ePHPm direct 149,085/155,278, `kind = "worker"` (pipe)
+  83,888/87,913, `kind = "attach"` 94,525/93,249, `embedded_language` **156,518/152,710**. The hop is
+  **about half the throughput** — 0.536/0.576 of the same server without a transport — where the
+  earlier figure claimed 2.4%. The `embedded_language` result now supports the claim the section was
+  making (level with ePHPm, 1.050×/0.983×) instead of asserting it from two numbers that both stayed
+  inside one process. A null entrypoint isolates the rest: 50,661 rps against 47,525 for the real
+  application, so the `worker` arm is capped by its frame round trip and not by its application.
+
+- **The recommended `worker` transport was host-specific, and this rig reverses it.** `arms.sh`
+  records the socket winning on front-end CPU (45.6 µs against a pipe's 56.4 µs, at 96 workers) on
+  the strength of a pipe slot parking an exchange thread. At 48 workers and `c=384` here, two
+  interleaved pairs each: `pipe` 82,160/82,128 rps at 5.51/5.52 front-end cores against `socket`
+  75,221/75,835 at 4.49/4.47. The socket does deliver its promised core saving and still loses 9%,
+  so the advice is "measure both at your own slot count" rather than a default in either direction.
+
 ### Added
+
+- **`benchmarks/languages/hop/` in `volucer-competition`: the missing arms and the measurement.**
+  The language grid had `php-attach` and `php-upstream` but no `worker` backend arm and no
+  `embedded_language` arm at all, which is why the numbers above could not be re-derived from this
+  repository. The new harness serves one application over all four shapes — ePHPm direct, `worker`,
+  `attach` and `embedded_language` — gates every arm on the response **bytes** rather than a 200, puts
+  `wrk` on a sibling VM, rotates the arm order per round, and prints each arm's own core count so an
+  unsaturated cell is visible. Two independent harnesses agree on the shared arm to the request
+  (90,433 rps both), and three settings are argued in the README rather than defaulted: `lanes` is not
+  `workers`, the `worker` transport is host-specific so it is parameterised and printed, and the
+  null-entrypoint isolation that separates an arm's application cost from its transport cost.
+
+- **A fifth arm, `serve`, answers the question `attach`'s own documentation kept deferring: does an
+  embedded NTS engine that forks beat a plain CLI PHP that forks? It does not — it is 40% slower — and
+  the reason is the most useful thing the measurement produced.** `kind = "attach"` with the master
+  replaced by `volucer-php-host --serve` answers **55,105 rps at `c=384` against `attach`'s 93,249**.
+  The engine is not the cause: pointed at a null script it reaches **90,140 rps**, within 2.2% of
+  `attach`, so the transport and the engine's own dispatch are identical and the whole gap is the
+  **framework boot**. `attach` boots the application in the master and *then* forks, so its children
+  inherit a built container; `--serve` forks from a master that never ran the application script, and
+  the embed SAPI gives a script no state that outlives one request — a global, a `function_exists`
+  definition and a class static all reset on every request in the same child, measured directly. So it
+  pays one boot per request. **Forking the interpreter is not forking the application**, which is also
+  the strongest measured argument against forking Volucer itself. Reproducing it needs an NTS SDK
+  (`build-php-sdk.sh … shared nts`) and `--features host,serve`; the arm is opt-in via `SERVE_HOST` so
+  a missing prerequisite cannot silently become a missing row.
+
+- **Memory was added to the same harness, as summed PSS rather than RSS, and it settles the ordering
+  question that throughput alone gets backwards.** At `c=384`: `worker` 930 MB, `attach` 107 MB
+  (**8.7× less**), `embedded_language` 61 MB, `serve` 75 MB. `attach`'s advantage is exactly what its
+  documentation claims and is now independently measured rather than quoted; against
+  `embedded_language` it is 1.74× more, which is the price of crash isolation and a real SAPI. RSS
+  would have inverted the first two rows, because summing resident pages over a tree of forks counts
+  the interpreter and the OPcache segment once per child.
+
+- **An `attach` backend can serve a booted PHP engine from a `fork()`ed child per connection, with no
+  new backend kind.** `volucer-php-host --serve` (in `volucer-php-plugin`) boots the engine once, binds
+  the relay and forks a child per accepted connection, speaking the **worker protocol** so that this
+  project's existing supervisor — the one that already spawns a `command`, gates on `HELLO_ACK`, dials
+  `workers` slots and rolls a successor — drives it unchanged. Against `worker` it keeps a real SAPI, so
+  uploads and `$_FILES` work; against `embedded_language` it trades the removed hop for crash isolation
+  and one boot shared by every child. Memory is the reason to choose it (89% less resident memory for
+  the same worker count, this project's own `attach` figure); throughput is **not**, and is measured
+  identical. `tests/attach_host.rs` configures a real `AttachConfig`, lets the pool start the master and
+  asserts that each connection is its own child, that an idle pool keeps its slots, and that a recycled
+  child is replaced without restarting the master. Unix only, because it needs `fork()`.
+
+  **One claim in the paragraph above is now qualified rather than repeated.** "One boot shared by every
+  child" holds for the boot the *master* performed before forking; it does not hold for application
+  state a `--serve` host never created, and the fifth arm above measures what that costs. The mode is
+  still the right choice for crash isolation and a real SAPI — that ordering is unchanged — but a
+  deployment that assumes it inherits an application boot will find it paying one per request.
+
+- **An `attach` backend can serve a booted PHP engine from a `fork()`ed child per connection, with no
+  new backend kind.** `volucer-php-host --serve` (in `volucer-php-plugin`) boots the engine once, binds
+  the relay and forks a child per accepted connection, speaking the **worker protocol** so that this
+  project's existing supervisor — the one that already spawns a `command`, gates on `HELLO_ACK`, dials
+  `workers` slots and rolls a successor — drives it unchanged. Against `worker` it keeps a real SAPI, so
+  uploads and `$_FILES` work; against `embedded_language` it trades the removed hop for crash isolation
+  and one boot shared by every child. Memory is the reason to choose it (89% less resident memory for
+  the same worker count, this project's own `attach` figure); throughput is **not**, and is measured
+  identical. `tests/attach_host.rs` configures a real `AttachConfig`, lets the pool start the master and
+  asserts that each connection is its own child, that an idle pool keeps its slots, and that a recycled
+  child is replaced without restarting the master. Unix only, because it needs `fork()`.
 
 - **`expect_version` and `expect_module_api` on an `embedded_language` backend, so a deployment says
   which interpreter it meant.** `module` is a path, so by itself it accepts any build placed there: a
@@ -59,7 +149,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   build: a package missing its engine, and one whose manifest claimed `8.4.24`/`20240924`, were both
   refused by name; the matching one reported `php 8.5.13 (module API 20250925)`.
 
+- **`threading` on a package manifest, compared against the module rather than trusted.**
+  `threading = "zts"` or `"nts"` states which engine a package contains, and `verify` compares it with
+  the `thread_safe` answer from `vm_identity`, reporting `Problem::ThreadingMismatch` when they
+  disagree. The field exists because the two are different ABIs and the difference is silent: a
+  loadable module **must** be ZTS — it serves several lanes in this server's address space, and an NTS
+  engine has one interpreter, one output buffer and one set of SAPI globals for the whole process, so
+  lanes would share them and a response would occasionally be another request's body. An isolated host
+  process may be either, and NTS is the useful choice there: it is what distributions ship, so it is
+  the build that can load their extensions, and a host is single-threaded by construction.
+
+  Absent is "not stated" rather than a guess, so a package written before the field existed keeps
+  verifying. This is the manifest half of a rule the loader already enforced from the binary's own
+  report, added because a package claiming the wrong model would otherwise install cleanly and fail
+  only as intermittent corruption — the shape that survives a green suite.
+
 ### Fixed
+
+- **`02-BACKENDS.md` said prefork was "not worth building" and described `volucer-php-host` as "the
+  planned version of it".** It is built and measured now, so that section states what the mode buys
+  (memory, crash isolation, a real SAPI) and what it costs (the hop this backend exists to remove)
+  instead of predicting. The recommendation for `embedded_language` is unchanged — still ZTS — but it
+  now rests on measurements rather than on an estimate, and it points at `attach` with `--serve` for
+  anyone who wants process isolation *and* a real SAPI.
 
 - **A module loaded from a package outside `PATH` failed on Windows with `ERROR_MOD_NOT_FOUND`.**
   `LoadLibraryExW(path, NULL, 0)` resolves a module's dependencies against the **process** search

@@ -318,6 +318,219 @@ managed and sweeps report the pool as unmanaged. See
 connections while new ones reach the successor. A master removes the relay on exit only if
 it still owns the path, and drains when it detects that a successor has replaced it.
 
+### Serving PHP from an embedded engine, one boot per child
+
+`attach` does not care what the master is, only that it forks a child per accepted connection and
+speaks the worker protocol. That means an **embedded PHP engine** can be the master, which is what
+`volucer-php-plugin`'s host does in `--serve` mode:
+
+```toml
+[backends.app]
+kind     = "attach"
+workers  = 8
+command  = "volucer-php-host --serve"
+```
+
+The host boots once, binds the relay, and `fork()`s a child per connection. Compared with
+`php supervisor.php` the engine is the same one `embedded_language` uses, so the child keeps a real
+SAPI — `is_uploaded_file()`, `$_FILES` and `Content-Type` charset handling all work, which worker mode
+cannot offer. Compared with `embedded_language` the request leaves the process and comes back, which
+costs the hop; what you get for it is **crash isolation** and **one boot shared by every child**.
+
+#### Why Volucer does not fork itself instead
+
+An obvious question, since the child could inherit the client's socket directly and skip the relay
+entirely. The measurement (`volucer-php-plugin`'s `examples/hop_cost.rs`) is that the relay costs
+**96 µs of latency per request** on a WSL2 VM, of which 33 µs is that VM's own unix-socket round trip
+and 63 µs was framing above it — and that batching the four response frames into one `write` recovered
+17% of throughput. So the hop is real, and cheaper framing is worth having.
+
+It still does not justify forking Volucer, for three reasons that are about safety and one about size:
+
+- **Volucer has no safe fork point.** A `volucer-php-host --serve` master is *verified* single-threaded
+  at the moment it forks (`/proc/<pid>/task` reports one thread). Volucer at `accept` time is not: it
+  holds a runtime with blocking-pool threads, one blocked thread per attached worker, observer and
+  watcher threads, and possibly a pool lock. `fork()` there copies locks held by threads the child does
+  not have, and nothing in the tree has `pthread_atfork` discipline. That failure mode does not show up
+  in a test suite.
+- **The child would inherit the whole server**, including `Arc`'d backends with live downstream sockets.
+  A forked worker must own one engine and one socket, which means the fork belongs in a process whose
+  only job is to serve a connection.
+- **The hop is *not* cheap — but the pair this section used to quote was not the pair it described,
+  and correcting that changes the conclusion rather than refining it.** It read:
+
+  > this project's `worker` mode (the hop, over a pipe) answers **151,735 rps** against
+  > `embedded_language` (no hop) at **155,468 rps — 2.4%**.
+
+  Both figures are real measurements, and **neither is `embedded_language`**. In `394b7e6` 151,735
+  was introduced as *ePHPm's* `worker` arm beside *this backend's* `worker` arm at 150,882 — the
+  table there says so in as many words. In `b3f3556` 155,468 superseded 154,281 as *this backend's*
+  `worker` arm after the lane queue became a lock-free ring. So the sentence compared ePHPm's
+  `worker` mode against this project's `worker` **mode**, put a `worker` *backend* label on the
+  first figure, and called the remainder the price of the hop. Two separate things were conflated:
+
+  - **`mode = "worker"`** is an `embedded_language` memory model — one boot per lane, no transport.
+  - **`kind = "worker"`** is a *backend* — a separate PHP process per slot, reached over a pipe or a
+    socket. That is the hop.
+
+  155,468 is the first and 151,735 is ePHPm's equivalent of the first. Neither involves a hop, so
+  the "2.4%" is a comparison between two things that both stayed inside one process.
+
+  Re-measured for this page, four arms on the rig, one client VM, medians of three rotated rounds,
+  48 slots for the process arms and 8 lanes for `embedded_language`:
+
+  | arm | rps @c=192 | rps @c=384 | p50 @c=384 | p99 @c=384 | total cores |
+  |---|---:|---:|---:|---:|---:|
+  | ePHPm direct — no front, no hop | 149,085 | 155,278 | 1.90 ms | 4.88 ms | 10.72 |
+  | this backend, `kind = "worker"` (pipe) | 83,888 | 87,913 | 3.94 ms | 13.10 ms | 10.24 |
+  | this backend, `kind = "attach"` (fork from CLI PHP) | 94,525 | 93,249 | 4.02 ms | 10.61 ms | 9.60 |
+  | this backend, `kind = "attach"` + `--serve` (fork from embedded NTS) | 55,709 | 55,105 | 6.85 ms | 19.06 ms | 10.69 |
+  | this backend, `embedded_language` (no hop) | **156,518** | **152,710** | **1.36 ms** | **3.16 ms** | 8.76 |
+
+  **The hop costs about half the throughput, not 2.4%.** The cleanest isolation of it is the same
+  server with and without a transport — `kind = "worker"` against this same backend at
+  `embedded_language` — which is **0.536 at `c=192` and 0.576 at `c=384`**. Divided by ePHPm direct
+  instead the ratios are 0.563 and 0.566, so "about half" holds on either denominator. Both are close
+  to flat across a doubling of concurrency, which is the signature of a fixed per-request cost rather
+  than a capacity limit. `embedded_language` is *level with ePHPm* (1.050× / 0.983×), which is the
+  claim this section was trying to make and could not support from two numbers that both stayed
+  inside one process.
+
+  That the `worker` arm is capped by its transport and not by the application was checked by
+  measuring a null entrypoint — no boot, no dispatch, a constant answer — which gave 50,661 rps
+  against 47,525 for the real one. **The application is ~6% of that arm's cost; the frame round trip
+  is the rest.**
+
+  `attach` lands close to `worker` at `c=384` (93,249 against 87,913, 6%), which is worth stating
+  plainly rather than reading as a win for either: the two differ in boot model *and* in the fact
+  that an `attach` child inherits a booted engine and an OPcache segment. **Neither closes the gap to
+  `embedded_language`, and that gap is the transport.**
+
+#### The closest existing experiment to forking Volucer: `--serve`, and what it actually costs
+
+`--serve` is the design this section keeps being compared with, so it was measured as its own arm:
+`kind = "attach"` with the master changed from a plain CLI PHP supervisor to `volucer-php-host
+--serve`, which boots an **embedded NTS engine** and forks a child per accepted connection. It is one
+row in the table above and the answer is unambiguous — **it is 40% slower than `attach`, the shape it
+was supposed to improve** (55,105 against 93,249 rps at `c=384`).
+
+**The engine is not the reason, and that was isolated rather than assumed.** Pointed at a script that
+does nothing — no boot, no dispatch, a constant 59 bytes — `serve` reaches **90,140 rps**, within 2.2%
+of `attach`'s 93,249. The transport is identical on both sides, as it must be: they speak the same
+worker protocol to the same front end. So an embedded NTS engine and a plain CLI PHP reach the same
+rate through the same hop, and the engine's own dispatch cost (2.41 µs NTS against 2.37 µs ZTS,
+measured above) is not visible at all.
+
+What differs is **what the fork happens to**. `attach` boots the application in the master and *then*
+forks, so every child inherits a built container — that is the property its own docs claim. `--serve`
+forks from a master that never ran the application script, and the embed SAPI gives a script no state
+that outlives one request: probed directly, a global, a `function_exists`-guarded function definition
+and a class static **all reset on every request in the same child**. So `serve` pays one framework
+boot per request, and 55,105 against the 90,140 ceiling is almost exactly that boot.
+
+The lesson for the question this section asks is not "NTS is slow" — it is that **forking the
+interpreter is not forking the application.** A design that forked Volucer itself would inherit
+nothing either: the child would have to boot PHP's userland state from scratch, exactly as `--serve`
+does, unless the fork were taken *after* an application boot inside Volucer — which is a different
+and much larger change than taking the fork at `accept`. That is the strongest argument in this
+document against the fork, and it is now measured rather than predicted.
+
+The conclusion this section draws does not change, and the third reason above now has to stand on a
+different footing. Forking Volucer would remove the hop, and the hop is worth about half the
+throughput — but the hop is not why `--serve` exists, isolation and a real SAPI are. What the
+measurement refutes is the *motive* once offered for `--serve` ("throughput is nearly free"), not
+the design: `--serve` is chosen for crash isolation and one shared boot, and a deployment that
+cannot afford half its throughput should be using `embedded_language` rather than either process
+model. That ordering — `embedded_language` for speed, `attach` for isolation, `worker` for neither
+— is unchanged, and is now measured rather than inferred from two numbers that had no transport in
+them.
+
+#### What `attach` costs in memory, which is what it is actually for
+
+Every row above was also weighed, because the throughput ordering and the memory ordering are
+opposite and only one of them is usually the deciding factor. Summed **PSS** — proportional, so a
+page shared between forked children is divided among its sharers rather than counted once per child —
+at `c=384`:
+
+| arm | rps | PSS |
+|---|---:|---:|
+| ePHPm direct | 155,278 | 169 MB |
+| `kind = "worker"` (48 PHP processes) | 87,913 | 930 MB |
+| `kind = "attach"` (CLI master, 48 forks) | 93,249 | 107 MB |
+| `kind = "attach"` + `--serve` (embedded NTS, 48 forks) | 55,105 | 75 MB |
+| `embedded_language` (8 lanes, one process) | 152,710 | 61 MB |
+
+`attach` uses **8.7× less memory than `worker`** for slightly more throughput: a `worker` slot is a
+whole PHP process carrying its own OPcache segment (19 MB each), while an `attach` child is a fork of
+one booted heap. Against `embedded_language` it is 1.74× more — 46 MB — which is what crash isolation
+and a real SAPI cost when the alternative is loading the interpreter into the server. `--serve` is
+smallest because it keeps one shared engine, and it pays for that in every other column.
+
+RSS would have said the opposite for both forking arms, which is why it is not used here: summing
+resident pages over a tree of forks counts the interpreter and the OPcache segment once per child.
+
+#### Socket or pipe for `worker`: the preference this repository recorded does not reproduce
+
+The `worker` backend runs its slot over stdin/stdout (`pipe`) or over a unix socket of the slot's own.
+`volucer-competition/scripts/arms.sh` records the socket winning — **45.6 µs of front-end CPU against
+a pipe's 56.4 µs**, with `attach`, the awaited reference, at 45.1 µs — and the reasoning is sound: a
+pipe has no descriptor a runtime can register, so a pipe slot parks an *exchange thread* on it while a
+socket slot is awaited. That measurement was taken at 96 workers on that host.
+
+Re-measured here at 48 workers, `c=384`, two interleaved pairs per transport, the ordering reverses:
+
+| transport | rps | front-end cores | p50 |
+|---|---:|---:|---:|
+| `pipe` | 82,160 / 82,128 | 5.51 / 5.52 | 4.26 / 4.28 ms |
+| `socket` | 75,221 / 75,835 | 4.49 / 4.47 | 4.94 / 4.88 ms |
+
+**The socket does exactly what it promises — about one core less of front-end CPU — and still loses
+9% here**, because on this host the exchange thread it saves costs less than the syscall it replaces.
+So "prefer the socket" is a statement about a worker count and a host, not a rule: at 96 slots the
+thread is a liability, at 48 it is cheaper than the alternative. The honest form of the advice is
+**measure both at your own slot count**, which is why the harness parameterises it and prints the
+transport beside every number rather than defaulting silently in either direction.
+
+If the hop must go, the answer already exists and is `embedded_language`, which removes it by loading
+the interpreter into this process — the `mod_php` trade. `--serve` is the answer for process isolation
+*with* a real SAPI. Forking Volucer would take the module's unsafety and add fork's, while keeping the
+hop's cost in memory.
+
+
+Two configuration details that are not optional:
+
+- **`command` carries no `--listen`.** Volucer exports the relay as `VOLUCER_RELAY_SOCKET` and the
+  host reads it, so the path is written once, in `backends.app.relay`.
+- **Do not pass `--workers`.** The number of children is how many connections the supervisor dials,
+  which is `workers` above. The host accepts the flag and prints a note saying so, rather than
+  silently disagreeing with the configuration.
+
+Measured, so it can be stated rather than hoped for: a child inherits an enabled OPcache and its
+contents, one child serves one connection, `PING` is answered so an idle slot is not retired, and the
+forked child's parent is the master. **Memory** is the reason to choose it — Volucer's own figures for
+this shape report 89% less resident memory for the same worker count, and re-measured independently
+here it is **8.7× less summed PSS than `worker`** (107 MB against 930 MB at 48 slots), because a
+`worker` slot carries a whole PHP process and its own OPcache segment while an `attach` child is a
+fork of one booted heap. **Throughput is not**: NTS and ZTS measured 2.41 µs against 2.37 µs per
+dispatch, so the mode must never be sold on speed.
+
+One thing that is easy to assume and is **not** true of this mode: **a child does not inherit the
+master's application objects.** It inherits the process — the interpreter, the loaded classes, the
+OPcache segment, the container the master built before forking — and that is why `supervisor.php`
+boots the application *before* `Supervisor::serve()`. The `--serve` host is the counter-example that
+makes the difference visible: it forks from a master that never ran the application script, and
+because the embed SAPI gives a script no state that outlives one request, it pays a full framework
+boot per request and answers **55,105 rps against this section's 93,249**. The fork has to happen
+after the boot for the boot to be shared — see "Why Volucer does not fork itself instead".
+
+Two things to know before deploying it:
+
+- **Unix only.** There is no `fork()` on Windows, so use `volucer-php-host --listen` per slot there
+  (the language-protocol host, one process per worker) or `worker`. That profile is `worker`'s memory
+  with a real SAPI.
+- **A PHP that loads `grpc` needs `GRPC_ENABLE_FORK_SUPPORT=1` here too**, for the reason the next
+  section gives. The host forks after the engine has started, so the module's threads exist.
+
 ### A PHP that loads `grpc` must be started with `GRPC_ENABLE_FORK_SUPPORT=1`
 
 This requirement applies to the supervisor process. If it is missed, the pool can stall
@@ -1005,13 +1218,13 @@ two versions runs two listeners, or uses `attach`/`worker` for the second.
 `dlmopen` on glibc can give two engines separate link maps and it is not the answer ? Linux only,
 and it does not make extension loading, signal handlers or native dependencies per-engine.
 
-### Why the engine is built thread-safe, and why NTS-plus-fork is not the answer
+### Why the engine is built thread-safe, and what NTS-plus-fork actually buys
 
 The lanes are OS threads in this process, so the engine must be ZTS. That invites an obvious
 alternative — **use the non-thread-safe build and `fork()` a pool of children**, which is what
 `php-fpm` and Apache `mod_php`'s prefork MPM do, and which would let a lane be a process rather
-than a thread. It is worth stating plainly why this is not worth building here, because the
-reasoning is not about performance.
+than a thread. It has since been built, in `volucer-php-plugin`'s host (`--serve`), and it is worth
+recording what was chosen and why, because the reasoning is not about performance.
 
 **Thread safety is not measurably expensive.** Same source tree, same configure flags, the only
 difference `--enable-zts`, running the same application's dispatch 300 times with the JIT on:
@@ -1022,24 +1235,36 @@ difference `--enable-zts`, running the same application's dispatch 300 times wit
 | ZTS (8.5.13, same tree and flags as the module) | 2.37 |
 
 Indistinguishable, and the ZTS build is nominally the faster of the two. So there is no throughput
-argument for NTS.
+argument for NTS, and the fork mode does not claim one.
 
-**What prefork would actually buy and cost.**
+**What prefork buys and costs, now measured rather than predicted.**
 
-- *Bought:* crash isolation, since a segfaulting extension takes one child; and one engine per
-  process is no longer a constraint, so several PHP versions could run side by side.
-- *Cost:* the response has to leave the child to reach the socket the client is on, which
-  reintroduces exactly the hop this backend exists to remove — the same hop the measurements above
-  show is worth 13–26%. It also means an IPC protocol, a supervisor, and the same problem `attach`
-  already solves.
-- *Already available:* the crash isolation and multi-version properties are what `attach`,
-  `external` and `worker` provide today, and `volucer-php-host` is the planned version of it. A
-  prefork mode would be a fourth mechanism for a property three backends already have.
+- *Bought:* crash isolation, since a segfaulting extension takes one child; one engine per process is
+  no longer a constraint, so several PHP versions run side by side; a **real SAPI**, so uploads and
+  `$_FILES` work; and memory. Volucer's own `attach` figures report **89% less resident memory for the
+  same 16 workers**, because a fork shares the interpreter and preloaded code copy-on-write.
+- *Cost:* the response has to leave the child to reach the socket, which reintroduces exactly the hop
+  this backend exists to remove. That hop is measured in "Why Volucer does not fork itself instead"
+  above, and it is **not small**: `kind = "worker"` — the same shape, a process per slot reached over
+  a transport — answers **87,913 rps against this kind's 152,710** at `c=384`, so the transport costs
+  about half the throughput while `embedded_language` stays level with ePHPm. (An earlier version of
+  this bullet said "13–26%", which came from comparing two `embedded_language` *modes* — a comparison
+  in which, by construction, no transport appears.) It also means a transport and a supervisor. And
+  the process model itself is not free on top of the transport: an embedded NTS engine that forks
+  answers **55,105 rps** in the same cell, because it inherits no application boot — see "The closest
+  existing experiment to forking Volucer" above.
+- *Reused rather than rebuilt:* the transport and the supervisor are `attach`'s. `--serve` speaks the
+  **worker protocol** precisely so the existing supervisor dials it, which is why the mode needed no new
+  backend kind.
 
-Verified rather than assumed, because it was the one thing that could have made prefork cheaper than
-it looks: a forked child **does** inherit an initialised OPcache and JIT (`opcache_get_status`
-reports both enabled in the child), so a prefork design would not pay a recompilation cost per child.
-The reason not to build it is the hop it reintroduces, not a missing capability.
+So the answer for `embedded_language` is still **ZTS**, and for a different reason than the original
+guess: this backend's value is the removed hop, and a process per lane gives that hop back. A
+deployment that wants process isolation and a real SAPI should use `attach` with `--serve`, which is
+the configuration `kind = "attach"` already documents — not this kind with a different engine.
+
+Verified rather than assumed, because it was the one thing that could have changed the answer: a forked
+child **does** inherit an initialised OPcache and JIT, and `volucer-php-plugin`'s suite now pins it —
+including the detail that an embed SAPI needs `opcache.enable_cli=1` or it caches nothing at all.
 
 ### What it gives up
 
@@ -1334,6 +1559,7 @@ kind = "language"
 language = "php"
 runtime = "8.5.13"          # exact, not a minor — see below
 target = "x86_64-unknown-linux-gnu"
+threading = "zts"           # or "nts" — see below
 
 module = "volucer_php.so"   # and/or `host = "volucer-php-host"`
 php_api = 20250925
@@ -1350,6 +1576,24 @@ always a mistake. `Manifest::validate` enforces that plus the things a file cann
   8.5 builds with different module APIs share no extensions.
 - No path may escape the package. A manifest is untrusted input, and one naming `../host` would be an
   installer executing a file of its choosing.
+
+### `threading`: a fact to compare, not a note to record
+
+`threading = "zts"` or `"nts"` states which engine the package contains, and `verify` compares it
+against what the module reports from `vm_identity`. The two are different ABIs, not two settings of
+one:
+
+- **A module must be ZTS.** It serves several lanes inside this server's address space, and a
+  non-thread-safe engine has one interpreter, one output buffer and one set of SAPI globals for the
+  whole process. Lanes would share them, and the symptom is a response that is occasionally another
+  request's body — intermittently, under load, never in a single-threaded test.
+- **An isolated host may be NTS.** One interpreter on one thread is exactly what NTS means, and it is
+  what distributions ship, so it is the build that can load *their* extensions. A host process is
+  single-threaded by construction, which makes NTS not merely allowed there but the useful choice.
+
+Absent means "not stated" and is not a finding: a package written before the field existed must keep
+verifying, and guessing for it is how a wrong answer gets installed. A package whose claim
+contradicts its binary is reported by `verify` as a `ThreadingMismatch` naming both sides.
 
 ### The engine must sit beside the module
 
@@ -1822,6 +2066,12 @@ bootstrap once, so a `per_request` arm outrunning a `worker` arm at matched conc
 surprising result to be explained — it is a contradiction to be investigated.
 
 ### The tail in worker mode: it was thread oversubscription
+
+**`worker` in this section is `embedded_language`'s `mode = "worker"` — a memory model, not the
+`worker` *backend*.** The distinction is what produced the mislabelled 2.4% above: *this backend*
+in these tables is always `embedded_language`, and *ePHPm `worker`* is ePHPm's equivalent resident
+mode. No transport appears in this section at all, which is why its numbers are ~150k while the
+`worker` **backend** on the same host reaches ~75k.
 
 The end-to-end table above left one honest difference: at c=128 this backend's p50 is *better* than
 ePHPm's (0.92 against 0.95 ms) while its **p99 is worse** (2.38 against 1.87). A rate comparison hides
