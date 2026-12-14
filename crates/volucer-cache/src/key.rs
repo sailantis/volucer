@@ -27,6 +27,7 @@
 //! - **Anything about the client** except the request headers a response named in `Vary`.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use volucer_core::config::CacheKeyConfig;
 
@@ -84,7 +85,16 @@ pub struct KeyRequest<'a> {
 /// Used as the "which variants exist" key, and as the prefix of every variant key, so that a purge
 /// and a lookup agree about what "this URL" means without a second implementation of the rule.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrimaryKey(Vec<u8>);
+pub struct PrimaryKey {
+    bytes: Vec<u8>,
+    /// The request path, kept beside the bytes rather than recovered from them.
+    ///
+    /// **A URL-prefix ban is written the way an operator reads their access log**, and the key also carries the
+    /// site, the scheme, the method class, the query, the generation and the rule — so a prefix tested against the
+    /// bytes would match or miss for reasons nobody could predict from what they wrote. One `Arc<str>` per URL,
+    /// cloned into each variant's entry rather than repeated per representation.
+    path: Arc<str>,
+}
 
 impl PrimaryKey {
     /// Build the primary key for a request under a key policy.
@@ -117,12 +127,20 @@ impl PrimaryKey {
         // neither is large enough for the difference to matter.
         push_component(&mut bytes, request.generation.to_string().as_bytes());
         push_component(&mut bytes, request.rule.unwrap_or_default().as_bytes());
-        PrimaryKey(bytes)
+        PrimaryKey {
+            bytes,
+            path: Arc::from(request.path),
+        }
     }
 
     /// The key's bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// The request path this URL names, as an operator writes it.
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// A human-readable rendering, for `X-Volucer-Cache` diagnostics and for a test's message.
@@ -130,8 +148,8 @@ impl PrimaryKey {
     /// Never used as a key: it is the length-prefixed bytes that identify an entry, and this is the
     /// same information written so a person can read it.
     pub fn describe(&self) -> String {
-        let mut out = String::with_capacity(self.0.len());
-        for (index, component) in components(&self.0).enumerate() {
+        let mut out = String::with_capacity(self.bytes.len());
+        for (index, component) in components(&self.bytes).enumerate() {
             if index > 0 {
                 out.push('|');
             }
@@ -183,8 +201,8 @@ impl VariantKey {
                 None => variant.push(0),
             }
         }
-        let mut bytes = Vec::with_capacity(primary.0.len() + 1 + variant.len());
-        bytes.extend_from_slice(&primary.0);
+        let mut bytes = Vec::with_capacity(primary.bytes.len() + 1 + variant.len());
+        bytes.extend_from_slice(&primary.bytes);
         bytes.push(0xff);
         bytes.extend_from_slice(&variant);
         VariantKey {

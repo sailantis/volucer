@@ -196,6 +196,12 @@ pub struct EffectiveCachePolicy<'a> {
     /// instead an *overlay*: it decides the lifetime of the statuses it names and leaves everything
     /// else to the rule that matched.
     pub status_rules: &'a [CompiledCacheRule],
+    /// Whether `Surrogate-Key` / `Cache-Tag` is accepted as a tag source.
+    ///
+    /// Carried on the policy so a fill has one object to ask, and **server-wide rather than per rule**: accepting a tag
+    /// is also what decides the header is stripped before the response reaches a client, and a per-rule switch would
+    /// make one route leak an invalidation handle the deployment believes is hidden.
+    pub enable_tags: bool,
 }
 
 /// What one policy says about one response, once its status is known.
@@ -312,6 +318,14 @@ pub struct ResolvedSiteCache {
     /// about the deployment, not about one site's policy — but it is resolved per site so that the
     /// request path asks one object instead of reaching past its policy to the server table.
     pub diagnostic: bool,
+    /// Whether `Surrogate-Key` / `Cache-Tag` is accepted from an origin as a tag source.
+    ///
+    /// **Server-only, like `diagnostic`**, and for a sharper reason: these headers are this server's control
+    /// metadata, so accepting them is also what decides they are stripped before the response reaches a public
+    /// client. A site that could turn that off would be a site leaking the invalidation handle to everybody.
+    ///
+    /// Off by default. A tag nothing purges by is a string stored and indexed for nothing.
+    pub enable_tags: bool,
     /// The hard denial conditions, with the server's and this site's merged.
     ///
     /// Public because a fill has to consult [`ResolvedBypass::refuses_status`] once the response exists: the
@@ -397,6 +411,10 @@ impl ResolvedSiteCache {
             // **Not overridable by a site**, which is why it reads the server table alone: a site key for it is
             // refused by name rather than silently ignored. See `SERVER_ONLY_CACHE_KEYS`.
             diagnostic: cache.diagnostic,
+            // One control plane, so the tag switch is server-only for the same reason `diagnostic` is: it decides
+            // whether a header is *accepted from an origin*, which is a fact about the deployment rather than about
+            // one site's policy.
+            enable_tags: cache.purge.enable_tags,
             bypass,
             key,
             rules: compiled_rules,
@@ -466,6 +484,7 @@ impl ResolvedSiteCache {
             statuses: DEFAULT_STATUSES,
             negative_ttl: self.negative_ttl,
             status_rules: self.status_rules(),
+            enable_tags: self.enable_tags,
         }
     }
 
@@ -857,6 +876,7 @@ impl CompiledCacheRule {
             statuses: &self.statuses,
             negative_ttl: base.negative_ttl,
             status_rules: base.status_rules(),
+            enable_tags: base.enable_tags,
         }
     }
 

@@ -216,6 +216,14 @@ pub fn publish(registry: &Registry, pools: &Pools) {
                 over_budget,
             );
         }
+        let invalidated = stats.refused_invalidated.load(Ordering::Relaxed);
+        if invalidated > 0 {
+            registry.counter_set(
+                &name("refused_total"),
+                &[("pool", pool.as_str()), ("reason", "invalidated")],
+                invalidated,
+            );
+        }
         let expired = stats.evicted_expired.load(Ordering::Relaxed);
         if expired > 0 {
             registry.counter_set(

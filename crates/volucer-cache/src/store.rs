@@ -107,6 +107,12 @@ pub enum Refusal {
     TooLarge,
     /// Making room would have needed more than [`EVICTION_BUDGET`] evictions.
     EvictionBudget,
+    /// An invalidation arrived while this fill was at the origin, so the answer describes a state that was asked to
+    /// be forgotten.
+    ///
+    /// Not a statement about the response's suitability — the response was storable and is now untrustworthy — which
+    /// is why a caller distinguishes it from the other two rather than treating it as "not cacheable".
+    Invalidated,
 }
 
 impl Refusal {
@@ -115,6 +121,7 @@ impl Refusal {
         match self {
             Refusal::TooLarge => "too-large",
             Refusal::EvictionBudget => "eviction-budget",
+            Refusal::Invalidated => "invalidated",
         }
     }
 }
@@ -143,6 +150,12 @@ pub struct PoolStats {
     pub refused_too_large: AtomicU64,
     /// Inserts refused because evicting room would have exceeded the eviction budget.
     pub refused_eviction_budget: AtomicU64,
+    /// Inserts refused because an invalidation arrived while the fill was at the origin.
+    ///
+    /// **A count worth watching**: it is the number of origin responses this process fetched and then threw away
+    /// because a purge, ban or clear landed in between. A steady climb means the two are racing often, which is a
+    /// deployment purging more than its TTLs suggest it needs to.
+    pub refused_invalidated: AtomicU64,
     /// Entries served past their freshness lifetime.
     ///
     /// Two causes, counted apart because they describe opposite situations: a `while_revalidate` serve is
@@ -263,6 +276,18 @@ pub struct Store {
     /// **Here rather than in the request path**, because which requests share a fill is a fact about the
     /// store: two requests own one fill exactly when they would have been answered by one entry.
     collapse: Arc<crate::collapse::Collapse>,
+    /// Bumped by every invalidation, so a fill that started before one cannot publish after it.
+    ///
+    /// **This is the race the control plane has to win.** A purge and an in-flight fill are concurrent by
+    /// construction: the fill asked the origin before the purge arrived and would store its answer after. Removing
+    /// the entry is not enough — the fill would put it back, and the operator who purged a page and then saw the old
+    /// one would have to purge twice, with no statement anywhere saying so.
+    ///
+    /// A monotonic counter rather than a per-key tombstone: a tombstone has to be stored somewhere and expire
+    /// somewhere, and both are states to get wrong. The generation is one word, and the fill's cost of checking it is
+    /// a single relaxed load. The trade is that a purge refuses *every* concurrent fill, not only the ones it named,
+    /// which costs a request or two at the origin and cannot be wrong.
+    invalidation: AtomicU64,
     stats: PoolStats,
 }
 
@@ -298,6 +323,7 @@ impl Store {
             // The same count as the shards, so the two structures shard together and neither is the one
             // that turned into a bottleneck.
             collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
+            invalidation: AtomicU64::new(0),
             stats: PoolStats::default(),
         })
     }
@@ -527,6 +553,32 @@ impl Store {
         entry: Entry,
         now: Instant,
     ) -> std::result::Result<Option<Eviction>, Refusal> {
+        self.insert_at_generation(key, entry, now, self.invalidation())
+    }
+
+    /// [`Store::insert`] on behalf of a fill that read the store at `seen`.
+    ///
+    /// **`Refusal::Invalidated` when an invalidation arrived after the fill began.** A fill asks the origin before it
+    /// stores, so its answer describes the state a purge was raised against; storing it would undo the purge, and the
+    /// operator would have to purge twice with nothing saying so. The check is one relaxed load against a word this
+    /// process already holds, so the ordinary path pays a comparison and nothing else.
+    ///
+    /// Every other refusal keeps its existing meaning. This one is *not* a "the response was unsuitable" decision —
+    /// it is "the response was suitable and is now out of date" — which is why the caller re-fetches rather than
+    /// answering without a cache.
+    pub fn insert_at_generation(
+        &self,
+        key: &VariantKey,
+        entry: Entry,
+        now: Instant,
+        seen: u64,
+    ) -> std::result::Result<Option<Eviction>, Refusal> {
+        if self.invalidation() != seen {
+            self.stats
+                .refused_invalidated
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Refusal::Invalidated);
+        }
         let counted = entry.counted_bytes();
         // **The `Vary` field list, taken from the entry itself.** It is the only authoritative answer — the
         // response said what it varies by — and it is what a later lookup must be told before it can build its
@@ -729,7 +781,12 @@ impl Store {
     ///
     /// Returns how many entries were removed. Purging a URL that was never cached is `0`, which is the honest
     /// answer rather than an error.
+    ///
+    /// **The generation advances first**, so a fill that started before this call cannot publish what it fetched
+    /// afterwards — see [`Store::insert`]. That is the whole race the control plane has to win: a purge that
+    /// removed the entry and then let the in-flight fill put it back would be a purge that silently did nothing.
     pub fn purge_primary(&self, primary: &PrimaryKey) -> usize {
+        self.advance_invalidation();
         let mut removed = 0;
         // Counted removals, so the `Vary` record is decremented by exactly as many as were taken — a purge that
         // dropped the record wholesale would lose the count of a variant a concurrent fill had just stored.
@@ -759,8 +816,121 @@ impl Store {
         removed
     }
 
+    /// The current invalidation generation.
+    ///
+    /// Taken by a fill **before it goes to the origin** and compared before it stores: a difference means an
+    /// invalidation arrived in between, and the answer it fetched describes the state the operator just asked to
+    /// forget.
+    pub fn invalidation(&self) -> u64 {
+        self.invalidation.load(Ordering::Acquire)
+    }
+
+    /// Refuse every fill that read the store before now.
+    ///
+    /// Called by every invalidation before it removes anything, so the ordering a caller relies on is: no fill
+    /// that started earlier can publish after this returns. A `fetch_add` rather than a store, because two purges
+    /// must produce two distinct generations — a store would let a fill that read `g`, missed two purges, and then
+    /// compared against `g` again believe nothing had happened.
+    fn advance_invalidation(&self) -> u64 {
+        self.invalidation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Mark every variant of one URL stale instead of removing it.
+    ///
+    /// What `soft_purge = true` or an explicit `"mode": "soft"` asks for: the entry stays, and the next request finds
+    /// it past its lifetime and refreshes it — one client waits at the origin and everybody after that is a hit,
+    /// instead of every concurrent request racing to fill an empty key.
+    ///
+    /// **Implemented by rewriting the entry's lifetime to zero**, not by adding a "soft" flag. A flag would be a
+    /// second notion of freshness for [`EntryTiming::freshness`] to disagree with, and the whole point of reusing
+    /// [`Freshness`] here is that a soft purge behaves like an entry that simply reached its lifetime — which is to
+    /// say `stale-while-revalidate` and `stale-if-error` keep working exactly as configured. That is the property
+    /// that makes a soft purge pleasant rather than merely different: the next request is answered from the copy
+    /// while it refreshes, instead of making everybody wait.
+    ///
+    /// Costs one clone of the entry's `Bytes`, which is a refcount bump rather than a copy of the body.
+    ///
+    /// Returns how many entries were marked. The generation advances, so a fill that started before this cannot
+    /// publish a copy the operator asked to have revalidated.
+    pub fn expire_primary(&self, primary: &PrimaryKey) -> usize {
+        self.advance_invalidation();
+        let now = Instant::now();
+        let mut marked = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for slot in guard.entries.values_mut() {
+                if &slot.primary != primary {
+                    continue;
+                }
+                // Already stale: refreshing it again would be a second write for the same answer, and an entry past
+                // its last servable instant is the store's to drop rather than this call's to resurrect.
+                if slot.expires_at <= now {
+                    continue;
+                }
+                let mut entry = (*slot.entry).clone();
+                entry.lifetime = std::time::Duration::ZERO;
+                slot.entry = Arc::new(entry);
+                slot.expires_at = now;
+                // **The stale window is kept**, which is what leaves `stale-while-revalidate` and `stale-if-error`
+                // working: a soft purge asks for revalidation, not for the entry to become unservable.
+                let stale = slot
+                    .entry
+                    .metadata
+                    .stale_while_revalidate
+                    .unwrap_or_default()
+                    .max(slot.entry.metadata.stale_if_error.unwrap_or_default());
+                slot.dead_at = now + stale;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Remove every entry carrying one of `tags`.
+    ///
+    /// A ban is a set intersection rather than a key match, which is the whole reason tags exist: a deployment that
+    /// tags a page with `product:7` and `category:shoes` can invalidate both dimensions without knowing a single URL.
+    ///
+    /// **A linear walk, deliberately.** Every entry's tag set is already in memory and bounded by
+    /// [`CachingMetadata::MAX_TAGS`], so a ban compares a handful of short strings per entry — and it is an operator
+    /// action, not a request-path one. An inverted index would be the right structure if bans were frequent enough to
+    /// measure, and it is the wrong one to build before that.
+    ///
+    /// Returns how many entries were removed.
+    pub fn ban_tags<S: AsRef<str>>(&self, tags: &[S]) -> usize {
+        if tags.is_empty() {
+            return 0;
+        }
+        self.advance_invalidation();
+        self.remove_matching(|slot| slot.entry.metadata.matches_any_tag(tags))
+    }
+
+    /// Remove every entry whose URL starts with one of `prefixes`.
+    ///
+    /// Literal prefixes rather than regular expressions, which is the plan's decision and the right one: an operator
+    /// writes `/products/` and gets what they meant, and no pattern can be written that makes a ban cost more than
+    /// the string comparison it is.
+    ///
+    /// The comparison is against the **path**, not the whole key. A key carries the site, the scheme, the generation
+    /// and the rule, so a prefix tested against it would match or miss for reasons nobody could predict from the URL
+    /// they wrote. `PrimaryKey::path` is what the operator sees in their access log.
+    pub fn ban_prefixes<S: AsRef<str>>(&self, prefixes: &[S]) -> usize {
+        if prefixes.is_empty() {
+            return 0;
+        }
+        self.advance_invalidation();
+        self.remove_matching(|slot| {
+            prefixes
+                .iter()
+                .any(|prefix| slot.entry.path.starts_with(prefix.as_ref()))
+        })
+    }
+
     /// Empty the pool. Returns how many entries were dropped.
     pub fn clear(&self) -> usize {
+        self.advance_invalidation();
         let mut removed = 0;
         for shard in self.shards.iter() {
             let mut guard = shard
@@ -777,6 +947,43 @@ impl Store {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        removed
+    }
+
+    /// Remove every entry a predicate selects, keeping the accounting and the `Vary` index in step.
+    ///
+    /// The one removal routine a selector ban needs. It takes the shard guard per shard rather than across all of
+    /// them, so a ban does not stop a lookup for a shard it has already finished with — and it decrements the
+    /// `Vary` record per removed entry, exactly like [`Store::purge_primary`], because a record dropped wholesale
+    /// would lose the count of a variant a concurrent fill had just stored.
+    fn remove_matching<F>(&self, doomed: F) -> usize
+    where
+        F: Fn(&Slot) -> bool,
+    {
+        let mut removed = 0;
+        let mut drained: Vec<PrimaryKey> = Vec::new();
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let keys: Vec<Vec<u8>> = guard
+                .entries
+                .iter()
+                .filter(|(_, slot)| doomed(slot))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                if let Some(slot) = guard.entries.remove(&key) {
+                    let bytes = slot.entry.counted_bytes();
+                    guard.bytes = guard.bytes.saturating_sub(bytes);
+                    self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                    self.entries.fetch_sub(1, Ordering::Relaxed);
+                    drained.push(slot.primary);
+                    removed += 1;
+                }
+            }
+        }
+        self.adjust_vary(&drained, None);
         removed
     }
 

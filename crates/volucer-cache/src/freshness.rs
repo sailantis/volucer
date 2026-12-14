@@ -17,6 +17,7 @@
 //! keyed only on monotonic time could not tell a client how old a response is. Both are needed and
 //! each has one job.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use hyper::header::HeaderValue;
@@ -199,6 +200,13 @@ pub struct Entry {
     /// Held so a later purge can find it by tag. Unused by the read path, which is why it costs one
     /// empty `Vec` and no branch.
     pub tags: Vec<String>,
+    /// The request path this entry answers, for a URL-prefix ban.
+    ///
+    /// **Stored rather than recovered from the key**, because the key also carries the site, the scheme, the method
+    /// class, the query, the generation and the rule: a prefix an operator wrote would be tested against bytes they
+    /// never wrote, and match or miss for reasons they could not see. One `Arc<str>` per entry, shared with the
+    /// key's own copy of the path where the caller has one.
+    pub path: Arc<str>,
 }
 
 impl Entry {

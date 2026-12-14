@@ -295,6 +295,12 @@ pub(crate) struct CacheFill<'a> {
     /// request must ask the origin, and this is the answer if asking goes wrong. `None` for a fresh miss, where
     /// there is nothing old to fall back to.
     stale: Option<Stale>,
+    /// The invalidation generation this request saw before it reached a producer.
+    ///
+    /// **The whole of the race between a purge and an in-flight fill.** The fill asks the origin after taking this
+    /// reading, so a purge that lands in between produces a different generation and the store refuses the answer —
+    /// see [`volucer_cache::Store::insert_at_generation`].
+    invalidated: u64,
     /// What this fill is, so the diagnostic can say so.
     kind: FillKind,
 }
@@ -519,6 +525,9 @@ pub(crate) async fn lookup<'a>(
         may_fill: method == hyper::Method::GET,
         report,
         flight: None,
+        // **Taken before any producer runs**, which is what makes the comparison meaningful: a generation read after
+        // the origin was asked would match a purge that arrived while the answer was in flight.
+        invalidated: store.invalidation(),
         stale: None,
         kind,
     };
@@ -825,7 +834,13 @@ impl CacheFill<'_> {
         let stored = self.storable(&parts, bytes.clone(), response_policy);
         if let Some(entry) = stored {
             let variant = VariantKey::build(&self.primary, &entry.metadata.vary, &Headers(headers));
-            if store.insert(&variant, entry, Instant::now()).is_err() {
+            // **`invalidated`, not `insert`, because this fill read the store before it went to the origin.** A purge
+            // raised in between asked for this answer to be forgotten, and storing it would undo the purge — with
+            // nothing telling the operator they had to purge again.
+            if store
+                .insert_at_generation(&variant, entry, Instant::now(), self.invalidated)
+                .is_err()
+            {
                 // A refusal is a decision, and the store has already counted it and logged the reason.
             }
         }
@@ -882,7 +897,10 @@ impl CacheFill<'_> {
             }
         }
         let wall_now = std::time::SystemTime::now();
-        let metadata = CachingMetadata::parse(&pairs, wall_now);
+        // **Tags are accepted only when the deployment asked for them**, and the same switch is what decides the
+        // headers are stripped from the stored pair list below — a tag recorded but still sent to the client would
+        // hand every visitor the handle used to invalidate the object.
+        let metadata = CachingMetadata::parse(&pairs, wall_now, self.policy.enable_tags);
         if !metadata.may_be_stored(&pairs) {
             return None;
         }
@@ -964,6 +982,10 @@ impl CacheFill<'_> {
             metadata,
             lifetime,
             tags: Vec::new(),
+            // **The path, not the key**, because a URL-prefix ban is written the way an operator reads their
+            // access log. The key also carries the site, the scheme, the method class, the query, the generation and
+            // the rule, so a prefix tested against it would match or miss for reasons they could not see.
+            path: Arc::from(self.primary.path()),
         })
     }
 }

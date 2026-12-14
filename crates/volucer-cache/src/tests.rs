@@ -62,6 +62,7 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
         metadata: CachingMetadata::default(),
         lifetime,
         tags: Vec::new(),
+        path: Arc::from("/test"),
     }
 }
 
@@ -824,7 +825,7 @@ fn s_maxage_beats_max_age_which_beats_expires() {
         ("expires", "Wed, 21 Oct 2015 07:29:00 GMT"),
         ("cache-control", "max-age=10, s-maxage=30"),
     ]);
-    let metadata = CachingMetadata::parse(&all, SystemTime::now());
+    let metadata = CachingMetadata::parse(&all, SystemTime::now(), false);
     assert_eq!(
         metadata.lifetime,
         Some(Duration::from_secs(30)),
@@ -837,7 +838,7 @@ fn s_maxage_beats_max_age_which_beats_expires() {
         ("cache-control", "max-age=10"),
     ]);
     assert_eq!(
-        CachingMetadata::parse(&max_age_only, SystemTime::now()).lifetime,
+        CachingMetadata::parse(&max_age_only, SystemTime::now(), false).lifetime,
         Some(Duration::from_secs(10)),
     );
 
@@ -854,7 +855,7 @@ fn s_maxage_beats_max_age_which_beats_expires() {
             HeaderValue::from_str(&expires).unwrap(),
         ),
     ];
-    let lifetime = CachingMetadata::parse(&expires_only, SystemTime::now()).lifetime;
+    let lifetime = CachingMetadata::parse(&expires_only, SystemTime::now(), false).lifetime;
     assert!(
         matches!(lifetime, Some(value) if value >= Duration::from_secs(118) && value <= Duration::from_secs(122)),
         "Expires minus Date, within a second of 120: {lifetime:?}"
@@ -865,7 +866,7 @@ fn s_maxage_beats_max_age_which_beats_expires() {
 fn an_unparseable_expires_is_absent_rather_than_a_refusal() {
     let bad = headers(&[("expires", "not a date")]);
     assert_eq!(
-        CachingMetadata::parse(&bad, SystemTime::now()).lifetime,
+        CachingMetadata::parse(&bad, SystemTime::now(), false).lifetime,
         None,
         "a malformed header is treated as absent: refusing the response would be refusing an answer the \
          client could have had"
@@ -876,8 +877,8 @@ fn an_unparseable_expires_is_absent_rather_than_a_refusal() {
 fn vary_is_canonicalised_so_one_representation_is_not_stored_twice() {
     let one = headers(&[("vary", "Accept-Encoding, Accept-Language")]);
     let two = headers(&[("vary", "accept-language,accept-encoding")]);
-    let a = CachingMetadata::parse(&one, SystemTime::now());
-    let b = CachingMetadata::parse(&two, SystemTime::now());
+    let a = CachingMetadata::parse(&one, SystemTime::now(), false);
+    let b = CachingMetadata::parse(&two, SystemTime::now(), false);
     assert_eq!(
         a.vary, b.vary,
         "field order and case are part of the spelling"
@@ -885,7 +886,7 @@ fn vary_is_canonicalised_so_one_representation_is_not_stored_twice() {
     assert_eq!(a.vary, vec!["accept-encoding", "accept-language"]);
 
     let all = headers(&[("vary", "*")]);
-    let metadata = CachingMetadata::parse(&all, SystemTime::now());
+    let metadata = CachingMetadata::parse(&all, SystemTime::now(), false);
     assert!(metadata.vary_all);
     assert!(
         !metadata.may_be_stored(&all),
@@ -898,7 +899,7 @@ fn a_set_cookie_refuses_storage_and_is_the_fourth_refusal_a_rule_cannot_override
     // The most dangerous thing a cache can do, so it has its own test rather than being one case of a table. A stored
     // `Set-Cookie` would hand one client's session to every subsequent client, and no configuration key may permit it.
     let pairs = headers(&[("cache-control", "public, max-age=60")]);
-    let metadata = CachingMetadata::parse(&pairs, SystemTime::now());
+    let metadata = CachingMetadata::parse(&pairs, SystemTime::now(), false);
     assert!(
         metadata.may_be_stored(&pairs),
         "the same response without the cookie is storable, so the assertion below is about the cookie"
@@ -908,7 +909,7 @@ fn a_set_cookie_refuses_storage_and_is_the_fourth_refusal_a_rule_cannot_override
         ("cache-control", "public, max-age=60"),
         ("set-cookie", "session=secret"),
     ]);
-    let metadata = CachingMetadata::parse(&with_cookie, SystemTime::now());
+    let metadata = CachingMetadata::parse(&with_cookie, SystemTime::now(), false);
     assert!(
         !metadata.may_be_stored(&with_cookie),
         "a response that sets a cookie must never be stored"
@@ -940,7 +941,7 @@ fn a_stated_max_age_of_zero_beats_expires() {
             HeaderValue::from_static("max-age=0"),
         ),
     ];
-    let metadata = CachingMetadata::parse(&headers, SystemTime::now());
+    let metadata = CachingMetadata::parse(&headers, SystemTime::now(), false);
     assert_eq!(
         metadata.lifetime,
         Some(Duration::ZERO),
@@ -953,12 +954,14 @@ fn no_store_and_private_refuse_storage_where_no_cache_does_not() {
     let no_store = CachingMetadata::parse(
         &headers(&[("cache-control", "no-store")]),
         SystemTime::now(),
+        false,
     );
     assert!(!no_store.may_be_stored(&[]));
 
     let private = CachingMetadata::parse(
         &headers(&[("cache-control", "private, max-age=60")]),
         SystemTime::now(),
+        false,
     );
     assert!(
         !private.may_be_stored(&[]),
@@ -968,6 +971,7 @@ fn no_store_and_private_refuse_storage_where_no_cache_does_not() {
     let no_cache = CachingMetadata::parse(
         &headers(&[("cache-control", "no-cache")]),
         SystemTime::now(),
+        false,
     );
     assert!(
         no_cache.may_be_stored(&[]),
@@ -1153,6 +1157,169 @@ fn the_stale_and_collapse_counters_tell_the_two_situations_apart() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+}
+
+#[test]
+fn a_purge_refuses_a_fill_that_was_at_the_origin_when_it_landed() {
+    // **The race a purge has to win.** A fill reads the store, goes to the origin, and a purge lands while it is
+    // there: storing the answer anyway would undo the purge, and the operator who purged a page and then saw the old
+    // one would have to purge twice with nothing saying so.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let variant = key("/raced");
+
+    // What a fill does before it asks the origin.
+    let seen = store.invalidation();
+    assert_eq!(
+        store.insert_at_generation(&variant, entry(100, Duration::from_secs(60)), now, seen),
+        Ok(None),
+        "with no invalidation in between, a fill stores normally"
+    );
+
+    // The next fill reads the same generation, and a purge lands while it is away.
+    let seen = store.invalidation();
+    let _ = store.purge_primary(variant.primary());
+    assert_eq!(
+        store.insert_at_generation(&variant, entry(100, Duration::from_secs(60)), now, seen),
+        Err(Refusal::Invalidated),
+        "an answer fetched before a purge describes a state the purge asked to forget"
+    );
+    assert_eq!(
+        store
+            .stats()
+            .refused_invalidated
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "and the refusal is counted, because a purge racing its own traffic is worth seeing"
+    );
+    assert_eq!(store.len(), 0, "nothing was published");
+}
+
+#[test]
+fn a_soft_purge_marks_the_entry_stale_rather_than_removing_it() {
+    // What `soft_purge = true` or an explicit `"mode": "soft"` asks for: one client waits at the origin and everybody
+    // after that is a hit, instead of every concurrent request racing to fill an empty key. The entry stays, and the
+    // *one* freshness arithmetic the whole cache agrees on reports it as past its lifetime.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let variant = key("/soft");
+    // **A stale window, because a soft purge is only meaningful with one.** Without it the entry is stale *and*
+    // unservable, which is exactly a hard purge; with it, the next request is answered from the copy while one
+    // request refreshes — which is what makes a soft purge pleasant rather than merely different.
+    let mut soft = entry(100, Duration::from_secs(300));
+    soft.metadata.stale_while_revalidate = Some(Duration::from_secs(60));
+    store.insert(&variant, soft, now).expect("it fits");
+    // Fresh, and served.
+    assert!(
+        store.lookup(&variant, now).is_hit(),
+        "the entry is inside its lifetime before the purge"
+    );
+
+    assert_eq!(store.expire_primary(variant.primary()), 1);
+    assert_eq!(store.len(), 1, "a soft purge keeps the entry");
+    let hit = match store.lookup(&variant, Instant::now()) {
+        Lookup::Hit(entry) => entry,
+        Lookup::Miss => panic!("the entry must still be held"),
+    };
+    // **Stale, because its lifetime is now zero** — which is the whole mechanism. What the request path then does
+    // with a stale entry is phase 3's `stale-while-revalidate`, so the honest assertion here is that the entry is
+    // past its lifetime and still servable under the window it was stored with.
+    assert_eq!(hit.lifetime, Duration::ZERO);
+    assert_eq!(
+        hit.metadata.stale_while_revalidate,
+        Some(Duration::from_secs(60)),
+        "the stale window survives the purge, which is what makes the next request a refresh rather than a wait"
+    );
+    assert!(
+        matches!(
+            hit.timing.freshness(
+                Instant::now(),
+                hit.lifetime,
+                &hit.metadata,
+                Duration::from_secs(60),
+                Duration::ZERO
+            ),
+            Freshness::Stale { .. }
+        ),
+        "and the one freshness arithmetic reports it as stale rather than expired"
+    );
+}
+
+#[test]
+fn a_tag_ban_removes_every_entry_carrying_the_tag_and_leaves_the_rest() {
+    // The reason tags exist: a deployment that tags a page with `product:7` invalidates it without knowing a URL.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let tagged = |tag: &str| {
+        let mut entry = entry(100, Duration::from_secs(60));
+        entry.metadata.tags = vec![tag.to_string()];
+        entry
+    };
+    store
+        .insert(&key("/a"), tagged("product:7"), now)
+        .expect("it fits");
+    store
+        .insert(&key("/b"), tagged("product:7"), now)
+        .expect("it fits");
+    store
+        .insert(&key("/c"), tagged("product:8"), now)
+        .expect("it fits");
+    // An entry with no tags at all: a ban must not treat "no tags" as "matches everything".
+    store
+        .insert(&key("/d"), entry(100, Duration::from_secs(60)), now)
+        .expect("it fits");
+    assert_eq!(store.len(), 4);
+
+    assert_eq!(store.ban_tags(&["product:7"]), 2);
+    assert_eq!(
+        store.len(),
+        2,
+        "the other tag and the untagged entry remain"
+    );
+    assert!(
+        store.lookup(&key("/c"), now).is_hit(),
+        "an entry tagged differently is untouched"
+    );
+}
+
+#[test]
+fn a_url_prefix_ban_matches_the_path_and_not_the_whole_key() {
+    // **The comparison is against the path**, because that is what an operator reads in their access log. A prefix
+    // tested against the key would also have to match the site and the scheme and the method class and the query and
+    // the generation and the rule — so `/products/` would match nothing, or everything, for reasons they could not
+    // see.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    for path in ["/products/1", "/products/2", "/about", "/products"] {
+        let mut entry = entry(100, Duration::from_secs(60));
+        entry.path = Arc::from(path);
+        store.insert(&key(path), entry, now).expect("it fits");
+    }
+    assert_eq!(store.len(), 4);
+
+    // A trailing slash is a prefix and not a substring: `/products` alone is left alone, which is what an operator
+    // writing `/products/` meant.
+    assert_eq!(store.ban_prefixes(&["/products/"]), 2);
+    assert_eq!(store.len(), 2);
+    assert!(
+        store.lookup(&key("/about"), now).is_hit(),
+        "a path outside the prefix is untouched"
+    );
+}
+
+#[test]
+fn a_tag_longer_than_the_bound_is_dropped_rather_than_truncated() {
+    // A truncated tag would be a name something could purge by that does not match what the application meant, which
+    // is worse than losing the tag: the purge would report success and change nothing.
+    let mut metadata = CachingMetadata::default();
+    metadata.absorb_for_test(&"x".repeat(CachingMetadata::MAX_TAG_LEN + 1));
+    assert!(
+        metadata.tags.is_empty(),
+        "an oversized tag is dropped, not shortened"
+    );
+
+    metadata.absorb_for_test("short");
+    assert_eq!(metadata.tags, vec!["short".to_string()]);
 }
 
 #[test]

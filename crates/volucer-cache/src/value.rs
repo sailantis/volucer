@@ -115,6 +115,13 @@ pub struct CachingMetadata {
     pub vary: Vec<String>,
     /// Whether `Vary: *` was stated, which refuses storage.
     pub vary_all: bool,
+    /// The cache tags this response carries, from `Surrogate-Key` or `Cache-Tag`.
+    ///
+    /// **Empty unless `[server.cache.purge] enable_tags` is on**, because a tag is only worth recording if
+    /// something can purge by it. Sorted and de-duplicated so a ban is a set comparison rather than a scan,
+    /// and bounded — see [`CachingMetadata::MAX_TAGS`] — because an origin that emitted a tag per request
+    /// would otherwise make every ban walk an unbounded list.
+    pub tags: Vec<String>,
     /// The `Expires` instant as stated, resolved into a lifetime only once the precedence rule runs.
     pub(crate) expires: Option<SystemTime>,
     /// `max-age`, before precedence is applied. Kept so that a later `s-maxage` — which may arrive in
@@ -125,12 +132,31 @@ pub struct CachingMetadata {
 }
 
 impl CachingMetadata {
-    /// Parse the `Cache-Control`, `Expires` and `Vary` headers of a response.
+    /// How many tags one response may name.
+    ///
+    /// **A bound rather than a preference.** A ban compares against every stored entry's tag set, so an origin
+    /// that emitted a tag per request would make each ban proportional to an unbounded list — and the tag index
+    /// would grow the same way. Sixteen is enough for the pattern the header exists for (an object, its
+    /// category, its owner, a template) and small enough that a ban stays a short comparison.
+    pub const MAX_TAGS: usize = 16;
+
+    /// How long one tag may be, in bytes.
+    ///
+    /// A tag is stored per entry and repeated in an index, so one oversized tag is paid for many times. 128
+    /// bytes covers a UUID-namespaced composite and stops a response using the header as storage.
+    pub const MAX_TAG_LEN: usize = 128;
+
+    /// Parse the `Cache-Control`, `Expires`, `Vary` and — when asked — the tag headers of a response.
     ///
     /// `wall_now` is the clock reading the entry is being filled at, used only to resolve an
     /// `Expires` into a lifetime relative to the response's own `Date`. A response with no `Date`
     /// has already been given one by the caller, so this sees a complete pair.
-    pub fn parse(headers: &[(HeaderName, HeaderValue)], wall_now: SystemTime) -> Self {
+    ///
+    /// `tags` is whether `[server.cache.purge] enable_tags` is on. **Off by default**, and deliberately not
+    /// inferred from the header's presence: a tag nothing can purge by is a string stored and indexed for
+    /// nothing, and — because these headers are this server's control metadata — it would also be a header
+    /// silently removed from a response on a deployment that never asked for any of it.
+    pub fn parse(headers: &[(HeaderName, HeaderValue)], wall_now: SystemTime, tags: bool) -> Self {
         let mut metadata = CachingMetadata::default();
 
         for (name, value) in headers {
@@ -138,6 +164,13 @@ impl CachingMetadata {
                 "cache-control" => {
                     if let Ok(text) = value.to_str() {
                         metadata.apply_cache_control(text);
+                    }
+                }
+                // A tag list may be split across headers, which is how an application emits one per
+                // dimension without joining them itself.
+                "surrogate-key" | "cache-tag" if tags => {
+                    if let Ok(text) = value.to_str() {
+                        metadata.absorb_tags(text);
                     }
                 }
                 // A second `Expires` is a malformed response; the first is the one that was written
@@ -167,6 +200,52 @@ impl CachingMetadata {
         });
 
         metadata
+    }
+
+    /// The tag set one header value would produce, for a test that checks the bounds without a full response.
+    #[cfg(test)]
+    pub(crate) fn absorb_for_test(&mut self, text: &str) {
+        self.absorb_tags(text);
+    }
+
+    /// Absorb one `Surrogate-Key`/`Cache-Tag` value into the tag set.    ///
+    /// Space-separated, which is what both headers use, and `Cache-Tag`'s commas are accepted because Cloudflare's
+    /// spelling is the one most applications already emit. **Bounded twice**: a tag longer than
+    /// [`CachingMetadata::MAX_TAG_LEN`] is dropped rather than truncated — a truncated tag would be a name
+    /// something can purge by without matching what the application meant — and the set stops at
+    /// [`CachingMetadata::MAX_TAGS`].
+    ///
+    /// Dropping rather than refusing the response is deliberate: a tag is an optimisation for invalidation, and an
+    /// origin that overruns the bound should lose a tag rather than its cacheability.
+    fn absorb_tags(&mut self, text: &str) {
+        for tag in text
+            .split([' ', ','])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            if self.tags.len() >= Self::MAX_TAGS {
+                return;
+            }
+            if tag.len() > Self::MAX_TAG_LEN {
+                continue;
+            }
+            if !self.tags.iter().any(|existing| existing == tag) {
+                self.tags.push(tag.to_string());
+            }
+        }
+        self.tags.sort_unstable();
+    }
+
+    /// Whether any stored tag matches one of `banned`.
+    ///
+    /// Both sides are sorted at rest, so this is a merge walk rather than a nested loop — and the comparison is
+    /// exact and case-sensitive, because a tag is a name the application chose, not a header name.
+    pub fn matches_any_tag<S: AsRef<str>>(&self, banned: &[S]) -> bool {
+        self.tags.iter().any(|tag| {
+            banned
+                .iter()
+                .any(|candidate| candidate.as_ref() == tag.as_str())
+        })
     }
 
     /// Apply one `Cache-Control` value's directives.
