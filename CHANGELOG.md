@@ -62,6 +62,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   listening socket, so the volucer shape is `kind = "upstream"` and pays the hop. Method, raw TSV and
   `meta.txt` in `volucer-competition/benchmarks/languages/hop/RESULTS-swoole.md`.
 
+- **`SWOOLE_COROUTINE=1` in the hop harness: turning Swoole's coroutines on breaks this
+  application, and the benchmark's own gate cannot see it.** The follow-up question to the Swoole
+  arms was whether coroutines buy anything. They do not, but the reason is correctness rather than
+  speed. `AppContext::instance()` is a process-scoped singleton; `App::dispatch()` writes the current
+  request into it and `App::cleanup()` unsets that entry and calls `resetState()` on every
+  request-scoped service. With one request per worker those cannot interleave, and a coroutine only
+  switches at a yield point — so `GET /text`, which does no I/O, is safe by accident. Measured on the
+  dispatch loop's own object, 2 workers, 400 requests, 100 in flight: **no yield → 0 crossed, 400/400
+  correct; a 2 ms yield → 0 correct out of 25 that returned, the rest fatal**, each having read a
+  different request's container entry. Both settings serve the correct 59 bytes, which is why the byte
+  gate reports success either way. Throughput for completeness, 48 workers at `c=384`: 161,214 rps off
+  against 145,957 on; at 8 workers the ordering reverses, because coroutines only pay when the worker
+  count is below the concurrency and 48 workers already cover 384 connections. This is the general
+  constraint the backend choice sits inside: **a warm container is process-scoped state, and
+  process-scoped state is only safe while nothing yields inside a request** — so "runs on a persistent
+  server" and "is safe on a coroutine runtime" are different claims. The flag exists to reproduce the
+  failure, not as a tuning knob.
+
 - **`--serve` now has a `resident` mode, and it is the default: one PHP request per child instead of
   one per HTTP request.** The per-request mode ran `php_request_startup()` → script →
   `php_request_shutdown()` for every request, so an application's bootstrap — autoload, framework

@@ -558,6 +558,19 @@ like any other origin. The standalone rows are controls. Coroutines were disable
 `attach`; with them on, this table would be measuring a different concurrency model. Full method,
 `meta.txt` and the raw TSV are in `volucer-competition/benchmarks/languages/hop/RESULTS-swoole.md`.
 
+**Coroutines were also measured, and they are unsafe for an application of this shape rather than
+merely slower.** The benchmark has nothing to yield on, so toggling `SWOOLE_COROUTINE` changes the rate
+only as much as the worker count disagrees with the concurrency (161,214 against 145,957 at 48 workers,
+`c=384`) — but the real finding is correctness. `AppContext::instance()` is a process-scoped singleton,
+`dispatch()` writes the current request into it and `cleanup()` unsets that entry and calls
+`resetState()` on every request-scoped service. With one request per worker those cannot interleave; a
+coroutine only switches at a yield point, so `GET /text` — no I/O — is safe by accident. Add one
+blocking call inside dispatch and requests read each other's container entries: measured at **0 correct
+out of 25 returned with a 2 ms yield, the rest fatal**, against 400/400 correct with no yield. That is
+the general form of the constraint this document's backend choice sits inside — **a warm container is
+process-scoped state, and process-scoped state is only safe while nothing yields inside a request** —
+and it is why "runs on a persistent server" and "is safe on a coroutine runtime" are different claims.
+
 #### Socket or pipe for `worker`: the preference this repository recorded does not reproduce
 
 The `worker` backend runs its slot over stdin/stdout (`pipe`) or over a unix socket of the slot's own.
