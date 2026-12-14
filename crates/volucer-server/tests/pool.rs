@@ -25,13 +25,13 @@ fn config_for(binary: &Path, workers: u32, base_port: u16) -> SpawnCgiConfig {
         base_port,
         socket: None,
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     }
 }
@@ -174,13 +174,13 @@ fn a_pool_bound_to_unix_sockets_serves_the_same_bytes() {
         base_port: 19_900,
         socket: Some(format!("unix:{prefix}")),
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     };
 
@@ -254,13 +254,13 @@ fn a_pool_bound_to_named_pipes_serves_the_same_bytes() {
         base_port: 19_920,
         socket: Some(prefix.clone()),
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     };
 
@@ -315,13 +315,13 @@ fn a_dead_unix_socket_slot_is_replaced_on_the_same_path() {
         base_port: 19_950,
         socket: Some(format!("unix:{prefix}")),
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         env: Default::default(),
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     };
 
@@ -915,7 +915,7 @@ fn a_command_driver_serves_through_the_address_it_was_given() {
         base_port,
         socket: None,
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         // One request per slot: a bare `php-cgi -b` does not prefork, so this is the honest
         // number for what a `command` slot can answer at once.
@@ -925,7 +925,7 @@ fn a_command_driver_serves_through_the_address_it_was_given() {
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     };
 
@@ -974,7 +974,7 @@ fn a_command_with_no_address_placeholder_is_a_misconfiguration() {
         base_port,
         socket: None,
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         concurrency: 0,
         working_dir: None,
@@ -982,7 +982,7 @@ fn a_command_with_no_address_placeholder_is_a_misconfiguration() {
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     };
 
@@ -1021,7 +1021,7 @@ fn a_command_that_exits_is_not_retried_across_ports() {
         base_port,
         socket: None,
         max_requests: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         children: 0,
         concurrency: 0,
         working_dir: None,
@@ -1029,7 +1029,7 @@ fn a_command_that_exits_is_not_retried_across_ports() {
         legacy_capacity: None,
         services: Vec::new(),
         overlap_slots: None,
-        drain_timeout_ms: None,
+        drain_timeout: None,
         strip_headers: Vec::new(),
     };
 

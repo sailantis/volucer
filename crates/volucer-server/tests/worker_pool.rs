@@ -84,11 +84,11 @@ fn config(workers: u32) -> WorkerConfig {
     WorkerConfig {
         command: format!("php \"{}\"", example_worker().display()),
         workers,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -928,7 +928,7 @@ fn a_memory_limit_recycles_a_worker_that_exceeds_it() {
     // recycles. That makes the threshold's effect observable without needing to
     // know the exact figure the runtime reports.
     let mut config = config(1);
-    config.memory_limit_mb = Some(1);
+    config.memory_limit = Some(volucer_core::ByteSize::from_bytes(1024 * 1024));
     let pool = WorkerPool::start("test", &config).expect("pool starts");
     let original = pool.pids()[0];
 
@@ -1075,11 +1075,11 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
     let config = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -1196,11 +1196,11 @@ fn a_worker_that_cannot_boot_is_refused_at_startup() {
     let config = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers: 1,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -1388,11 +1388,11 @@ $worker->run(static function (Request $request, Worker $worker): Response|null {
     let config = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -1577,11 +1577,11 @@ fn slow_pool(tag: &str, workers: u32, micros: u64, max_wait: Option<Duration>) -
     let config = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -2367,7 +2367,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held): Re
         configured.lock = Some(LockConfig::Redis(volucer_core::config::RedisLockConfig {
             url: url.clone(),
             pool_size: 2,
-            read_timeout_ms: 5000,
+            read_timeout: 5000,
         }));
         configured
     };
@@ -2531,9 +2531,9 @@ $worker->consume(static function (Job $job, Worker $worker): string|bool|null {{
     let pool_config = volucer_core::config::JobsPoolConfig {
         command: format!("php \"{}\"", script.display()),
         workers: 1,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_jobs: None,
-        job_lease_seconds: 60,
+        job_lease: volucer_core::TimeSpan::from_secs(60),
         // Two, so that one `poll_once` reserves the pair pushed below and the test can be about what
         // happened to each rather than about how many passes it took to get to them. The production
         // default is one, which is what a worker pool should ask for — see `default_job_prefetch`.
@@ -3162,11 +3162,11 @@ $worker->run(static function (Request $request, Worker $worker): Response {{
     let config = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers: 1,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -3499,11 +3499,11 @@ fn booting_pool(tag: &str, workers: u32, marker_dir: &Path, micros: u64) -> Work
     let config = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -3691,19 +3691,19 @@ fn an_attached_pool_reports_that_it_cannot_be_swept() {
         max_requests: None,
         services: Vec::new(),
         checksum: Default::default(),
-        idle_ping_ms: None,
+        idle_ping: None,
         grpc_services: Vec::new(),
         grpc_serve_any: false,
         grpc_proto: Vec::new(),
         measure_wait: false,
         grpc_proto_services: Vec::new(),
-        request_timeout_ms: None,
+        request_timeout: None,
         command: None,
         working_dir: None,
         env: Default::default(),
-        ready_timeout_ms: None,
+        ready_timeout: None,
         restart_limit: None,
-        restart_backoff_ms: None,
+        restart_backoff: None,
         strip_headers: Vec::new(),
     };
     let pool = match WorkerPool::start_attached("attached", &config, None) {
@@ -3776,7 +3776,7 @@ fn a_keepalive_keeps_idle_workers_alive_past_their_read_deadline() {
     );
     // 250 ms, i.e. four pings inside a one-second deadline. Fast enough that the test is short,
     // slow enough that it is not pinging continuously.
-    settings.idle_ping_ms = Some(250);
+    settings.idle_ping = Some(volucer_core::TimeSpan::from_millis(250));
 
     let pool = match WorkerPool::start("keepalive", &settings) {
         Ok(pool) => pool,
@@ -3851,7 +3851,7 @@ fn a_keepalive_sweep_pings_an_idle_worker_without_disturbing_it() {
     volucer_testkit::require_example_routes(&[]);
 
     let mut settings = config(2);
-    settings.idle_ping_ms = Some(50);
+    settings.idle_ping = Some(volucer_core::TimeSpan::from_millis(50));
     let pool = match WorkerPool::start("ping-sweep", &settings) {
         Ok(pool) => pool,
         Err(err) => {
@@ -3919,7 +3919,7 @@ fn a_pool_that_must_not_ping_starts_no_keepalive() {
     // handshake can be forged: see
     // `worker_pool::tests::a_keepalive_needs_the_capability_and_not_merely_the_key`.
     let mut settings = config(1);
-    settings.idle_ping_ms = Some(100);
+    settings.idle_ping = Some(volucer_core::TimeSpan::from_millis(100));
     let Ok(backend) =
         volucer_server::Backend::from_config("ping-capable", &BackendConfig::Worker(settings))
     else {

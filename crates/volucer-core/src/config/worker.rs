@@ -14,7 +14,7 @@ pub struct WorkerConfig {
 
     /// Recycle a worker once its resident set exceeds this many megabytes.
     #[serde(default)]
-    pub memory_limit_mb: Option<u64>,
+    pub memory_limit: Option<ByteSize>,
 
     /// Recycle a worker after this many requests.
     ///
@@ -44,7 +44,7 @@ pub struct WorkerConfig {
     /// "no limit": a worker with no deadline is a worker that can be lost for ever with the slot it
     /// holds, and a deployment that wants a long deadline has a number to write.
     #[serde(default)]
-    pub request_timeout_ms: Option<u64>,
+    pub request_timeout: Option<TimeSpan>,
 
     /// How often to ping an idle worker, in milliseconds. **`0` means never, and never is the
     /// default.**
@@ -75,7 +75,7 @@ pub struct WorkerConfig {
     ///
     /// [`HelloAck::answers_ping`]: volucer_worker::HelloAck::answers_ping
     #[serde(default)]
-    pub idle_ping_ms: Option<u64>,
+    pub idle_ping: Option<TimeSpan>,
 
     /// Extra environment variables for the worker process.
     #[serde(default)]

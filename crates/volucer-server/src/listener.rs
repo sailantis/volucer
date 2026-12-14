@@ -1732,10 +1732,10 @@ mod tests {
                     volucer_core::config::ExternalConfig {
                         socket: "127.0.0.1:1".to_string(),
                         max_connections: None,
-                        request_timeout_ms: None,
+                        request_timeout: None,
                         services: Vec::new(),
                         reload: None,
-                        reload_timeout_ms: None,
+                        reload_timeout: None,
                         strip_headers: Vec::new(),
                     },
                 ),

@@ -25,7 +25,7 @@ pub(crate) fn health(
     url: Option<&str>,
     config: Option<&Path>,
     ready: bool,
-    timeout_ms: u64,
+    timeout: u64,
 ) -> Result<(), HealthError> {
     let path = if ready { "/ready" } else { "/health" };
     // `VOLUCER_HEALTH_URL` is what a `HEALTHCHECK` in an image can set without rewriting its
@@ -52,7 +52,7 @@ pub(crate) fn health(
             probe_url_for(&default, path)?
         }
     };
-    probe(&url, timeout_ms)
+    probe(&url, timeout)
 }
 
 /// The URL a configuration file's own listeners are reachable on.
@@ -157,7 +157,7 @@ pub(crate) fn workers_restart(
     url: Option<&str>,
     config: Option<&Path>,
     json: bool,
-    timeout_ms: u64,
+    timeout: u64,
 ) -> Result<(), HealthError> {
     // **The targets are resolved here, against the file the operator pointed at**, for one reason: a
     // typo has to be an error before a request is sent. The server would answer `202` for a selector
@@ -205,7 +205,7 @@ pub(crate) fn workers_restart(
     };
     let url = format!("{}/workers/restart{}", base.trim_end_matches('/'), query);
 
-    let (authority, status, body) = round_trip(&url, "POST", None, timeout_ms)?;
+    let (authority, status, body) = round_trip(&url, "POST", None, timeout)?;
     // `200` and `202` are both answers; anything else is the route refusing. The message is this
     // command's own rather than the health probe's, because a deploy that gets a 404 here needs to
     // learn that the route is ungranted rather than read that "the probe failed".
@@ -362,7 +362,7 @@ pub(crate) fn workers_list(
     config: Option<&Path>,
     json: bool,
     wide: bool,
-    timeout_ms: u64,
+    timeout: u64,
 ) -> Result<(), HealthError> {
     let (base, _) = status_base(url, config)?;
     if !base.starts_with("http://") {
@@ -370,7 +370,7 @@ pub(crate) fn workers_list(
     }
     let url = format!("{}/workers", base.trim_end_matches('/'));
 
-    let (authority, status, body) = round_trip(&url, "GET", None, timeout_ms)?;
+    let (authority, status, body) = round_trip(&url, "GET", None, timeout)?;
     if status != 200 {
         return Err(HealthError::ListRefused {
             address: authority,
@@ -643,8 +643,8 @@ pub(crate) fn probe_host(address: &str) -> String {
     }
 }
 
-pub(crate) fn probe(url: &str, timeout_ms: u64) -> Result<(), HealthError> {
-    let (authority, status, body) = round_trip(url, "GET", None, timeout_ms)?;
+pub(crate) fn probe(url: &str, timeout: u64) -> Result<(), HealthError> {
+    let (authority, status, body) = round_trip(url, "GET", None, timeout)?;
     if (200..300).contains(&status) {
         Ok(())
     } else {
@@ -669,7 +669,7 @@ pub(crate) fn round_trip(
     url: &str,
     method: &str,
     body: Option<&str>,
-    timeout_ms: u64,
+    timeout: u64,
 ) -> Result<(String, u16, String), HealthError> {
     let rest = url
         .strip_prefix("http://")
@@ -686,7 +686,7 @@ pub(crate) fn round_trip(
         });
     }
 
-    let timeout = Duration::from_millis(timeout_ms);
+    let timeout = Duration::from_millis(timeout);
     // `to_socket_addrs` rather than `format!("{authority}")` into a `TcpStream`: `[::1]:2114` is a
     // valid authority that a `&str` split on `:` cannot parse, and a probe that only works for
     // IPv4 would fail on the one deployment that set `[status] address` to a v6 literal.
@@ -763,7 +763,7 @@ pub(crate) fn round_trip(
             // alive but wedged" is a different operator action from "nothing is listening".
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => HealthError::Timeout {
                 address: authority.to_string(),
-                timeout_ms,
+                timeout: timeout.as_millis() as u64,
             },
             _ => HealthError::Read {
                 address: authority.to_string(),

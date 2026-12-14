@@ -9,7 +9,7 @@ use super::*;
 /// deployment that turns HTTP/3 off leaves browsers knocking on a closed UDP port — the failure
 /// mode is a connection attempt that silently falls back, so it costs latency rather than
 /// correctness. A day is the value nginx's own documentation uses in its example.
-pub const DEFAULT_ALT_SVC_MA_SECONDS: u32 = 86_400;
+pub const DEFAULT_ALT_SVC_MAX_AGE: TimeSpan = TimeSpan::from_secs(86_400);
 
 /// The largest request header section accepted over HTTP/3, when configuration says nothing.
 ///
@@ -100,15 +100,15 @@ pub struct Http3Config {
     ///
     /// Zero is refused: `quinn` reads it as no timeout at all, which is a connection that holds a
     /// slot for ever, not a fast one.
-    #[serde(default = "default_http3_idle_timeout_ms")]
-    pub idle_timeout_ms: u64,
+    #[serde(default = "default_http3_idle_timeout")]
+    pub idle_timeout: TimeSpan,
 
     /// `ma=` in the `Alt-Svc` header this server sends over TCP, in seconds.
     ///
     /// Sent only when this table is present, and only over TLS — see [`Alt-Svc`](#alt-svc) in the
     /// TLS documentation. Defaults to one day.
-    #[serde(default = "default_alt_svc_ma_seconds")]
-    pub alt_svc_ma_seconds: u32,
+    #[serde(default = "default_alt_svc_max_age")]
+    pub alt_svc_max_age: TimeSpan,
 
     /// The largest request header section accepted, in bytes.
     ///
@@ -122,12 +122,12 @@ fn default_http3_max_connections() -> usize {
     Http3Config::DEFAULT_MAX_CONNECTIONS
 }
 
-fn default_http3_idle_timeout_ms() -> u64 {
-    Http3Config::DEFAULT_IDLE_TIMEOUT_MS
+fn default_http3_idle_timeout() -> TimeSpan {
+    Http3Config::DEFAULT_IDLE_TIMEOUT
 }
 
-fn default_alt_svc_ma_seconds() -> u32 {
-    DEFAULT_ALT_SVC_MA_SECONDS
+fn default_alt_svc_max_age() -> TimeSpan {
+    DEFAULT_ALT_SVC_MAX_AGE
 }
 
 fn default_http3_max_field_section_size() -> u32 {
@@ -140,11 +140,11 @@ impl Http3Config {
     pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 
     /// The idle timeout an unconfigured table gets: RFC 9308's 30 seconds.
-    pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000;
+    pub const DEFAULT_IDLE_TIMEOUT: TimeSpan = TimeSpan::from_secs(30);
 
     /// The idle timeout, as the [`Duration`] `quinn` wants.
     pub fn idle_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.idle_timeout_ms)
+        self.idle_timeout.as_duration()
     }
 
     /// The `Alt-Svc` header value this table asks for, given the port the listener is bound on.
@@ -154,7 +154,7 @@ impl Http3Config {
     /// `h3` string is the ALPN identifier and is fixed by the protocol; it is not configurable and
     /// is not part of `[server.tls].alpn`, which describes the TCP socket.
     pub fn alt_svc_value(&self, port: u16) -> String {
-        format!("h3=\":{port}\"; ma={}", self.alt_svc_ma_seconds)
+        format!("h3=\":{port}\"; ma={}", self.alt_svc_max_age.as_secs())
     }
 }
 
@@ -165,8 +165,8 @@ impl Default for Http3Config {
             // names a listener while saying nothing about where it is.
             listen: String::new(),
             max_connections: Http3Config::DEFAULT_MAX_CONNECTIONS,
-            idle_timeout_ms: Http3Config::DEFAULT_IDLE_TIMEOUT_MS,
-            alt_svc_ma_seconds: DEFAULT_ALT_SVC_MA_SECONDS,
+            idle_timeout: Http3Config::DEFAULT_IDLE_TIMEOUT,
+            alt_svc_max_age: DEFAULT_ALT_SVC_MAX_AGE,
             max_field_section_size: DEFAULT_HTTP3_MAX_FIELD_SECTION_SIZE,
         }
     }

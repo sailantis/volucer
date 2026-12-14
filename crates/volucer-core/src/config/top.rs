@@ -130,8 +130,13 @@ impl Config {
     /// fixture depend on the machine it runs on. [`Config::load`] is the entry point that expands
     /// first — one place, so `serve`, `check` and a `SIGHUP` reload cannot disagree about what the
     /// file says.
+    ///
+    /// It goes through [`Self::from_table`] rather than `toml::from_str`, so a file and a merged
+    /// table are refused by one deserializer — the property that makes `-o` a second source rather
+    /// than a second parser, and the one that gives the unit migration its single entry point.
     pub fn from_toml(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        let table: toml::Table = text.parse()?;
+        Self::from_table(table)
     }
 
     /// Parse a configuration from an already-built TOML table.
@@ -147,6 +152,17 @@ impl Config {
     /// missing one: a value written on a command line has no line to point at. [`Self::load`] keeps
     /// the file's own spanned message for the case where nothing was overridden.
     pub fn from_table(table: toml::Table) -> Result<Self> {
+        // **The unit migration is refused here, before any type is built.** A key this release moved
+        // from the name into the value is reported with the spelling that reproduces the number that
+        // was written, which `deny_unknown_fields` cannot do: it would say `unknown field
+        // 'max_body_bytes'`, true and useless to an operator whose file says exactly what it used to.
+        //
+        // Doing it here rather than in a per-struct shim is what makes the rule cover every table —
+        // including a table added later — and the `-o key=value` command line, which is applied to
+        // this same table. See [`crate::quantity::LEGACY_UNIT_KEYS`].
+        if let Some((path, entry, raw)) = crate::quantity::find_legacy_unit_key(&table) {
+            return Err(Error::Config(entry.refusal(&path, &raw)));
+        }
         Ok(toml::Value::Table(table).try_into()?)
     }
 

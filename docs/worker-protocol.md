@@ -220,7 +220,7 @@ reservation, so an application that wants "give up after three" reads the number
 keeping a counter of its own.
 
 The frame also carries `peak_memory_bytes`, `keep_alive` and `duration_us`, which is a job's substitute
-for the `END` a request has. Without them `[jobs.pool] memory_limit_mb` and `max_jobs` would be settings
+for the `END` a request has. Without them `[jobs.pool] memory_limit` and `max_jobs` would be settings
 that parse and are read by nothing.
 
 A job's `BODY` frames are raw bytes and are **not** parsed, exactly as a request's are not: the payload
@@ -267,7 +267,7 @@ answer.
 
 ### A request whose length is not known
 
-The mirror of a streamed response, and the reason `max_body_bytes` no longer has to be the size of
+The mirror of a streamed response, and the reason `max_body` no longer has to be the size of
 the machine.
 
 A client that sends `Transfer-Encoding: chunked` — or simply has not finished sending when the
@@ -347,7 +347,7 @@ the FastCGI backends obey (`Relay`):
 | Anything else | Collected whole and answered as an ordinary response |
 
 So a non-2xx, an `X-Sendfile` instruction or a measured body behaves exactly as it did before
-streaming existed, and `stream_threshold_bytes = 0` turns the whole feature off. **A streamed
+streaming existed, and `stream_threshold = "0"` turns the whole feature off. **A streamed
 response is never compressed** and never carries a `Content-Length` — both need the whole body,
 which is the thing that does not exist yet.
 
@@ -456,7 +456,7 @@ the message already had room for.
 
 ### `stream_request_body`, and why the worker decides
 
-`request_timeout_ms` bounds a *worker*, and a body still arriving from the client is not the
+`request_timeout` bounds a *worker*, and a body still arriving from the client is not the
 worker's time. So the server offers to forward the body as it arrives instead of buffering it, and
 the worker answers with `stream_request_body: true` in its `HELLO_ACK` when it can read a body of
 unknown length.
@@ -475,7 +475,7 @@ understand it would have nothing left to send.
 ### `answers_ping`, and the one field a server must not test by trying
 
 A worker that can answer a `PING` says so in its `HELLO_ACK`. The server pings only then, and
-`idle_ping_ms` does nothing until some worker has claimed it — see *Health* below for the whole
+`idle_ping` does nothing until some worker has claimed it — see *Health* below for the whole
 argument.
 
 This is the one capability where a probe is not merely wasteful but destructive: an unknown frame
@@ -559,7 +559,7 @@ Two consequences are worth stating because they are easy to get wrong when writi
   the declared length disagree — which is worth failing on, because the rest of the stream cannot be
   trusted after that.
 - **Nothing tells the worker how big the upload is *allowed* to be.** The server enforces
-  `server.max_body_bytes` by refusing the request with a 413 before a `REQUEST` frame is ever
+  `server.max_body` by refusing the request with a 413 before a `REQUEST` frame is ever
   written, so a worker never sees an oversized body. A worker's own `upload_max_filesize` and
   `post_max_size` are a second, narrower limit it applies to what it did receive.
 
@@ -641,7 +641,7 @@ returns the same thing as the peer closing the channel, and an SDK that does not
 ends the worker. Measured on one that did not: a pool left quiet past the deadline lost every slot
 at the first request after the gap.
 
-`idle_ping_ms` on a backend is the server-side defence, and it is **off by default** (`0` means
+`idle_ping` on a backend is the server-side defence, and it is **off by default** (`0` means
 never) because it is only correct for a worker that answers. The fix belongs in the SDK — a worker
 should ask whether an empty read was a timeout — and is the better answer; this is what protects a
 deployment whose worker has not taken it.
@@ -739,7 +739,7 @@ The listener accepts `CALL` and `PING` and nothing else. Any other frame type is
 `RETURN` naming it rather than dropped, for the reason a worker answers a call it cannot serve: a
 caller waiting for an answer that never arrives is a request hanging until the runtime kills it.
 
-**The deadline is the client's.** `[rpc].call_timeout_seconds` (default `10`) governs how long the
+**The deadline is the client's.** `[rpc].call_timeout` (default `"10s"`) governs how long the
 server will spend *writing* an answer; it does not bound how long a caller waits for a
 `lock.acquire` that was asked to wait. A client therefore needs a read deadline of its own, and it
 should be at least as long as the longest wait it intends to request.
@@ -849,7 +849,7 @@ configuration:
 | `keep_alive = false` in `ACK` | The same, for a consumer |
 | `max_requests` reached | The configured request count for one worker |
 | `max_jobs` reached | The configured **job** count for one consumer — the same threshold under the name that is true for a jobs pool |
-| `peak_memory_bytes` above `memory_limit_mb` | The worker's own report of its peak RSS for the request just finished, or for the job just handled |
+| `peak_memory_bytes` above `memory_limit` | The worker's own report of its peak RSS for the request just finished, or for the job just handled |
 
 The replacement is invisible to the request that triggered it: the response is returned, and the
 next request lands on a freshly booted worker. The pool's size does not change — `pick_slot`

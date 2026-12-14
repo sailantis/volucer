@@ -458,7 +458,7 @@ http = "127.0.0.1:0"
 kind = "upstream"
 origin = "http://127.0.0.1:{port}"
 command = '{}'
-ready_timeout_ms = 20000
+ready_timeout = "20s"
 "#,
         answering_origin(&interpreter, port, &root)
     );

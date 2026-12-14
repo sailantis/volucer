@@ -178,7 +178,7 @@ pub(crate) fn check(
                 "      rate:     {:.4} request(s)/second ({} per {} ms), burst {}",
                 limiter.per_second(),
                 limit.rate,
-                limit.interval_ms,
+                limit.interval,
                 limiter.burst()
             );
             println!(
@@ -392,7 +392,7 @@ pub(crate) fn check(
             println!("    listen:           {} (udp)", http3.listen);
             println!("    alpn:             h3 (fixed by the protocol; not [server.tls].alpn)");
             println!("    max connections:  {}", http3.max_connections);
-            println!("    idle timeout:     {} ms", http3.idle_timeout_ms);
+            println!("    idle timeout:     {} ms", http3.idle_timeout);
             println!(
                 "    max field section: {} bytes{}",
                 http3.max_field_section_size,
@@ -406,7 +406,7 @@ pub(crate) fn check(
             );
             println!(
                 "    alt-svc:          h3=\":<bound port>\"; ma={} (sent over TLS only)",
-                http3.alt_svc_ma_seconds
+                http3.alt_svc_max_age
             );
         }
         None => println!("  http3:            (disabled)"),
@@ -657,7 +657,7 @@ pub(crate) fn check(
         // volucer owns — `external` prints its resolved value below, where the reason it needs one
         // more than the others is worth saying, and an `upstream` deadline is new enough that its
         // absence is the ordinary case.
-        let timeout = backend.request_timeout_ms();
+        let timeout = backend.request_timeout();
         if matches!(
             backend,
             volucer_core::config::BackendConfig::Worker(_)
@@ -665,7 +665,10 @@ pub(crate) fn check(
         ) {
             println!(
                 "      request timeout:   {} ms{}",
-                timeout.unwrap_or(30_000),
+                timeout.map_or_else(
+                    || volucer_core::TimeSpan::from_secs(30).as_millis(),
+                    volucer_core::TimeSpan::as_millis
+                ),
                 if timeout.is_some() {
                     ""
                 } else {
@@ -1396,7 +1399,7 @@ pub(crate) fn check(
             println!("    service.name: {}", telemetry.service_name);
             println!(
                 "    batching:     {} span(s), or every {} ms",
-                telemetry.batch_size, telemetry.interval_ms
+                telemetry.batch_size, telemetry.interval
             );
             // Printed from the configured value rather than from a constant, so an operator can
             // confirm the decision without reading the source. Sampling is the key that decides
@@ -1411,7 +1414,7 @@ pub(crate) fn check(
                     _ => sampler_of(telemetry).describe(),
                 }
             );
-            println!("    timeout:      {} ms per export", telemetry.timeout_ms);
+            println!("    timeout:      {} ms per export", telemetry.timeout);
             if !telemetry.headers.is_empty() {
                 // Names only. A value here is a credential — the same rule the Redis URLs follow —
                 // and printing one would put a secret in a diagnostic an operator pastes into a
@@ -1432,7 +1435,7 @@ pub(crate) fn check(
             println!("  rpc: {}", rpc.listen);
             println!(
                 "    idle timeout:     {} s, {} s per call",
-                rpc.idle_timeout_seconds, rpc.call_timeout_seconds
+                rpc.idle_timeout, rpc.call_timeout
             );
             println!(
                 "    connections:      {}",

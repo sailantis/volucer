@@ -348,11 +348,14 @@ impl Config {
             // Zero is refused rather than read as "no deadline". A request with no deadline against
             // a collector that accepts and never answers holds the exporter's thread for ever, and
             // an operator who wrote `0` meant "no limit" — which is the one thing this must not do.
-            if telemetry.timeout_ms == 0 {
+            if telemetry.timeout.is_zero() {
                 return Err(Error::Config(
-                    "telemetry.timeout_ms is 0; every export would be abandoned the moment it was \
-                     sent. Give a deadline in milliseconds, e.g. 10000"
-                        .to_string(),
+                    format!(
+                        "telemetry.timeout is {}; every export would be abandoned the moment it \
+                     was sent. Write a span such as \"10s\"",
+                        telemetry.timeout
+                    )
+                    .to_string(),
                 ));
             }
             if telemetry.batch_size == 0 {
@@ -475,12 +478,12 @@ impl Config {
         #[cfg(feature = "redis")]
         if let Some(LockConfig::Redis(redis)) = &self.lock {
             validate_redis("lock", &redis.url, redis.pool_size)?;
-            if redis.read_timeout_ms == 0 {
+            if redis.read_timeout == 0 {
                 // Zero is refused rather than read as "no deadline": a command with no deadline is a
                 // worker that hangs on a Redis that went away, which is the failure this key exists to
                 // bound. An operator who wrote it meant "wait for ever", and that is not on offer.
                 return Err(Error::Config(
-                    "lock.read_timeout_ms is 0, so a lock command would have no deadline and a worker \
+                    "lock.read_timeout is 0, so a lock command would have no deadline and a worker \
                      blocked on it could not be told the outcome; remove the key for the five-second \
                      default"
                         .to_string(),
@@ -512,9 +515,9 @@ impl Config {
                         &redis.url,
                         redis.pool_size,
                     )?;
-                    if redis.read_timeout_ms == 0 {
+                    if redis.read_timeout == 0 {
                         return Err(Error::Config(format!(
-                            "[jobs.pipelines.{name}] sets read_timeout_ms = 0, which would make every \
+                            "[jobs.pipelines.{name}] sets read_timeout = 0, which would make every \
                              command time out the instant it was sent; leave it out for the default"
                         )));
                     }
@@ -572,16 +575,16 @@ impl Config {
                     }
                     crate::env::check_env_table("jobs.pool.env", &pool.env)
                         .map_err(Error::Config)?;
-                    if pool.job_lease_seconds == 0 {
+                    if pool.job_lease.is_zero() {
                         // Zero would expire every reservation the instant it was handed out, which means
                         // every job is handed to every consumer at once. An operator who wrote it meant
                         // "no limit", and that is not a thing a lease can be.
-                        return Err(Error::Config(
-                            "jobs.pool.job_lease_seconds is 0, which would expire every reservation \
-                             immediately and hand the same job to every consumer; set a time longer than \
-                             the slowest job"
-                                .to_string(),
-                        ));
+                        return Err(Error::Config(format!(
+                            "jobs.pool.job_lease is {}s, which would expire every reservation \
+                             immediately and hand the same job to every consumer; write a span \
+                             longer than the slowest job, such as \"5m\"",
+                            pool.job_lease.as_secs()
+                        )));
                     }
                     if pool.prefetch == 0 {
                         return Err(Error::Config(
@@ -815,9 +818,9 @@ impl Config {
                     .to_string(),
             ));
         }
-        if self.server.statics().max_multirange_bytes == 0 {
+        if self.server.statics().max_multirange.is_zero() {
             return Err(Error::Config(
-                "server.static_files.max_multirange_bytes is zero, which refuses every \
+                "server.static_files.max_multirange is zero, which refuses every \
                  multi-range request; set a value or remove the key"
                     .to_string(),
             ));
@@ -841,9 +844,9 @@ impl Config {
                 .apply(&ReloadConfig::default())
                 .validate("server.reload")?;
         }
-        if self.server.max_body_bytes == Some(0) {
+        if self.server.max_body.is_some_and(ByteSize::is_zero) {
             return Err(Error::Config(
-                "server.max_body_bytes is zero, which refuses every request with a body; set a \
+                "server.max_body is zero, which refuses every request with a body; set a \
                  value or remove the key — an unset key means the 32 MiB default"
                     .to_string(),
             ));

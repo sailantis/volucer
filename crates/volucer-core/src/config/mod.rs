@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::ratelimit::KeyMode;
 
+// Re-exported rather than reached through `crate::quantity::` by each table module: every table
+// below declares at least one byte or duration field, and `use super::*` is how they get their
+// imports, so one path means a new bound cannot be written with a different type.
+pub use crate::quantity::{ByteSize, LegacyUnit, TimeSpan};
+
 mod attach;
 mod backend;
 mod catalogue;

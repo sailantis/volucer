@@ -272,7 +272,7 @@ larger.
 | `directory_index` | bool | `true` | Serve `index.html` for a directory. |
 | `dotfiles` | string | `"deny"` | Set to `"deny"` or `"allow"` to control dotfile access. |
 | `cache_control` | string | `"public, max-age=3600"` | Set the `Cache-Control` response header for served files. |
-| `max_multirange_bytes` | integer | `1048576` | Limit the total size requested by a multi-range request. |
+| `max_multirange` | integer | `1048576` | Limit the total size requested by a multi-range request. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists; see [above](#which-extensions-may-be-served). |
 
 With `dotfiles = "deny"`, requests return 404 rather than 403. This does not reveal
@@ -316,7 +316,7 @@ during the build. Configure runtime compression with `[server.compression]`:
 enabled = true
 encodings = ["gzip", "zstd"]   # the default; order decides ties
 level = 6                      # gzip 1-9, zstd 1-19, clamped per encoding
-min_length = 1024              # bodies below this are passed through
+min = "1KiB"              # bodies below this are passed through
 ```
 
 Runtime compression is disabled by default and uses CPU on the request path. Enable it
@@ -337,7 +337,7 @@ advance and serve them with the static-file layer.
 
 These responses are not compressed, regardless of configuration:
 
-- Bodies smaller than `min_length`, or bodies that would become larger after compression.
+- Bodies smaller than `min`, or bodies that would become larger after compression.
 - Responses that already have `Content-Encoding` or `Content-Range`. A range response
   represents only part of the original content.
 - Content that is already compressed or encoded: images other than SVG and icons, video,

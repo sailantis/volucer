@@ -29,7 +29,7 @@ workers = 8
 [backends.app]
 kind = "worker"
 command = "php worker.php"
-memory_limit_mb = 256
+memory_limit = "256MiB"
 "#;
     let config = Config::from_toml(text).expect("config parses");
     config.validate().expect("config validates");
@@ -545,13 +545,13 @@ fn children_decides_process_count_and_concurrency_together() {
             children,
             concurrency: 0,
             max_requests: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             working_dir: None,
             env: Default::default(),
             legacy_capacity: None,
             services: Vec::new(),
             overlap_slots: None,
-            drain_timeout_ms: None,
+            drain_timeout: None,
             strip_headers: Vec::new(),
         }
     }

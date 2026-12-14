@@ -115,7 +115,7 @@ fastcgi = "127.0.0.1:9080"
 #
 # Zero is refused rather than read as "unlimited" -- a zero here refuses every
 # request with a body, which is never what was meant.
-# max_body_bytes = 33554432     # 32 MiB
+# max_body = "32MiB"
 
 # How long a stop may spend finishing requests that are already in flight.
 #
@@ -131,7 +131,7 @@ fastcgi = "127.0.0.1:9080"
 # Raise both together, or SIGKILL lands mid-drain and truncates what this protects.
 #
 # `0` means "do not wait at all": recycle instantly and accept the truncation.
-# shutdown_timeout_ms = 30000
+# shutdown_timeout = "30s"
 
 # The response size past which a backend's answer is relayed as it arrives rather
 # than buffered whole.
@@ -164,7 +164,7 @@ fastcgi = "127.0.0.1:9080"
 # under this budget is buffered and then compressed by [server.compression] if that
 # table is enabled -- so one deployment's page and its 1 GB download are both served
 # by the same two keys.
-# stream_threshold_bytes = 1048576   # 1 MiB
+# stream_threshold = "1MiB"
 
 # The most concurrent client connections the HTTP front-end accepts. It used to
 # be reachable only as `--max-connections`, so a deployment driven by a file
@@ -297,7 +297,7 @@ fastcgi = "127.0.0.1:9080"
 # not collide -- and is the shape `Alt-Svc: h3=":443"` expects.
 #
 # `Alt-Svc` is sent automatically on every TLS answer, naming the *bound* UDP
-# port for `alt_svc_ma_seconds`. Without it no browser ever learns the endpoint
+# port for `alt_svc_max_age`. Without it no browser ever learns the endpoint
 # exists, so this is not an optional extra.
 #
 # `max_field_section_size` bounds the request header section and is a security
@@ -305,7 +305,7 @@ fastcgi = "127.0.0.1:9080"
 # remotely triggerable amplification (hyperium/h3#379). 16 KiB caps a section at
 # roughly 512 fields. Do not raise it above the 512 KiB ceiling.
 #
-# `idle_timeout_ms` is QUIC's own recommendation (RFC 9308, 30 s), which bounds
+# `idle_timeout` is QUIC's own recommendation (RFC 9308, 30 s), which bounds
 # idleness on a connection a browser multiplexes over -- not a request, so the
 # TCP listener's 15 s keep-alive would be too short.
 #
@@ -315,8 +315,8 @@ fastcgi = "127.0.0.1:9080"
 # [server.http3]
 # listen = "0.0.0.0:443"              # UDP
 # max_connections = 512               # same meaning as the TCP listener's limit
-# idle_timeout_ms = 30000             # RFC 9308's recommendation
-# alt_svc_ma_seconds = 86400          # one day
+# idle_timeout = "30s"                # RFC 9308's recommendation
+# alt_svc_max_age = "1d"             # one day
 # max_field_section_size = 16384      # security setting -- see above
 #
 # Answer cleartext requests with a 301 to the https:// equivalent. Off by
@@ -327,12 +327,12 @@ fastcgi = "127.0.0.1:9080"
 # redirect_to_https = false
 #
 # Strict-Transport-Security, sent on every HTTPS answer for the sites that do
-# not state their own. Absent means no header. `max_age_s` is required here
-# because there is nothing to inherit from; `max_age_s = 0` is refused (in the
+# not state their own. Absent means no header. `max_age` is required here
+# because there is nothing to inherit from; `max_age = "0s"` is refused (in the
 # header it means "delete the policy"), and `preload = true` needs
 # include_subdomains and at least a year.
 # [server.hsts]
-# max_age_s = 300
+# max_age = "300s"
 # include_subdomains = false
 # preload = false
 #
@@ -476,7 +476,7 @@ fastcgi = "127.0.0.1:9080"
 # directory_index = true       # index.html, with a 301 from /docs to /docs/
 # dotfiles = "deny"            # or "allow"; a denied dotfile answers 404
 # cache_control = "public, max-age=3600"
-# max_multirange_bytes = 1048576   # a multi-range answer is buffered, so it is capped
+# max_multirange = "1MiB"          # a multi-range answer is buffered, so it is capped
 #
 # Which extensions this layer answers for. A file named by NONE of them is served
 # exactly as before, so `deny` alone is strictly subtractive.
@@ -500,7 +500,7 @@ fastcgi = "127.0.0.1:9080"
 #
 # [server.reload]
 # dirs = ["app", "config", "views"]   # required; relative to this file's directory
-# interval_ms = 1000                  # 0 is refused (it would poll without sleeping)
+# interval = "1s"                    # zero is refused (it would poll without sleeping)
 # patterns = [".php"]                 # extensions, not globs
 # recursive = true                    # RoadRunner defaults to false
 # ignore = ["vendor"]                 # directory NAMES, matched on a path component
@@ -703,18 +703,18 @@ fastcgi = "127.0.0.1:9080"
 #                        breaker, useless for telling two clients apart.
 #
 # rate = 60
-#   Requests allowed per `interval_ms`. Required, and must be at least 1: a rate
+#   Requests allowed per `interval`. Required, and must be at least 1: a rate
 #   limit with no rate is a table that appears to protect something and does not.
 #
-# interval_ms = 60000
+# interval = "1m"
 #   How long `rate` requests take to accrue. Defaults to 1000 (one second), so
 #   `rate = 5` alone means five per second. The unit is in the name, following
-#   `[telemetry].interval_ms` and `[backends.pool].ready_timeout_ms`.
+#   `[telemetry].interval` and `[backends.pool].ready_timeout`.
 #
 # burst = 60
 #   How many requests may be spent at once, and the capacity of one bucket.
 #   Defaults to `rate` -- NOT to RoadRunner's 1, which turns `rate = 60,
-#   interval_ms = 60000` into "one request, then one per second": a limit nobody
+#   interval = "1m"` into "one request, then one per second": a limit nobody
 #   writing that line meant.
 #
 # max_entries = 10000
@@ -746,12 +746,12 @@ fastcgi = "127.0.0.1:9080"
 #
 #   [server.rate_limit]
 #   rate = 600
-#   interval_ms = 60000
+#   interval = "1m"
 #
 #   [[server.routes]]
 #   path_prefix = "/api/send"
 #   backend = "app"
-#   rate_limit = { rate = 20, interval_ms = 60000 }
+#   rate_limit = { rate = 20, interval = "1m" }
 #
 # Each policy owns its own bucket table, so two limits over one client are two
 # buckets rather than one shared counter -- neither spends the other's tokens. A
@@ -877,9 +877,9 @@ fastcgi = "127.0.0.1:9080"
 kind = "worker"
 command = "php worker.php"
 workers = 0               # 0 = one per logical CPU
-memory_limit_mb = 256     # recycle a worker above this RSS
+memory_limit = "256MiB"   # recycle a worker above this RSS
 max_requests = 1000       # and after this many requests
-# request_timeout_ms = 30000
+# request_timeout = "30s"
 #   How long ONE request may take before the worker is killed and the client
 #   answered 502. The value used to be hard-coded at thirty seconds, so a report
 #   export or a slow external call that legitimately takes sixty could not be
@@ -887,7 +887,7 @@ max_requests = 1000       # and after this many requests
 #   with no deadline holds its slot for ever, and the pool cannot tell that from
 #   a slow one until it runs out of slots.
 working_dir = "."
-# idle_ping_ms = 20000
+# idle_ping = "20s"
 #   How often to PING an idle worker, or 0/absent for never. OFF BY DEFAULT, and it is not
 #   a tuning knob: a worker reads its channel with whatever deadline its runtime gave it
 #   (PHP's default_socket_timeout is 60 s), and a deadline that lands on an IDLE read is
@@ -1022,7 +1022,7 @@ socket = "unix:/run/php/php-fpm.sock"
 #
 # How long the command may take before it is killed and reported as a failed
 # replacement. Defaults to thirty seconds. `0` is refused.
-# reload_timeout_ms = 30000
+# reload_timeout = "30s"
 
 # ---------------------------------------------------------------------------
 # Self-contained php-fpm: volucer does not start php-fpm. There is no
@@ -1133,13 +1133,13 @@ socket = "unix:/run/php/php-fpm.sock"
 # filled while the backend answers nothing. A run that stayed up a minute resets
 # the count, so this is not a lifetime restart budget.
 # restart_limit = 3
-# restart_backoff_ms = 1000
+# restart_backoff = "1s"
 #
 # How long the origin has to answer before startup gives up. The readiness gate,
 # and the reason it is 30 s rather than the CGI pool's 10: a Django app under
 # `gunicorn` is not listening the instant it is spawned. Without this the first
 # requests after a deploy are 502s from an origin that is merely still booting.
-# ready_timeout_ms = 30000
+# ready_timeout = "30s"
 #
 # How long the origin has to *start* answering, in milliseconds. The key every
 # other backend kind already has, and its absence here was an inconsistency rather
@@ -1153,7 +1153,7 @@ socket = "unix:/run/php/php-fpm.sock"
 #   whole-exchange deadline would kill server-sent events and large downloads
 #   halfway through. A slower origin is answered 504, like the other kinds'
 #   deadline. `0` is refused, as it is on all of them.
-# request_timeout_ms = 5000
+# request_timeout = "5s"
 #
 # The other half: how long a response body may pause between chunks before the
 # request is abandoned. Absent -- the default -- means a body is never abandoned
@@ -1162,7 +1162,7 @@ socket = "unix:/run/php/php-fpm.sock"
 # streams but should fail fast when it has gone away rather than when it has
 # nothing to say. Measured per gap, not for the body as a whole, because a large
 # body legitimately takes longer than any fixed deadline. `0` is refused.
-# stream_idle_timeout_ms = 30000
+# stream_idle_timeout = "30s"
 
 # ---------------------------------------------------------------------------
 # Routes. The most specific matching route wins: a route stating both a host and
@@ -1304,7 +1304,7 @@ base_port = 19001
 # How long ONE request may take before the slot's process is treated as gone and
 # the client is answered 502. Hard-coded at thirty seconds before this key
 # existed, so a slow report could not be served at all. `0` is refused.
-# request_timeout_ms = 30000
+# request_timeout = "30s"
 
 # How many slots may have a replacement running beside them during a roll. Default 1.
 #
@@ -1325,9 +1325,9 @@ base_port = 19001
 # overlap_slots = 1
 
 # How long a replaced generation may keep serving before it is killed. Defaults to
-# `request_timeout_ms`, which is what a slot that never reports itself idle has already
+# `request_timeout`, which is what a slot that never reports itself idle has already
 # exceeded — so the bound is "give up on a stuck request", not "wait for a slow one".
-# drain_timeout_ms = 30000
+# drain_timeout = "30s"
 
 # A unix socket instead of TCP, where the platform has them (Linux, macOS).
 # This is a path PREFIX: slot 0 binds /run/volucer/cgi.0.sock, slot 1 the next.
@@ -1711,7 +1711,7 @@ base_port = 19001
 # with this server's own context, which is what makes them children of one
 # request in a trace view.
 #
-# A batch fills up and is sent, or waits `interval_ms` and is sent anyway --
+# A batch fills up and is sent, or waits `interval` and is sent anyway --
 # which is what makes a service handling one request a minute still produce
 # traces. A collector that is down costs dropped batches and one warning, never
 # a failed request: the same rule the access log follows for a full disk.
@@ -1742,9 +1742,9 @@ base_port = 19001
 # service_name = "volucer"
 # sample = "parent_based"   # "parent_based", "always" or "ratio"
 # sample_ratio = 0.1        # only with sample = "ratio"
-# timeout_ms = 10000        # per export request, not a total budget
+# timeout = "10s"          # per export request, not a total budget
 # batch_size = 512
-# interval_ms = 5000        # send a partly-filled batch after this long
+# interval = "5s"          # send a partly-filled batch after this long
 #
 # Headers are sent with every export, for a hosted collector that wants a key.
 # The values are redacted by `volucer check` and `config.describe`.
@@ -1854,7 +1854,7 @@ base_port = 19001
 # until when. That prefix is also what to search for when clearing a wedged lock
 # by hand — after `release_all` has been tried, which is the supported way.
 #
-# `read_timeout_ms` is the deadline on one command. It is the setting that
+# `read_timeout` is the deadline on one command. It is the setting that
 # turns a Redis that stopped answering into a lock whose state is reported as
 # *unknown* rather than into a worker that hangs holding a slot; the caller is
 # then told to resolve it by asking, which is the only correct answer and the
@@ -1867,7 +1867,7 @@ base_port = 19001
 # driver = "redis"
 # url = "redis://127.0.0.1:6379"
 # pool_size = 16                  # one per worker is the natural size
-# read_timeout_ms = 5000          # 5s; the deadline on one lock command
+# read_timeout = "5s"            # the deadline on one lock command
 
 # Grant a backend access to one of them by name. A bare "kv" is refused, because
 # a deployment that adds a second storage later would find the first worker's
@@ -1909,7 +1909,7 @@ base_port = 19001
 # driver = "redis"
 # url = "redis://127.0.0.1:6379"
 # pool_size = 16                     # connections, round-robin
-# read_timeout_ms = 5000
+# read_timeout = "5s"
 #
 # A Redis pipeline and a Redis KV storage do **not** share a connection pool,
 # unlike two KV storages, which do. Two storages on one server share a namespace
@@ -1936,7 +1936,7 @@ base_port = 19001
 # exchange = ""                      # the default exchange, routing by queue name
 # routing_key = "emails"             # defaults to the queue's name
 # durable = true                     # a transient queue is emptied by a broker restart
-# read_timeout_ms = 5000
+# read_timeout = "5s"
 # arguments = { "x-queue-type" = "quorum" }
 #
 # `arguments` is passed to the broker unchanged, and that is deliberate: priority,
@@ -1951,7 +1951,7 @@ base_port = 19001
 # many times the message has been acquired, so `attempts` is the real number. An
 # application whose retry policy switches on it needs the quorum queue type.
 #
-# **`job_lease_seconds` does not bound an AMQP reservation.** A message taken by
+# **`job_lease` does not bound an AMQP reservation.** A message taken by
 # `basic_get` is unacknowledged on the driver's channel and comes back when that
 # channel closes -- immediately, if the process is killed. What the lease cannot
 # do is rescue a consumer that is *stuck*: a hung process keeps its connection, so
@@ -1966,7 +1966,7 @@ base_port = 19001
 # between requests. The two are told apart by the frame the work arrives in, so
 # pointing this at the wrong one is refused by name rather than served wrongly.
 #
-# `job_lease_seconds` is the one setting that must be longer than a job takes: a
+# `job_lease` is the one setting that must be longer than a job takes: a
 # lease that runs out while the work is still running means a second consumer
 # picks the job up and it happens twice. There is no way to detect that from
 # here, which is why it is a number an operator sets rather than one the server
@@ -1994,8 +1994,8 @@ base_port = 19001
 # command = "php bin/consumer.php"
 # workers = 4                        # 0 means one per logical CPU
 # max_jobs = 0                       # recycle a consumer after this many *jobs*; 0 means never
-# memory_limit_mb = 128
-# job_lease_seconds = 300            # 5 minutes; must exceed the slowest job
+# memory_limit = "128MiB"
+# job_lease = "5m"                  # must exceed the slowest job
 # prefetch = 1                       # one job at a time, which is what one consumer can do
 # checksum = "required"              # "optional" lets a consumer skip the per-frame crc32c
 # transport = "pipe"                 # or "socket"; the default follows the platform
@@ -2051,5 +2051,5 @@ base_port = 19001
 # [rpc]
 # listen = "unix:/run/volucer/rpc.sock"
 # max_connections = 0                # absent means uncapped; 0 is refused
-# idle_timeout_seconds = 300         # a connection is closed this long after its last call
-# call_timeout_seconds = 10          # per call; shorter than PHP's own max_execution_time
+# idle_timeout = "5m"               # a connection is closed this long after its last call
+# call_timeout = "10s"             # per call; shorter than PHP's own max_execution_time

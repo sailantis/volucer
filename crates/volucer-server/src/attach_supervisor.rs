@@ -442,19 +442,21 @@ impl Spec {
             max_requests: None,
             checksum: Default::default(),
             measure_wait: false,
-            idle_ping_ms: None,
+            idle_ping: None,
             services: Vec::new(),
             grpc_services: Vec::new(),
             grpc_serve_any: false,
             grpc_proto: Vec::new(),
             grpc_proto_services: Vec::new(),
-            request_timeout_ms: None,
+            request_timeout: None,
             command: Some(command),
             working_dir: self.working_dir.clone(),
             env: self.env.clone(),
-            ready_timeout_ms: Some(SUCCESSOR_READY_MS),
+            ready_timeout: Some(volucer_core::config::TimeSpan::from_millis(
+                SUCCESSOR_READY_MS,
+            )),
             restart_limit: None,
-            restart_backoff_ms: None,
+            restart_backoff: None,
             strip_headers: Vec::new(),
         }
     }
@@ -557,19 +559,19 @@ mod tests {
             max_requests: None,
             checksum: Default::default(),
             measure_wait: false,
-            idle_ping_ms: None,
+            idle_ping: None,
             services: Vec::new(),
             grpc_services: Vec::new(),
             grpc_serve_any: false,
             grpc_proto: Vec::new(),
             grpc_proto_services: Vec::new(),
-            request_timeout_ms: None,
+            request_timeout: None,
             command: Some(command.to_string()),
             working_dir: None,
             env: Default::default(),
-            ready_timeout_ms: Some(400),
+            ready_timeout: Some(volucer_core::config::TimeSpan::from_millis(400)),
             restart_limit: None,
-            restart_backoff_ms: None,
+            restart_backoff: None,
             strip_headers: Vec::new(),
         }
     }
@@ -640,7 +642,9 @@ mod tests {
         );
         assert_eq!(
             Some(SUCCESSOR_READY_MS),
-            carried.ready_timeout_ms,
+            carried
+                .ready_timeout
+                .map(volucer_core::config::TimeSpan::as_millis),
             "and the successor's readiness gate is the default one, not `None` (which would mean \
              the master must answer instantly)"
         );

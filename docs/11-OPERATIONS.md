@@ -121,7 +121,7 @@ What each backend kind does:
 
 **`spawn_cgi` keeps the slot address available during a roll.** Because `php-cgi` cannot share
 a socket, its successor gets a versioned address (for example, `cgi.0.g1.sock`). The old
-master drains accepted requests until they finish or `drain_timeout_ms` expires. At most
+master drains accepted requests until they finish or `drain_timeout` expires. At most
 `overlap_slots` (default **1**) slots are replaced at once. If a successor fails to start, the
 current generation keeps serving and the slot is reported as `failed`.
 
@@ -134,7 +134,7 @@ waits for the origin's readiness check before reporting success.
 ### Stopping
 
 On `SIGTERM` or Ctrl-C, Volucer stops accepting connections and lets in-flight requests
-finish for up to `[server] shutdown_timeout_ms` (default 30 s). It abandons remaining
+finish for up to `[server] shutdown_timeout` (default 30 s). It abandons remaining
 requests when the timeout expires and logs their count at `warn`.
 
 Set the supervisor's grace period longer than this timeout to prevent it from sending
@@ -248,7 +248,7 @@ roll it, the later sweep finds its slots already current.
 | Key | Default | What it does |
 |---|---|---|
 | `dirs` | *(required)* | Directories to watch, relative to the config file |
-| `interval_ms` | `1000` | Poll interval; zero is invalid |
+| `interval` | `1000` | Poll interval; zero is invalid |
 | `patterns` | `[".php"]` | File extensions to watch |
 | `recursive` | `true` | Include subdirectories |
 | `ignore` | *(none)* | Directory names to skip |
@@ -426,10 +426,10 @@ curl --http3-only -sI https://example.com
 If HTTP/3 fails while HTTP/2 succeeds, check UDP reachability.
 
 **Check the path MTU.** A network that drops ICMP "fragmentation needed" messages may allow
-the QUIC handshake but stall on larger datagrams. `max_body_bytes` is unrelated; this is a
+the QUIC handshake but stall on larger datagrams. `max_body` is unrelated; this is a
 network-path issue. Tunnels or middleboxes that filter ICMP can prevent path MTU discovery.
 
-**`Alt-Svc` is cached.** `alt_svc_ma_seconds` defaults to one day. After removing
+**`Alt-Svc` is cached.** `alt_svc_max_age` defaults to one day. After removing
 `[server.http3]`, returning browsers may keep trying the UDP endpoint until their cached
 value expires, then fall back.
 
@@ -552,7 +552,7 @@ custom control code.
 `WaitToKillServiceTimeout` defaults to 5000 ms. Volucer reports `STOP_PENDING` with an
 advancing checkpoint and wait hint while draining, so the SCM can wait up to **125 seconds**.
 
-If `shutdown_timeout_ms` exceeds 125 seconds, the SCM may stop waiting before the drain
+If `shutdown_timeout` exceeds 125 seconds, the SCM may stop waiting before the drain
 finishes; the service exit code indicates this.
 
 ### Logs: a service has no console
@@ -569,16 +569,16 @@ volucer service uninstall
 
 A running service is stopped first. Uninstalling requires administrator privileges.
 
-The drain is limited by [`server.shutdown_timeout_ms`](01-CONFIGURATION.md#server), which
+The drain is limited by [`server.shutdown_timeout`](01-CONFIGURATION.md#server), which
 defaults to 30 seconds. Remaining requests are abandoned at the deadline and counted in a
 `warn` log.
 
-Set the supervisor's stop timeout longer than `shutdown_timeout_ms`. If you increase the
+Set the supervisor's stop timeout longer than `shutdown_timeout`. If you increase the
 Volucer timeout, increase the supervisor timeout as well to avoid a premature `SIGKILL`.
 
 ```toml
 [server]
-shutdown_timeout_ms = 10000     # default 30000; 0 means "do not wait at all"
+shutdown_timeout = "10s"     # default 30000; 0 means "do not wait at all"
 ```
 
 Store the ACME cache under the systemd state directory and configure the cache path to match

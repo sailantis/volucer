@@ -185,7 +185,7 @@ rather than the previous code's response: the roll did not silently keep the old
 That is deliberate — a deploy that cannot start should be visible, not absorbed.
 
 The bound matters for the busy case too: a deployment whose workers never go idle will never
-complete a roll, and the fix there is `max_requests` or a shorter `request_timeout_ms` rather
+complete a roll, and the fix there is `max_requests` or a shorter `request_timeout` rather
 than a longer loop.
 
 ### What each backend kind does
@@ -281,7 +281,7 @@ prove a master changed if no worker will say which master it came from.
 rolling restart under real traffic finds every slot busy almost every time it looks. Measured on an
 eight-slot pool behind sixteen connections, a sweep that gave up on the first miss made no progress in
 thirty of forty passes; waiting is what makes the roll converge. The bound is thirty seconds, which is
-the same order as `request_timeout_ms`: a slot that has not freed by then holds a request the pool has
+the same order as `request_timeout`: a slot that has not freed by then holds a request the pool has
 already given up on. One that is still busy after that is reported and swept again.
 
 **A failure to start the successor — no slot is touched at all.** The third outcome, and the one to
@@ -299,8 +299,8 @@ $ echo $?
 Exit status `1`, and the pool is untouched and still serving the previous code — which is the safe
 outcome. The advice is deliberately *not* "sweep again": no number of retries makes a master that
 cannot boot into one that can, and a deploy script looping on the exit status would spin for ever. Fix
-whatever the master needs — the command, its environment, its boot time against `ready_timeout_ms`, or
-the relay it has to bind — and then sweep. `ready_timeout_ms` is the usual culprit on a slow first boot
+whatever the master needs — the command, its environment, its boot time against `ready_timeout`, or
+the relay it has to bind — and then sweep. `ready_timeout` is the usual culprit on a slow first boot
 under a cold OPcache.
 
 The one behaviour worth knowing: **every sweep deploys, even on a settled pool.** `workers restart`
@@ -356,7 +356,7 @@ second listener bound the same port, the first listener accepted all twenty and 
 the successor boots, holds a socket nothing reaches, and its `boot_id` never appears on the relay.
 
 Volucer does not paper over this. A sweep reports the failure rather than looping until
-`ready_timeout_ms` expires with a confusing message:
+`ready_timeout` expires with a confusing message:
 
 ```console
 $ volucer workers restart --config /etc/volucer/volucer.toml
@@ -397,7 +397,7 @@ lifecycle:
 terminationGracePeriodSeconds: 40
 ```
 
-`terminationGracePeriodSeconds` must exceed `[server] shutdown_timeout_ms` **plus** the `preStop`
+`terminationGracePeriodSeconds` must exceed `[server] shutdown_timeout` **plus** the `preStop`
 sleep, or the `SIGKILL` arrives mid-drain and produces exactly the truncation the drain exists to
 avoid. The same relationship holds for `systemd`'s `TimeoutStopSec` and Docker's
 `stop_grace_period`, where the drain has no separate `preStop` stage.
@@ -455,7 +455,7 @@ docker run -v ./volucer.toml:/etc/volucer/volucer.toml:ro … volucer
 ```
 
 If a deploy replaces the container instead, the roll is unnecessary: stop the old container
-with a grace period longer than `shutdown_timeout_ms`, and let it drain.
+with a grace period longer than `shutdown_timeout`, and let it drain.
 
 ## Ordering, for a deploy that changes both
 
@@ -514,18 +514,18 @@ Two independent defences, and a deployment wants both:
 
 1. **The worker ignores its own read deadline** (`sailantis/volucer-php-sdk`, fixed after `v0.2.0`).
    This is the real fix. A deadline belongs on a *request*, which the protocol already bounds with
-   `request_timeout_ms`; it must not be able to end an idle process.
+   `request_timeout`; it must not be able to end an idle process.
 2. **The server pings idle slots** so no read ever goes long enough to hit a deadline:
 
    ```toml
    [backends.app]
-   idle_ping_ms = 20000   # under any deadline you cannot change
+   idle_ping = "20s"   # under any deadline you cannot change
    ```
 
-   `idle_ping_ms` is opt-in and capability-gated: nothing is sent until a worker advertises
+   `idle_ping` is opt-in and capability-gated: nothing is sent until a worker advertises
    `answers_ping` in its handshake, because an older worker treats an unknown frame as a protocol
    error and exits rather than ignoring it. A misconfigured keepalive therefore costs nothing — it
-   logs `idle_ping_ms is set but no worker advertised answers_ping` once and stays quiet. It is not
+   logs `idle_ping is set but no worker advertised answers_ping` once and stays quiet. It is not
    a substitute for (1), because it cannot protect a pool with an un-upgraded worker *and* a
    deadline shorter than the interval.
 

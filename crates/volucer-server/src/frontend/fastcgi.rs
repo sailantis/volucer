@@ -116,7 +116,7 @@ pub enum NextRequest {
 /// An oversized body is [`ServerError::BodyTooLarge`], not a protocol error: the request was
 /// well-formed and refused, and the caller has to tell that apart to answer `413` rather than
 /// `502`.
-pub fn read_next<R: Read>(reader: &mut R, max_body_bytes: usize) -> Result<Option<NextRequest>> {
+pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<NextRequest>> {
     let begin = loop {
         let Some(record) = record::read_record(reader)? else {
             return Ok(None);
@@ -179,10 +179,8 @@ pub fn read_next<R: Read>(reader: &mut R, max_body_bytes: usize) -> Result<Optio
                 // `volucer-metrics`: a limit enforced after the work it exists to prevent is not a
                 // limit.
                 let total = body.len().saturating_add(record.content.len());
-                if total > max_body_bytes {
-                    return Err(ServerError::BodyTooLarge {
-                        limit: max_body_bytes,
-                    });
+                if total > max_body {
+                    return Err(ServerError::BodyTooLarge { limit: max_body });
                 }
                 body.extend_from_slice(&record.content);
             }
@@ -222,11 +220,8 @@ pub fn read_next<R: Read>(reader: &mut R, max_body_bytes: usize) -> Result<Optio
 /// Carries the limit through for the same reason [`read_next`] takes it: a caller reading a
 /// request has to have an answer for how large one may be, and defaulting here would put a
 /// second, invisible limit in the codebase.
-pub fn read_request<R: Read>(
-    reader: &mut R,
-    max_body_bytes: usize,
-) -> Result<Option<IncomingRequest>> {
-    match read_next(reader, max_body_bytes)? {
+pub fn read_request<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<IncomingRequest>> {
+    match read_next(reader, max_body)? {
         None => Ok(None),
         Some(NextRequest::Request(request)) => Ok(Some(request)),
         Some(NextRequest::GetValues(_)) => Err(ServerError::UnsupportedManagementRecord),

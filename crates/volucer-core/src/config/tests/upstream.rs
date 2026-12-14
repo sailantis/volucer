@@ -733,8 +733,8 @@ fn a_supervisor_key_without_a_command_is_refused_rather_than_ignored() {
         "working_dir = \"/srv/app\"",
         "restart = \"always\"",
         "restart_limit = 9",
-        "restart_backoff_ms = 250",
-        "ready_timeout_ms = 1000",
+        "restart_backoff = \"250ms\"",
+        "ready_timeout = \"1s\"",
     ] {
         let text = upstream_config(&format!("origin = \"http://127.0.0.1:3000\"\n{key}"));
         let err = Config::from_toml(&text)
@@ -752,7 +752,7 @@ fn a_supervised_origin_that_is_configured_sensibly_is_accepted() {
     Config::from_toml(&upstream_config(
         "origin = \"http://127.0.0.1:3000\"\ncommand = \"gunicorn app.wsgi\"\n\
          working_dir = \"/srv/app\"\nrestart = \"always\"\nrestart_limit = 9\n\
-         restart_backoff_ms = 250\nready_timeout_ms = 1000",
+         restart_backoff = \"250ms\"\nready_timeout = \"1s\"",
     ))
     .expect("the file parses")
     .validate()
@@ -771,26 +771,26 @@ fn a_supervisor_value_that_would_spin_or_never_wait_is_refused() {
 
     // A zero backoff with a restart limit above one is a bounded-looking restart loop that
     // runs back to back: `restart_limit` counts *consecutive* failures.
-    let err = with("restart_backoff_ms = 0").expect_err("a zero backoff is a spin");
-    assert!(err.to_string().contains("restart_backoff_ms"), "{err}");
+    let err = with("restart_backoff = \"0ms\"").expect_err("a zero backoff is a spin");
+    assert!(err.to_string().contains("restart_backoff"), "{err}");
 
     // The same zero is fine when no restart will happen, because there is nothing to space out.
     // Without this the rule would be refusing a harmless value, which is how a check earns being
     // worked around.
-    with("restart = \"never\"\nrestart_limit = 0\nrestart_backoff_ms = 0")
+    with("restart = \"never\"\nrestart_limit = 0\nrestart_backoff = \"0ms\"")
         .expect("a zero backoff beside no restarts describes nothing");
 
     // A zero readiness gate is "do not wait for the origin", which is the 502 the key exists to
     // prevent.
-    let err = with("ready_timeout_ms = 0").expect_err("a zero gate is not a gate");
-    assert!(err.to_string().contains("ready_timeout_ms"), "{err}");
+    let err = with("ready_timeout = \"0s\"").expect_err("a zero gate is not a gate");
+    assert!(err.to_string().contains("ready_timeout"), "{err}");
 
     // `never` and a limit say two different things, and the operator believes the limit.
     let err = with("restart = \"never\"\nrestart_limit = 5").expect_err("contradictory");
     assert!(err.to_string().contains("restart_limit"), "{err}");
 
     // Above the cap the delay would be *reduced* by the doubling rather than grow from it.
-    let err = with("restart_backoff_ms = 600001").expect_err("above the cap");
+    let err = with("restart_backoff = \"600001ms\"").expect_err("above the cap");
     assert!(err.to_string().contains("cap"), "{err}");
 
     // And a command that is only whitespace is not a command.
@@ -817,8 +817,8 @@ fn a_supervised_origin_defaults_to_restarting_on_failure_and_waiting_thirty_seco
     };
     assert_eq!(upstream.restart_policy(), UpstreamRestart::OnFailure);
     assert_eq!(upstream.restart_limit, 3);
-    assert_eq!(upstream.restart_backoff_ms, 1_000);
-    assert_eq!(upstream.ready_timeout_ms, 30_000);
+    assert_eq!(upstream.restart_backoff.as_millis(), 1_000);
+    assert_eq!(upstream.ready_timeout.as_millis(), 30_000);
 
     // An origin with no command keeps the same numbers while meaning none of them, which is why
     // `validate` refuses them to be *set* rather than refusing the defaults.
@@ -857,12 +857,12 @@ fn an_origin_connection_is_pooled_by_default_and_can_be_dialled_per_request() {
         panic!("the backend is an upstream");
     };
     assert_eq!(
-        upstream.idle_timeout_ms, 90_000,
+        upstream.idle_timeout.as_millis(), 90_000,
         "an origin expects keep-alive; dialling per request throws away a handshake it has paid for"
     );
 
     let off = Config::from_toml(&upstream_config(
-        "origin = \"http://127.0.0.1:3000\"\nidle_timeout_ms = 0",
+        "origin = \"http://127.0.0.1:3000\"\nidle_timeout = \"0s\"",
     ))
     .expect("parses");
     off.validate()
@@ -870,7 +870,7 @@ fn an_origin_connection_is_pooled_by_default_and_can_be_dialled_per_request() {
     let Some(BackendConfig::Upstream(upstream)) = off.backends.get("node") else {
         panic!("the backend is an upstream");
     };
-    assert_eq!(upstream.idle_timeout_ms, 0);
+    assert_eq!(upstream.idle_timeout, TimeSpan::from_secs(0));
 }
 
 /// The two deadlines an `upstream` now shares with the other four kinds, and the `0` rule.
@@ -889,7 +889,7 @@ fn an_upstream_has_the_request_deadline_the_other_kinds_have() {
         panic!("the backend is an upstream");
     };
     assert_eq!(
-        upstream.request_timeout_ms, None,
+        upstream.request_timeout, None,
         "absent must stay absent, so an upgrading deployment keeps waiting as long as it did"
     );
     assert_eq!(
@@ -897,10 +897,10 @@ fn an_upstream_has_the_request_deadline_the_other_kinds_have() {
         None,
         "an absent key is no deadline, not a default one"
     );
-    assert_eq!(upstream.stream_idle_timeout_ms, None);
+    assert_eq!(upstream.stream_idle_timeout, None);
 
     let set = Config::from_toml(&upstream_config(
-        "origin = \"http://127.0.0.1:3000\"\nrequest_timeout_ms = 2500",
+        "origin = \"http://127.0.0.1:3000\"\nrequest_timeout = \"2500ms\"",
     ))
     .expect("parses");
     set.validate().expect("validates");
@@ -913,37 +913,42 @@ fn an_upstream_has_the_request_deadline_the_other_kinds_have() {
     );
     // The key is read through the backend as well, so `validate` and the client that applies the
     // deadline cannot disagree about which kinds have it.
-    assert_eq!(set.backends["node"].request_timeout_ms(), Some(2_500));
+    assert_eq!(
+        set.backends["node"]
+            .request_timeout()
+            .map(TimeSpan::as_millis),
+        Some(2_500)
+    );
 
     // `0` is refused for the same reason it is on every other kind: it would be "no deadline"
     // spelled as a number, and the request that hangs is the one nobody is watching.
     let zero = Config::from_toml(&upstream_config(
-        "origin = \"http://127.0.0.1:3000\"\nrequest_timeout_ms = 0",
+        "origin = \"http://127.0.0.1:3000\"\nrequest_timeout = \"0s\"",
     ))
     .expect("parses");
     let refusal = zero.validate().expect_err("zero must be refused");
     let message = refusal.to_string();
     assert!(
-        message.contains("request_timeout_ms = 0") && message.contains("connection"),
+        message.contains("request_timeout") && message.contains("connection"),
         "the refusal names the key and what is held: {message}"
     );
 
     // The body half is opt-in and refuses `0` on its own terms: zero would abandon every body at its
     // first pause, which is what server-sent events are.
     let stalled = Config::from_toml(&upstream_config(
-        "origin = \"http://127.0.0.1:3000\"\nstream_idle_timeout_ms = 0",
+        "origin = \"http://127.0.0.1:3000\"\nstream_idle_timeout = \"0s\"",
     ))
     .expect("parses");
     let refusal = stalled
         .validate()
         .expect_err("a zero body deadline must be refused");
     assert!(
-        refusal.to_string().contains("stream_idle_timeout_ms = 0"),
+        refusal.to_string().contains("stream_idle_timeout"),
         "the refusal names the key: {refusal}"
     );
 
     let streamed = Config::from_toml(&upstream_config(
-        "origin = \"http://127.0.0.1:3000\"\nstream_idle_timeout_ms = 30000",
+        "origin = \"http://127.0.0.1:3000\"\nstream_idle_timeout = \"30s\"",
     ))
     .expect("parses");
     streamed.validate().expect("a body window is legal");

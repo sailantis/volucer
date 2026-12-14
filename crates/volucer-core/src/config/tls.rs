@@ -138,7 +138,7 @@ pub struct HstsConfig {
     /// policy", so writing it here would be a table saying two things at once — turn HSTS off with
     /// `enabled = false` instead.
     #[serde(default)]
-    pub max_age_s: Option<u64>,
+    pub max_age: Option<TimeSpan>,
 
     /// `includeSubDomains`: apply the policy to every subdomain of the names this site serves.
     ///
@@ -151,7 +151,7 @@ pub struct HstsConfig {
 
     /// `preload`: signal that these names may be added to browsers' built-in HSTS list.
     ///
-    /// Refused without `include_subdomains` and a `max_age_s` of at least a year, which is the
+    /// Refused without `include_subdomains` and a `max_age` of at least a year, which is the
     /// preload list's own bar. This is the closest thing in this file to an irreversible change:
     /// removal takes months, and the names ship inside browsers.
     #[serde(default)]
@@ -166,7 +166,7 @@ impl HstsConfig {
 
     /// The policy this table produces, with `inherited` supplying whatever it does not state.
     ///
-    /// `None` means "send no header": either the table is off, or it states no `max_age_s` and
+    /// `None` means "send no header": either the table is off, or it states no `max_age` and
     /// inherits none either. Validation refuses the second case, so a `None` from that cause means
     /// the table was resolved without `validate` — and omitting the header is the direction that
     /// cannot pin a browser to a policy nobody wrote.
@@ -176,8 +176,9 @@ impl HstsConfig {
         }
         Some(HstsPolicy {
             max_age_s: self
-                .max_age_s
-                .or(inherited.map(|policy| policy.max_age_s))?,
+                .max_age
+                .map(TimeSpan::as_secs)
+                .or_else(|| inherited.map(|policy| policy.max_age_s))?,
             include_subdomains: self
                 .include_subdomains
                 .or(inherited.map(|policy| policy.include_subdomains))

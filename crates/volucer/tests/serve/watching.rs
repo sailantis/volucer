@@ -53,7 +53,7 @@ fn config_with_mount(document_root: &str, mount: &str) -> String {
         "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {document_root}\n\
          \n[server.static_files]\nenabled = true\n\
          \n[[server.routes]]\npath_prefix = \"/site\"\nroot = {mount}\npolicy = \"static\"\n\
-         \n[server.reload]\ndirs = [\"app\"]\ninterval_ms = 100\non_change = \"reload\"\n"
+         \n[server.reload]\ndirs = [\"app\"]\ninterval = \"100ms\"\non_change = \"reload\"\n"
     )
 }
 

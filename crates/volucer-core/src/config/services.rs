@@ -66,8 +66,8 @@ pub struct TelemetryConfig {
     /// A request deadline rather than a total budget: a collector that accepts a connection and
     /// never answers must not hold the exporter's thread for ever, and abandoned spans are dropped
     /// rather than queued without bound — the same rule the access log follows for a full disk.
-    #[serde(default = "default_telemetry_timeout_ms")]
-    pub timeout_ms: u64,
+    #[serde(default = "default_telemetry_timeout")]
+    pub timeout: TimeSpan,
 
     /// How many spans are held before a batch is sent. Defaults to 512.
     ///
@@ -84,8 +84,8 @@ pub struct TelemetryConfig {
     /// Without this, a deployment serving one request a minute would export nothing until the
     /// batch filled, which on a quiet service is the difference between a trace and no trace. The
     /// timeout is what makes the feature usable below the batch size.
-    #[serde(default = "default_telemetry_interval_ms")]
-    pub interval_ms: u64,
+    #[serde(default = "default_telemetry_interval")]
+    pub interval: TimeSpan,
 
     /// Which traces are exported. Defaults to `"parent_based"`.
     ///
@@ -230,16 +230,16 @@ fn default_service_name() -> String {
     "volucer".to_string()
 }
 
-fn default_telemetry_timeout_ms() -> u64 {
-    10_000
+fn default_telemetry_timeout() -> TimeSpan {
+    TimeSpan::from_secs(10)
 }
 
 fn default_telemetry_batch_size() -> usize {
     512
 }
 
-fn default_telemetry_interval_ms() -> u64 {
-    5_000
+fn default_telemetry_interval() -> TimeSpan {
+    TimeSpan::from_secs(5)
 }
 
 /// The path the OTLP/HTTP trace service is fixed at by the specification.
@@ -479,8 +479,8 @@ pub struct RedisLockConfig {
     ///
     /// The client's own default when absent. Millisecond-resolution because the value ends up as a socket
     /// option, and a whole-second granularity would make sub-second deadlines unexpressible.
-    #[serde(default = "default_lock_read_timeout_ms")]
-    pub read_timeout_ms: u64,
+    #[serde(default = "default_lock_read_timeout")]
+    pub read_timeout: TimeSpan,
 }
 
 /// How many connections a Redis client holds unless configured otherwise.
@@ -503,12 +503,12 @@ fn default_amqp_durable() -> bool {
     true
 }
 
-fn default_lock_read_timeout_ms() -> u64 {
+fn default_lock_read_timeout() -> TimeSpan {
     // Five seconds, which is what RoadRunner's own Redis lock configuration defaults to and what the
     // worker protocol's request timeout already is — so a lock command cannot outlive the request that
     // issued it by much, and a worker killed for exceeding its deadline is not killed while a lock
     // command it cannot see the end of is still running.
-    5000
+    TimeSpan::from_secs(5)
 }
 
 impl LockConfig {
@@ -627,8 +627,8 @@ pub struct RedisPipelineConfig {
     /// Defaults to the same five seconds the lock backend uses, and for the same reason: a driver command
     /// is on a *poll* path, where this bounds how long a stalled poller stalls rather than how long a
     /// request may take.
-    #[serde(default = "default_lock_read_timeout_ms")]
-    pub read_timeout_ms: u64,
+    #[serde(default = "default_lock_read_timeout")]
+    pub read_timeout: TimeSpan,
 }
 
 /// `[jobs.pipelines.<name>] driver = "amqp"`.
@@ -690,8 +690,8 @@ pub struct AmqpPipelineConfig {
     ///
     /// The same five-second default the Redis pipeline has, and for the same reason: this is a poll-path
     /// deadline, not a request timeout.
-    #[serde(default = "default_lock_read_timeout_ms")]
-    pub read_timeout_ms: u64,
+    #[serde(default = "default_lock_read_timeout")]
+    pub read_timeout: TimeSpan,
 }
 
 /// One queue argument's value, as TOML can write it.
@@ -767,7 +767,7 @@ pub struct JobsPoolConfig {
 
     /// Recycle a consumer once its resident set exceeds this many megabytes.
     #[serde(default)]
-    pub memory_limit_mb: Option<u64>,
+    pub memory_limit: Option<ByteSize>,
 
     /// Whether the per-frame `crc32c` is verified.
     ///
@@ -826,8 +826,8 @@ pub struct JobsPoolConfig {
     ///
     /// Defaults to 300 seconds. A deployment whose jobs take longer must raise it — there is no way to
     /// auto-tune it, because the server cannot know how long an application's work takes.
-    #[serde(default = "default_job_lease_seconds")]
-    pub job_lease_seconds: u64,
+    #[serde(default = "default_job_lease")]
+    pub job_lease: TimeSpan,
 
     /// How many jobs to ask a pipeline for at once.
     ///
@@ -839,11 +839,11 @@ pub struct JobsPoolConfig {
     pub prefetch: usize,
 }
 
-fn default_job_lease_seconds() -> u64 {
+fn default_job_lease() -> TimeSpan {
     // Five minutes: long enough for anything an HTTP request would not have been allowed to do, short
     // enough that a consumer which died does not leave work stuck for an hour. Deliberately *not* the
     // request timeout, because the work is deliberately different work.
-    300
+    TimeSpan::from_secs(300)
 }
 
 fn default_job_prefetch() -> usize {
@@ -906,7 +906,7 @@ pub(super) fn validate_redis(
 /// - **A credential over plaintext `amqp://` is refused.** The Redis rule exists because a password in a
 ///   configuration file is the one place nobody is watching a log when the decision is made; the same is
 ///   true here, and `amqps://` is the fix.
-/// - **`read_timeout_ms = 0` is refused**, for the reason the Redis pipeline refuses it: a broker command
+/// - **`read_timeout = 0` is refused**, for the reason the Redis pipeline refuses it: a broker command
 ///   with no deadline is a poller that hangs on a broker that went away, which is the failure the key
 ///   exists to bound.
 ///
@@ -935,9 +935,9 @@ pub(super) fn validate_amqp(
              making the connection local"
         )));
     }
-    if pipeline.read_timeout_ms == 0 {
+    if pipeline.read_timeout == 0 {
         return Err(Error::Config(format!(
-            "{what} sets read_timeout_ms = 0, which would make every broker command time out the instant \
+            "{what} sets read_timeout = 0, which would make every broker command time out the instant \
              it was sent; leave it out for the five-second default"
         )));
     }

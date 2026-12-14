@@ -861,10 +861,8 @@ impl Backend {
                 // Measured on a hello-world page with 12 Fastify origins, 73,476 rps pooled against
                 // 18,073 with pooling off. `idle_timeout_ms = 0` restores the dial-per-request
                 // behaviour for an origin that closes connections itself.
-                let idle_timeout = match upstream.idle_timeout_ms {
-                    0 => None,
-                    ms => Some(std::time::Duration::from_millis(ms)),
-                };
+                let idle_timeout =
+                    (!upstream.idle_timeout.is_zero()).then(|| upstream.idle_timeout.as_duration());
                 let client = volucer_upstream::UpstreamClient::new(origin, idle_timeout).map_err(
                     |source| ServerError::Misconfigured {
                         backend: name.to_string(),
@@ -2035,10 +2033,10 @@ mod tests {
             &BackendConfig::External(ExternalConfig {
                 socket: "127.0.0.1:9000".to_string(),
                 max_connections: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 services: Vec::new(),
                 reload: None,
-                reload_timeout_ms: None,
+                reload_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )
@@ -2060,10 +2058,10 @@ mod tests {
             &BackendConfig::External(ExternalConfig {
                 socket: socket.to_string(),
                 max_connections: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 services: Vec::new(),
                 reload: None,
-                reload_timeout_ms: None,
+                reload_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )
@@ -2080,11 +2078,11 @@ mod tests {
             &BackendConfig::Worker(WorkerConfig {
                 command: "definitely-not-a-php-binary worker.php".to_string(),
                 workers: 1,
-                memory_limit_mb: None,
+                memory_limit: None,
                 max_requests: None,
                 working_dir: None,
-                request_timeout_ms: None,
-                idle_ping_ms: None,
+                request_timeout: None,
+                idle_ping: None,
                 env: Default::default(),
                 checksum: Default::default(),
                 services: Vec::new(),

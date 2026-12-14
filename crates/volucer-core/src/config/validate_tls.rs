@@ -228,16 +228,17 @@ impl Config {
             // sites that inherit them — which is why the site rules read it as well.
             return Ok(());
         }
-        let Some(max_age_s) = hsts.max_age_s else {
+        let Some(max_age) = hsts.max_age else {
             return Err(Error::Config(
-                "[server.hsts] states no max_age_s; a policy needs a duration, and there is \
+                "[server.hsts] states no max_age; a policy needs a duration, and there is \
                  nothing above this table to inherit one from"
                     .to_string(),
             ));
         };
-        if max_age_s == 0 {
+        let max_age_s = max_age.as_secs();
+        if max_age.is_zero() {
             return Err(Error::Config(
-                "[server.hsts].max_age_s is 0, which in the header means \"delete this policy\"; \
+                "[server.hsts].max_age is 0, which in the header means \"delete this policy\"; \
                  remove the table instead of writing a zero duration"
                     .to_string(),
             ));
@@ -254,7 +255,7 @@ impl Config {
             }
             if max_age_s < HstsPolicy::PRELOAD_MIN_MAX_AGE_S {
                 return Err(Error::Config(format!(
-                    "[server.hsts].preload is true with max_age_s = {max_age_s}; the preload list \
+                    "[server.hsts].preload is true with max_age = {max_age}; the preload list \
                      requires at least {} (one year)",
                     HstsPolicy::PRELOAD_MIN_MAX_AGE_S
                 )));

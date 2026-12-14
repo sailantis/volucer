@@ -121,7 +121,9 @@ impl From<&volucer_core::config::CompressionSetting> for Settings {
         Self {
             enabled: setting.enabled,
             encodings,
-            min_length: setting.min_length.unwrap_or(MIN_LENGTH),
+            min_length: setting
+                .min
+                .map_or(MIN_LENGTH, volucer_core::ByteSize::as_usize),
             level: setting.level,
         }
     }

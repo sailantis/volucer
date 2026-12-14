@@ -88,7 +88,7 @@ pub(crate) fn build_observability_with_exporter(
                 endpoint = exporter.endpoint(),
                 service = %telemetry.service_name,
                 batch_size = telemetry.batch_size,
-                interval_ms = telemetry.interval_ms,
+                interval = telemetry.interval.as_millis(),
                 sample = telemetry.sample.as_str(),
                 "trace export enabled"
             );
@@ -372,7 +372,7 @@ pub(crate) fn start_consumers(
     let consumers = Consumers::new(
         &plane,
         WorkerPool::start_consumers("jobs", &pool_config)?,
-        Duration::from_secs(pool_config.job_lease_seconds),
+        pool_config.job_lease.as_duration(),
         pool_config.prefetch,
     );
     if consumers.is_empty() {

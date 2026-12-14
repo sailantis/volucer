@@ -246,14 +246,14 @@ impl BackendConfig {
     ///
     /// A `Some(0)` never reaches a caller that honours this: [`Config::validate`] refuses it by name
     /// for every kind, and each pool refuses it again at construction.
-    pub fn request_timeout_ms(&self) -> Option<u64> {
+    pub fn request_timeout(&self) -> Option<TimeSpan> {
         match self {
-            BackendConfig::Worker(w) => w.request_timeout_ms,
-            BackendConfig::SpawnCgi(c) => c.request_timeout_ms,
-            BackendConfig::External(e) => e.request_timeout_ms,
-            BackendConfig::Attach(a) => a.request_timeout_ms,
-            BackendConfig::Upstream(u) => u.request_timeout_ms,
-            BackendConfig::EmbeddedLanguage(e) => Some(e.request_timeout_ms),
+            BackendConfig::Worker(w) => w.request_timeout,
+            BackendConfig::SpawnCgi(c) => c.request_timeout,
+            BackendConfig::External(e) => e.request_timeout,
+            BackendConfig::Attach(a) => a.request_timeout,
+            BackendConfig::Upstream(u) => u.request_timeout,
+            BackendConfig::EmbeddedLanguage(e) => Some(e.request_timeout),
         }
     }
 

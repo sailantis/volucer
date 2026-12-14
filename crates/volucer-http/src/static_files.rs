@@ -642,7 +642,7 @@ async fn answer(
                 ranges,
                 length,
                 &headers,
-                files.config.max_multirange_bytes,
+                files.config.max_multirange.as_u64(),
             )
             .await
         }
@@ -1612,7 +1612,7 @@ mod tests {
                     enabled: true,
                     // Below the two parts below, so the refusal is observable
                     // without a large file.
-                    max_multirange_bytes: 1024,
+                    max_multirange: volucer_core::ByteSize::from_bytes(1024),
                     ..StaticConfig::default()
                 },
                 document_root: root.clone(),

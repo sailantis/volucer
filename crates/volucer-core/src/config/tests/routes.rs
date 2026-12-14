@@ -874,7 +874,7 @@ command = "php worker.php"
 
     let zero_route = format!(
         "{base}\n[[server.routes]]\npath_prefix = \"/api\"\nbackend = \"app\"\n\
-         rate_limit = {{ rate = 0, interval_ms = 60000 }}\n"
+         rate_limit = {{ rate = 0, interval = \"1m\" }}\n"
     );
     let err = Config::from_toml(&zero_route)
         .expect("the fixture parses")
@@ -890,7 +890,7 @@ command = "php worker.php"
     // rather than read as "limit on nothing".
     let missing_header = format!(
         "{base}\n[[server.routes]]\npath_prefix = \"/api\"\nbackend = \"app\"\n\
-         rate_limit = {{ rate = 1, interval_ms = 60000, key = \"header\" }}\n"
+         rate_limit = {{ rate = 1, interval = \"1m\", key = \"header\" }}\n"
     );
     let err = Config::from_toml(&missing_header)
         .expect("the fixture parses")
@@ -918,7 +918,7 @@ command = "php worker.php"
     // And a valid one is accepted and resolvable.
     let valid = format!(
         "{base}\n[[server.routes]]\npath_prefix = \"/api\"\nbackend = \"app\"\n\
-         rate_limit = {{ rate = 20, interval_ms = 60000 }}\n"
+         rate_limit = {{ rate = 20, interval = \"1m\" }}\n"
     );
     let config = Config::from_toml(&valid).expect("the fixture parses");
     config.validate().expect("a route limit validates");

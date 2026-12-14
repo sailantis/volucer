@@ -47,7 +47,7 @@ pub struct StaticConfig {
     /// is a cheap way to ask a server to allocate. Single ranges and `Range:
     /// bytes=0-` are unaffected: they are answered by streaming.
     #[serde(default = "default_max_multirange")]
-    pub max_multirange_bytes: u64,
+    pub max_multirange: ByteSize,
 
     /// Which extensions this layer may answer for.
     ///
@@ -151,7 +151,7 @@ impl Default for StaticConfig {
             directory_index: true,
             dotfiles: Dotfiles::Deny,
             cache_control: default_cache_control(),
-            max_multirange_bytes: default_max_multirange(),
+            max_multirange: default_max_multirange(),
             extensions: ExtensionOverrides::default(),
             forbid: None,
             allow: None,
@@ -273,6 +273,6 @@ fn default_cache_control() -> String {
     "public, max-age=3600".to_string()
 }
 
-fn default_max_multirange() -> u64 {
-    1024 * 1024
+fn default_max_multirange() -> ByteSize {
+    ByteSize::from_bytes(1024 * 1024)
 }

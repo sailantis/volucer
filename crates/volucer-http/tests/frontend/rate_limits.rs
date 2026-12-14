@@ -80,7 +80,7 @@ fn a_route_limit_throttles_only_the_route_that_states_it() {
     // affected at all.
     let Some(server) = route_limited_server(
         "\n[[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
-         rate_limit = { rate = 1, interval_ms = 3600000, key = \"ip\" }\n",
+         rate_limit = { rate = 1, interval = \"1h\", key = \"ip\" }\n",
     ) else {
         return;
     };
@@ -113,7 +113,7 @@ fn a_route_limit_and_the_rest_of_the_site_are_independent_buckets_over_one_clien
     // spent, and the same client is still admitted to a path the route does not select.
     let Some(server) = route_limited_server(
         "\n[[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
-         rate_limit = { rate = 1, interval_ms = 3600000, key = \"ip\" }\n",
+         rate_limit = { rate = 1, interval = \"1h\", key = \"ip\" }\n",
     ) else {
         return;
     };
@@ -151,9 +151,9 @@ fn a_route_over_its_own_limit_does_not_spend_the_process_bucket() {
         "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n\
          front_controller = \"index.php\"\n\
          static_files = {{ enabled = true }}\n\
-         [server.rate_limit]\nrate = 100\ninterval_ms = 3600000\nburst = 100\n\
+         [server.rate_limit]\nrate = 100\ninterval = \"1h\"\nburst = 100\n\
          [[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
-         rate_limit = {{ rate = 1, interval_ms = 3600000, key = \"ip\" }}\n"
+         rate_limit = {{ rate = 1, interval = \"1h\", key = \"ip\" }}\n"
     );
     let config = volucer_core::config::Config::from_toml(&text).expect("parses");
     config.validate().expect("validates");
@@ -213,7 +213,7 @@ fn a_route_limit_is_reloadable_and_keeps_a_callers_tokens() {
              front_controller = \"index.php\"\n\
              static_files = {{ enabled = true }}\n\
              [[server.routes]]\npath_prefix = \"/api\"\npolicy = \"static\"\n\
-             rate_limit = {{ rate = {rate}, interval_ms = 3600000, key = \"ip\" }}\n"
+             rate_limit = {{ rate = {rate}, interval = \"1h\", key = \"ip\" }}\n"
         )
     };
     let first = volucer_core::config::Config::from_toml(&text(2)).expect("parses");

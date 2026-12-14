@@ -24,4 +24,5 @@ mod strip_prefix;
 mod threads;
 mod tls;
 mod trace_context;
+mod unit_values;
 mod upstream;

@@ -143,11 +143,11 @@ pub struct UpstreamConfig {
 
     /// How long to wait before each restart, and it is a *base* rather than a fixed delay.
     ///
-    /// It doubles per consecutive failure, up to [`UPSTREAM_RESTART_BACKOFF_CAP_MS`]. A fixed
+    /// It doubles per consecutive failure, up to [`UPSTREAM_RESTART_BACKOFF_CAP`]. A fixed
     /// delay is either short enough to hammer a service that is genuinely broken or long enough
     /// to turn a one-second blip into ten seconds of 502s; doubling is the shape that is neither.
-    #[serde(default = "default_upstream_restart_backoff_ms")]
-    pub restart_backoff_ms: u64,
+    #[serde(default = "default_upstream_restart_backoff")]
+    pub restart_backoff: TimeSpan,
 
     /// How long the origin has to answer before startup gives up.
     ///
@@ -159,8 +159,8 @@ pub struct UpstreamConfig {
     ///
     /// Longer than the CGI pool's ten seconds because the reason it exists is a boot that takes
     /// seconds rather than milliseconds: Django and Rails both do real work before they listen.
-    #[serde(default = "default_upstream_ready_timeout_ms")]
-    pub ready_timeout_ms: u64,
+    #[serde(default = "default_upstream_ready_timeout")]
+    pub ready_timeout: TimeSpan,
 
     /// Which control namespaces this origin's application may call over `[rpc]`.
     ///
@@ -187,8 +187,8 @@ pub struct UpstreamConfig {
     /// An origin that closes connections itself, or one where a parked connection is harmful, needs
     /// every request to dial. That is what `0` means, and it is stated rather than inferred because
     /// the alternative is an operator discovering by experiment.
-    #[serde(default = "default_upstream_idle_timeout_ms")]
-    pub idle_timeout_ms: u64,
+    #[serde(default = "default_upstream_idle_timeout")]
+    pub idle_timeout: TimeSpan,
 
     /// How long this origin has to start answering, in milliseconds.
     ///
@@ -209,7 +209,7 @@ pub struct UpstreamConfig {
     /// [`Self::stream_idle_timeout_ms`] is the other half, for an origin that answers and then goes
     /// quiet mid-body.
     #[serde(default)]
-    pub request_timeout_ms: Option<u64>,
+    pub request_timeout: Option<TimeSpan>,
 
     /// How long a response body may stall before the request is abandoned, in milliseconds.
     ///
@@ -223,7 +223,7 @@ pub struct UpstreamConfig {
     /// takes longer than any fixed deadline, so what a timeout can honestly mean is "the origin
     /// stopped producing". `0` is refused, like `request_timeout_ms`.
     #[serde(default)]
-    pub stream_idle_timeout_ms: Option<u64>,
+    pub stream_idle_timeout: Option<TimeSpan>,
 
     /// Request headers this origin must never receive from a client.
     ///
@@ -246,8 +246,8 @@ pub struct UpstreamConfig {
 /// backend serving steady traffic never dials twice, short enough that a backend which quietly
 /// dropped its side does not hand the next request a dead socket — the pool discards a connection
 /// that has been idle longer than this, and a server-side timeout is normally sixty.
-pub fn default_upstream_idle_timeout_ms() -> u64 {
-    90_000
+pub fn default_upstream_idle_timeout() -> TimeSpan {
+    TimeSpan::from_secs(90)
 }
 
 /// Which HTTP version a plaintext or unix-socket origin is spoken to in.
@@ -326,12 +326,12 @@ impl UpstreamConfig {
             env: BTreeMap::new(),
             restart: None,
             restart_limit: default_upstream_restart_limit(),
-            restart_backoff_ms: default_upstream_restart_backoff_ms(),
-            ready_timeout_ms: default_upstream_ready_timeout_ms(),
+            restart_backoff: default_upstream_restart_backoff(),
+            ready_timeout: default_upstream_ready_timeout(),
             services: Vec::new(),
-            idle_timeout_ms: default_upstream_idle_timeout_ms(),
-            request_timeout_ms: None,
-            stream_idle_timeout_ms: None,
+            idle_timeout: default_upstream_idle_timeout(),
+            request_timeout: None,
+            stream_idle_timeout: None,
             strip_headers: Vec::new(),
         }
     }
@@ -357,9 +357,9 @@ impl UpstreamConfig {
     /// the value — the two paths are the same rule, checked where the file is read and where the
     /// client is built.
     pub fn request_timeout(&self) -> Option<std::time::Duration> {
-        self.request_timeout_ms
-            .filter(|millis| *millis > 0)
-            .map(std::time::Duration::from_millis)
+        self.request_timeout
+            .filter(|span| !span.is_zero())
+            .map(TimeSpan::as_duration)
     }
 
     /// How long a body may stall before the request is abandoned, or `None` for never.
@@ -367,9 +367,9 @@ impl UpstreamConfig {
     /// Resolved the same way [`Self::request_timeout`] is, and absent is the default that keeps an
     /// idle server-sent-events stream alive.
     pub fn stream_idle_timeout(&self) -> Option<std::time::Duration> {
-        self.stream_idle_timeout_ms
-            .filter(|millis| *millis > 0)
-            .map(std::time::Duration::from_millis)
+        self.stream_idle_timeout
+            .filter(|span| !span.is_zero())
+            .map(TimeSpan::as_duration)
     }
 }
 
@@ -377,12 +377,12 @@ pub(super) fn default_upstream_restart_limit() -> u32 {
     3
 }
 
-pub(super) fn default_upstream_restart_backoff_ms() -> u64 {
-    1_000
+pub(super) fn default_upstream_restart_backoff() -> TimeSpan {
+    TimeSpan::from_secs(1)
 }
 
-pub(super) fn default_upstream_ready_timeout_ms() -> u64 {
-    30_000
+pub(super) fn default_upstream_ready_timeout() -> TimeSpan {
+    TimeSpan::from_secs(30)
 }
 
 /// The longest a restart backoff grows to.
@@ -391,7 +391,7 @@ pub(super) fn default_upstream_ready_timeout_ms() -> u64 {
 /// not to stop *recovering*: a twenty-minute delay turns a transient failure into an outage
 /// nobody connects to it. One minute is longer than any restart that is going to work and shorter
 /// than an operator's patience.
-pub const UPSTREAM_RESTART_BACKOFF_CAP_MS: u64 = 60_000;
+pub const UPSTREAM_RESTART_BACKOFF_CAP: TimeSpan = TimeSpan::from_secs(60);
 
 /// How an `https:` origin is verified.
 ///

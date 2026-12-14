@@ -633,9 +633,9 @@ pub(super) fn validate_statics(statics: &StaticConfig, where_: &str) -> Result<(
             "{where_}.cache_control is empty; set a value or remove the key"
         )));
     }
-    if statics.max_multirange_bytes == 0 {
+    if statics.max_multirange.is_zero() {
         return Err(Error::Config(format!(
-            "{where_}.max_multirange_bytes is zero, which refuses every multi-range request; \
+            "{where_}.max_multirange is zero, which refuses every multi-range request; \
              set a value or remove the key"
         )));
     }

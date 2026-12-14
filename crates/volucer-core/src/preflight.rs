@@ -858,7 +858,7 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                         "backends.{name}: volucer starts {:?}, waits up to {} ms for it to answer, \
                          and restarts it {}",
                         command,
-                        upstream.ready_timeout_ms,
+                        upstream.ready_timeout,
                         upstream.restart_policy()
                     )));
                 }
@@ -899,7 +899,7 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                      extension that crashes will take the listener with it; {} lane(s), {} ms per \
                      request, {}",
                     embedded.lane_count(),
-                    embedded.request_timeout_ms,
+                    embedded.request_timeout,
                     embedded.mode.describe()
                 )));
 
@@ -1983,7 +1983,7 @@ hosts = ["example.com"]
 document_root = "."
 
 [sites.shop.hsts]
-max_age_s = 600
+max_age = "600s"
 include_subdomains = true
 
 [sites.admin]
@@ -2033,7 +2033,7 @@ certificate = "c.crt"
 key = "c.key"
 
 [server.hsts]
-max_age_s = 600
+max_age = "600s"
 include_subdomains = true
 "#;
         let config = Config::from_toml(text).expect("parses");
@@ -2123,7 +2123,7 @@ default_backend = "app"
 [backends.app]
 kind = "embedded_language"
 module = "module.so"
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 1
 "#;
         let config = Config::from_toml(text).expect("parses");
@@ -2180,7 +2180,7 @@ default_backend = "app"
 [backends.app]
 kind = "embedded_language"
 module = "module.so"
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 1
 {mode}
 ini = """
@@ -2230,7 +2230,7 @@ default_backend = "app"
 [backends.app]
 kind = "embedded_language"
 module = "module.so"
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 1
 ini = """
 opcache.enable={enable}

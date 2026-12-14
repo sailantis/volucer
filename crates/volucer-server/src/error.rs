@@ -127,7 +127,7 @@ pub enum ServerError {
     /// *well-formed* and refused: a front-end has to answer `413`, which a protocol error cannot
     /// mean, and a client that sent a large upload must be told exactly that. It is also not a
     /// [`ServerError::AllBusy`]: nothing was attempted, so retrying the same body changes nothing.
-    #[error("the request body exceeds the {limit} byte limit (server.max_body_bytes)")]
+    #[error("the request body exceeds the {limit} byte limit (server.max_body)")]
     BodyTooLarge { limit: usize },
 
     #[error(transparent)]

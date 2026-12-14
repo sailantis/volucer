@@ -444,7 +444,7 @@ fn attach_config(relay: String, workers: u32, max_requests: Option<u64>) -> Atta
         // workspace sets: the counters it fills are read once at shutdown, and these
         // tests assert on throughput and pids rather than on wait figures.
         measure_wait: false,
-        idle_ping_ms: None,
+        idle_ping: None,
         services: Vec::new(),
         grpc_services: Vec::new(),
         grpc_serve_any: false,
@@ -453,13 +453,13 @@ fn attach_config(relay: String, workers: u32, max_requests: Option<u64>) -> Atta
         // The supervision keys are absent on purpose: these tests drive a supervisor the *test*
         // started, so volucer owns nothing about it, and a sweep on this pool is expected to report
         // `unmanaged`. `supervisor_from` is what starts the far side.
-        request_timeout_ms: None,
+        request_timeout: None,
         command: None,
         working_dir: None,
         env: Default::default(),
-        ready_timeout_ms: None,
+        ready_timeout: None,
         restart_limit: None,
-        restart_backoff_ms: None,
+        restart_backoff: None,
         strip_headers: Vec::new(),
     }
 }

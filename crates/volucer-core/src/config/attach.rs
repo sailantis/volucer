@@ -94,7 +94,7 @@ pub struct ExternalConfig {
     /// takes longer than any per-request figure, so what this measures on that path is "the
     /// backend stopped producing", one read at a time — the same rule the other two kinds follow.
     #[serde(default)]
-    pub request_timeout_ms: Option<u64>,
+    pub request_timeout: Option<TimeSpan>,
 
     /// A command that reloads the server this backend points at, for a roll.
     ///
@@ -129,7 +129,7 @@ pub struct ExternalConfig {
     /// a legitimate application. `0` is refused for the reason every other timeout in this file is —
     /// it would be "wait for ever" spelled as a number.
     #[serde(default)]
-    pub reload_timeout_ms: Option<u64>,
+    pub reload_timeout: Option<TimeSpan>,
 
     /// Which control namespaces this backend's application may call over `[rpc]`.
     ///
@@ -167,14 +167,14 @@ impl ExternalConfig {
         &self,
         backend: &str,
     ) -> std::result::Result<std::time::Duration, String> {
-        match self.request_timeout_ms {
+        match self.request_timeout {
             None => Ok(std::time::Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)),
-            Some(0) => Err(format!(
-                "backends.{backend}: request_timeout_ms = 0 would give a request no deadline at \
-                 all, so one hung request could hold a connection for ever; write the number of \
-                 milliseconds you mean instead"
+            Some(timeout) if timeout.is_zero() => Err(format!(
+                "backends.{backend}: request_timeout = {timeout} would give a request no deadline \
+                 at all, so one hung request could hold a connection for ever; write a span such \
+                 as \"30s\" instead"
             )),
-            Some(millis) => Ok(std::time::Duration::from_millis(millis)),
+            Some(timeout) => Ok(timeout.as_duration()),
         }
     }
 
@@ -186,14 +186,14 @@ impl ExternalConfig {
         &self,
         backend: &str,
     ) -> std::result::Result<std::time::Duration, String> {
-        match self.reload_timeout_ms {
+        match self.reload_timeout {
             None => Ok(std::time::Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)),
-            Some(0) => Err(format!(
-                "backends.{backend}: reload_timeout_ms = 0 would give the reload command no \
-                 deadline, so a reload that hangs would hold every later sweep; write the number of \
-                 milliseconds you mean instead"
+            Some(timeout) if timeout.is_zero() => Err(format!(
+                "backends.{backend}: reload_timeout = {timeout} would give the reload command no \
+                 deadline, so a reload that hangs would hold every later sweep; write a span such \
+                 as \"30s\" instead"
             )),
-            Some(millis) => Ok(std::time::Duration::from_millis(millis)),
+            Some(timeout) => Ok(timeout.as_duration()),
         }
     }
 }
@@ -272,7 +272,7 @@ pub struct AttachConfig {
     /// whose attached application legitimately takes longer than thirty seconds had no knob at
     /// all.
     #[serde(default)]
-    pub request_timeout_ms: Option<u64>,
+    pub request_timeout: Option<TimeSpan>,
 
     /// The command that starts the master these workers are forked from.
     ///
@@ -319,7 +319,7 @@ pub struct AttachConfig {
     /// framework boot and short enough that a command which cannot start is reported while an
     /// operator is still watching.
     #[serde(default)]
-    pub ready_timeout_ms: Option<u64>,
+    pub ready_timeout: Option<TimeSpan>,
 
     /// How many consecutive failed starts of the master are tolerated before it is given up on.
     ///
@@ -337,9 +337,9 @@ pub struct AttachConfig {
     /// Refused without [`Self::command`]. Doubles per consecutive attempt up to a cap, as
     /// [`UpstreamConfig::restart_backoff_ms`] does.
     ///
-    /// [`UpstreamConfig::restart_backoff_ms`]: UpstreamConfig::restart_backoff_ms
+    /// [`UpstreamConfig::restart_backoff_ms`]: UpstreamConfig::restart_backoff
     #[serde(default)]
-    pub restart_backoff_ms: Option<u64>,
+    pub restart_backoff: Option<TimeSpan>,
 
     /// Whether the per-frame `crc32c` is verified. Defaults to required, as for a `worker`.
     #[serde(default)]
@@ -369,7 +369,7 @@ pub struct AttachConfig {
     ///
     /// [`HelloAck::answers_ping`]: volucer_worker::HelloAck::answers_ping
     #[serde(default)]
-    pub idle_ping_ms: Option<u64>,
+    pub idle_ping: Option<TimeSpan>,
 
     /// Which control namespaces the attached workers may call.
     ///
@@ -456,14 +456,14 @@ impl AttachConfig {
         &self,
         backend: &str,
     ) -> std::result::Result<std::time::Duration, String> {
-        match self.request_timeout_ms {
+        match self.request_timeout {
             None => Ok(std::time::Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)),
-            Some(0) => Err(format!(
-                "backends.{backend}.request_timeout_ms = 0 would give a request no deadline at \
-                 all, so one hung request could hold a slot for ever; write the number of \
-                 milliseconds you mean instead"
+            Some(timeout) if timeout.is_zero() => Err(format!(
+                "backends.{backend}.request_timeout = {timeout} would give a request no deadline \
+                 at all, so one hung request could hold a slot for ever; write a span such as \
+                 \"30s\" instead"
             )),
-            Some(millis) => Ok(std::time::Duration::from_millis(millis)),
+            Some(timeout) => Ok(timeout.as_duration()),
         }
     }
 
@@ -474,7 +474,10 @@ impl AttachConfig {
     /// warm-up — and because it is also the bound on how long a command that cannot start is
     /// allowed to look like one that is starting.
     pub fn ready_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.ready_timeout_ms.unwrap_or(DEFAULT_ATTACH_READY_MS))
+        self.ready_timeout.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_ATTACH_READY_MS),
+            TimeSpan::as_duration,
+        )
     }
 
     /// Whether volucer starts the master, and may therefore hand over to a successor.
@@ -498,18 +501,20 @@ impl AttachConfig {
         // connection and its slot for ever, and on this backend nothing else can take them back.
         // The same rule and the same wording as `ExternalConfig::request_timeout`, because an
         // operator moving a deployment between the two should not have to learn a second answer.
-        if self.request_timeout_ms == Some(0) {
+        if self.request_timeout.is_some_and(TimeSpan::is_zero) {
             return Err(format!(
-                "backends.{backend}.request_timeout_ms = 0 would give a request no deadline at \
-                 all, so one hung request could hold a slot for ever; write the number of \
-                 milliseconds you mean instead"
+                "backends.{backend}.request_timeout = {} would give a request no deadline at \
+                 all, so one hung request could hold a slot for ever; write a span such as \"30s\" \
+                 instead",
+                self.request_timeout.expect("just checked")
             ));
         }
-        if let Some(0) = self.ready_timeout_ms {
+        if self.ready_timeout.is_some_and(TimeSpan::is_zero) {
             return Err(format!(
-                "backends.{backend}.ready_timeout_ms = 0 would give a starting master no time to \
+                "backends.{backend}.ready_timeout = {} would give a starting master no time to \
                  bind its relay, so every sweep would report a failure it could not have waited \
-                 out; write the number of milliseconds you mean"
+                 out; write a span such as \"15s\"",
+                self.ready_timeout.expect("just checked")
             ));
         }
         // Absent means "nothing to split", so an empty command is not silently the same as no
@@ -557,9 +562,9 @@ impl AttachConfig {
         for (key, present) in [
             ("working_dir", self.working_dir.is_some()),
             ("env", !self.env.is_empty()),
-            ("ready_timeout_ms", self.ready_timeout_ms.is_some()),
+            ("ready_timeout_ms", self.ready_timeout.is_some()),
             ("restart_limit", self.restart_limit.is_some()),
-            ("restart_backoff_ms", self.restart_backoff_ms.is_some()),
+            ("restart_backoff_ms", self.restart_backoff.is_some()),
         ] {
             if present && self.command.is_none() {
                 return Err(format!(

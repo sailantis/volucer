@@ -15,7 +15,7 @@ fn static_files_are_on_unless_a_deployment_says_otherwise() {
     // what changed is only the answer for a path that names a real, non-script file.
     assert_eq!(statics.dotfiles, Dotfiles::Deny);
     assert!(statics.directory_index);
-    assert_eq!(statics.max_multirange_bytes, 1024 * 1024);
+    assert_eq!(statics.max_multirange.as_u64(), 1024 * 1024);
 
     // And turning it off is one key.
     let off = Config::from_toml("[server]\nhttp = \"127.0.0.1:8080\"\nstatic_files = false\n")
@@ -59,7 +59,7 @@ precompressed = true
 directory_index = false
 dotfiles = "allow"
 cache_control = "public, max-age=31536000, immutable"
-max_multirange_bytes = 4096
+max_multirange = 4096
 "#;
     let config = Config::from_toml(text).expect("config parses");
     config.validate().expect("config validates");
@@ -70,7 +70,7 @@ max_multirange_bytes = 4096
     assert!(!statics.directory_index);
     assert_eq!(statics.dotfiles, Dotfiles::Allow);
     assert_eq!(statics.cache_control, "public, max-age=31536000, immutable");
-    assert_eq!(statics.max_multirange_bytes, 4096);
+    assert_eq!(statics.max_multirange.as_u64(), 4096);
 }
 
 #[test]
@@ -104,11 +104,11 @@ cache_control = "  "
 http = "127.0.0.1:8080"
 [server.static_files]
 enabled = true
-max_multirange_bytes = 0
+max_multirange = 0
 "#;
     let config = Config::from_toml(text).expect("config parses");
     let err = config.validate().expect_err("must fail");
-    assert!(err.to_string().contains("max_multirange_bytes"), "{err}");
+    assert!(err.to_string().contains("max_multirange"), "{err}");
 }
 
 #[test]
@@ -127,7 +127,7 @@ http = "127.0.0.1:8080"
     let text = r#"
 [server]
 http = "127.0.0.1:8080"
-max_body_bytes = 1048576
+max_body = 1048576
 "#;
     let config = Config::from_toml(text).expect("config parses");
     assert_eq!(config.server.max_body_bytes(), 1_048_576);
@@ -142,11 +142,11 @@ fn a_zero_body_limit_is_refused_rather_than_read_as_unlimited() {
     let text = r#"
 [server]
 http = "127.0.0.1:8080"
-max_body_bytes = 0
+max_body = 0
 "#;
     let config = Config::from_toml(text).expect("config parses");
     let err = config.validate().expect_err("must fail");
-    assert!(err.to_string().contains("max_body_bytes"), "{err}");
+    assert!(err.to_string().contains("max_body"), "{err}");
     assert!(err.to_string().contains("32 MiB"), "{err}");
 }
 
@@ -184,7 +184,7 @@ fn a_stated_rate_limit_resolves_its_defaults() {
 http = "127.0.0.1:8080"
 [server.rate_limit]
 rate = 60
-interval_ms = 60000
+interval = "1m"
 "#;
     let config = Config::from_toml(text).expect("config parses");
     config.validate().expect("valid");
@@ -511,7 +511,7 @@ http = "127.0.0.1:8080"
     let text = r#"
 [server]
 http = "127.0.0.1:8080"
-shutdown_timeout_ms = 2500
+shutdown_timeout = "2500ms"
 "#;
     let config = Config::from_toml(text).expect("config parses");
     assert_eq!(
@@ -523,7 +523,7 @@ shutdown_timeout_ms = 2500
 
 /// Zero is *accepted* here, unlike every other limit — it is the deliberate "do not wait" opt-out.
 ///
-/// The distinction from `max_body_bytes = 0` is worth pinning: a zero body limit is never what was
+/// The distinction from `max_body = 0` is worth pinning: a zero body limit is never what was
 /// meant, whereas a zero drain budget is a deployment saying it would rather recycle instantly than
 /// hold a supervisor for thirty seconds. A validator that refused it would take away the only way to
 /// express that.
@@ -532,7 +532,7 @@ fn a_zero_shutdown_budget_is_accepted_as_do_not_wait() {
     let text = r#"
 [server]
 http = "127.0.0.1:8080"
-shutdown_timeout_ms = 0
+shutdown_timeout = "0s"
 "#;
     let config = Config::from_toml(text).expect("config parses");
     config

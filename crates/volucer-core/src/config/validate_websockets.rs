@@ -102,21 +102,22 @@ impl Config {
                      hold"
                 )));
             }
-            if websocket.max_frame_bytes == 0 {
+            if websocket.max_frame.is_zero() {
                 return Err(Error::Config(format!(
-                    "{at}.max_frame_bytes is 0, which would refuse every frame including a close; \
-                     set the largest message this endpoint accepts"
+                    "{at}.max_frame is {}, which would refuse every frame including a close; \
+                     set the largest message this endpoint accepts",
+                    websocket.max_frame
                 )));
             }
-            if websocket.max_message_bytes < websocket.max_frame_bytes {
+            if websocket.max_message < websocket.max_frame {
                 // Legal but almost certainly a mistake: a message limit below the frame limit means a
                 // single frame at the frame limit is refused, so the frame limit can never be reached
                 // and the operator has written two numbers that say one thing.
                 return Err(Error::Config(format!(
-                    "{at}.max_message_bytes is {} and max_frame_bytes is {}; a message limit below \
+                    "{at}.max_message is {} and max_frame is {}; a message limit below \
                      the frame limit means a single frame at the frame limit is always refused, so the \
                      frame limit can never be used. Raise the message limit to at least the frame limit",
-                    websocket.max_message_bytes, websocket.max_frame_bytes
+                    websocket.max_message, websocket.max_frame
                 )));
             }
             if websocket.outbound_queue == 0 {
@@ -419,8 +420,8 @@ max_connections = 0"#,
         let message = refusal(&config_text(
             r#"path = "/ws"
 backend = "app"
-max_frame_bytes = 4096
-max_message_bytes = 1024"#,
+max_frame = 4096
+max_message = 1024"#,
         ));
         assert!(message.contains("always refused"), "{message}");
     }

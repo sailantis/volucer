@@ -462,9 +462,9 @@ endpoint = "http://127.0.0.1:4318"
         .expect("a minimal telemetry table is valid");
     let telemetry = config.telemetry.expect("present");
     assert_eq!(telemetry.service_name, "volucer");
-    assert_eq!(telemetry.timeout_ms, 10_000);
+    assert_eq!(telemetry.timeout.as_millis(), 10_000);
     assert_eq!(telemetry.batch_size, 512);
-    assert_eq!(telemetry.interval_ms, 5_000);
+    assert_eq!(telemetry.interval.as_millis(), 5_000);
     assert!(telemetry.headers.is_empty());
 }
 
@@ -529,12 +529,12 @@ fn rejects_telemetry_settings_that_cannot_work() {
     let base =
         "[server]\nhttp = \"127.0.0.1:8080\"\n[telemetry]\nendpoint = \"http://127.0.0.1:4318\"\n";
 
-    let text = format!("{base}timeout_ms = 0\n");
+    let text = format!("{base}timeout = \"0s\"\n");
     let err = Config::from_toml(&text)
         .expect("config parses")
         .validate()
         .expect_err("a zero deadline must be refused");
-    assert!(err.to_string().contains("timeout_ms"), "{err}");
+    assert!(err.to_string().contains("telemetry.timeout"), "{err}");
 
     let text = format!("{base}batch_size = 0\n");
     let err = Config::from_toml(&text)
@@ -686,22 +686,22 @@ fn a_request_timeout_is_configurable_per_backend_and_zero_is_refused() {
     ] {
         let text = format!(
             "[server]\nhttp = \"127.0.0.1:8080\"\ndefault_backend = \"app\"\n\n{table}\n\
-             request_timeout_ms = 60000\n"
+             request_timeout = \"60s\"\n"
         );
         let config = Config::from_toml(&text).expect("parses");
         config.validate().expect("a long deadline is legal");
         let timeout = match &config.backends["app"] {
-            BackendConfig::Worker(w) => w.request_timeout_ms,
-            BackendConfig::SpawnCgi(c) => c.request_timeout_ms,
+            BackendConfig::Worker(w) => w.request_timeout,
+            BackendConfig::SpawnCgi(c) => c.request_timeout,
             other => panic!("{other:?}"),
         };
-        assert_eq!(timeout, Some(60_000), "{kind}");
+        assert_eq!(timeout.map(TimeSpan::as_millis), Some(60_000), "{kind}");
 
-        let text = text.replace("request_timeout_ms = 60000", "request_timeout_ms = 0");
+        let text = text.replace("request_timeout = \"60s\"", "request_timeout = \"0s\"");
         let config = Config::from_toml(&text).expect("parses");
         let err = config.validate().expect_err("0 must be refused");
         assert!(
-            err.to_string().contains("request_timeout_ms = 0"),
+            err.to_string().contains("request_timeout"),
             "the refusal has to name the key: {kind}: {err}"
         );
     }

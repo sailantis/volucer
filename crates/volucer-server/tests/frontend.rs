@@ -128,7 +128,7 @@ fn chain(root: &Path, binary: &Path, base_port: u16) -> Dispatcher {
                 base_port,
                 socket: None,
                 max_requests: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 children: 0,
                 concurrency: 0,
                 working_dir: None,
@@ -136,7 +136,7 @@ fn chain(root: &Path, binary: &Path, base_port: u16) -> Dispatcher {
                 legacy_capacity: None,
                 services: Vec::new(),
                 overlap_slots: None,
-                drain_timeout_ms: None,
+                drain_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )]
@@ -271,10 +271,10 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
     let socket_of = |port: u16| volucer_core::config::ExternalConfig {
         socket: format!("127.0.0.1:{port}"),
         max_connections: None,
-        request_timeout_ms: None,
+        request_timeout: None,
         services: Vec::new(),
         reload: None,
-        reload_timeout_ms: None,
+        reload_timeout: None,
         strip_headers: Vec::new(),
     };
     let config = Config {
@@ -566,10 +566,10 @@ fn a_backend_failure_becomes_a_502_rather_than_a_broken_connection() {
             BackendConfig::External(volucer_core::config::ExternalConfig {
                 socket: "127.0.0.1:1".to_string(),
                 max_connections: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 services: Vec::new(),
                 reload: None,
-                reload_timeout_ms: None,
+                reload_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )]
@@ -768,7 +768,7 @@ fn a_body_over_server_max_body_bytes_is_a_413_over_a_real_connection() {
     let config = Config {
         server: ServerConfig {
             fastcgi: Some("127.0.0.1:0".to_string()),
-            max_body_bytes: Some(16),
+            max_body: Some(volucer_core::ByteSize::from_bytes(16)),
             default_backend: Some("dead".to_string()),
             ..Default::default()
         },
@@ -777,10 +777,10 @@ fn a_body_over_server_max_body_bytes_is_a_413_over_a_real_connection() {
             BackendConfig::External(volucer_core::config::ExternalConfig {
                 socket: "127.0.0.1:1".to_string(),
                 max_connections: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 services: Vec::new(),
                 reload: None,
-                reload_timeout_ms: None,
+                reload_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )]
@@ -858,7 +858,7 @@ fn a_body_over_server_max_body_bytes_is_a_413_over_a_real_connection() {
     let text = String::from_utf8_lossy(&answer);
     assert!(text.contains("Status: 413 Content Too Large"), "{text}");
     assert!(
-        text.contains("max_body_bytes"),
+        text.contains("max_body"),
         "the message must name the key: {text}"
     );
     assert!(
@@ -1052,7 +1052,7 @@ document_root = {root:?}
 [[server.routes]]
 path_prefix = "/api"
 backend = "unreachable"
-rate_limit = {{ rate = 1, interval_ms = 3600000, key = "ip" }}
+rate_limit = {{ rate = 1, interval = "1h", key = "ip" }}
 "#,
         root = root.to_string_lossy(),
     );
@@ -1248,7 +1248,7 @@ path = "access.log"
 [backends.unreachable]
 kind = "external"
 socket = "127.0.0.1:1"
-request_timeout_ms = 1
+request_timeout = "1ms"
 "#,
         root = root.to_string_lossy(),
     );
@@ -1568,7 +1568,7 @@ fn fastcgi_round_trip_with_trace(
                 base_port: free_port_run(1).expect("a free port for the pool"),
                 socket: None,
                 max_requests: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 children: 0,
                 concurrency: 0,
                 working_dir: None,
@@ -1576,7 +1576,7 @@ fn fastcgi_round_trip_with_trace(
                 legacy_capacity: None,
                 services: Vec::new(),
                 overlap_slots: None,
-                drain_timeout_ms: None,
+                drain_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )]
@@ -1803,7 +1803,7 @@ fn fastcgi_rpc_body(granted: bool) -> Option<String> {
             base_port: port,
             socket: None,
             max_requests: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             children: 0,
             concurrency: 0,
             working_dir: None,
@@ -1811,7 +1811,7 @@ fn fastcgi_rpc_body(granted: bool) -> Option<String> {
             legacy_capacity: None,
             services,
             overlap_slots: None,
-            drain_timeout_ms: None,
+            drain_timeout: None,
             strip_headers: Vec::new(),
         })
     };
@@ -1846,8 +1846,8 @@ fn fastcgi_rpc_body(granted: bool) -> Option<String> {
         rpc: Some(volucer_core::config::RpcConfig {
             listen: "127.0.0.1:6001".to_string(),
             max_connections: None,
-            idle_timeout_seconds: 300,
-            call_timeout_seconds: 10,
+            idle_timeout: volucer_core::TimeSpan::from_secs(300),
+            call_timeout: volucer_core::TimeSpan::from_secs(10),
         }),
         ..volucer_core::config::Config::default()
     };
@@ -2282,11 +2282,11 @@ fn a_workers_streamed_response_is_re_framed_as_separate_records() {
     let worker = WorkerConfig {
         command: format!("php \"{}\"", script.display()),
         workers: 1,
-        memory_limit_mb: None,
+        memory_limit: None,
         max_requests: None,
         working_dir: None,
-        request_timeout_ms: None,
-        idle_ping_ms: None,
+        request_timeout: None,
+        idle_ping: None,
         env: Default::default(),
         checksum: Default::default(),
         services: Vec::new(),
@@ -2306,7 +2306,7 @@ fn a_workers_streamed_response_is_re_framed_as_separate_records() {
         server: ServerConfig {
             default_backend: Some("app".to_string()),
             // One byte, so the policy relays whatever the worker streams.
-            stream_threshold_bytes: Some(1),
+            stream_threshold: Some(volucer_core::ByteSize::from_bytes(1)),
             ..Default::default()
         },
         ..Config::default()

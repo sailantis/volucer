@@ -192,7 +192,7 @@ pub struct SpawnCgiConfig {
     /// seconds, so a request that legitimately takes longer could not be served at all. `0` is
     /// refused rather than read as "no limit".
     #[serde(default)]
-    pub request_timeout_ms: Option<u64>,
+    pub request_timeout: Option<TimeSpan>,
 
     /// How many slots may have a replacement running beside them during a roll. **One by default.**
     ///
@@ -217,7 +217,7 @@ pub struct SpawnCgiConfig {
     /// past `request_timeout_ms` still holds the slot — so that a stuck request costs one slot's
     /// replacement rather than stalling the sweep for ever. Defaults to `request_timeout_ms`.
     #[serde(default)]
-    pub drain_timeout_ms: Option<u64>,
+    pub drain_timeout: Option<TimeSpan>,
 
     /// Working directory for each started process.
     ///

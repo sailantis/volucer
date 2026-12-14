@@ -74,8 +74,8 @@ impl Running {
         let config = volucer_core::config::RpcConfig {
             listen: config.to_string(),
             max_connections: None,
-            idle_timeout_seconds: 30,
-            call_timeout_seconds: 5,
+            idle_timeout: volucer_core::TimeSpan::from_secs(30),
+            call_timeout: volucer_core::TimeSpan::from_secs(5),
         };
         let listener = Arc::new(RpcListener::bind(&config, grants).expect("the listener binds"));
         let address = listener
@@ -396,8 +396,8 @@ fn an_idle_connection_is_closed_rather_than_held_for_ever() {
     let config = volucer_core::config::RpcConfig {
         listen: "127.0.0.1:0".to_string(),
         max_connections: None,
-        idle_timeout_seconds: 1,
-        call_timeout_seconds: 5,
+        idle_timeout: volucer_core::TimeSpan::from_secs(1),
+        call_timeout: volucer_core::TimeSpan::from_secs(5),
     };
     let listener =
         Arc::new(RpcListener::bind(&config, grants(&[("app", &["echo"])])).expect("binds"));

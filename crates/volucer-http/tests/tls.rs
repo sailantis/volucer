@@ -668,7 +668,7 @@ key = "certs/server.key"
 plain = true
 
 [server.hsts]
-max_age_s = 600
+max_age = "600s"
 include_subdomains = true
 "#,
         cert.dir().display()
@@ -713,7 +713,7 @@ certificate = "certs/server.crt"
 key = "certs/server.key"
 
 [server.hsts]
-max_age_s = 600
+max_age = "600s"
 "#,
         cert.dir().display()
     );

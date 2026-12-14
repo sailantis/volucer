@@ -157,19 +157,19 @@ fn attach_with_relay(relay: Option<&str>) -> AttachConfig {
         max_requests: None,
         checksum: Default::default(),
         measure_wait: false,
-        idle_ping_ms: None,
+        idle_ping: None,
         services: Vec::new(),
         grpc_services: Vec::new(),
         grpc_serve_any: false,
         grpc_proto: Vec::new(),
         grpc_proto_services: Vec::new(),
-        request_timeout_ms: None,
+        request_timeout: None,
         command: None,
         working_dir: None,
         env: Default::default(),
-        ready_timeout_ms: None,
+        ready_timeout: None,
         restart_limit: None,
-        restart_backoff_ms: None,
+        restart_backoff: None,
         strip_headers: Vec::new(),
     }
 }
@@ -251,7 +251,7 @@ socket = "127.0.0.1:9000"
 
     let default = external(plain);
     assert_eq!(
-        None, default.request_timeout_ms,
+        None, default.request_timeout,
         "absent must read as absent, so the constant is what applies"
     );
     assert_eq!(
@@ -262,7 +262,7 @@ socket = "127.0.0.1:9000"
 
     let stated = external(&plain.replace(
         r#"socket = "127.0.0.1:9000""#,
-        "socket = \"127.0.0.1:9000\"\nrequest_timeout_ms = 2500",
+        "socket = \"127.0.0.1:9000\"\nrequest_timeout = \"2500ms\"",
     ));
     assert_eq!(
         std::time::Duration::from_millis(2500),
@@ -273,7 +273,7 @@ socket = "127.0.0.1:9000"
 
     let zero = plain.replace(
         r#"socket = "127.0.0.1:9000""#,
-        "socket = \"127.0.0.1:9000\"\nrequest_timeout_ms = 0",
+        "socket = \"127.0.0.1:9000\"\nrequest_timeout = \"0s\"",
     );
     let err = Config::from_toml(&zero)
         .expect("the file parses; the value is what is wrong")
@@ -281,7 +281,7 @@ socket = "127.0.0.1:9000"
         .expect_err("a deadline of zero must not validate");
     let message = err.to_string();
     assert!(
-        message.contains("backends.app") && message.contains("request_timeout_ms = 0"),
+        message.contains("backends.app") && message.contains("request_timeout"),
         "the message names the key and its value: {message}"
     );
     // The noun is the connection, not the slot: this backend has no slot of its own to hold, and a
@@ -320,9 +320,9 @@ workers = 4
 
     for (key, value) in [
         ("working_dir", "\"/srv/app\""),
-        ("ready_timeout_ms", "15000"),
+        ("ready_timeout", "\"15s\""),
         ("restart_limit", "3"),
-        ("restart_backoff_ms", "500"),
+        ("restart_backoff", "\"500ms\""),
         ("env", "{ APP_ENV = \"production\" }"),
     ] {
         let text = format!("{base}\n{key} = {value}\n");
@@ -345,7 +345,7 @@ workers = 4
     // about the combination rather than about the keys.
     let supervised = format!(
         "{base}\ncommand = \"php /srv/app/supervisor.php\"\nworking_dir = \"/srv/app\"\n\
-         ready_timeout_ms = 15000\nrestart_limit = 3\n"
+         ready_timeout = \"15s\"\nrestart_limit = 3\n"
     );
     let config = Config::from_toml(&supervised).expect("a supervised master parses");
     config
@@ -395,7 +395,7 @@ workers = 2
     };
     assert_eq!(
         Some(&None),
-        Some(&attach.request_timeout_ms),
+        Some(&attach.request_timeout),
         "absent must stay absent, so a later default change is not silently overridden"
     );
     assert_eq!(
@@ -404,7 +404,7 @@ workers = 2
         "and it resolves to the shared thirty seconds"
     );
 
-    let written = format!("{base}\nrequest_timeout_ms = 120000\n");
+    let written = format!("{base}\nrequest_timeout = \"120s\"\n");
     let config = Config::from_toml(&written).expect("a long deadline parses");
     config.validate().expect("a long deadline is legal");
     let attach = match config.backends.get("app") {
@@ -419,14 +419,14 @@ workers = 2
         "a slow attached endpoint gets the deadline it asked for"
     );
 
-    let zero = format!("{base}\nrequest_timeout_ms = 0\n");
+    let zero = format!("{base}\nrequest_timeout = \"0s\"\n");
     let err = Config::from_toml(&zero)
         .expect("the file parses; the value is what is wrong")
         .validate()
         .expect_err("no deadline must not validate");
     let message = err.to_string();
     assert!(
-        message.contains("request_timeout_ms"),
+        message.contains("request_timeout"),
         "the refusal names the key: {message}"
     );
     assert!(

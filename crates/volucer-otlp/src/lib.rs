@@ -148,9 +148,9 @@ impl Exporter {
             origin,
             resource: Resource::new(config.service_name.clone()),
             headers: config.headers.clone(),
-            timeout: Duration::from_millis(config.timeout_ms),
+            timeout: config.timeout.as_duration(),
             batch_size: config.batch_size,
-            interval: Duration::from_millis(config.interval_ms),
+            interval: config.interval.as_duration(),
         };
 
         let thread = {
@@ -498,9 +498,9 @@ mod tests {
             endpoint: endpoint.to_string(),
             service_name: "test".to_string(),
             headers: BTreeMap::new(),
-            timeout_ms: 1_000,
+            timeout: volucer_core::TimeSpan::from_secs(1),
             batch_size: 8,
-            interval_ms: 50,
+            interval: volucer_core::TimeSpan::from_millis(50),
             sample: volucer_core::config::SampleMode::ParentBased,
             sample_ratio: None,
         }

@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use volucer_core::config::{
-    OriginSpec, UpstreamConfig, UpstreamRestart, UPSTREAM_RESTART_BACKOFF_CAP_MS,
+    OriginSpec, UpstreamConfig, UpstreamRestart, UPSTREAM_RESTART_BACKOFF_CAP,
 };
 use volucer_core::program::{resolve_program, split_command};
 use volucer_fcgi::Endpoint;
@@ -116,7 +116,7 @@ impl Policy {
         let millis = self
             .backoff_ms
             .saturating_mul(1u64 << shift)
-            .min(UPSTREAM_RESTART_BACKOFF_CAP_MS);
+            .min(UPSTREAM_RESTART_BACKOFF_CAP.as_millis());
         Duration::from_millis(millis)
     }
 
@@ -287,8 +287,8 @@ impl Supervisor {
             policy: Policy {
                 restart: config.restart_policy(),
                 limit: config.restart_limit,
-                backoff_ms: config.restart_backoff_ms,
-                ready_timeout: Duration::from_millis(config.ready_timeout_ms),
+                backoff_ms: config.restart_backoff.as_millis(),
+                ready_timeout: config.ready_timeout.as_duration(),
             },
             stopping: AtomicBool::new(false),
             name: name.to_string(),
@@ -794,7 +794,7 @@ mod tests {
         // lifecycle guard is a no-op, so without the explicit kill the `sleep` outlives the test.
         let port = free_port();
         let mut config = config(sleeper());
-        config.ready_timeout_ms = 400;
+        config.ready_timeout = volucer_core::TimeSpan::from_millis(400);
         let err = Supervisor::start("app", &config, &origin(port)).unwrap_err();
         assert!(matches!(err, ServerError::StartupTimeout { .. }), "{err}");
 
@@ -844,7 +844,7 @@ mod tests {
         // transient failure into an outage nobody attributes to it.
         assert_eq!(
             policy.backoff(30),
-            Duration::from_millis(UPSTREAM_RESTART_BACKOFF_CAP_MS)
+            UPSTREAM_RESTART_BACKOFF_CAP.as_duration()
         );
     }
 

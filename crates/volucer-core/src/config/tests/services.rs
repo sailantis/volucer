@@ -230,9 +230,9 @@ driver = "memory"
 
     with_pool("").expect("a command and nothing else is the whole configuration");
 
-    let err = with_pool("job_lease_seconds = 0").expect_err("a zero lease is a job for everybody");
+    let err = with_pool("job_lease = \"0s\"").expect_err("a zero lease is a job for everybody");
     let message = err.to_string();
-    assert!(message.contains("job_lease_seconds"), "{message}");
+    assert!(message.contains("job_lease"), "{message}");
     assert!(
         message.contains("every consumer"),
         "and say what it would do rather than only that it is wrong: {message}"
@@ -345,7 +345,7 @@ driver = "memory"
 }
 
 /// A Redis pipeline is checked for the same things a Redis lock and a Redis KV storage are, and the
-/// `read_timeout_ms = 0` case is the one that is this driver's own.
+/// `read_timeout = "0s"` case is the one that is this driver's own.
 ///
 /// A zero here would make every reserve time out the instant it was sent — a consumer that reports a
 /// backend failure on every poll and never consumes anything, with a configuration that validates.
@@ -370,11 +370,11 @@ url = "redis://127.0.0.1:6379"
     };
 
     with("").expect("a URL and nothing else is the whole configuration");
-    with("pool_size = 4\nread_timeout_ms = 250")
+    with("pool_size = 4\nread_timeout = \"250ms\"")
         .expect("and both optional keys are read rather than ignored");
 
-    let err = with("read_timeout_ms = 0").expect_err("a zero deadline is not a deadline");
-    assert!(err.to_string().contains("read_timeout_ms"), "{err}");
+    let err = with("read_timeout = \"0s\"").expect_err("a zero deadline is not a deadline");
+    assert!(err.to_string().contains("read_timeout"), "{err}");
 
     // A misspelled driver is refused by name rather than read as the default. Written as its own
     // document because TOML forbids a duplicate key, and `with` already writes `driver`.
@@ -434,12 +434,12 @@ url = "{url}"
         .expect("a plaintext URL with no credential is the ordinary local case");
     with("amqps://guest:guest@broker.example.com:5671", "")
         .expect("and a credential over TLS is fine");
-    with("amqp://127.0.0.1:5672", "read_timeout_ms = 250")
+    with("amqp://127.0.0.1:5672", "read_timeout = \"250ms\"")
         .expect("the deadline is read rather than ignored");
 
-    let err = with("amqps://broker:5671", "read_timeout_ms = 0")
+    let err = with("amqps://broker:5671", "read_timeout = \"0s\"")
         .expect_err("a zero deadline is not a deadline");
-    assert!(err.to_string().contains("read_timeout_ms"), "{err}");
+    assert!(err.to_string().contains("read_timeout"), "{err}");
 
     let err = with("http://127.0.0.1:5672", "").expect_err("that is not an AMQP URL");
     assert!(err.to_string().contains("amqp://"), "{err}");

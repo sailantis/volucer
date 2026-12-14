@@ -152,14 +152,14 @@ rate-limit bookkeeping.
 ```toml
 [server.rate_limit]
 key = "ip"            # "ip" (default), "header", or "global"
-rate = 60             # requests allowed per interval_ms
-interval_ms = 60000   # how long `rate` requests take to accrue
+rate = 60             # requests allowed per interval
+interval = "1m"   # how long `rate` requests take to accrue
 # burst = 60          # how many may be spent at once; defaults to `rate`
 # max_entries = 10000 # identities tracked before new ones are refused
 ```
 
 The limiter uses a continuously refilling token bucket. Its capacity is `burst`, and tokens
-refill at a rate determined by `rate` and `interval_ms`. Unlike a fixed-window counter, a
+refill at a rate determined by `rate` and `interval`. Unlike a fixed-window counter, a
 token bucket does not allow a client to spend two full windows' allowances on either side
 of a window boundary. `burst` defaults to `rate`, so the full configured allowance can be
 used at once and then refills over the interval.
@@ -438,9 +438,9 @@ endpoint = "http://127.0.0.1:4318"   # the collector; /v1/traces is appended
 service_name = "myapp"               # the `service.name` resource attribute
 # sample = "parent_based"            # which traces are exported — see below
 # sample_ratio = 0.1                 # only with sample = "ratio"
-# timeout_ms = 10000                 # per export request
+# timeout = "10s"                 # per export request
 # batch_size = 512
-# interval_ms = 5000                 # send a partly-filled batch after this long
+# interval = "5s"                 # send a partly-filled batch after this long
 
 [telemetry.headers]                  # for a hosted collector; redacted by `volucer check`
 "x-honeycomb-team" = "..."

@@ -523,7 +523,7 @@ fn a_compressed_response_allocates_its_compressed_size_and_not_the_original() {
     let compression = volucer_core::config::CompressionSetting {
         enabled: true,
         encodings: vec!["gzip".to_string()],
-        min_length: Some(0),
+        min: Some(volucer_core::ByteSize::from_bytes(0)),
         level: 1,
     };
 

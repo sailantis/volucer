@@ -229,10 +229,10 @@ fn validate_hsts(name: &str, site: &SiteConfig, server: &ServerConfig) -> Result
         .as_ref()
         .filter(|global| global.is_enabled())
         .and_then(|global| global.resolved(None));
-    if hsts.max_age_s.is_none() && inherited.is_none() {
+    if hsts.max_age.is_none() && inherited.is_none() {
         return Err(Error::Config(format!(
-            "sites.{name}.hsts states no max_age_s and [server.hsts] states none either, so there \
-             is no policy to send; write max_age_s here, or add [server.hsts] with one"
+            "sites.{name}.hsts states no max_age and [server.hsts] states none either, so there \
+             is no policy to send; write max_age here, or add [server.hsts] with one"
         )));
     }
     let Some(policy) = hsts.resolved(inherited.as_ref()) else {
@@ -265,10 +265,10 @@ fn validate_hsts(name: &str, site: &SiteConfig, server: &ServerConfig) -> Result
     }
 
     if let Some(global) = &server.hsts {
-        if !global.is_enabled() && hsts.max_age_s.is_none() {
+        if !global.is_enabled() && hsts.max_age.is_none() {
             return Err(Error::Config(format!(
                 "sites.{name}.hsts is enabled but [server.hsts] is not, and this site states no \
-                 max_age_s; there is no inherited policy, so write max_age_s here"
+                 max_age_s; there is no inherited policy, so write max_age here"
             )));
         }
     }
@@ -283,7 +283,7 @@ fn validate_hsts(name: &str, site: &SiteConfig, server: &ServerConfig) -> Result
         }
         if policy.max_age_s < HstsPolicy::PRELOAD_MIN_MAX_AGE_S {
             return Err(Error::Config(format!(
-                "sites.{name}.hsts.preload is true with max_age_s = {}; the preload list requires \
+                "sites.{name}.hsts.preload is true with max_age = {}; the preload list requires \
                  at least {} (one year), and a shorter policy is rejected when the name is \
                  submitted",
                 policy.max_age_s,
@@ -294,7 +294,7 @@ fn validate_hsts(name: &str, site: &SiteConfig, server: &ServerConfig) -> Result
 
     if policy.max_age_s == 0 {
         return Err(Error::Config(format!(
-            "sites.{name}.hsts.max_age_s is 0, which in the header means \"delete this policy\"; \
+            "sites.{name}.hsts.max_age is 0, which in the header means \"delete this policy\"; \
              turn HSTS off with `enabled = false` instead of writing a zero duration"
         )));
     }

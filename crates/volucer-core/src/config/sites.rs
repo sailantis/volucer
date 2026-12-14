@@ -421,7 +421,7 @@ pub struct StaticOverrides {
     #[serde(default)]
     pub cache_control: Option<String>,
     #[serde(default)]
-    pub max_multirange_bytes: Option<u64>,
+    pub max_multirange: Option<ByteSize>,
     /// A site's own extension policy, overlaid on the server's.
     ///
     /// **Overlaid, not replaced**, unlike `[sites.x.routes]`: a site that narrows `only` must not
@@ -452,9 +452,7 @@ impl StaticOverrides {
                 .cache_control
                 .clone()
                 .unwrap_or_else(|| base.cache_control.clone()),
-            max_multirange_bytes: self
-                .max_multirange_bytes
-                .unwrap_or(base.max_multirange_bytes),
+            max_multirange: self.max_multirange.unwrap_or(base.max_multirange),
             extensions: self
                 .extensions
                 .clone()
@@ -541,7 +539,7 @@ pub struct CompressionSetting {
     /// below some size the request pays for nothing a client would notice. `volucer-http`'s own
     /// default is 1024 when this is unset.
     #[serde(default)]
-    pub min_length: Option<usize>,
+    pub min: Option<ByteSize>,
 
     /// The level handed to the encoder.
     ///
@@ -567,7 +565,7 @@ impl Default for CompressionSetting {
         Self {
             enabled: false,
             encodings: default_compression_encodings(),
-            min_length: None,
+            min: None,
             level: default_compression_level(),
         }
     }
@@ -590,7 +588,7 @@ pub struct CompressionOverrides {
 
     /// This site's minimum length.
     #[serde(default)]
-    pub min_length: Option<usize>,
+    pub min: Option<ByteSize>,
 
     /// This site's encoder level.
     #[serde(default)]
@@ -606,7 +604,7 @@ impl CompressionOverrides {
                 .encodings
                 .clone()
                 .unwrap_or_else(|| base.encodings.clone()),
-            min_length: self.min_length.or(base.min_length),
+            min: self.min.or(base.min),
             level: self.level.unwrap_or(base.level),
         }
     }
@@ -741,7 +739,7 @@ pub struct RouteConfig {
     /// [[server.routes]]
     /// path_prefix = "/api/send"
     /// backend = "app"
-    /// rate_limit = { rate = 20, interval_ms = 60000, key = "ip" }
+    /// rate_limit = { rate = 20, interval = 60000, key = "ip" }
     /// ```
     ///
     /// **Additive, and the route cannot loosen the process limit.** `[server.rate_limit]` is

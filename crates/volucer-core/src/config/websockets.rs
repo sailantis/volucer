@@ -25,6 +25,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::quantity::{ByteSize, TimeSpan};
+
 /// One WebSocket endpoint: a path, a backend, and the bounds a connection is held to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,8 +64,8 @@ pub struct WebSocketConfig {
     pub outbound_queue: usize,
 
     /// The largest single frame accepted or sent, in bytes.
-    #[serde(default = "default_max_frame_bytes")]
-    pub max_frame_bytes: usize,
+    #[serde(default = "default_max_frame")]
+    pub max_frame: ByteSize,
 
     /// The largest assembled message accepted, across all of its fragments.
     ///
@@ -71,16 +73,16 @@ pub struct WebSocketConfig {
     /// large frame is refused from its header, while a million tiny fragments are refused only by the
     /// accumulated length. A message limit smaller than the frame limit is legal and means "one frame,
     /// but not a large one".
-    #[serde(default = "default_max_message_bytes")]
-    pub max_message_bytes: usize,
+    #[serde(default = "default_max_message")]
+    pub max_message: ByteSize,
 
     /// How long a connection may be idle before the server pings it, in milliseconds. `0` disables.
     ///
     /// The ping needs no application: it is a frame this server writes itself, and the pong it waits for
     /// is what tells it a NAT did not silently drop the flow. Disabling it is for a deployment whose
     /// clients are known to answer and whose proxy keeps the connection alive.
-    #[serde(default = "default_idle_ping_ms")]
-    pub idle_ping_ms: u64,
+    #[serde(default = "default_idle_ping")]
+    pub idle_ping: TimeSpan,
 
     /// The subprotocols this endpoint speaks, in the operator's preference order.
     ///
@@ -99,9 +101,9 @@ impl Default for WebSocketConfig {
             backend: String::new(),
             max_connections: default_max_connections(),
             outbound_queue: default_outbound_queue(),
-            max_frame_bytes: default_max_frame_bytes(),
-            max_message_bytes: default_max_message_bytes(),
-            idle_ping_ms: default_idle_ping_ms(),
+            max_frame: default_max_frame(),
+            max_message: default_max_message(),
+            idle_ping: default_idle_ping(),
             subprotocols: Vec::new(),
         }
     }
@@ -115,24 +117,24 @@ fn default_outbound_queue() -> usize {
     32
 }
 
-fn default_max_frame_bytes() -> usize {
-    1024 * 1024
+fn default_max_frame() -> ByteSize {
+    ByteSize::from_bytes(1024 * 1024)
 }
 
-fn default_max_message_bytes() -> usize {
-    4 * 1024 * 1024
+fn default_max_message() -> ByteSize {
+    ByteSize::from_bytes(4 * 1024 * 1024)
 }
 
-fn default_idle_ping_ms() -> u64 {
-    30_000
+fn default_idle_ping() -> TimeSpan {
+    TimeSpan::from_secs(30)
 }
 
 impl WebSocketConfig {
     /// The framing bounds this endpoint implies.
     pub fn frame_limits(&self) -> volucer_websocket::Limits {
         volucer_websocket::Limits {
-            max_frame_bytes: self.max_frame_bytes,
-            max_message_bytes: self.max_message_bytes,
+            max_frame_bytes: self.max_frame.as_usize(),
+            max_message_bytes: self.max_message.as_usize(),
         }
     }
 
@@ -141,14 +143,14 @@ impl WebSocketConfig {
         volucer_websocket::RegistryLimits {
             max_connections: self.max_connections,
             outbound_queue: self.outbound_queue,
-            max_frame_bytes: self.max_frame_bytes,
-            max_message_bytes: self.max_message_bytes,
+            max_frame_bytes: self.max_frame.as_usize(),
+            max_message_bytes: self.max_message.as_usize(),
         }
     }
 
     /// The idle ping interval, or `None` when it is disabled.
     pub fn idle_ping(&self) -> Option<std::time::Duration> {
-        (self.idle_ping_ms > 0).then(|| std::time::Duration::from_millis(self.idle_ping_ms))
+        (!self.idle_ping.is_zero()).then(|| self.idle_ping.as_duration())
     }
 }
 
@@ -173,8 +175,8 @@ backend = "app"
         assert_eq!(config.backend, "app");
         assert_eq!(config.max_connections, 512);
         assert_eq!(config.outbound_queue, 32);
-        assert_eq!(config.max_frame_bytes, 1024 * 1024);
-        assert_eq!(config.max_message_bytes, 4 * 1024 * 1024);
+        assert_eq!(config.max_frame.as_usize(), 1024 * 1024);
+        assert_eq!(config.max_message.as_usize(), 4 * 1024 * 1024);
         assert_eq!(
             config.idle_ping(),
             Some(std::time::Duration::from_millis(30_000))
@@ -203,7 +205,7 @@ max_connection = 10
         // `0` meaning "every zero milliseconds" would be a busy loop; it means "off" here, which is
         // what the other `0`s in this file that are not refused also mean.
         let config = WebSocketConfig {
-            idle_ping_ms: 0,
+            idle_ping: TimeSpan::from_secs(0),
             ..WebSocketConfig::default()
         };
         assert_eq!(config.idle_ping(), None);
@@ -215,8 +217,8 @@ max_connection = 10
         // payload by it. A `max_frame_bytes` here that the registry did not see would be a route whose
         // `websocket.send` could ask for a frame its own writer refuses.
         let config = WebSocketConfig {
-            max_frame_bytes: 64,
-            max_message_bytes: 128,
+            max_frame: ByteSize::from_bytes(64),
+            max_message: ByteSize::from_bytes(128),
             max_connections: 7,
             outbound_queue: 3,
             ..WebSocketConfig::default()

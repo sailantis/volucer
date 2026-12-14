@@ -137,11 +137,11 @@ pub(crate) fn worker_config(workers: u32) -> Config {
             BackendConfig::Worker(WorkerConfig {
                 command: format!("php \"{}\"", script.display()),
                 workers,
-                memory_limit_mb: None,
+                memory_limit: None,
                 max_requests: None,
                 working_dir: None,
-                request_timeout_ms: None,
-                idle_ping_ms: None,
+                request_timeout: None,
+                idle_ping: None,
                 env: Default::default(),
                 checksum: Default::default(),
                 services: Vec::new(),
@@ -471,9 +471,9 @@ pub(crate) fn unreachable_config() -> Config {
             BackendConfig::External(volucer_core::config::ExternalConfig {
                 socket,
                 max_connections: None,
-                request_timeout_ms: None,
+                request_timeout: None,
                 reload: None,
-                reload_timeout_ms: None,
+                reload_timeout: None,
                 services: Vec::new(),
                 strip_headers: Vec::new(),
             }),
@@ -741,7 +741,7 @@ pub(crate) fn compressing_server(origin: &Origin, limits: HttpLimits) -> Option<
     config.server.compression = Some(volucer_core::config::CompressionSetting {
         enabled: true,
         encodings: vec!["gzip".to_string()],
-        min_length: Some(0),
+        min: Some(volucer_core::ByteSize::from_bytes(0)),
         level: 1,
     });
     let routing = front_controller_routing();
@@ -1222,9 +1222,9 @@ pub(crate) fn streaming_server(
         BackendConfig::External(volucer_core::config::ExternalConfig {
             socket,
             max_connections: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             reload: None,
-            reload_timeout_ms: None,
+            reload_timeout: None,
             services: Vec::new(),
             strip_headers: Vec::new(),
         }),
@@ -1255,9 +1255,9 @@ pub(crate) fn sendfile_server(
         BackendConfig::External(volucer_core::config::ExternalConfig {
             socket,
             max_connections: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             reload: None,
-            reload_timeout_ms: None,
+            reload_timeout: None,
             services: Vec::new(),
             strip_headers: Vec::new(),
         }),

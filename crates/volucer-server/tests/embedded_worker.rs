@@ -75,7 +75,7 @@ fn backend() -> Option<Arc<Backend>> {
             }
             let entrypoint = std::env::temp_dir().join("volucer-worker-entrypoint.php");
             let text = format!(
-                "module = {}\nrequest_timeout_ms = 30000\nlanes = 2\nmode = \"worker\"\nentrypoint = {}\n",
+                "module = {}\nrequest_timeout = \"30s\"\nlanes = 2\nmode = \"worker\"\nentrypoint = {}\n",
                 toml_string(&path),
                 toml_string(&entrypoint)
             );

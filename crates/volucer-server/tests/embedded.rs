@@ -60,7 +60,7 @@ fn backend() -> Option<Arc<Backend>> {
                 return None;
             }
             let text = format!(
-                "module = {}\nrequest_timeout_ms = 30000\nlanes = 4\n",
+                "module = {}\nrequest_timeout = \"30s\"\nlanes = 4\n",
                 toml_string(&path)
             );
             let config: EmbeddedLanguageConfig = toml::from_str(&text).expect("the table parses");
@@ -450,12 +450,12 @@ http = "127.0.0.1:8080"
 [backends.one]
 kind = "embedded_language"
 module = {module}
-request_timeout_ms = 1000
+request_timeout = "1s"
 
 [backends.two]
 kind = "embedded_language"
 module = {module}
-request_timeout_ms = 1000
+request_timeout = "1s"
 "#
     );
     let config: Config = toml::from_str(&text).expect("the file parses");
@@ -483,7 +483,7 @@ http = "127.0.0.1:8080"
 [backends.app]
 kind = "embedded_language"
 module = {}
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 4
 "#,
         toml_string(&path)
@@ -516,7 +516,7 @@ lanes = 4
 /// the *config* says without starting anything.
 fn worker_table(path: &std::path::Path, entrypoint: &str) -> String {
     format!(
-        "module = {}\nrequest_timeout_ms = 30000\nlanes = 2\nmode = \"worker\"\nentrypoint = {}\n",
+        "module = {}\nrequest_timeout = \"30s\"\nlanes = 2\nmode = \"worker\"\nentrypoint = {}\n",
         toml_string(path),
         toml_string(std::path::Path::new(entrypoint))
     )
@@ -526,7 +526,7 @@ fn worker_table(path: &std::path::Path, entrypoint: &str) -> String {
 fn worker_mode_is_opt_in_and_absent_means_per_request() {
     let path = fixture_path();
     let bare: EmbeddedLanguageConfig = toml::from_str(&format!(
-        "module = {}\nrequest_timeout_ms = 30000\n",
+        "module = {}\nrequest_timeout = \"30s\"\n",
         toml_string(&path)
     ))
     .expect("the table parses");
@@ -547,7 +547,7 @@ fn worker_mode_is_opt_in_and_absent_means_per_request() {
 fn a_worker_table_without_an_entrypoint_is_refused_by_name() {
     let path = fixture_path();
     let config: EmbeddedLanguageConfig = toml::from_str(&format!(
-        "module = {}\nrequest_timeout_ms = 30000\nmode = \"worker\"\n",
+        "module = {}\nrequest_timeout = \"30s\"\nmode = \"worker\"\n",
         toml_string(&path)
     ))
     .expect("the table parses");
@@ -565,7 +565,7 @@ fn an_entrypoint_in_per_request_mode_is_refused_rather_than_ignored() {
     // problem they were trying to fix. Silence is the wrong answer.
     let path = fixture_path();
     let config: EmbeddedLanguageConfig = toml::from_str(&format!(
-        "module = {}\nrequest_timeout_ms = 30000\nentrypoint = \"/srv/app/worker.php\"\n",
+        "module = {}\nrequest_timeout = \"30s\"\nentrypoint = \"/srv/app/worker.php\"\n",
         toml_string(&path)
     ))
     .expect("the table parses");
@@ -586,7 +586,7 @@ http = "127.0.0.1:8080"
 [backends.app]
 kind = "embedded_language"
 module = {}
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 2
 mode = "worker"
 entrypoint = "/srv/app/worker.php"

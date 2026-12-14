@@ -111,7 +111,7 @@ inside the request, so `is_uploaded_file()` is true there.
 The body is **streamed to the worker** rather than buffered, when the worker says it can read one
 whose length it was not told. The SDK advertises `stream_request_body` in its handshake, the server
 sends frames as the client produces them, and the only bound on the request is
-`server.max_body_bytes` — which is a limit on what this server will accept, not a buffer it
+`server.max_body` — which is a limit on what this server will accept, not a buffer it
 allocates. A body that exceeds it is refused with `413` while it is still arriving.
 
 Measured against the built binary with a 256 MiB `Transfer-Encoding: chunked` upload:
@@ -123,7 +123,7 @@ Measured against the built binary with a 256 MiB `Transfer-Encoding: chunked` up
 
 The buffered column is not a defect to fix — it is what an SDK that predates the field gets, and it
 is byte-for-byte the behaviour every other backend has. What the streamed column buys is that a
-deployment no longer has to set `max_body_bytes` to the size of its machine to accept a large
+deployment no longer has to set `max_body` to the size of its machine to accept a large
 upload.
 
 Two consequences worth knowing:
@@ -131,7 +131,7 @@ Two consequences worth knowing:
 - **A streamed request is never retried.** A buffered body can be sent to a second worker because
   the pool still holds it; a streamed one has been consumed from the client's socket frame by frame.
   A worker that dies mid-upload is replaced and the client gets a `502`, which is the honest answer.
-- **A slow upload is not a slow worker.** `request_timeout_ms` starts when the body is complete, not
+- **A slow upload is not a slow worker.** `request_timeout` starts when the body is complete, not
   when it starts arriving, so a 256 MiB upload over a phone link is not a `504` at the
   thirty-second mark. The client's own connection is what bounds the upload.
 
@@ -146,11 +146,11 @@ deadline that lands on an *idle* connection is indistinguishable from the peer c
 that reads it as a close ends itself, so a pool left quiet for longer than that deadline loses
 **every slot at once**, on the first request after the gap.
 
-`idle_ping_ms` makes Volucer ping an idle slot inside that window, and it is **off by default**
+`idle_ping` makes Volucer ping an idle slot inside that window, and it is **off by default**
 because it is only correct for a worker that answers a `PING`. A worker that does not understand one
 does not ignore it — skipping an unknown frame would misalign its reader, so the correct behaviour is
 to exit — so the capability is advertised by the worker (`answers_ping` in its `HELLO_ACK`) rather
-than probed. `idle_ping_ms` therefore does nothing until a worker has claimed it, and a `PONG` that
+than probed. `idle_ping` therefore does nothing until a worker has claimed it, and a `PONG` that
 does not arrive switches the keepalive off for the whole pool and says so once, rather than replacing
 a worker on every idle period.
 
@@ -163,7 +163,7 @@ has not taken that fix, which is the case a third-party runtime presents.
 A worker is replaced when any of the following occurs:
 
 - it reaches `max_requests`
-- the peak RSS it reports exceeds `memory_limit_mb`
+- the peak RSS it reports exceeds `memory_limit`
 - it asks to be replaced, by answering with `keep_alive = false`
 - it crashes, or a request times out
 
@@ -684,7 +684,7 @@ limited by the remote pool.
 `max_connections` limits how many connections Volucer keeps open to the pool. If omitted,
 Volucer opens connections as needed.
 
-`request_timeout_ms` (default `30000`) is the deadline for one request. **This backend needs
+`request_timeout` (default `30000`) is the deadline for one request. **This backend needs
 it more than the kinds Volucer starts itself, not less.** A `worker` or `spawn_cgi` slot that
 stops answering is eventually killed by the pool that owns it; a `php-fpm` child is not
 Volucer's to kill, so the deadline is the only thing that ends a request the far side
@@ -958,7 +958,7 @@ kind = "upstream"
 origin = "unix:/run/app.sock"
 command = 'gunicorn myapp.wsgi --bind unix:/run/app.sock --workers 4'
 working_dir = '/srv/app'
-ready_timeout_ms = 30000
+ready_timeout = "30s"
 ```
 
 | Key | Default | Purpose |
@@ -968,9 +968,9 @@ ready_timeout_ms = 30000
 | `env` | empty | Set application variables such as `DJANGO_SETTINGS_MODULE` or `RAILS_ENV` |
 | `restart` | `"on_failure"` | Avoid restarting a process that exited successfully because it was intentionally stopped |
 | `restart_limit` | `3` | Limit retries when a command repeatedly fails to start |
-| `restart_backoff_ms` | `1000` | Set the delay between restart attempts |
-| `ready_timeout_ms` | `30000` | Wait for the origin to accept a connection before Volucer starts serving |
-| `idle_timeout_ms` | `90000` | Keep a pooled connection to the origin for this long; `0` dials per request |
+| `restart_backoff` | `1000` | Set the delay between restart attempts |
+| `ready_timeout` | `30000` | Wait for the origin to accept a connection before Volucer starts serving |
+| `idle_timeout` | `90000` | Keep a pooled connection to the origin for this long; `0` dials per request |
 
 Volucer waits for the origin to accept a connection before completing startup. This
 prevents requests from being sent to an origin that is still initializing.
@@ -981,7 +981,7 @@ waiting for the readiness timeout. For example, a missing executable is reported
 Connections to an origin are pooled by default, because `keep-alive` is part of HTTP and a
 per-request TCP handshake throws away work the origin has already done. On a hello-world page
 with 12 Fastify origins, pooling was worth **73,476 rps against 18,073** (4.1x), and it also
-halved the front-end's own CPU. Set `idle_timeout_ms = 0` for an origin that closes its own
+halved the front-end's own CPU. Set `idle_timeout = "0d"` for an origin that closes its own
 connections and is confused by reuse, but do not set it because pooling "seems risky": the
 default is what the protocol expects.
 
@@ -990,15 +990,15 @@ run resets the count.
 
 ### What is different about an upstream
 
-- Request bodies stream without a Volucer size limit. `server.max_body_bytes` applies to
+- Request bodies stream without a Volucer size limit. `server.max_body` applies to
   the CGI path, where the request length must be known before `php-cgi` reads the body.
   Configure request limits in the upstream application.
 - Response bodies also stream, supporting server-sent events (SSE) and large downloads.
-- **`request_timeout_ms` bounds the wait for the response head, not the body.** This is the one
+- **`request_timeout` bounds the wait for the response head, not the body.** This is the one
   deadline Volucer applies to an origin, and it is deliberately only half of one: an origin that
   accepts the connection and never answers is a wedged process, while a response that takes ten
   minutes is a body being streamed. A whole-exchange deadline would kill SSE and large downloads,
-  so the body is not bounded by it. `stream_idle_timeout_ms` is the other half — see below.
+  so the body is not bounded by it. `stream_idle_timeout` is the other half — see below.
 
   Absent means no deadline, and that is the default: this key arrived after the backend did, so a
   deployment that upgrades keeps waiting exactly as long as it did before. `0` is refused on both
@@ -1021,7 +1021,7 @@ run resets the count.
   - Each tunnel holds a listener connection for its lifetime and counts against
     [`max_connections`](11-OPERATIONS.md#scaling-a-single-process), which defaults to 512. Raise
     this limit and the file-descriptor limit for deployments with many sockets.
-  - A graceful stop closes tunnels when `shutdown_timeout_ms` expires. Because the connection is
+  - A graceful stop closes tunnels when `shutdown_timeout` expires. Because the connection is
     byte-transparent, Volucer cannot send a WebSocket close frame; clients must reconnect.
   - The origin must support HTTP/1.1 upgrades. Volucer uses a dedicated connection that offers
     HTTP/1.1 alongside HTTP/2, so an origin that prefers HTTP/2 needs no configuration change.
@@ -1032,7 +1032,7 @@ run resets the count.
     with `200` for a successful switch. HTTP/3 clients can also use extended `CONNECT`. After the
     handshake, both protocols use the same tunnel handling as HTTP/1.1.
 - SSE is supported, and unlike a WebSocket it needs no upgrade at all: it is an ordinary streaming
-  response, covered by the same `stream_threshold_bytes` and `stream_idle_timeout_ms` rules as any
+  response, covered by the same `stream_threshold` and `stream_idle_timeout` rules as any
   other unmeasured body.
 
 ### Request deadlines
@@ -1041,17 +1041,17 @@ run resets the count.
 [backends.node]
 kind = "upstream"
 origin = "http://127.0.0.1:3000"
-request_timeout_ms = 5000          # time to the response head
-stream_idle_timeout_ms = 30000     # optional: the longest gap between body chunks
+request_timeout = "5s"          # time to the response head
+stream_idle_timeout = "30s"     # optional: the longest gap between body chunks
 ```
 
 | Key | Default | Bounds |
 |---|---|---|
-| `request_timeout_ms` | absent — no deadline | Connecting and receiving the response **head**. Expiry is a `504`, like the other backends' deadline. |
-| `stream_idle_timeout_ms` | absent — never | The gap **between body frames**, re-armed after each one. Expiry truncates the response as an error; it never ends it cleanly, because a clean end would tell the client it had the whole body. |
+| `request_timeout` | absent — no deadline | Connecting and receiving the response **head**. Expiry is a `504`, like the other backends' deadline. |
+| `stream_idle_timeout` | absent — never | The gap **between body frames**, re-armed after each one. Expiry truncates the response as an error; it never ends it cleanly, because a clean end would tell the client it had the whole body. |
 
 The two are separate because the failures they describe are separate, and a deployment routinely
-wants one without the other. A server-sent-events endpoint needs `stream_idle_timeout_ms` unset and
+wants one without the other. A server-sent-events endpoint needs `stream_idle_timeout` unset and
 still benefits from a head deadline; a file-download origin wants both. The idle deadline is
 **per gap, not for the body as a whole**: a 1 GB download legitimately takes longer than any number
 an operator would name, so what a timeout can honestly mean is "the origin stopped producing".
@@ -1080,16 +1080,16 @@ path            = "/ws"            # required; matched exactly, leading slash re
 backend         = "app"            # required; must be a worker or attach backend
 max_connections = 1000             # per site; 0 is refused
 outbound_queue  = 32               # frames queued per connection before it is closed
-max_frame_bytes = 1048576
-max_message_bytes = 4194304
-idle_ping_ms    = 30000            # 0 disables the protocol-level ping
+max_frame = "1MiB"
+max_message = "4MiB"
+idle_ping    = "30s"            # 0 disables the protocol-level ping
 subprotocols    = ["chat.v1"]
 ```
 
 Only `worker` and `attach` backends are supported; `spawn_cgi` handles one process per request,
 `external` uses php-fpm, and `upstream` has no worker protocol. The path must start with `/` and have
-no query, `max_connections` must be positive, and `max_message_bytes` must be at least
-`max_frame_bytes`. The SDK must advertise the `websocket` capability; negotiation is refused if any
+no query, `max_connections` must be positive, and `max_message` must be at least
+`max_frame`. The SDK must advertise the `websocket` capability; negotiation is refused if any
 worker in the pool lacks it.
 
 ### What the application is asked
@@ -1169,14 +1169,14 @@ knowing before choosing one for an application that serves files.
 | Backend | Request body | Response body | A 1 GB download |
 |---|---|---|---|
 | `upstream` | streams | streams | ✅ forwarded as it arrives |
-| `spawn_cgi` | buffered | relayed above `stream_threshold_bytes` | ✅ 64 KiB records, relayed |
-| `external` (php-fpm) | buffered | relayed above `stream_threshold_bytes` | ✅ 64 KiB records, relayed |
+| `spawn_cgi` | buffered | relayed above `stream_threshold` | ✅ 64 KiB records, relayed |
+| `external` (php-fpm) | buffered | relayed above `stream_threshold` | ✅ 64 KiB records, relayed |
 | `worker` | buffered, but a multipart file part is spooled to disk as it arrives | relayed when the worker streams | ✅ forwarded chunk by chunk |
 | `embedded_language` | buffered | buffered | ❌ one allocation for the whole body |
 | static files | n/a | streams | ✅ 64 KiB reads, ranges supported |
 
 The two FastCGI kinds **relay** a response larger than
-[`server.stream_threshold_bytes`](01-CONFIGURATION.md#stream_threshold_bytes): the header block is
+[`server.stream_threshold`](01-CONFIGURATION.md#stream_threshold): the header block is
 answered at once and each subsequent FastCGI record is forwarded as it arrives, so the peak memory
 is one record rather than a second copy of the response. The body is also **moved rather than
 copied** out of the backend's payload, so even a buffered response costs one allocation and not two.
@@ -1197,17 +1197,17 @@ The request direction is asymmetric, and the asymmetry is worth knowing before s
 An `upstream` origin streams because it is an HTTP server reading its own socket; a CGI backend
 cannot, because `CONTENT_LENGTH` has to be known before `php-cgi` will read a byte of `STDIN`; and a
 worker is told `body_len` when its `REQUEST` frame arrives. So the whole body is held up to
-`server.max_body_bytes` (32 MiB by default) on the worker and CGI paths, and a larger upload is
+`server.max_body` (32 MiB by default) on the worker and CGI paths, and a larger upload is
 refused with a 413 by the front-end *before* a backend sees it.
 
 A multipart upload is the exception that makes worker mode usable for files: the SDK parses the
 frames as they arrive and writes each file part to disk, so a 200 MiB attachment costs 200 MiB of
 temporary disk and almost nothing of PHP's memory. What it does not lift is the server's own
-`max_body_bytes` ceiling, which is a separate piece of work — until then, a deployment that must
-accept very large uploads needs `max_body_bytes` raised, or an `upstream` origin.
+`max_body` ceiling, which is a separate piece of work — until then, a deployment that must
+accept very large uploads needs `max_body` raised, or an `upstream` origin.
 
 The relay policy is the same one the FastCGI backends obey, so a non-2xx, an `X-Sendfile`
-instruction and a measured body are all answered as they always were. `stream_threshold_bytes = 0`
+instruction and a measured body are all answered as they always were. `stream_threshold = "0"`
 turns relaying off everywhere. A relayed response is never compressed and carries no
 `Content-Length` — both need the whole body, which is what does not exist.
 
@@ -1218,8 +1218,8 @@ path because the body is not in hand when the decision has to be made.
 
 | The origin answered with | What happens |
 |---|---|
-| `Content-Length` at or under `stream_threshold_bytes` | The body is read, compressed, and sent with `Content-Encoding` and the compressed `Content-Length` |
-| `Content-Length` over `stream_threshold_bytes` | Passed through untouched — not read at all |
+| `Content-Length` at or under `stream_threshold` | The body is read, compressed, and sent with `Content-Encoding` and the compressed `Content-Length` |
+| `Content-Length` over `stream_threshold` | Passed through untouched — not read at all |
 | No `Content-Length` (chunked) | Passed through untouched, whatever the size |
 | `Content-Encoding` or `Content-Range` already | Passed through: it is encoded, or it is a window into another representation |
 | A non-2xx status, or a type that is already compressed (`image/`, `video/`, `application/grpc`, …) | Passed through, exactly as on the CGI path |
@@ -1278,7 +1278,7 @@ ini = '''
 extension_dir=plugins/php-8.5/ext
 opcache.enable=1
 '''
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 16
 ```
 
@@ -1286,7 +1286,7 @@ lanes = 16
 |---|---|
 | `module` | The native module. Absolute, or relative to this configuration file |
 | `ini` | Interpreter configuration lines, applied **before** the engine starts |
-| `request_timeout_ms` | The budget, handed to the interpreter as its own execution limit. Required, and `0` is refused |
+| `request_timeout` | The budget, handed to the interpreter as its own execution limit. Required, and `0` is refused |
 | `lanes` | How many requests may run at once. Absent means one per logical CPU |
 | `mode` | `per_request` (default) or `worker`. See [Worker mode](#worker-mode-one-boot-per-lane-instead-of-one-per-request) |
 | `entrypoint` | The worker script. Required by `mode = "worker"`, refused otherwise |
@@ -1477,7 +1477,7 @@ saturated pool and one parked thread pool happening to land in the same range. O
 threads were removed this backend moved to 32.7k at c=128 while the same-day `upstream` arm answered
 33.0k: the "36–50k band" was not a ceiling, it was where a saturated pool happened to sit.
 
-**One contribution this backend does make, measured:** a config with `request_timeout_ms` set is
+**One contribution this backend does make, measured:** a config with `request_timeout` set is
 ~3% slower than one without, because arming the deadline writes a process-global INI entry under a
 mutex (`zend_alter_ini_entry_chars` mutates the shared `ini_directives` hash) plus a
 `zend_set_timeout`. 38.5k against 39.1k at c=128. Real, and small.
@@ -1554,7 +1554,7 @@ their own) the file it is about to serve.
 kind = "embedded_language"
 module = "/opt/volucer/plugins/php-8.5/volucer_php.so"
 lanes = 4
-request_timeout_ms = 30000
+request_timeout = "30s"
 ini = """
 opcache.enable=1
 opcache.memory_consumption=512
@@ -1817,7 +1817,7 @@ request, and loops:
 [backends.app]
 kind = "embedded_language"
 module = "plugins/php-8.5/volucer_php.so"
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 4
 mode = "worker"
 entrypoint = "public/worker.php"

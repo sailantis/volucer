@@ -909,7 +909,7 @@ impl WorkerPool {
             spec,
             worker_count(config.workers),
             config.max_jobs,
-            config.memory_limit_mb,
+            config.memory_limit,
             None,
         )
     }
@@ -932,7 +932,7 @@ impl WorkerPool {
             spec,
             worker_count(config.workers),
             config.max_requests,
-            config.memory_limit_mb,
+            config.memory_limit,
             call_handler,
         )
     }
@@ -970,7 +970,7 @@ impl WorkerPool {
         spec: Spec,
         count: u32,
         max_requests: Option<u64>,
-        memory_limit_mb: Option<u64>,
+        memory_limit: Option<volucer_core::ByteSize>,
         call_handler: Option<Arc<MethodRegistry>>,
     ) -> Result<Self> {
         let guard = LifecycleGuard::new(&format!("volucer-{name}")).map_err(|source| {
@@ -1083,7 +1083,7 @@ impl WorkerPool {
             },
             measure_wait,
             served: AtomicU64::new(0),
-            memory_limit_bytes: memory_limit_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+            memory_limit_bytes: memory_limit.map(volucer_core::ByteSize::as_u64),
             max_requests,
             pending_metrics: Mutex::new(PendingMetrics::default()),
             socket_paths,

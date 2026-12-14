@@ -59,8 +59,8 @@ pub struct RpcConfig {
     ///
     /// `0` is refused rather than read as "never", which `Option` would express if it were one; a
     /// connection that never times out is a descriptor held until either process dies.
-    #[serde(default = "default_rpc_idle_timeout_seconds")]
-    pub idle_timeout_seconds: u64,
+    #[serde(default = "default_rpc_idle_timeout")]
+    pub idle_timeout: TimeSpan,
 
     /// How long one call may take before the server writes a refusal and closes the connection.
     ///
@@ -70,25 +70,25 @@ pub struct RpcConfig {
     ///
     /// Defaults to ten seconds, which is deliberately longer than any store operation should take
     /// and shorter than a PHP request's own limit, so the timeout an operator meets is this one.
-    #[serde(default = "default_rpc_call_timeout_seconds")]
-    pub call_timeout_seconds: u64,
+    #[serde(default = "default_rpc_call_timeout")]
+    pub call_timeout: TimeSpan,
 }
 
-fn default_rpc_idle_timeout_seconds() -> u64 {
-    DEFAULT_RPC_IDLE_TIMEOUT_SECONDS
+fn default_rpc_idle_timeout() -> TimeSpan {
+    DEFAULT_RPC_IDLE_TIMEOUT
 }
 
-fn default_rpc_call_timeout_seconds() -> u64 {
-    DEFAULT_RPC_CALL_TIMEOUT_SECONDS
+fn default_rpc_call_timeout() -> TimeSpan {
+    DEFAULT_RPC_CALL_TIMEOUT
 }
 
 /// Five minutes: long enough that a quiet period does not churn connections, short enough that a
 /// pool's descriptors are returned.
-pub const DEFAULT_RPC_IDLE_TIMEOUT_SECONDS: u64 = 300;
+pub const DEFAULT_RPC_IDLE_TIMEOUT: TimeSpan = TimeSpan::from_secs(300);
 
 /// Ten seconds: longer than a store operation should ever take, shorter than PHP's default
 /// `max_execution_time`, so this deadline is the one a caller meets.
-pub const DEFAULT_RPC_CALL_TIMEOUT_SECONDS: u64 = 10;
+pub const DEFAULT_RPC_CALL_TIMEOUT: TimeSpan = TimeSpan::from_secs(10);
 
 /// The CGI parameter that carries the address to dial.
 ///
@@ -150,17 +150,17 @@ impl RpcConfig {
                     .to_string(),
             );
         }
-        if self.idle_timeout_seconds == 0 {
+        if self.idle_timeout.is_zero() {
             return Err(
-                "rpc.idle_timeout_seconds is 0, so a connection would never be closed; a FastCGI \
+                "rpc.idle_timeout is 0, so a connection would never be closed; a FastCGI \
                  application opens one during a request and may be quiet for hours, so give a \
                  number of seconds"
                     .to_string(),
             );
         }
-        if self.call_timeout_seconds == 0 {
+        if self.call_timeout.is_zero() {
             return Err(
-                "rpc.call_timeout_seconds is 0, so every call would be abandoned the moment it was \
+                "rpc.call_timeout is 0, so every call would be abandoned the moment it was \
                  sent; give a number of seconds, e.g. 10"
                     .to_string(),
             );
@@ -171,12 +171,12 @@ impl RpcConfig {
 
     /// The idle deadline, as a [`Duration`](std::time::Duration).
     pub fn idle_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.idle_timeout_seconds)
+        self.idle_timeout.as_duration()
     }
 
     /// The per-call deadline.
     pub fn call_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.call_timeout_seconds)
+        self.call_timeout.as_duration()
     }
 }
 

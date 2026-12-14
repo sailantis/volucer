@@ -138,7 +138,7 @@ fn a_crashing_lane_takes_the_listener_with_it() {
          [backends.app]\n\
          kind = \"embedded_language\"\n\
          module = {module}\n\
-         request_timeout_ms = 30000\n\
+         request_timeout = \"30s\"\n\
          lanes = 1\n",
         root = toml_string(&root.display().to_string()),
         module = toml_string(&fixture.display().to_string()),

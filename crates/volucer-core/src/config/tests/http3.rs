@@ -87,9 +87,9 @@ mod with_listener {
             16 * 1024,
             "the header-section cap is a security setting, so its default is asserted"
         );
-        assert_eq!(http3.idle_timeout_ms, 30_000, "RFC 9308's recommendation");
+        assert_eq!(http3.idle_timeout, 30_000, "RFC 9308's recommendation");
         assert_eq!(http3.max_connections, 512, "the TCP listener's own default");
-        assert_eq!(http3.alt_svc_ma_seconds, 86_400, "one day");
+        assert_eq!(http3.alt_svc_max_age, 86_400, "one day");
     }
 
     #[test]
@@ -251,8 +251,8 @@ listen = "0.0.0.0:443"
     #[test]
     fn the_alt_svc_value_names_the_bound_port_and_the_configured_lifetime() {
         let http3 = Http3Config {
-            idle_timeout_ms: 1000,
-            alt_svc_ma_seconds: 3600,
+            idle_timeout: 1000,
+            alt_svc_max_age: 3600,
             ..http3_config("").server.http3.expect("present")
         };
         assert_eq!(http3.alt_svc_value(443), "h3=\":443\"; ma=3600");

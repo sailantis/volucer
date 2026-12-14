@@ -529,10 +529,10 @@ fn hsts_needs_a_duration_it_can_inherit_or_state() {
         .expect("parses")
         .validate()
         .expect_err("must fail");
-    assert!(err.to_string().contains("max_age_s"), "{err}");
+    assert!(err.to_string().contains("max_age"), "{err}");
 
     // Stated on the site: fine, and the header is what the policy says.
-    let config = Config::from_toml(&split_https("", "[sites.a.hsts]\nmax_age_s = 300"));
+    let config = Config::from_toml(&split_https("", "[sites.a.hsts]\nmax_age = \"300s\""));
     let config = config.expect("parses");
     config
         .validate()
@@ -553,8 +553,8 @@ fn a_site_inherits_the_servers_policy_key_by_key() {
     // The inheritance that matters for a policy: a site naming one directive must keep the
     // server's others, or "I only wanted a longer max-age" would silently drop includeSubDomains.
     let text = split_https(
-        "[server.hsts]\nmax_age_s = 600\ninclude_subdomains = true",
-        "[sites.a.hsts]\nmax_age_s = 31536000",
+        "[server.hsts]\nmax_age = \"600s\"\ninclude_subdomains = true",
+        "[sites.a.hsts]\nmax_age = \"365d\"",
     );
     let config = Config::from_toml(&text).expect("parses");
     config.validate().expect("valid");
@@ -563,7 +563,7 @@ fn a_site_inherits_the_servers_policy_key_by_key() {
     assert_eq!(policy.max_age_s, 31_536_000);
     assert!(
         policy.include_subdomains,
-        "the server's includeSubDomains must survive a site stating only max_age_s"
+        "the server's includeSubDomains must survive a site stating only max_age"
     );
     assert_eq!(
         sites.default_site().hsts.as_ref().map(|p| p.header_value()),
@@ -576,7 +576,7 @@ fn a_site_can_turn_off_a_policy_it_would_inherit() {
     // `enabled` is a key rather than the table's presence for exactly this: the site has to be
     // able to say "not for me" without deleting a setting it also wants the rest of.
     let text = split_https(
-        "[server.hsts]\nmax_age_s = 600",
+        "[server.hsts]\nmax_age = \"600s\"",
         "[sites.a.hsts]\nenabled = false",
     );
     let config = Config::from_toml(&text).expect("parses");
@@ -607,7 +607,7 @@ addresses = ["192.168.9.123"]
 document_root = "/srv/internal"
 
 [sites.internal.hsts]
-max_age_s = 600
+max_age = "600s"
 "#;
     let err = Config::from_toml(text)
         .expect("parses")
@@ -619,7 +619,7 @@ max_age_s = 600
     // forbids the header anywhere else.
     let text = split_https(
         "",
-        "protocols = [\"http\"]\n[sites.a.hsts]\nmax_age_s = 600",
+        "protocols = [\"http\"]\n[sites.a.hsts]\nmax_age = \"600s\"",
     );
     let err = Config::from_toml(&text)
         .expect("parses")
@@ -636,7 +636,7 @@ max_age_s = 600
 http = "127.0.0.1:80"
 
 [server.hsts]
-max_age_s = 600
+max_age = "600s"
 "#;
     let err = Config::from_toml(text)
         .expect("parses")
@@ -651,7 +651,7 @@ fn preload_is_refused_below_the_lists_own_bar() {
     // list actually enforces are checked rather than accepted and rejected years later.
     let short = split_https(
         "",
-        "[sites.a.hsts]\nmax_age_s = 600\ninclude_subdomains = true\npreload = true",
+        "[sites.a.hsts]\nmax_age = \"600s\"\ninclude_subdomains = true\npreload = true",
     );
     let err = Config::from_toml(&short)
         .expect("parses")
@@ -659,7 +659,7 @@ fn preload_is_refused_below_the_lists_own_bar() {
         .expect_err("must fail");
     assert!(err.to_string().contains("one year"), "{err}");
 
-    let no_subdomains = split_https("", "[sites.a.hsts]\nmax_age_s = 31536000\npreload = true");
+    let no_subdomains = split_https("", "[sites.a.hsts]\nmax_age = \"365d\"\npreload = true");
     let err = Config::from_toml(&no_subdomains)
         .expect("parses")
         .validate()
@@ -668,7 +668,7 @@ fn preload_is_refused_below_the_lists_own_bar() {
 
     Config::from_toml(&split_https(
         "",
-        "[sites.a.hsts]\nmax_age_s = 31536000\ninclude_subdomains = true\npreload = true",
+        "[sites.a.hsts]\nmax_age = \"365d\"\ninclude_subdomains = true\npreload = true",
     ))
     .expect("parses")
     .validate()
@@ -679,7 +679,7 @@ fn preload_is_refused_below_the_lists_own_bar() {
 fn a_zero_max_age_is_refused_because_the_header_means_something_else_by_it() {
     // `max-age=0` is not "off"; it is "delete the policy". Writing it in a table is a second
     // statement about the same thing, so the table is refused and `enabled = false` is the answer.
-    let text = split_https("", "[sites.a.hsts]\nmax_age_s = 0");
+    let text = split_https("", "[sites.a.hsts]\nmax_age = \"0s\"");
     let err = Config::from_toml(&text)
         .expect("parses")
         .validate()
@@ -705,7 +705,7 @@ hosts = ["*.example.com"]
 document_root = "/srv/wild"
 
 [sites.wild.hsts]
-max_age_s = 600
+max_age = "600s"
 "#;
     let config = Config::from_toml(text).expect("parses");
     config.validate().expect("valid");

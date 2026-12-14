@@ -76,10 +76,10 @@ fn a_backend_that_grants_nothing_is_told_nothing() {
         BackendConfig::External(ExternalConfig {
             socket: "127.0.0.1:9001".to_string(),
             max_connections: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             services: Vec::new(),
             reload: None,
-            reload_timeout_ms: None,
+            reload_timeout: None,
             strip_headers: Vec::new(),
         }),
     );
@@ -221,10 +221,15 @@ fn the_three_zeroes_are_each_refused_rather_than_read_as_unlimited() {
     // discovered at the worst moment rather than at startup.
     for (key, needle) in [
         ("max_connections", "no call could ever be served"),
-        ("idle_timeout_seconds", "never be closed"),
-        ("call_timeout_seconds", "abandoned the moment it was sent"),
+        ("idle_timeout", "never be closed"),
+        ("call_timeout", "abandoned the moment it was sent"),
     ] {
-        let text = format!("{WORKING}{key} = 0\n");
+        let value = if key == "max_connections" {
+            "0"
+        } else {
+            "\"0s\""
+        };
+        let text = format!("{WORKING}{key} = {value}\n");
         let err = config(&text)
             .validate()
             .expect_err(&format!("{key} = 0 must be refused"));
@@ -246,8 +251,8 @@ fn the_defaults_are_the_documented_ones() {
     // reasons about when deciding whether to set it at all.
     let config = config(WORKING);
     let rpc = config.rpc.expect("[rpc] is present");
-    assert_eq!(rpc.idle_timeout_seconds, 300);
-    assert_eq!(rpc.call_timeout_seconds, 10);
+    assert_eq!(rpc.idle_timeout.as_secs(), 300);
+    assert_eq!(rpc.call_timeout.as_secs(), 10);
     assert_eq!(rpc.max_connections, None);
     assert_eq!(rpc.idle_timeout().as_secs(), 300);
     assert_eq!(rpc.call_timeout().as_secs(), 10);
@@ -257,10 +262,10 @@ fn the_defaults_are_the_documented_ones() {
 fn a_misspelled_key_is_refused_rather_than_ignored() {
     // `deny_unknown_fields`, the rule every table in this file follows: `idle_timeout` for
     // `idle_timeout_seconds` is a deployment that believes it set a deadline.
-    let err = Config::from_toml(&format!("{WORKING}idle_timeout = 5\n"))
+    let err = Config::from_toml(&format!("{WORKING}idle_timeot = \"5s\"\n"))
         .expect_err("an unknown key is refused at parse time");
     assert!(
-        err.to_string().contains("idle_timeout"),
+        err.to_string().contains("idle_timeot"),
         "the parse error names the key: {err}"
     );
 }

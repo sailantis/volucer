@@ -123,11 +123,11 @@ fn config(endpoint: &str) -> TelemetryConfig {
         endpoint: endpoint.to_string(),
         service_name: "checkout".to_string(),
         headers: std::collections::BTreeMap::new(),
-        timeout_ms: 5_000,
+        timeout: volucer_core::TimeSpan::from_secs(5),
         batch_size: 4,
         // Short, so the test does not depend on filling a batch — which is the property being
         // tested: a partly-filled batch must be sent on time.
-        interval_ms: 100,
+        interval: volucer_core::TimeSpan::from_millis(100),
         // `always`, because these tests are about the wire rather than about cost, and the
         // default (`parent_based`) would drop a request that arrived without a sampled parent.
         sample: volucer_core::config::SampleMode::Always,
@@ -248,7 +248,7 @@ fn a_configured_header_is_sent_with_the_export() {
     settings
         .headers
         .insert("x-honeycomb-team".to_string(), "secret123".to_string());
-    settings.interval_ms = 50;
+    settings.interval = volucer_core::TimeSpan::from_millis(50);
     let exporter = Arc::new(Exporter::start(&settings).expect("an exporter"));
     let observe = Observability::disabled().with_spans(exporter.recorder());
 
@@ -305,8 +305,8 @@ fn an_unreachable_collector_loses_spans_and_never_fails_a_request() {
     drop(listener);
 
     let mut settings = config(&format!("http://{address}"));
-    settings.interval_ms = 50;
-    settings.timeout_ms = 500;
+    settings.interval = volucer_core::TimeSpan::from_millis(50);
+    settings.timeout = volucer_core::TimeSpan::from_millis(500);
     let exporter = Arc::new(Exporter::start(&settings).expect("an exporter"));
     let observe = Observability::disabled().with_spans(exporter.recorder());
 
@@ -358,7 +358,7 @@ fn an_unreachable_collector_loses_spans_and_never_fails_a_request() {
 fn a_request_the_caller_marked_unsampled_produces_no_export_at_all() {
     let (endpoint, received) = collector();
     let mut settings = config(&endpoint);
-    settings.interval_ms = 50;
+    settings.interval = volucer_core::TimeSpan::from_millis(50);
     settings.sample = volucer_core::config::SampleMode::ParentBased;
     let exporter = Arc::new(Exporter::start(&settings).expect("an exporter"));
     let observe = Observability::disabled()

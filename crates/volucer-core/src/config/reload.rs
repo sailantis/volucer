@@ -40,7 +40,7 @@ use super::*;
 
 /// The default polling interval: one second, which is RoadRunner's default and the floor it refuses
 /// to go below ("reload interval is too fast").
-pub const DEFAULT_RELOAD_INTERVAL_MS: u64 = 1000;
+pub const DEFAULT_RELOAD_INTERVAL: TimeSpan = TimeSpan::from_secs(1);
 
 /// The extensions watched when nothing is configured.
 pub const DEFAULT_RELOAD_PATTERNS: [&str; 1] = ["php"];
@@ -94,7 +94,7 @@ impl OnChange {
 pub struct ReloadOverrides {
     /// How often the directories are walked.
     #[serde(default)]
-    pub interval_ms: Option<u64>,
+    pub interval: Option<TimeSpan>,
 
     /// Directories to watch, relative to the configuration file's directory.
     ///
@@ -162,8 +162,8 @@ impl ReloadOverrides {
     pub fn apply(&self, base: &ReloadConfig) -> ReloadConfig {
         ReloadConfig {
             interval: self
-                .interval_ms
-                .map(std::time::Duration::from_millis)
+                .interval
+                .map(|span| span.as_duration())
                 .unwrap_or(base.interval),
             // `dirs` is the one key that **replaces** rather than inherits, because a list of
             // directories is what a site is describing: merging two trees would watch the
@@ -193,7 +193,7 @@ impl ReloadOverrides {
 impl Default for ReloadConfig {
     fn default() -> Self {
         ReloadConfig {
-            interval: std::time::Duration::from_millis(DEFAULT_RELOAD_INTERVAL_MS),
+            interval: DEFAULT_RELOAD_INTERVAL.as_duration(),
             dirs: Vec::new(),
             patterns: crate::extensions::Extensions::from_config(
                 &DEFAULT_RELOAD_PATTERNS
@@ -226,7 +226,7 @@ impl ReloadConfig {
         }
         if self.interval.is_zero() {
             return Err(Error::Config(format!(
-                "{where_}.interval_ms is zero, which would poll without sleeping; set a value in \
+                "{where_}.interval is zero, which would poll without sleeping; set a value in \
                  milliseconds (1000 is the default), or remove the table to turn reloading off"
             )));
         }
@@ -281,10 +281,7 @@ mod tests {
         );
         parsed.validate().expect("valid");
         let resolved = parsed.server.reload.apply(&ReloadConfig::default());
-        assert_eq!(
-            resolved.interval,
-            std::time::Duration::from_millis(DEFAULT_RELOAD_INTERVAL_MS)
-        );
+        assert_eq!(resolved.interval, DEFAULT_RELOAD_INTERVAL.as_duration());
         assert_eq!(resolved.dirs.len(), 2);
         assert!(resolved.recursive, "recursive is the default, unlike RR");
         assert_eq!(resolved.on_change, OnChange::Roll);
@@ -296,12 +293,12 @@ mod tests {
     fn a_zero_interval_is_refused_rather_than_read_as_fast_as_possible() {
         let parsed = config(
             "[server]\nhttp = \"127.0.0.1:0\"\n\
-             [server.reload]\ndirs = [\"app\"]\ninterval_ms = 0\n",
+             [server.reload]\ndirs = [\"app\"]\ninterval = \"0s\"\n",
         );
         let err = parsed
             .validate()
             .expect_err("zero would poll without sleeping");
-        assert!(err.to_string().contains("interval_ms"), "{err}");
+        assert!(err.to_string().contains("interval"), "{err}");
         assert!(err.to_string().contains("server.reload"), "{err}");
     }
 
@@ -340,7 +337,7 @@ mod tests {
     fn a_site_that_names_one_key_inherits_the_servers_others() {
         let parsed = config(
             "[server]\nhttp = \"127.0.0.1:0\"\n\
-             [server.reload]\ndirs = [\"app\"]\ninterval_ms = 250\nrecursive = false\n\
+             [server.reload]\ndirs = [\"app\"]\ninterval = \"250ms\"\nrecursive = false\n\
              [sites.api]\nhosts = [\"api.test\"]\ndocument_root = \"/srv/api\"\n\
              [sites.api.reload]\ndirs = [\"apps/api/src\"]\n",
         );

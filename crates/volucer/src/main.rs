@@ -346,7 +346,7 @@ enum Command {
         /// Defaults lower than Docker's own 30 s health-check timeout: a probe that waits longer
         /// than the orchestrator does is a probe whose result is never read.
         #[arg(long, default_value_t = 2000)]
-        timeout_ms: u64,
+        timeout: u64,
     },
 
     /// Replace the processes that run your application's code, without dropping a request.
@@ -554,7 +554,7 @@ enum WorkersAction {
         /// Longer than `health`'s default by design: one sweep may boot every worker in every pool,
         /// and each boot waits for the application's own handshake.
         #[arg(long, default_value_t = 120_000)]
-        timeout_ms: u64,
+        timeout: u64,
     },
 
     /// Show every worker in every pool: backend, pid, slot, address of the master, requests served.
@@ -604,7 +604,7 @@ enum WorkersAction {
         /// `health`'s, because a *wedged* listener is the case this has to survive rather than a slow
         /// one.
         #[arg(long, default_value_t = 5_000)]
-        timeout_ms: u64,
+        timeout: u64,
     },
 }
 
@@ -675,24 +675,25 @@ fn main() -> ExitCode {
             url,
             config,
             ready,
-            timeout_ms,
-        } => commands::workers::health(url.as_deref(), config.as_deref(), ready, timeout_ms)
-            .map_err(|err| ServerError::Probe {
+            timeout,
+        } => commands::workers::health(url.as_deref(), config.as_deref(), ready, timeout).map_err(
+            |err| ServerError::Probe {
                 reason: err.to_string(),
-            }),
+            },
+        ),
         Command::Workers { action } => match action {
             WorkersAction::Restart {
                 targets,
                 url,
                 config,
                 json,
-                timeout_ms,
+                timeout,
             } => commands::workers::workers_restart(
                 &targets,
                 url.as_deref(),
                 config.as_deref(),
                 json,
-                timeout_ms,
+                timeout,
             )
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -702,13 +703,13 @@ fn main() -> ExitCode {
                 config,
                 json,
                 wide,
-                timeout_ms,
+                timeout,
             } => commands::workers::workers_list(
                 url.as_deref(),
                 config.as_deref(),
                 json,
                 wide,
-                timeout_ms,
+                timeout,
             )
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -834,8 +835,8 @@ enum HealthError {
         source: std::io::Error,
     },
 
-    #[error("{address} did not answer within {timeout_ms} ms")]
-    Timeout { address: String, timeout_ms: u64 },
+    #[error("{address} did not answer within {timeout} ms")]
+    Timeout { address: String, timeout: u64 },
 
     #[error("{address} answered {status}: the probe failed. The body was: {body}")]
     Unhealthy {

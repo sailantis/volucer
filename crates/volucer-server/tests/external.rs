@@ -223,7 +223,7 @@ fn dispatcher_tuned(
     socket: &str,
     root: &Path,
     max_connections: Option<usize>,
-    request_timeout_ms: Option<u64>,
+    request_timeout: Option<volucer_core::TimeSpan>,
 ) -> Dispatcher {
     let config = Config {
         server: ServerConfig {
@@ -237,10 +237,10 @@ fn dispatcher_tuned(
             BackendConfig::External(ExternalConfig {
                 socket: socket.to_string(),
                 max_connections,
-                request_timeout_ms,
+                request_timeout,
                 services: Vec::new(),
                 reload: None,
-                reload_timeout_ms: None,
+                reload_timeout: None,
                 strip_headers: Vec::new(),
             }),
         )]
@@ -864,7 +864,7 @@ fn a_backend_that_never_answers_fails_on_the_request_deadline() {
         &server.socket(),
         std::env::temp_dir().as_path(),
         Some(8),
-        Some(TIMEOUT_MS),
+        Some(volucer_core::TimeSpan::from_millis(TIMEOUT_MS)),
     );
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

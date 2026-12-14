@@ -174,7 +174,7 @@ driver = "redis"
         .expect_err("a zero pool could serve no call");
     assert!(err.to_string().contains("lock.pool_size"), "{err}");
 
-    let err = with("url = \"redis://127.0.0.1:6379\"\nread_timeout_ms = 0")
+    let err = with("url = \"redis://127.0.0.1:6379\"\nread_timeout = \"0s\"")
         .expect_err("a zero deadline is a command that can never be resolved");
     let message = err.to_string();
     assert!(message.contains("lock.read_timeout_ms"), "{message}");
@@ -203,7 +203,7 @@ url = "redis://127.0.0.1:6379"
     let LockConfig::Redis(redis) = lock else {
         panic!("the driver is redis");
     };
-    assert_eq!(redis.read_timeout_ms, 5000);
+    assert_eq!(redis.read_timeout, 5000);
     assert_eq!(
         redis.pool_size,
         default_redis_pool_size(),

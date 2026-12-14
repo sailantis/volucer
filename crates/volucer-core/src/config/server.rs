@@ -62,7 +62,7 @@ pub struct ServerConfig {
     ///
     /// Defaults to 32 MiB, which is what was hard-coded here before this key existed, so a
     /// deployment that says nothing keeps its behaviour. The **unit is in the name**, following
-    /// [`max_multirange_bytes`](StaticConfig::max_multirange_bytes) and `memory_limit_mb`: RoadRunner
+    /// [`max_multirange_bytes`](StaticConfig::max_multirange) and `memory_limit_mb`: RoadRunner
     /// spells this `http.max_request_size` and counts **megabytes**, and a key with the same name and
     /// a different unit is the one kind of compatibility that costs more than it buys.
     ///
@@ -81,7 +81,7 @@ pub struct ServerConfig {
     /// body, which is never what was meant, and the same rule already governs
     /// `static_files.max_multirange_bytes`.
     #[serde(default)]
-    pub max_body_bytes: Option<usize>,
+    pub max_body: Option<ByteSize>,
 
     /// How many bytes of a backend's response this server is willing to hold before it stops
     /// buffering it and relays it instead.
@@ -110,7 +110,7 @@ pub struct ServerConfig {
     /// is passed through whatever its size. `0` therefore buffers every *measured* answer, which is
     /// the same statement it makes for a CGI backend. See `volucer-http`'s `compress` module.
     #[serde(default)]
-    pub stream_threshold_bytes: Option<usize>,
+    pub stream_threshold: Option<ByteSize>,
 
     /// How long a stop signal may spend finishing requests that are already in flight.
     ///
@@ -130,9 +130,9 @@ pub struct ServerConfig {
     ///
     /// `0` is accepted and means "do not wait at all": a deployment that would rather recycle
     /// instantly than hold a supervisor for thirty seconds. It is a deliberate setting rather than
-    /// a mistake, so it is not refused the way `max_body_bytes = 0` is.
+    /// a mistake, so it is not refused the way `max_body = 0` is.
     #[serde(default)]
-    pub shutdown_timeout_ms: Option<u64>,
+    pub shutdown_timeout: Option<TimeSpan>,
 
     /// Maximum concurrent client connections the HTTP front-end accepts.
     ///
@@ -478,13 +478,13 @@ pub struct RateLimitConfig {
     /// Named `interval_ms` rather than RoadRunner's `interval` (a Go duration string), following
     /// `[telemetry].interval_ms` and `[backends.pool].ready_timeout_ms`: a number with its unit in
     /// the key cannot be misread, and a duration syntax is a parser this file does not have.
-    #[serde(default = "default_rate_interval_ms")]
-    pub interval_ms: u64,
+    #[serde(default = "default_rate_interval")]
+    pub interval: TimeSpan,
 
     /// How many requests may be spent at once, and how many a bucket holds.
     ///
     /// **Defaults to `rate`, not to 1.** RoadRunner defaults it to one, which turns
-    /// `rate = 60, interval_ms = 60000` into "one request, then one per second" — a limit nobody
+    /// `rate = 60, interval = 60000` into "one request, then one per second" — a limit nobody
     /// writing that line meant. Defaulting to `rate` is the ordinary reading of "60 requests a
     /// minute": the allowance may be spent at once and it returns over the minute.
     #[serde(default)]
@@ -499,8 +499,8 @@ pub struct RateLimitConfig {
     pub max_entries: Option<usize>,
 }
 
-fn default_rate_interval_ms() -> u64 {
-    1000
+fn default_rate_interval() -> TimeSpan {
+    TimeSpan::from_secs(1)
 }
 
 impl RateLimitConfig {
@@ -523,7 +523,7 @@ impl RateLimitConfig {
             self.key,
             self.header.as_deref(),
             self.rate,
-            std::time::Duration::from_millis(self.interval_ms),
+            self.interval.as_duration(),
             self.burst,
             self.max_entries,
         )
@@ -1206,7 +1206,8 @@ impl ServerConfig {
     /// front-ends cannot disagree about the answer — the defect this key was added to fix was
     /// that only one of them had an answer at all.
     pub fn max_body_bytes(&self) -> usize {
-        self.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES)
+        self.max_body
+            .map_or(DEFAULT_MAX_BODY_BYTES, ByteSize::as_usize)
     }
 
     /// The response size past which a backend's answer is relayed instead of buffered.
@@ -1215,8 +1216,8 @@ impl ServerConfig {
     /// about the threshold — the same rule [`Self::max_body_bytes`] and
     /// [`Self::shutdown_timeout`] follow, and for the same reason.
     pub fn stream_threshold_bytes(&self) -> usize {
-        self.stream_threshold_bytes
-            .unwrap_or(DEFAULT_STREAM_THRESHOLD_BYTES)
+        self.stream_threshold
+            .map_or(DEFAULT_STREAM_THRESHOLD_BYTES, ByteSize::as_usize)
     }
 
     /// How long a stop may spend draining in-flight requests.
@@ -1224,9 +1225,9 @@ impl ServerConfig {
     /// Reads through to [`DEFAULT_SHUTDOWN_TIMEOUT_MS`], so the HTTP and FastCGI front-ends cannot
     /// disagree — the same rule [`Self::max_body_bytes`] follows, and for the same reason.
     pub fn shutdown_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(
-            self.shutdown_timeout_ms
-                .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+        self.shutdown_timeout.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+            TimeSpan::as_duration,
         )
     }
 

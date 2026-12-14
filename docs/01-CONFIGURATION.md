@@ -278,6 +278,94 @@ Note:
 
 `volucer check` uses the same loading and expansion as `serve`.
 
+## Sizes and durations
+
+Every size and every span states its unit **in the value**, not in the key. A byte bound is
+`max_body = "32MiB"`, and a lifetime is `request_timeout = "30s"`. This replaces the older
+convention of writing the unit into the key (`max_body_bytes`, `request_timeout_ms`) for one
+reason: the ranges a cache and a server actually use are unreadable as bare integers. A lifetime
+spans `0s` to `365d`, and `max_ttl_s = 31536000` is a number nobody reads correctly at a glance.
+
+### Byte sizes
+
+| Spelling | Meaning | Example |
+|---|---|---|
+| `KiB`, `MiB`, `GiB`, `TiB` | powers of 1024, and the documented form | `"256MiB"` |
+| `K`, `M`, `G`, `T` | the same numbers, in the form nginx and Varnish use | `"256M"` |
+| a plain integer | bytes, and the canonical spelling `check` prints | `268435456` |
+| `KB`, `MB`, `GB`, `TB` | **refused by name** | — |
+
+`"256MiB"`, `"256M"` and `268435456` are one number. The decimal SI forms are refused rather than
+guessed at, because `"100MB"` in a byte field almost always means 100 MiB, and reading it as
+100,000,000 bytes is a 4.8% shortfall no test would notice. The refusal names the correct spelling
+and the exact conversion.
+
+### Durations
+
+A duration is one or more `<number><unit>` components, summed. **A bare integer is refused**,
+because it has no single correct reading: the keys this replaced spelled their unit `_ms` in some
+places and `_s` in others, so guessing would silently change a value by a factor of a thousand.
+
+| Unit | Meaning |
+|---|---|
+| `ns`, `us`, `ms`, `s`, `m`, `h`, `d` | nanoseconds to days |
+
+Compound forms are sums: `"1m15s"` is 75 seconds, `"2d12h"` is two and a half days. A fractional
+value (`"1.5s"`) is refused; write `"1500ms"`.
+
+**Case is significant.** `"1m"` is one minute and `"1M"` is one mebibyte, and each is refused in the
+other's field by the name of what it means there. This is why `MiB` is the documented spelling: a
+bare `m` and a bare `M` differ only in case.
+
+### The resolved value is what `check` prints
+
+`volucer check` and `config.describe` always print the canonical form — an integer of bytes, or the
+largest unit that divides a span — so a log line, a metric and a report cannot disagree about what a
+bound is.
+
+### Migrating from the unit-in-key spelling
+
+Every old key is refused by name, with the spelling that reproduces the number that was written. A
+file written for the previous release does not start until it is updated, and the message says how:
+
+```
+server.max_body_bytes carries its unit in the value now rather than in the key:
+write `max_body = "32MiB"` (the old spelling is no longer read, and `max_body_bytes` is the replacement)
+```
+
+The conversions are mechanical. A `_ms` key becomes the same number of milliseconds as a span; a
+`_s` or `_seconds` key becomes the same number of seconds; a `_mb` key becomes that number of
+**mebibytes** (`memory_limit_mb = 256` is `memory_limit = "256MiB"`); a `_bytes` key becomes a byte
+size. `volucer check` reads the refusal before any other rule, so a file with one old key reports
+that key rather than a consequence of not having set the new one.
+
+| Old key | New key | Unit |
+|---|---|---|
+| `max_body_bytes` | `max_body` | bytes |
+| `stream_threshold_bytes` | `stream_threshold` | bytes |
+| `shutdown_timeout_ms` | `shutdown_timeout` | duration |
+| `interval_ms` | `interval` | duration |
+| `request_timeout_ms` | `request_timeout` | duration |
+| `reload_timeout_ms` | `reload_timeout` | duration |
+| `ready_timeout_ms` | `ready_timeout` | duration |
+| `restart_backoff_ms` | `restart_backoff` | duration |
+| `drain_timeout_ms` | `drain_timeout` | duration |
+| `idle_timeout_ms` | `idle_timeout` | duration |
+| `stream_idle_timeout_ms` | `stream_idle_timeout` | duration |
+| `read_timeout_ms` | `read_timeout` | duration |
+| `timeout_ms` | `timeout` | duration |
+| `idle_ping_ms` | `idle_ping` | duration |
+| `memory_limit_mb` | `memory_limit` | bytes (from megabytes) |
+| `max_multirange_bytes` | `max_multirange` | bytes |
+| `max_frame_bytes` | `max_frame` | bytes |
+| `max_message_bytes` | `max_message` | bytes |
+| `min_length` | `min` | bytes |
+| `job_lease_seconds` | `job_lease` | duration (from seconds) |
+| `idle_timeout_seconds` | `idle_timeout` | duration (from seconds) |
+| `call_timeout_seconds` | `call_timeout` | duration (from seconds) |
+| `max_age_s` | `max_age` | duration (from seconds) |
+| `alt_svc_ma_seconds` | `alt_svc_max_age` | duration (from seconds) |
+
 ## Top level
 
 | Key | Type | Default | What it does |
@@ -326,9 +414,9 @@ conflicting flag.
 | `document_root` | path | `.` | Where PHP scripts and static files are resolved from. |
 | `front_controller` | string | `index.php` | The script a path that names no file is handed to. |
 | `script_extensions` | array of strings | `["php", "php3", "phtml"]` | Which extensions are executed as PHP. |
-| `max_body_bytes` | integer | `33554432` (32 MiB) | The largest request body either front-end accepts. |
-| `shutdown_timeout_ms` | integer | `30000` | How long a stop may spend finishing in-flight requests. `0` means do not wait. See [Operations](11-OPERATIONS.md#systemd). |
-| `stream_threshold_bytes` | integer | `1048576` (1 MiB) | The response size past which a backend's answer is relayed rather than buffered. `0` disables relaying. See [Streamed responses](#stream_threshold_bytes). |
+| `max_body` | integer | `33554432` (32 MiB) | The largest request body either front-end accepts. |
+| `shutdown_timeout` | integer | `30000` | How long a stop may spend finishing in-flight requests. `0` means do not wait. See [Operations](11-OPERATIONS.md#systemd). |
+| `stream_threshold` | integer | `1048576` (1 MiB) | The response size past which a backend's answer is relayed rather than buffered. `0` disables relaying. See [Streamed responses](#stream_threshold). |
 | `max_connections` | integer | `512` | The most concurrent client connections the HTTP front-end accepts. `0` means no ceiling; `--max-connections` overrides it. |
 | `threads` | integer | absent | Worker threads for the HTTP front-end's runtime. Absent sizes it from `std::thread::available_parallelism()`, which reports the **machine's** CPU count rather than this process's share — except when an `embedded_language` backend is configured, where an absent value becomes **half the cores** so the interpreter lanes keep their share (measured: p99 2.06 → 1.44 ms). A written number is always used as written. `0` is refused. See [Operations](11-OPERATIONS.md#scaling-a-single-process). |
 | `error_pages` | table | absent | A page per error status: `"502" = "pages/502.html"`, or a class such as `"4xx"`, or `"default"`. Only 400–599 are accepted. |
@@ -396,16 +484,17 @@ replaces it with Volucer's context, making backend spans children of Volucer's s
 
 This setting controls context sent to backends and does not require `[telemetry]`.
 
-### `max_body_bytes`
+### `max_body`
 
-The value is in bytes, unlike RoadRunner's `http.max_request_size`, which uses megabytes.
+A byte size with the unit in the value — see [Sizes and durations](#sizes-and-durations). The
+default is `"32MiB"`.
 
 The limit applies to HTTP and FastCGI, not `upstream` requests, whose bodies stream to the
 origin. Set that limit on the origin.
 
 Zero is rejected because it would reject every request with a body.
 
-### `stream_threshold_bytes`
+### `stream_threshold`
 
 Below the threshold, the backend response is buffered whole and can be compressed. Above it,
 Volucer sends the headers immediately and relays the body in chunks, reducing memory use for
@@ -501,7 +590,7 @@ This section can also be set to a plain `true` or `false`, as shorthand for `ena
 | `directory_index` | bool | `true` | Serve `index.html` for a directory. |
 | `dotfiles` | string | `"deny"` | `"deny"` or `"allow"`. |
 | `cache_control` | string | `"public, max-age=3600"` | The `Cache-Control` header on served files. |
-| `max_multirange_bytes` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
+| `max_multirange` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists. See [Static files](04-STATIC-FILES.md#which-extensions-may-be-served). |
 
 **Static-file serving is enabled by default.** You do not need to add this section to
@@ -542,7 +631,7 @@ on_change = "roll"            # = SIGUSR2; "reload" = SIGHUP, "both", or "log"
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `dirs` | array of paths | *(required)* | Directories to watch, relative to the configuration file's directory. |
-| `interval_ms` | integer | `1000` | How often the tree is walked. Zero is refused. |
+| `interval` | integer | `1000` | How often the tree is walked. Zero is refused. |
 | `patterns` | array of strings | `[".php"]` | Extensions a file must have to count. |
 | `recursive` | bool | `true` | Descend into subdirectories. |
 | `ignore` | array of strings | *(none)* | Directory names to skip, matched on a path component. |
@@ -568,7 +657,7 @@ are detected, what it costs, and the opcache caveat.
 |---|---|---|---|
 | `enabled` | bool | `false` | Compress responses. |
 | `encodings` | array of strings | `["gzip", "zstd"]` | The encodings offered, in preference order. |
-| `min_length` | integer | `1024` | Responses shorter than this are not compressed. |
+| `min` | integer | `1024` | Responses shorter than this are not compressed. |
 | `level` | integer | `6` | The compression level. |
 
 ## `[server.tls]`
@@ -600,8 +689,8 @@ no cleartext mode, so there is no equivalent of `plain`.
 |---|---|---|---|
 | `listen` | `host:port` | required | The UDP address to bind. |
 | `max_connections` | integer | `512` | Concurrent QUIC connections. |
-| `idle_timeout_ms` | integer | `30000` | Idle timeout (RFC 9308). |
-| `alt_svc_ma_seconds` | integer | `86400` | The `ma=` in `Alt-Svc`. |
+| `idle_timeout` | integer | `30000` | Idle timeout (RFC 9308). |
+| `alt_svc_max_age` | integer | `86400` | The `ma=` in `Alt-Svc`. |
 | `max_field_section_size` | integer | `16384` | Largest request header section, in bytes. A security setting. |
 
 `h3` must **not** appear in `[server.tls].alpn`: that list describes the TCP socket, which
@@ -703,7 +792,7 @@ topology and cannot be changed with `SIGHUP`.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `rate` | integer | **required** | Requests allowed per interval. |
-| `interval_ms` | integer | `1000` | The window the rate applies to. |
+| `interval` | integer | `1000` | The window the rate applies to. |
 | `key` | string | `"ip"` | `"ip"`, `"global"` or `"header"`. |
 | `header` | string | absent | The header to key on, when `key = "header"`. |
 | `burst` | integer | `rate` | How many may be spent at once. |
@@ -729,12 +818,12 @@ replacement for it:
 ```toml
 [server.rate_limit]
 rate = 600                  # generous: a dashboard needs it
-interval_ms = 60000
+interval = "1m"
 
 [[server.routes]]
 path_prefix = "/api/send"   # one expensive endpoint
 backend = "app"
-rate_limit = { rate = 20, interval_ms = 60000 }
+rate_limit = { rate = 20, interval = "1m" }
 ```
 
 Each policy has a separate bucket table. A route or site limit can therefore narrow, but
@@ -849,7 +938,7 @@ reads, ranges, validators, `304`, and `HEAD` support. This limits memory use for
 It applies to `worker`, `spawn_cgi`, and `external`; `upstream` already streams responses.
 
 A file named by `X-Sendfile` or `X-Accel-Redirect` is not relayed, even above
-[`stream_threshold_bytes`](#stream_threshold_bytes). It is an instruction handled by the
+[`stream_threshold`](#stream_threshold). It is an instruction handled by the
 static layer. Relaying applies to response bodies generated by the application.
 
 ### Allow-listed roots
@@ -1061,10 +1150,10 @@ command = "php worker.php"
 |---|---|---|---|
 | `command` | string | **required** | The command that starts a worker, e.g. `php worker.php`. |
 | `workers` | integer | `0` | How many workers to run. `0` means one per logical CPU. |
-| `memory_limit_mb` | integer | absent | Recycle a worker whose peak RSS exceeds this. |
+| `memory_limit` | integer | absent | Recycle a worker whose peak RSS exceeds this. |
 | `max_requests` | integer | absent | Recycle a worker after this many requests. |
-| `request_timeout_ms` | integer | `30000` | How long one request may take before the slot is replaced. `0` is refused: a request with no deadline holds its slot for ever. |
-| `idle_ping_ms` | integer | absent | How often to `PING` an idle worker, or `0`/absent for never. Off by default because it is only correct for a worker that advertises `answers_ping`; nothing is sent until one does. See [a worker whose read has a deadline](02-BACKENDS.md#a-worker-whose-read-has-a-deadline). |
+| `request_timeout` | integer | `30000` | How long one request may take before the slot is replaced. `0` is refused: a request with no deadline holds its slot for ever. |
+| `idle_ping` | integer | absent | How often to `PING` an idle worker, or `0`/absent for never. Off by default because it is only correct for a worker that advertises `answers_ping`; nothing is sent until one does. See [a worker whose read has a deadline](02-BACKENDS.md#a-worker-whose-read-has-a-deadline). |
 | `working_dir` | path | absent | The working directory for the worker. |
 | `env` | table | empty | Extra environment variables for the worker, merged over `[server.env]`. |
 | `services` | array of strings | empty | What this backend's workers may call: a namespace (`"kv.cache"`, `"workers"`), a method (`"workers.list"`, `"kv.cache.get"`) or a verb across storages (`"kv.get"`). See [Services](08-SERVICES.md). |
@@ -1097,7 +1186,7 @@ and when not to use it.
 | `module` | path | **required** | The module: `volucer_php.so`, `.dll` or `.dylib`. Absolute, or relative to this configuration file. **Not a search** — nothing else is looked in. |
 | `ini` | string | empty | Newline-separated `key=value` lines applied before the engine starts, which is the only moment `PHP_INI_SYSTEM` directives (`extension_dir`, `opcache.*`) can be set. A NUL byte is refused. |
 | `lanes` | integer | one per logical CPU | How many requests this interpreter runs at once. Each lane is a thread registered with the engine, so this is the concurrency ceiling: a request beyond it waits rather than opening another interpreter, which cannot be opened. `0` is refused. |
-| `request_timeout_ms` | integer | **required** | Handed to the interpreter as its own `max_execution_time`, so the deadline unwinds *inside* PHP. `0` is refused: a wedged request would hold a lane for ever. |
+| `request_timeout` | integer | **required** | Handed to the interpreter as its own `max_execution_time`, so the deadline unwinds *inside* PHP. `0` is refused: a wedged request would hold a lane for ever. |
 | `mode` | string | `"per_request"` | `"per_request"` runs PHP's whole request lifecycle per HTTP request; `"worker"` boots `entrypoint` once per lane and loops. |
 | `entrypoint` | path | required by `worker` | The script that boots the application and loops. Refused in `per_request` mode rather than ignored. |
 | `expect_version` | string | absent | The exact interpreter version this module must report — `"8.5.13"`. Checked against the module before the engine starts; a minor such as `"8.5"` is refused because it would accept `8.5.1` and `8.5.13` alike. |
@@ -1112,7 +1201,7 @@ kind = "embedded_language"
 module = "plugins/php-8.5.13/volucer_php.so"
 expect_version = "8.5.13"
 expect_module_api = 20250925
-request_timeout_ms = 30000
+request_timeout = "30s"
 lanes = 6
 ini = """
 opcache.enable=1
@@ -1137,14 +1226,14 @@ instead of starting workers.
 | `workers` | integer | **required** | How many connections to hold open. |
 | `relay` | string | absent | The relay address. Falls back to `VOLUCER_RELAY_SOCKET`. `unix:/path` where unix sockets exist, `host:port` everywhere — including Windows, where a `unix:` relay is refused at connect and a named pipe is not parsed at all. See [the relay](02-BACKENDS.md#the-relay). |
 | `max_requests` | integer | absent | Recycle a slot after this many requests. |
-| `request_timeout_ms` | integer | `30000` | How long one request may take before the slot's connection is abandoned and re-dialled. `0` is refused. |
+| `request_timeout` | integer | `30000` | How long one request may take before the slot's connection is abandoned and re-dialled. `0` is refused. |
 | `command` | string | absent | The command that starts the master. Absent means the master is somebody else's process. |
 | `working_dir` | path | absent | Working directory for the started master. Refused without `command`. |
 | `env` | table | empty | Environment for the started master. Refused without `command`. |
-| `ready_timeout_ms` | integer | `15000` | How long a started master has to answer a handshake. Refused without `command`. `0` is refused. |
+| `ready_timeout` | integer | `15000` | How long a started master has to answer a handshake. Refused without `command`. `0` is refused. |
 | `restart_limit` | integer | absent | Consecutive failed starts tolerated before the master is given up on. Refused without `command`. |
-| `restart_backoff_ms` | integer | absent | Delay before restarting the master after a failed start. Refused without `command`. |
-| `idle_ping_ms` | integer | absent | How often to `PING` an idle slot, or `0`/absent for never. The same key and the same gate as a `worker` backend's: nothing is sent to a worker that did not advertise `answers_ping`. An attached pool is the case that needs it most, because its children hold the connection for the life of a slot. See [a worker whose read has a deadline](02-BACKENDS.md#a-worker-whose-read-has-a-deadline). |
+| `restart_backoff` | integer | absent | Delay before restarting the master after a failed start. Refused without `command`. |
+| `idle_ping` | integer | absent | How often to `PING` an idle slot, or `0`/absent for never. The same key and the same gate as a `worker` backend's: nothing is sent to a worker that did not advertise `answers_ping`. An attached pool is the case that needs it most, because its children hold the connection for the life of a slot. See [a worker whose read has a deadline](02-BACKENDS.md#a-worker-whose-read-has-a-deadline). |
 | `checksum` | string | `"required"` | `"required"` or `"optional"`. |
 | `services` | array of strings | empty | What this backend's workers may call: a namespace (`"kv.cache"`, `"workers"`), a method (`"workers.list"`, `"kv.cache.get"`) or a verb across storages (`"kv.get"`). See [Services](08-SERVICES.md). |
 | `grpc_services` | array of strings | empty | The gRPC services this backend may serve. |
@@ -1172,10 +1261,10 @@ Connect to an already-running FastCGI server, such as `php-fpm`.
 |---|---|---|---|
 | `socket` | string | **required** | The FastCGI address, e.g. `unix:/run/php/php8.3-fpm.sock` or `127.0.0.1:9000`. |
 | `max_connections` | integer | absent | How many connections to keep open to the pool. |
-| `request_timeout_ms` | integer | `30000` | How long one request may take before Volucer abandons it. `0` is refused. |
+| `request_timeout` | integer | `30000` | How long one request may take before Volucer abandons it. `0` is refused. |
 | `services` | array of strings | empty | What this backend's application may reach over `[rpc]`, by namespace or by method. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
-`request_timeout_ms` is important because Volucer does not own an external backend's
+`request_timeout` is important because Volucer does not own an external backend's
 processes and can only abandon a stalled request. The deadline bounds one exchange, not the
 entire streamed body; for streaming, it applies to each read.
 
@@ -1203,7 +1292,7 @@ Exactly one of `binary` and `command`:
 | `base_port` | integer | `19001` | The first port, when not using a socket. |
 | `socket` | string | absent | A socket prefix instead of TCP ports. |
 | `max_requests` | integer | absent | Recycle a slot after this many requests. |
-| `request_timeout_ms` | integer | `30000` | How long one request may take before the slot's process is treated as gone. `0` is refused. |
+| `request_timeout` | integer | `30000` | How long one request may take before the slot's process is treated as gone. `0` is refused. |
 | `env` | table | empty | Extra environment variables for every slot. |
 | `services` | array of strings | empty | What this backend's application may reach over `[rpc]`, by namespace or by method. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
@@ -1262,16 +1351,16 @@ or Ruby.
 | `tls` | table | absent | How to reach an HTTPS origin. |
 | `restart` | string | `"on_failure"` | `"never"`, `"on_failure"` or `"always"`. |
 | `restart_limit` | integer | `3` | How many times to restart the origin. |
-| `restart_backoff_ms` | integer | `1000` | The delay between restarts. |
-| `ready_timeout_ms` | integer | `30000` | How long to wait for the origin to answer. |
-| `request_timeout_ms` | integer | absent — no deadline | How long the origin has to produce a response head. `0` is refused. |
-| `stream_idle_timeout_ms` | integer | absent — never | The longest gap allowed between response body frames. `0` is refused. |
+| `restart_backoff` | integer | `1000` | The delay between restarts. |
+| `ready_timeout` | integer | `30000` | How long to wait for the origin to answer. |
+| `request_timeout` | integer | absent — no deadline | How long the origin has to produce a response head. `0` is refused. |
+| `stream_idle_timeout` | integer | absent — never | The longest gap allowed between response body frames. `0` is refused. |
 | `services` | array of strings | empty | What this origin's application may reach over `[rpc]`, as headers. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
 By default, `restart = "on_failure"` restarts processes that exit with an error. A
 successful `SIGTERM` exit is treated as intentional and is not restarted.
 
-`request_timeout_ms` limits the wait for the response head. `stream_idle_timeout_ms` optionally
+`request_timeout` limits the wait for the response head. `stream_idle_timeout` optionally
 limits the gap between body frames, allowing long-lived streams such as server-sent events.
 See [Backends](02-BACKENDS.md#request-deadlines).
 
@@ -1373,9 +1462,9 @@ See
 | `endpoint` | string | **required** | The collector. `/v1/traces` is appended. |
 | `service_name` | string | `"volucer"` | The `service.name` resource attribute. |
 | `headers` | table | empty | Extra headers, e.g. for a hosted collector. |
-| `timeout_ms` | integer | `10000` | Per export request. |
+| `timeout` | integer | `10000` | Per export request. |
 | `batch_size` | integer | `512` | Spans per batch. |
-| `interval_ms` | integer | `5000` | How long a partly-filled batch waits. |
+| `interval` | integer | `5000` | How long a partly-filled batch waits. |
 | `sample` | string | `"parent_based"` | Which traces are exported: `"parent_based"`, `"always"` or `"ratio"`. See [Sampling](06-OBSERVABILITY.md#sampling). |
 | `sample_ratio` | number | absent | The fraction for `sample = "ratio"`, from `2^-56` to `1`. Refused for the other two modes. |
 
@@ -1395,8 +1484,8 @@ If absent, no RPC listener is started.
 |---|---|---|---|
 | `listen` | string | **required** | `unix:/run/volucer/rpc.sock` or `127.0.0.1:6001`. A wildcard address is refused. |
 | `max_connections` | integer | absent | Refuse a connection beyond this many. `0` is refused. |
-| `idle_timeout_seconds` | integer | `300` | Close a connection this long after its last call. `0` is refused. |
-| `call_timeout_seconds` | integer | `10` | A per-call deadline. `0` is refused. |
+| `idle_timeout` | integer | `300` | Close a connection this long after its last call. `0` is refused. |
+| `call_timeout` | integer | `10` | A per-call deadline. `0` is refused. |
 
 At least one backend must grant services in its `services` list; otherwise the listener has
 nothing to serve. Volucer rejects incomplete configuration and identifies the missing key.
@@ -1455,7 +1544,7 @@ that feature, Volucer rejects Redis configuration at startup.
 | `driver` | string | **required** | `"memory"` or `"redis"`. |
 
 With `driver = "redis"`, configure `url` (required), `pool_size` (default `16`), and
-`read_timeout_ms` (default `5000`).
+`read_timeout` (default `5000`).
 
 ## `[jobs]`
 
@@ -1467,7 +1556,7 @@ With `driver = "redis"`, configure `url` (required), `pool_size` (default `16`),
 
 Each `[jobs.pipelines.<name>]` uses the same `driver` options as `[kv.<name>]`:
 `"memory"` or `"redis"`. Redis pipelines also accept `url`, `pool_size`, and
-`read_timeout_ms`.
+`read_timeout`.
 
 `[jobs.pool]`:
 
@@ -1476,9 +1565,9 @@ Each `[jobs.pipelines.<name>]` uses the same `driver` options as `[kv.<name>]`:
 | `command` | string | **required** | The command that starts a consumer. |
 | `workers` | integer | `0` | How many consumers. `0` means one per logical CPU. |
 | `max_jobs` | integer | absent | How many jobs one consumer takes before exiting. |
-| `job_lease_seconds` | integer | `300` | How long a reserved job is held before it returns to the queue. |
+| `job_lease` | integer | `300` | How long a reserved job is held before it returns to the queue. |
 | `prefetch` | integer | `1` | How many jobs a consumer reserves in advance. |
-| `memory_limit_mb` | integer | absent | Recycle a consumer above this RSS. |
+| `memory_limit` | integer | absent | Recycle a consumer above this RSS. |
 | `checksum` | string | `"required"` | `"required"` or `"optional"`. |
 | `transport` | string | platform default | `"pipe"` or `"socket"`. |
 | `socket` | string | absent | Where the socket transport listens. |
@@ -1493,7 +1582,7 @@ http = "127.0.0.1:8080"
 document_root = "./public"
 front_controller = "index.php"
 default_backend = "app"
-max_body_bytes = 33554432
+max_body = "32MiB"
 redirect_to_https = false
 
 [server.static_files]
@@ -1518,7 +1607,7 @@ trusted_headers = ["x-forwarded-for"]
 
 [server.rate_limit]
 rate = 100
-interval_ms = 1000
+interval = "1s"
 key = "ip"
 burst = 20
 
@@ -1526,7 +1615,7 @@ burst = 20
 kind = "worker"
 command = "php worker.php"
 workers = 8
-memory_limit_mb = 256
+memory_limit = "256MiB"
 max_requests = 1000
 services = ["kv", "lock", "jobs"]
 grpc_services = ["greeter.Greeter"]

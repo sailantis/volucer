@@ -155,11 +155,11 @@ before doing further request processing; the request body has not been read at t
 
 ```toml
 [server.hsts]
-max_age_s = 300
+max_age = "5m"
 include_subdomains = false
 
 [sites.shop.hsts]
-max_age_s = 31536000
+max_age = "365d"
 include_subdomains = true
 preload = true
 ```
@@ -168,7 +168,7 @@ Sites inherit the policy from `[server.hsts]`. A site's HSTS table overrides onl
 directives it specifies, so unspecified values continue to inherit. If no HSTS policy is
 configured, Volucer sends no HSTS header.
 
-`max_age_s` is required in `[server.hsts]` because there is no higher-level value to
+`max_age` is required in `[server.hsts]` because there is no higher-level value to
 inherit. There is no `hsts = true` shortcut: browsers retain an HSTS policy until they
 receive an updated policy over TLS, so choosing an unsuitable duration can have lasting
 effects.
@@ -176,10 +176,10 @@ effects.
 Set `enabled = false` on a site to disable a policy it would otherwise inherit. Removing
 the site's HSTS table means "inherit," not "disable."
 
-Volucer rejects `max_age_s = 0`. In an HSTS header, zero removes a stored policy, so it
+Volucer rejects `max_age = "0d"`. In an HSTS header, zero removes a stored policy, so it
 does not represent an active policy to configure.
 
-`preload = true` requires `include_subdomains = true` and a `max_age_s` of at least one
+`preload = true` requires `include_subdomains = true` and a `max_age` of at least one
 year (`31536000`), as required for preload-list inclusion.
 
 HSTS is sent only over a secure transport, as required by RFC 6797 §7.2. On a
@@ -249,8 +249,8 @@ listen = "0.0.0.0:443"         # UDP; the same port number as `http` is fine
 |---|---|---|---|
 | `listen` | `host:port` | required | UDP address to bind. `unix:` forms are refused. |
 | `max_connections` | integer | `512` | Concurrent QUIC connections. |
-| `idle_timeout_ms` | integer | `30000` | Idle timeout, per RFC 9308. |
-| `alt_svc_ma_seconds` | integer | `86400` | The `ma=` in the `Alt-Svc` header. |
+| `idle_timeout` | integer | `30000` | Idle timeout, per RFC 9308. |
+| `alt_svc_max_age` | integer | `86400` | The `ma=` in the `Alt-Svc` header. |
 | `max_field_section_size` | integer | `16384` | Largest request header section, in bytes. |
 
 **It requires a build with the `http3` feature.** Published releases and the Docker images
@@ -307,7 +307,7 @@ which replaces the panicking pre-allocation with `try_with_capacity`.
 
 ### What differs from the TCP path
 
-**The request body is buffered, up to `max_body_bytes`.** A QUIC request stream is read by
+**The request body is buffered, up to `max_body`.** A QUIC request stream is read by
 the application, so there is no way to hand it across the blocking boundary the CGI path
 uses. An HTTP/3 upload therefore meets the same limit a CGI request does, rather than
 streaming to an origin unbounded the way an `upstream` request does over TCP. The

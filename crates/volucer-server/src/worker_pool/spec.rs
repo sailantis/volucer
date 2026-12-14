@@ -187,7 +187,7 @@ impl Spec {
                 socket: config.socket.clone(),
             },
             checksum: checksum_of(config.checksum),
-            request_timeout: request_timeout_of(config.request_timeout_ms, name)?,
+            request_timeout: request_timeout_of(config.request_timeout, name)?,
             // **A socket-transport worker's connection is adoptable; a pipe's is not.**
             //
             // Not `None` for every spawned pool, which is what this said: the distinction that
@@ -209,7 +209,7 @@ impl Spec {
                 )),
                 WorkerTransport::Pipe => None,
             },
-            keepalive: keepalive_of(config.idle_ping_ms, name)?,
+            keepalive: keepalive_of(config.idle_ping, name)?,
             measure_wait: config.measure_wait,
         })
     }
@@ -227,11 +227,11 @@ impl Spec {
             &WorkerConfig {
                 command: config.command.clone(),
                 workers: config.workers,
-                memory_limit_mb: config.memory_limit_mb,
+                memory_limit: config.memory_limit,
                 max_requests: config.max_jobs,
                 working_dir: config.working_dir.clone(),
-                request_timeout_ms: None,
-                idle_ping_ms: None,
+                request_timeout: None,
+                idle_ping: None,
                 env: config.env.clone(),
                 services: Vec::new(),
                 grpc_services: Vec::new(),
@@ -314,7 +314,7 @@ impl Spec {
                     },
                 )?,
             )),
-            keepalive: keepalive_of(config.idle_ping_ms, name)?,
+            keepalive: keepalive_of(config.idle_ping, name)?,
             measure_wait: config.measure_wait,
         })
     }
@@ -408,17 +408,20 @@ fn checksum_of(mode: ChecksumMode) -> Checksum {
 /// refused rather than read as "no limit": a worker with no deadline can be lost for ever with the
 /// slot it holds, and the pool has no way to tell that from a slow request — the two would be
 /// indistinguishable until the pool ran out of slots.
-fn request_timeout_of(configured: Option<u64>, backend: &str) -> Result<Duration> {
+fn request_timeout_of(
+    configured: Option<volucer_core::TimeSpan>,
+    backend: &str,
+) -> Result<Duration> {
     match configured {
         None => Ok(crate::worker_pool::REQUEST_TIMEOUT),
-        Some(0) => Err(ServerError::Misconfigured {
+        Some(timeout) if timeout.is_zero() => Err(ServerError::Misconfigured {
             backend: backend.to_string(),
-            reason: "request_timeout_ms = 0 would give a worker no deadline at all, so a hung \
-                     request could hold its slot for ever; write the number of milliseconds you \
-                     mean instead"
-                .to_string(),
+            reason: format!(
+                "request_timeout = {timeout} would give a worker no deadline at all, so a hung \
+                 request could hold its slot for ever; write a span such as \"30s\" instead"
+            ),
         }),
-        Some(millis) => Ok(Duration::from_millis(millis)),
+        Some(timeout) => Ok(timeout.as_duration()),
     }
 }
 
@@ -428,10 +431,14 @@ fn request_timeout_of(configured: Option<u64>, backend: &str) -> Result<Duration
 /// existed means. Unlike `request_timeout_ms`, `0` is **not** refused: there, zero invited a
 /// permanent hang, whereas here zero is the safe and correct pre-existing behaviour — a pool that
 /// never pings is exactly what the server did until this key existed.
-fn keepalive_of(configured: Option<u64>, _backend: &str) -> Result<Option<Duration>> {
+fn keepalive_of(
+    configured: Option<volucer_core::TimeSpan>,
+    _backend: &str,
+) -> Result<Option<Duration>> {
     Ok(match configured {
-        None | Some(0) => None,
-        Some(millis) => Some(Duration::from_millis(millis)),
+        None => None,
+        Some(span) if span.is_zero() => None,
+        Some(span) => Some(span.as_duration()),
     })
 }
 
@@ -443,11 +450,11 @@ mod tests {
         WorkerConfig {
             command: command.to_string(),
             workers: 1,
-            memory_limit_mb: None,
+            memory_limit: None,
             max_requests: None,
             working_dir: None,
-            request_timeout_ms: None,
-            idle_ping_ms: None,
+            request_timeout: None,
+            idle_ping: None,
             env: Default::default(),
             checksum: Default::default(),
             services: Vec::new(),
@@ -468,20 +475,20 @@ mod tests {
             workers,
             max_requests: None,
             checksum: Default::default(),
-            idle_ping_ms: None,
+            idle_ping: None,
             services: Vec::new(),
             grpc_services: Vec::new(),
             grpc_serve_any: false,
             grpc_proto: Vec::new(),
             grpc_proto_services: Vec::new(),
             measure_wait: false,
-            request_timeout_ms: None,
+            request_timeout: None,
             command: None,
             working_dir: None,
             env: Default::default(),
-            ready_timeout_ms: None,
+            ready_timeout: None,
             restart_limit: None,
-            restart_backoff_ms: None,
+            restart_backoff: None,
             strip_headers: Vec::new(),
         }
     }

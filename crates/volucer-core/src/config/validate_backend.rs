@@ -3,7 +3,7 @@
 use super::rules::is_dns_name;
 use super::rules::is_header_name;
 use super::upstream::{
-    default_upstream_ready_timeout_ms, default_upstream_restart_backoff_ms,
+    default_upstream_ready_timeout, default_upstream_restart_backoff,
     default_upstream_restart_limit,
 };
 use super::*;
@@ -60,13 +60,13 @@ impl Config {
 
     pub(super) fn validate_backend(&self, name: &str, backend: &BackendConfig) -> Result<()> {
         let bad = |msg: String| Err(Error::Config(format!("backends.{name}: {msg}")));
-        // **`request_timeout_ms = 0` is refused for every kind that has the key**, and checked
+        // **`request_timeout = 0` is refused for every kind that has the key**, and checked
         // before the per-kind match so a new kind cannot inherit the key without the rule. The two
         // pools also refuse it at construction, which is the load-bearing check — `Spec` and
         // `CgiPool` are reachable from a `Config` that never went through `validate` — so this is
         // the one `volucer check` reports, by name, before anything is started.
-        let timeout = backend.request_timeout_ms();
-        if timeout == Some(0) {
+        let timeout = backend.request_timeout();
+        if timeout.is_some_and(TimeSpan::is_zero) {
             // The noun names what is actually held, because it is the difference an operator needs:
             // a pool slot is a process of ours that stays busy, while an `external` connection or
             // an origin's connection is somebody else's that stays busy and that volucer can never
@@ -83,7 +83,7 @@ impl Config {
                 BackendConfig::EmbeddedLanguage(_) => "lane",
             };
             return bad(format!(
-                "request_timeout_ms = 0 would give a request no deadline at all, so one hung \
+                "request_timeout = 0 would give a request no deadline at all, so one hung \
                  request could hold a {held} for ever; write the number of milliseconds you mean \
                  instead"
             ));
@@ -92,9 +92,9 @@ impl Config {
         // body the instant it pauses", which is the opposite of what a deployment writing this key
         // wants, and remove the key is how "never" is spelled.
         if let BackendConfig::Upstream(u) = backend {
-            if u.stream_idle_timeout_ms == Some(0) {
+            if u.stream_idle_timeout.is_some_and(TimeSpan::is_zero) {
                 return bad(
-                    "stream_idle_timeout_ms = 0 would abandon every response body the moment it \
+                    "stream_idle_timeout = 0 would abandon every response body the moment it \
                      paused between chunks, which would break server-sent events; remove the key to \
                      leave a body unbounded, or write the number of milliseconds you mean"
                         .to_string(),
@@ -308,34 +308,34 @@ impl Config {
                             u.restart_limit
                         ));
                     }
-                    if u.restart_limit > 0 && u.restart_backoff_ms == 0 {
+                    if u.restart_limit > 0 && u.restart_backoff.is_zero() {
                         // A zero backoff with a limit above 1 is a restart loop that looks bounded
                         // and is not: `restart_limit` counts *consecutive* failures, and a command
                         // that exits instantly with no delay between attempts is a spin for as long
                         // as the limit is high.
                         return bad(format!(
-                            "backends.{name}.restart_backoff_ms is 0, so {} restarts of an origin \
+                            "backends.{name}.restart_backoff is 0, so {} restarts of an origin \
                              that exits immediately would run back to back with nothing between them",
                             u.restart_limit
                         ));
                     }
-                    if u.restart_backoff_ms > UPSTREAM_RESTART_BACKOFF_CAP_MS {
+                    if u.restart_backoff > UPSTREAM_RESTART_BACKOFF_CAP {
                         // Refused rather than silently capped, so a deployment that wrote an hour
                         // learns that it is an hour *because this limit exists* rather than
                         // discovering a minute at runtime.
                         return bad(format!(
-                            "backends.{name}.restart_backoff_ms is {}, above the {} ms cap; the \
+                            "backends.{name}.restart_backoff is {}, above the {} ms cap; the \
                              delay doubles per failure, and a first delay longer than the cap would \
                              be reduced by the doubling rather than grow from it",
-                            u.restart_backoff_ms, UPSTREAM_RESTART_BACKOFF_CAP_MS
+                            u.restart_backoff, UPSTREAM_RESTART_BACKOFF_CAP
                         ));
                     }
-                    if u.ready_timeout_ms == 0 {
+                    if u.ready_timeout.is_zero() {
                         // The readiness gate is the whole point of supervising an origin here —
                         // see `UpstreamConfig::ready_timeout_ms`. Zero would mean "do not wait",
                         // which is the 502-on-first-request this key exists to prevent.
                         return bad(format!(
-                            "backends.{name}.ready_timeout_ms is 0, so startup would not wait for \
+                            "backends.{name}.ready_timeout is 0, so startup would not wait for \
                              the origin to answer at all; that is the 502 the readiness gate exists \
                              to prevent"
                         ));
@@ -357,10 +357,10 @@ impl Config {
                     if u.restart_limit != default_upstream_restart_limit() {
                         orphans.push("restart_limit");
                     }
-                    if u.restart_backoff_ms != default_upstream_restart_backoff_ms() {
+                    if u.restart_backoff != default_upstream_restart_backoff() {
                         orphans.push("restart_backoff_ms");
                     }
-                    if u.ready_timeout_ms != default_upstream_ready_timeout_ms() {
+                    if u.ready_timeout != default_upstream_ready_timeout() {
                         orphans.push("ready_timeout_ms");
                     }
                     if !orphans.is_empty() {

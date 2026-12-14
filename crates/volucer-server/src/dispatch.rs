@@ -447,7 +447,7 @@ fn build_locks(config: &Config) -> Result<Option<Arc<dyn volucer_lock::Locks>>> 
             let locks = volucer_lock::RedisLocks::connect(
                 &redis.url,
                 redis.pool_size,
-                std::time::Duration::from_millis(redis.read_timeout_ms),
+                std::time::Duration::from_millis(redis.read_timeout),
             )
             .map_err(|err| ServerError::Misconfigured {
                 backend: "lock".to_string(),
@@ -500,7 +500,7 @@ fn build_queues(config: &Config) -> Result<Option<Arc<JobsPlane>>> {
                 let driver = volucer_jobs::RedisDriver::connect(
                     &redis.url,
                     redis.pool_size,
-                    Duration::from_millis(redis.read_timeout_ms),
+                    Duration::from_millis(redis.read_timeout),
                     [name.clone()],
                 )
                 .map_err(|err| ServerError::Misconfigured {
@@ -528,7 +528,7 @@ fn build_queues(config: &Config) -> Result<Option<Arc<JobsPlane>>> {
                 };
                 let driver = volucer_jobs::AmqpDriver::connect(
                     &amqp.url,
-                    Duration::from_millis(amqp.read_timeout_ms),
+                    Duration::from_millis(amqp.read_timeout),
                     [(name.clone(), queue)],
                 )
                 .map_err(|err| ServerError::Misconfigured {
@@ -2060,10 +2060,10 @@ mod tests {
         BackendConfig::External(ExternalConfig {
             socket,
             max_connections: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             services: Vec::new(),
             reload: None,
-            reload_timeout_ms: None,
+            reload_timeout: None,
             strip_headers: Vec::new(),
         })
     }
@@ -2586,7 +2586,7 @@ url = "redis://127.0.0.1:6379"
         let LockConfig::Redis(redis) = lock else {
             panic!("the driver is redis");
         };
-        assert_eq!(redis.read_timeout_ms, 5000);
+        assert_eq!(redis.read_timeout, 5000);
         assert_eq!(
             redis.pool_size, 16,
             "and the pool default is the KV one, written out here because this crate cannot name a \
@@ -2771,10 +2771,10 @@ url = "redis://127.0.0.1:6379"
                 BackendConfig::External(volucer_core::config::ExternalConfig {
                     socket: socket.to_string(),
                     max_connections: None,
-                    request_timeout_ms: None,
+                    request_timeout: None,
                     services: Vec::new(),
                     reload: None,
-                    reload_timeout_ms: None,
+                    reload_timeout: None,
                     strip_headers: Vec::new(),
                 }),
             )],

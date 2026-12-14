@@ -90,7 +90,7 @@ pub struct EmbeddedLanguageConfig {
     /// option would be to abandon a lane that is still running. `0` is refused for that reason: it
     /// would mean "no deadline" in PHP and "no bound at all" here, and a wedged request would hold a
     /// lane for ever.
-    pub request_timeout_ms: u64,
+    pub request_timeout: TimeSpan,
 
     /// Environment variables for the interpreter's own process view.
     ///
@@ -225,10 +225,11 @@ impl EmbeddedLanguageConfig {
                  \"plugins/php-8.5/volucer_php.so\""
             ));
         }
-        if self.request_timeout_ms == 0 {
+        if self.request_timeout.is_zero() {
             return Err(format!(
-                "{what}.request_timeout_ms is 0, which would leave a request with no deadline while \
-                 holding an interpreter lane for ever; name the budget in milliseconds"
+                "{what}.request_timeout is {}, which would leave a request with no deadline \
+                 while holding an interpreter lane for ever; write a span such as \"30s\"",
+                self.request_timeout
             ));
         }
         if self.lanes == Some(0) {
@@ -347,7 +348,7 @@ impl EmbeddedLanguageConfig {
     /// The request deadline, resolved once rather than per request.
     #[must_use]
     pub fn request_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.request_timeout_ms)
+        self.request_timeout.as_duration()
     }
 
     /// The lane count, with absent — one per logical CPU — resolved.
@@ -423,7 +424,7 @@ mod tests {
         let text = format!(
             r#"
 module = "plugins/php-8.5/volucer_php.so"
-request_timeout_ms = 30000
+request_timeout = "30s"
 {extra}
 "#
         );
@@ -489,10 +490,10 @@ request_timeout_ms = 30000
     fn a_request_timeout_is_required_and_must_be_nonzero() {
         // The fixture already sets a good value, so a zero needs its own text: a duplicate key is a
         // parse error rather than an override.
-        let text = "module = \"m.so\"\nrequest_timeout_ms = 0\n";
+        let text = "module = \"m.so\"\nrequest_timeout = \"0s\"\n";
         let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
         let error = config.validate("app").unwrap_err();
-        assert!(error.contains("request_timeout_ms"), "{error}");
+        assert!(error.contains("request_timeout"), "{error}");
 
         let missing: std::result::Result<EmbeddedLanguageConfig, _> =
             toml::from_str("module = \"m.so\"\n");
@@ -504,7 +505,7 @@ request_timeout_ms = 30000
 
     #[test]
     fn an_empty_module_path_is_refused() {
-        let text = "module = \"  \"\nrequest_timeout_ms = 1\n";
+        let text = "module = \"  \"\nrequest_timeout = \"1s\"\n";
         let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
         let error = config.validate("app").unwrap_err();
         assert!(error.contains("module"), "{error}");
@@ -538,7 +539,7 @@ request_timeout_ms = 30000
 
     #[test]
     fn an_env_name_that_cannot_cross_is_refused() {
-        let text = "module = \"m.so\"\nrequest_timeout_ms = 1\n[env]\n\"A=B\" = \"x\"\n";
+        let text = "module = \"m.so\"\nrequest_timeout = \"1s\"\n[env]\n\"A=B\" = \"x\"\n";
         let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
         assert!(config.validate("app").is_err());
     }

@@ -993,23 +993,26 @@ fn versioned_address(prefix: &str, index: u32, generation: u64) -> SlotAddress {
     SlotAddress::Socket(base)
 }
 
-/// A configured `request_timeout_ms`, resolved or refused.
+/// A configured `request_timeout`, resolved or refused.
 ///
 /// The same rule the worker pool's `Spec` applies, and stated separately because the two crates do
-/// not share a module: `0` is refused rather than read as "no limit". A `php-cgi` with no deadline
-/// holding its slot is indistinguishable from a slow request until the pool runs out of slots, and
-/// by then the cause is gone.
-fn request_timeout_of(configured: Option<u64>, backend: &str) -> Result<Duration> {
+/// not share a module: a zero span is refused rather than read as "no limit". A `php-cgi` with no
+/// deadline holding its slot is indistinguishable from a slow request until the pool runs out of
+/// slots, and by then the cause is gone.
+fn request_timeout_of(
+    configured: Option<volucer_core::TimeSpan>,
+    backend: &str,
+) -> Result<Duration> {
     match configured {
         None => Ok(REQUEST_TIMEOUT),
-        Some(0) => Err(ServerError::Misconfigured {
+        Some(timeout) if timeout.is_zero() => Err(ServerError::Misconfigured {
             backend: backend.to_string(),
-            reason: "request_timeout_ms = 0 would give a slot no deadline at all, so a hung \
-                     request could hold it for ever; write the number of milliseconds you mean \
-                     instead"
-                .to_string(),
+            reason: format!(
+                "request_timeout = {timeout} would give a slot no deadline at all, so a hung \
+                 request could hold it for ever; write a span such as \"30s\" instead"
+            ),
         }),
-        Some(millis) => Ok(Duration::from_millis(millis)),
+        Some(timeout) => Ok(timeout.as_duration()),
     }
 }
 
@@ -1241,7 +1244,7 @@ impl CgiPool {
         // that is not there, and a command with no `{address}` are all startup failures that name
         // the key rather than a pool of slots that spawn and exit.
         let launch = SlotLaunch::from_config(config, name)?;
-        let request_timeout = request_timeout_of(config.request_timeout_ms, name)?;
+        let request_timeout = request_timeout_of(config.request_timeout, name)?;
         let overlap_slots = match config.overlap_slots {
             None => 1,
             Some(0) => {
@@ -1254,18 +1257,19 @@ impl CgiPool {
             }
             Some(count) => count as usize,
         };
-        let drain_timeout = match config.drain_timeout_ms {
+        let drain_timeout = match config.drain_timeout {
             None => request_timeout,
-            Some(0) => {
+            Some(span) if span.is_zero() => {
                 return Err(ServerError::Misconfigured {
                     backend: name.to_string(),
-                    reason: "drain_timeout_ms = 0 would kill a replaced generation the instant it \
-                             was retired, truncating the requests it is still serving; write the \
-                             number of milliseconds you mean instead"
-                        .to_string(),
+                    reason: format!(
+                        "drain_timeout = {span} would kill a replaced generation the instant it \
+                         was retired, truncating the requests it is still serving; write a span \
+                         such as \"30s\" instead"
+                    ),
                 })
             }
-            Some(millis) => Duration::from_millis(millis),
+            Some(span) => span.as_duration(),
         };
 
         let guard = LifecycleGuard::new(&format!("volucer-{name}")).map_err(|source| {
@@ -3017,7 +3021,7 @@ mod tests {
             base_port: 19_001,
             socket: None,
             max_requests: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             children: 0,
             concurrency: 4,
             working_dir: None,
@@ -3025,7 +3029,7 @@ mod tests {
             legacy_capacity: None,
             services: Vec::new(),
             overlap_slots: None,
-            drain_timeout_ms: None,
+            drain_timeout: None,
             strip_headers: Vec::new(),
         };
 
@@ -3078,7 +3082,7 @@ mod tests {
             base_port: 19_001,
             socket: None,
             max_requests: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             children: 0,
             concurrency: 2,
             working_dir: None,
@@ -3086,7 +3090,7 @@ mod tests {
             legacy_capacity: None,
             services: Vec::new(),
             overlap_slots: None,
-            drain_timeout_ms: None,
+            drain_timeout: None,
             strip_headers: Vec::new(),
         };
 
@@ -3602,13 +3606,13 @@ mod tests {
             children: 0,
             concurrency: 0,
             max_requests: None,
-            request_timeout_ms: None,
+            request_timeout: None,
             working_dir: None,
             env: Default::default(),
             legacy_capacity: None,
             services: Vec::new(),
             overlap_slots: None,
-            drain_timeout_ms: None,
+            drain_timeout: None,
             strip_headers: Vec::new(),
         };
         let err = CgiPool::start("test", &config).unwrap_err();

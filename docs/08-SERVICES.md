@@ -156,7 +156,7 @@ $rpc->lock()->acquire('pdf:create');
 The frames are the worker protocol's, so a client written against the SDK's `Frame`/`Header` works
 too — but there is no reason to write one. `Rpc` connects lazily (a request that never touches a
 store pays nothing), reconnects after a broken connection, and puts the token on every call. It
-enforces the deadline itself, because the server's `call_timeout_seconds` governs only how long it
+enforces the deadline itself, because the server's `call_timeout` governs only how long it
 will spend *writing* an answer.
 
 `[rpc].listen` may be a `unix:` path or a loopback `host:port`. A wildcard bind is rejected:
@@ -167,8 +167,8 @@ host; it is not a defence against another host.
 |---|---|---|
 | `listen` | required | `unix:/path` or `127.0.0.1:6001` |
 | `max_connections` | uncapped | Refuse a connection beyond this many. `0` is rejected |
-| `idle_timeout_seconds` | `300` | Close a connection this long after its last call |
-| `call_timeout_seconds` | `10` | How long one call may take before the connection is closed |
+| `idle_timeout` | `300` | Close a connection this long after its last call |
+| `call_timeout` | `10` | How long one call may take before the connection is closed |
 
 An `upstream` backend that grants services is handled the same way, except that it receives
 the same two values as the request headers `X-Volucer-Rpc` and `X-Volucer-Rpc-Token`.
@@ -359,11 +359,11 @@ driver = "memory"           # or "redis", or "amqp"
 command = "php consumer.php"
 workers = 4
 max_jobs = 100              # exit after this many jobs
-job_lease_seconds = 300     # how long a reserved job is held
+job_lease = "5m"     # how long a reserved job is held
 prefetch = 1                # how many to reserve in advance
 ```
 
-Configure `[jobs.pool]` when `consume` is non-empty. `job_lease_seconds` controls how long
+Configure `[jobs.pool]` when `consume` is non-empty. `job_lease` controls how long
 a reserved job remains leased; it is separate from the HTTP request timeout. Choose a lease
 long enough for the job to complete, while ensuring abandoned jobs become available again
 in a reasonable time if a consumer exits unexpectedly.
@@ -402,7 +402,7 @@ redelivery, however many times the job has actually run. A **quorum** queue make
 report `x-acquired-count`, and then `attempts` is the true number. An application whose retry
 policy switches on `attempts` needs `x-queue-type = "quorum"`.
 
-**`job_lease_seconds` does not bound an AMQP reservation.** A job taken from a broker is
+**`job_lease` does not bound an AMQP reservation.** A job taken from a broker is
 unacknowledged on the driver's channel and comes back when that channel closes — immediately
 if the process is killed, which is *stronger* than a lease. But a consumer that hangs stays
 connected, so its job stays unacked for as long as it lives, which is *weaker*. A deployment
