@@ -646,6 +646,73 @@ pub(crate) fn check(
                      ordinary request to this origin is HTTP/1.1 too)"
                 );
             }
+            // **The blue/green pair, printed whole**, because a `check` that reported only the active
+            // side would leave the successor's command and address unread — and those are exactly what
+            // a cut-over will run. The substituted command is what the roll actually executes, so
+            // printing the template would be printing something the process never sees.
+            if upstream.is_pair() {
+                println!(
+                    "      blue/green:        pair, {} active at startup (a switch moves traffic; \
+                     `active` is startup-only)",
+                    upstream.active()
+                );
+                for side in upstream.sides() {
+                    let origin = upstream
+                        .origin_of(side.side)
+                        .and_then(std::result::Result::ok);
+                    println!(
+                        "        {}:{}",
+                        side.side,
+                        if side.side == upstream.active() {
+                            " (active)"
+                        } else {
+                            ""
+                        }
+                    );
+                    println!("          origin:        {}", side.origin);
+                    match (&side.command, origin) {
+                        (Some(_), Some(origin)) => match side.command_with(&origin) {
+                            Ok(Some(command)) => {
+                                println!("          command:       {command}")
+                            }
+                            Ok(None) => {}
+                            // `Config::validate` refuses a placeholder it cannot substitute, so this
+                            // is the built-by-hand path; reporting it is better than a silent gap.
+                            Err(reason) => println!("          command:       unusable — {reason}"),
+                        },
+                        (Some(command), _) => println!("          command:       {command}"),
+                        (None, _) => println!(
+                            "          command:       none (the origin is somebody else's process)"
+                        ),
+                    }
+                    if let Some(reload) = &side.reload {
+                        // **`{pid}` is printed as written, because there is no process yet.** `check`
+                        // runs against a file, and the pid a roll substitutes is the one the supervisor
+                        // starts later — so substituting a placeholder here would be inventing a number.
+                        // Saying where it comes from is the honest version.
+                        println!(
+                            "          reload:        {reload} (bounded by {} ms; a roll runs this \
+                             instead of cutting over{})",
+                            side.reload_timeout.as_millis(),
+                            if reload.contains(volucer_core::config::UPSTREAM_PID_PLACEHOLDER) {
+                                ", with `{pid}` replaced by the process it starts"
+                            } else {
+                                ""
+                            }
+                        );
+                    } else {
+                        println!(
+                            "          reload:        none (a roll cuts over to the other side)"
+                        );
+                    }
+                }
+            } else if upstream.active.is_some() {
+                // A single-origin backend with an `active` key is refused by validation; reaching here
+                // means a configuration built by hand. Named rather than silently ignored.
+                println!(
+                    "      blue/green:        no pair, but `active` is set — this has no effect"
+                );
+            }
         }
         // Concurrency, because it is the first thing an operator tunes and the one place where
         // the answer differs between kinds for a reason that is invisible in the configuration.

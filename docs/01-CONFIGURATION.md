@@ -1498,7 +1498,10 @@ or Ruby.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `origin` | string | **required** | The origin's address. |
+| `origin` | string | **required unless a pair** | The origin's address. |
+| `active` | string | `"blue"` | Which side of a pair a **restart** starts on. Not reloadable. |
+| `blue` | table | absent | The first side of a blue/green pair. See below. |
+| `green` | table | absent | The second side. Both are required if either is. |
 | `command` | string | absent | A command to start the origin with. |
 | `working_dir` | path | absent | The origin's working directory. |
 | `env` | table | empty | Extra environment variables for the origin, merged over `[server.env]`. |
@@ -1531,6 +1534,72 @@ See [Backends](02-BACKENDS.md#request-deadlines).
 HTTP/1.1 and HTTP/2 by default. HTTP/2-only origins are unsupported because RFC 8441 extended
 `CONNECT` is not implemented; such requests return `502`. See
 [Backends](02-BACKENDS.md#backends).
+
+#### A blue/green pair
+
+A backend owns **one address or two**. A pair replaces `origin`, so a file stating both is
+refused: it gives two answers to one question.
+
+```toml
+[backends.app]
+kind = "upstream"
+active = "blue"                          # optional; `blue` when absent
+
+[backends.app.blue]
+origin  = "http://127.0.0.1:3000"
+command = 'node server.js --port {port}'
+
+[backends.app.green]
+origin  = "http://127.0.0.1:3001"
+command = 'node server.js --port {port}'
+```
+
+**What a side may state, and what it may not.** A side carries the address and the process —
+`origin`, `command`, `working_dir`, `env`, `reload`, `reload_timeout`. Everything that describes
+the *hop* stays on the backend: `tls`, `protocol`, `preserve_host`, `request_timeout`,
+`stream_idle_timeout`, `restart*`, `ready_timeout`, `idle_timeout`, `services`, `strip_headers`.
+Two sides wanting different TLS are two backends, because a cut-over that failed for a reason
+unrelated to the deploy is the thing the split exists to prevent.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `origin` | string | **required** | This side's address. |
+| `command` | string | absent | Start this side with. `{port}` and `{address}` are substituted. |
+| `working_dir` | path | absent | This side's working directory. |
+| `env` | table | empty | This side's environment, merged over `[server.env]`. |
+| `reload` | string | absent | A command that makes this side hand over in place. `{pid}` is substituted. Refused without `command`. |
+| `reload_timeout` | duration | `30s` | How long `reload` may take before it is killed and reported as failed. |
+
+**`{port}`** is the port from that side's own `origin`, so the address is written once.
+**`{address}`** is `host:port`, or a socket's path. `{port}` is refused on a `unix:` origin,
+where there is no port to substitute. Both values are also exported as
+`VOLUCER_UPSTREAM_ADDRESS`, so a program that reads its address from the environment needs no
+placeholder at all.
+
+**`{pid}`** in `reload` is the process Volucer started, which is how `gunicorn`'s own `SIGHUP`
+(`reload = "kill -HUP {pid}"`) and Puma's `USR2` are named.
+
+Refused at startup, each naming the key:
+
+- `origin` beside a pair, or neither `origin` nor a pair.
+- Half a pair — `active` would name a side that does not exist.
+- Both sides resolving to one address (including `http://h:80` against `http://h`).
+- `active` with no pair.
+- A backend-level `command`/`working_dir`/`env` inside a pair, which states them per side.
+- `reload` with no `command`, or `reload_timeout` with no `reload`.
+
+**Moving traffic** is a route, not a signal — a reload cannot do it, because a side is a process
+and a client and both are built once:
+
+```bash
+curl -XPOST http://127.0.0.1:2114/upstream/switch            # every pair
+curl -XPOST 'http://127.0.0.1:2114/upstream/switch?target=app'
+volucer upstream list; volucer upstream switch app
+```
+
+Both need `[status] allow = ["upstream.read", "upstream.switch"]`. See
+[Operations](11-OPERATIONS.md#cutting-an-upstream-pair-over). `volucer check` prints both sides
+with their substituted commands, so a successor that will not start is visible before a deploy.
 
 ## `[status]`
 

@@ -267,11 +267,30 @@ impl Config {
                 crate::env::check_env_table(&format!("backends.{name}.env"), &u.env)
                     .map_err(Error::Config)?;
                 validate_services(self, name, "upstream", &u.services)?;
+                // **A backend owns one address or a pair, never both**, and the pair rules are
+                // checked before anything parses an origin: a file that states two answers to "where
+                // is the origin" has no single address for the parse below to check, so every
+                // message after this point would be about whichever half was picked first.
+                self.validate_upstream_sides(name, u)?;
                 // Parsing is also the validation of the `[backends.<n>.tls]` table: the origin and
                 // the table are only meaningful together, so `OriginSpec::parse` takes the table and
                 // refuses one that has no handshake to describe.
-                let origin = OriginSpec::parse_with(&u.origin, u.tls.clone(), u.protocol)
-                    .map_err(|reason| Error::Config(format!("backends.{name}.origin: {reason}")))?;
+                //
+                // **One side stands for the pair**, because `tls` and `protocol` are the backend's
+                // rather than each side's — which is exactly why the two sides of a pair cannot
+                // disagree about the hop. Blue is the representative, and it is the one
+                // `validate_upstream_sides` has already parsed.
+                let origin = match u.side(UpstreamSide::Blue) {
+                    Some(side) => OriginSpec::parse_with(&side.origin, u.tls.clone(), u.protocol)
+                        .map_err(|reason| {
+                        Error::Config(format!("backends.{name}.origin: {reason}"))
+                    })?,
+                    // No side, so this is a single-origin backend whose `origin` validation has
+                    // already refused as empty when it was.
+                    None => OriginSpec::parse_with(&u.origin, u.tls.clone(), u.protocol).map_err(
+                        |reason| Error::Config(format!("backends.{name}.origin: {reason}")),
+                    )?,
+                };
                 // The scheme decides whether a `tls` table belongs at all, and the parse above has
                 // already refused the combination that does not. `origin` is kept in scope rather
                 // than discarded so the rule is readable here: `sni` and `ca` are only reachable
@@ -291,12 +310,21 @@ impl Config {
 
                 // The supervisor's three knobs, checked here because every one of them is a
                 // setting whose wrong value is silent rather than loud at runtime.
-                if let Some(command) = &u.command {
-                    if command.trim().is_empty() {
-                        return bad(format!(
-                            "backends.{name}.command is empty; remove the key to let this origin be \
-                             somebody else's process, or name the program that serves it"
-                        ));
+                //
+                // **These describe a process, and a pair has two of them** — which is why the
+                // backend-level values are *inherited* by both sides rather than refused. Refusing
+                // them made the documented pair example unusable (`ready_timeout` is explicitly
+                // backend-wide, "both sides inherit it"), and the refusal then pointed at adding a
+                // `command` that `validate_upstream_sides` rejects for a pair in any case.
+                let supervised = u.command.is_some() || u.is_pair();
+                if supervised {
+                    if let Some(command) = &u.command {
+                        if command.trim().is_empty() {
+                            return bad(format!(
+                                "backends.{name}.command is empty; remove the key to let this origin be \
+                                 somebody else's process, or name the program that serves it"
+                            ));
+                        }
                     }
                     if u.restart == Some(UpstreamRestart::Never) && u.restart_limit > 0 {
                         // Not contradictory — `never` wins — but the pair says two different things,
@@ -411,6 +439,189 @@ impl Config {
                 e.validate(name).map_err(Error::Config)?;
             }
         }
+        Ok(())
+    }
+
+    /// The blue/green rules for one `upstream` backend: which address shape it declares, and whether
+    /// the pair is a pair.
+    ///
+    /// Every rule here is a way a switch fails *silently* if it is written wrongly, which is why none
+    /// of them is a warning:
+    ///
+    /// - **`origin` beside a side** states two answers to "where is the origin", and any implementation
+    ///   would pick one and be right only by accident.
+    /// - **Half a pair** makes `active` name a side that does not exist — discovered on the first
+    ///   switch, which is the middle of a deploy.
+    /// - **Identical addresses** is a cut-over between an address and itself: it reports success and
+    ///   moves no traffic, and the two commands would fight over one port.
+    /// - **`active` with no pair** is a key describing a decision this backend cannot make.
+    /// - **A side that parses but cannot be started** is a successor that fails exactly when it is
+    ///   needed, so its origin, its placeholders and its reload command are all checked here.
+    fn validate_upstream_sides(&self, name: &str, u: &UpstreamConfig) -> Result<()> {
+        let bad = |msg: String| Err(Error::Config(format!("backends.{name}: {msg}")));
+
+        let single = !u.origin.trim().is_empty();
+        let pair = u.is_pair();
+
+        // Both halves of a pair, or a switch has nothing to switch to.
+        if pair {
+            if u.blue.is_none() || u.green.is_none() {
+                let missing = if u.blue.is_none() { "blue" } else { "green" };
+                return bad(format!(
+                    "names one side of a blue/green pair and not the other, so there is nothing to \
+                     switch to; add [backends.{name}.{missing}], or remove both side tables and keep \
+                     a single `origin`"
+                ));
+            }
+            if single {
+                return bad(
+                    "sets `origin` beside a `[backends.<n>.blue]`/`[backends.<n>.green]` pair, which \
+                     states two different origins; keep `origin` for a single address, or move it \
+                     into the two side tables"
+                        .to_string(),
+                );
+            }
+        } else if !single {
+            return bad(
+                "has no `origin` and no blue/green pair; write `origin = \"http://127.0.0.1:3000\"`, \
+                 or name both sides with `[backends.<n>.blue]` and `[backends.<n>.green]`"
+                    .to_string(),
+            );
+        }
+
+        // `active` names one side of a pair, and only a pair has sides.
+        if u.active.is_some() && !pair {
+            return bad(
+                "sets `active` but declares no blue/green pair; `active` chooses which side of a pair \
+                 starts, so add the two side tables or remove the key"
+                    .to_string(),
+            );
+        }
+
+        // The single-origin supervisor keys are the *pair's*, and each has a per-side spelling.
+        if pair {
+            let mut misplaced: Vec<&str> = Vec::new();
+            if u.command.is_some() {
+                misplaced.push("command");
+            }
+            if u.working_dir.is_some() {
+                misplaced.push("working_dir");
+            }
+            if !u.env.is_empty() {
+                misplaced.push("env");
+            }
+            if !misplaced.is_empty() {
+                return bad(format!(
+                    "sets {} at the backend, but a blue/green pair states them per side; move each \
+                     into [backends.{name}.blue] or [backends.{name}.green], because the two sides \
+                     are two processes and one value cannot describe both",
+                    misplaced.join(", ")
+                ));
+            }
+        }
+
+        if !pair {
+            return Ok(());
+        }
+
+        // Each side, parsed and checked on its own terms.
+        let mut parsed: Vec<(UpstreamSide, OriginSpec)> = Vec::with_capacity(2);
+        for side in u.sides() {
+            let label = side.side;
+            let origin = OriginSpec::parse_with(&side.origin, u.tls.clone(), u.protocol).map_err(
+                |reason| Error::Config(format!("backends.{name}.{label}.origin: {reason}")),
+            )?;
+
+            // `{port}` needs a port to be, and a socket has a path instead. Checked with the *parsed*
+            // origin rather than by looking for `unix:` in the string, so it follows whatever the
+            // parser accepted.
+            if let Some(command) = &side.command {
+                if command.trim().is_empty() {
+                    return bad(format!(
+                        "{label}.command is empty; remove the key to let volucer proxy to an origin \
+                         somebody else started, or name the program that serves it"
+                    ));
+                }
+                UpstreamConfig::substitute(command, &origin, None).map_err(|reason| {
+                    Error::Config(format!("backends.{name}.{label}.command: {reason}"))
+                })?;
+            }
+
+            let written = if label == UpstreamSide::Blue {
+                u.blue.as_ref()
+            } else {
+                u.green.as_ref()
+            }
+            .expect("a side exists only when its table does");
+
+            if let Some(reload) = &side.reload {
+                if reload.trim().is_empty() {
+                    return bad(format!(
+                        "{label}.reload is empty; remove the key to have a roll cut over to the \
+                         other side instead of reloading this one in place"
+                    ));
+                }
+                if side.command.is_none() {
+                    // The pid is the one volucer started, and there is not one. Refused rather than
+                    // left to substitute nothing, which would run `kill -HUP` with no argument.
+                    return bad(format!(
+                        "{label} names a `reload` command but no `command`, so volucer has no process \
+                         to reload and no pid to name; add the command that starts this side, or \
+                         remove `reload` to let a roll switch to the other side"
+                    ));
+                }
+                // Checked with a placeholder pid so the substituted line is validated the way the roll
+                // will build it — a `{port}` in a reload command is a mistake worth catching here.
+                UpstreamConfig::substitute(reload, &origin, Some(0)).map_err(|reason| {
+                    Error::Config(format!("backends.{name}.{label}.reload: {reason}"))
+                })?;
+            } else if written.reload_timeout.is_some() {
+                return bad(format!(
+                    "{label}.reload_timeout is set but there is no `reload` command for it to bound; \
+                     add the command, or remove the timeout"
+                ));
+            }
+
+            let mut orphans: Vec<&str> = Vec::new();
+            if written.working_dir.is_some() {
+                orphans.push("working_dir");
+            }
+            if !written.env.is_empty() {
+                orphans.push("env");
+            }
+            if side.command.is_none() && !orphans.is_empty() {
+                return bad(format!(
+                    "{label} sets {} but no `command`, so there is no process for them to describe; \
+                     add the command that starts this side, or remove them",
+                    orphans
+                        .iter()
+                        .map(|key| format!("`{key}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+
+            parsed.push((label, origin));
+        }
+
+        // The two sides must be two addresses. Compared on the *parsed* form, so `http://a:80` and
+        // `http://a` are the same address — which is the pair an operator most plausibly writes by
+        // accident, since only one of them spells the default port.
+        if parsed.len() == 2 {
+            let (first_side, first) = &parsed[0];
+            let (second_side, second) = &parsed[1];
+            if first == second {
+                return bad(format!(
+                    "{first_side} and {second_side} both resolve to {}, so a cut-over would move \
+                     traffic from an address to itself; give each side a different port",
+                    u.sides()
+                        .get(1)
+                        .map(|side| side.origin.clone())
+                        .unwrap_or_default()
+                ));
+            }
+        }
+
         Ok(())
     }
 }

@@ -474,6 +474,112 @@ re-dial onto it, stop the predecessor — so there is nothing extra to do. Witho
 sweep reports the pool as unmanaged and step 3 is your supervisor's to perform; see
 [Deploying an attached pool](#deploying-an-attached-pool).
 
+For an `upstream` backend the same step takes the cheapest mechanism the file allows — a
+`reload` command, a blue/green cut-over, or a restart. See
+[Rolling one](02-BACKENDS.md#rolling-one-reload-cut-over-or-restart).
+
+## Deploying a blue/green `upstream`
+
+Two addresses for one backend, so the code moves and the listener does not. The container image
+starts neither side; Volucer does, from each side's `command`.
+
+```toml
+[backends.app]
+kind    = "upstream"
+active  = "blue"
+ready_timeout = "20s"            # both sides inherit it
+
+[backends.app.blue]
+origin  = "http://127.0.0.1:3000"
+command = 'node server.js --port {port} --tag blue'
+
+[backends.app.green]
+origin  = "http://127.0.0.1:3001"
+command = 'node server.js --port {port} --tag green'
+```
+
+**Both sides are started at `serve`**, so a deploy is a switch and nothing else:
+
+```bash
+# 1. Put the new code where BOTH sides will boot from. Neither is restarted yet.
+# 2. Roll: the inactive side is restarted with the new code, then traffic moves to it.
+volucer workers restart app
+
+# Or, when the sides boot their code fresh on every start and you want the cut-over alone:
+volucer upstream switch app
+```
+
+Step 2 is safe to run under traffic: the successor is started and probed before the flip, and a
+successor that will not start leaves the active side serving (the roll reports `failed`, the
+site does not notice). `volucer check` prints both substituted command lines, so a successor
+that cannot boot is visible before a deploy rather than during one.
+
+**A roll restarts the inactive side; a switch does not.** `volucer workers restart` exists to
+put new code live, so it stops the inactive side and starts it again from the file before
+flipping. `volucer upstream switch` is the manual lever and flips to the successor as it is —
+which is what a rollback wants. Use the roll after changing code, and the switch to change your
+mind about which side is serving.
+
+The two are exclusive in one direction: a deployment that also gives a side a `reload` command
+gets the reload on every roll, because that rung is cheaper than any cut-over. A pair plus
+`reload` is a good combination — automated rolls hand over in place, and `upstream switch`
+remains available for an immediate manual cut-over.
+
+**The side you retired is stopped.** A request already in flight to it is cut short: the
+process is killed after the flip, so a response that has not started fails and a body already
+streaming is truncated. Volucer cannot see inside the origin to wait for its requests, so it
+does not pretend to drain — the flip guarantees only that nothing *new* reaches the old side.
+If a single lost request is unacceptable, give the side a `reload` command instead and let the
+origin's own hand-over do the draining:
+
+```toml
+[backends.app.blue]
+origin = "http://127.0.0.1:3000"
+command = 'node server.js --port {port} --tag blue'
+reload = "kill -HUP {pid}"
+reload_timeout = "30s"
+```
+
+A pair plus a `reload` command means a roll runs the reload, not the cut-over. The two are one
+key apart, so pick one per deployment rather than expecting both — though a pair plus `reload`
+is worth considering on purpose: automated rolls then hand over in place, while
+`volucer upstream switch` stays available for an immediate manual cut-over.
+
+**`active` is startup-only, and a restart comes back on the side the *file* names.** That is
+deliberate — a reloadable `active` would let an unrelated `SIGHUP` (a certificate renewal, a
+`logrotate`) flip traffic back mid-deploy — but it leaves one question a bare-metal deployment
+has to answer: **if you switch to green and then restart, you are back on blue.** Two shapes
+work, and the first is the one to reach for.
+
+**Let the service definition decide.** `active` takes an environment expansion, and the
+loader resolves `${VAR:-default}` before parsing, so the answer lives in one place and survives
+every restart:
+
+```toml
+[backends.app]
+active = "${UPSTREAM_SIDE:-blue}"
+```
+
+```ini
+# /etc/systemd/system/volucer.service.d/side.conf — written by the deploy, then:
+#   systemctl daemon-reload
+[Service]
+Environment=UPSTREAM_SIDE=green
+```
+
+A deploy is then: new code to the inactive side, `volucer workers restart app`, and write that
+drop-in. The switch moved traffic; the drop-in makes it survive a restart. Nothing is stored
+twice, and `volucer check` prints which side it resolved (`blue/green: pair, green active at
+startup`), so a deploy script can verify it took. `-o backends.app.active=green` does the same
+thing when the value belongs on the command line instead.
+
+**Or accept that a restart is a rollback.** Volucer keeps no runtime state on disk and will not
+rewrite your configuration file, so there is no third option in which the process remembers the
+side you switched to. If a restart comes back on the previous release and that is unacceptable,
+the environment shape above is the fix rather than a state file: one instance's state file
+cannot answer for a second instance, while a unit definition answers for every process it
+starts.
+
 ## What to watch
 
 | Symptom                              | Cause                                                                         |

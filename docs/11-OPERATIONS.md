@@ -117,7 +117,14 @@ What each backend kind does:
 | `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
 | `attach` (no `command`) | does nothing — the master is somebody else's; reported as *unmanaged*      |
 | `external` (php-fpm) | runs the backend's `reload` command if the file names one; otherwise nothing — reported as *unmanaged* |
-| `upstream`           | restarts the origin **if** volucer supervises it; in-flight requests are lost |
+| `upstream` (side with `reload`) | runs that command; the origin hands over in place, in-flight requests are the origin's to drain |
+| `upstream` (blue/green pair) | boots the inactive side, waits for it to answer, flips the dial target, then stops the old side — a request already in flight to the old side finishes on it |
+| `upstream` (one side, `command`) | restarts the origin; in-flight requests are lost |
+| `upstream` (no `command`) | does nothing — the process is somebody else's; reported as *unmanaged*  |
+
+An `upstream` backend takes the **cheapest** mechanism the file allows, in that order, and logs
+which one ran. An operator with both a `reload` command and a pair gets the reload; removing
+`reload` makes the next roll a cut-over.
 
 **`spawn_cgi` keeps the slot address available during a roll.** Because `php-cgi` cannot share
 a socket, its successor gets a versioned address (for example, `cgi.0.g1.sock`). The old
@@ -128,8 +135,58 @@ current generation keeps serving and the slot is reported as `failed`.
 An unsupervised `attach` pool or an `external` backend without a `reload` command is reported
 as _unmanaged_. A supervised `attach` pool reports each re-dialed slot as `replaced` or
 `stale`. See [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
-Restarting an `upstream` origin can interrupt requests; Volucer announces the restart and
-waits for the origin's readiness check before reporting success.
+A supervised `upstream` origin is restarted only when it has neither a `reload` command nor a
+pair; `volucer` announces which mechanism it chose and, for a restart, that in-flight requests
+will be lost.
+
+### Cutting an `upstream` pair over
+
+A blue/green pair moves traffic without restarting anything, and the lever is a route rather
+than a signal — `SIGHUP` cannot do it, because a side is a process and a client and both are
+built once:
+
+```bash
+# Every pair this deployment has.
+curl -XPOST http://127.0.0.1:2114/upstream/switch
+
+# One backend, by name.
+curl -XPOST 'http://127.0.0.1:2114/upstream/switch?target=app'
+
+# Or through the client, which also reports both sides first.
+volucer upstream list
+volucer upstream switch app
+```
+
+Both routes need `[status] allow`:
+
+```toml
+[status]
+listen = "127.0.0.1:2114"
+allow = ["upstream.read", "upstream.switch"]
+```
+
+`GET /upstream` reports each backend's sides, which one is active, and each side's pid.
+`POST /upstream/switch` answers `200` for a cut-over that happened and `409` for one that did
+not — a successor that would not answer, a backend that is not a pair, or a **concurrent**
+switch on the same backend. **A `409` is not retryable** the way an incomplete sweep's `202` is:
+retrying boots a second successor against a side already known to be wrong.
+
+A switch flips traffic to the successor as it is; `volucer workers restart` restarts the
+inactive side first and *then* flips, which is what puts new code live. The retired side is
+stopped after the flip, so a request already in flight to it is cut: nothing new reaches it, but
+a streaming body is truncated. Give the side a `reload` command when that matters — see
+[Deploying](14-DEPLOYING.md#deploying-a-bluegreen-upstream).
+
+A switch is **undone by a restart**, deliberately: `active` says which side a `volucer serve`
+comes back on, so a deploy that wants the new side after a restart edits `active` too. On bare
+metal the cheap way to do that without editing the file is a variable —
+
+```toml
+[backends.app]
+active = "${UPSTREAM_SIDE:-blue}"
+```
+
+— set from the unit's `Environment=` or a drop-in, so the deployment keeps one source of truth.
 
 ### Stopping
 
@@ -163,7 +220,8 @@ These settings can be reloaded:
   services to subsequent calls. Files are not watched; changes take effect after a reload.
 - `[server.rate_limit]`, with every tracked caller's bucket carried across when the `key` and
   `header` are unchanged
-- `[status] allow`, in both directions
+- `[status] allow`, in both directions — including the `upstream.read` and `upstream.switch`
+  grants, so a cut-over route can be opened or closed without a restart
 - `[server.cache]` and `[sites.*.cache]` **policy**: the rules, the bypass tables, the key policy and
   the TTLs. Every reload moves the generation counter, which is part of the cache key, so entries
   stored under the old policy become unreachable rather than wrong
@@ -180,6 +238,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
 | `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver`, `shards` | The stores are allocated once and own bytes, so replacing one would empty it. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
+| An `upstream` backend's `origin`, `active` and blue/green side tables | A side is a process and a client, both built once, and `active` states which side a *restart* starts on. Use `POST /upstream/switch` to move traffic in a running process |
 
 ### A reload is whole-or-nothing
 

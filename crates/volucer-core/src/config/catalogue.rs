@@ -177,6 +177,13 @@ pub const METHODS: &[Method] = &[
     flat("cache.read", "cache", "read", false),
     flat("cache.purge", "cache", "purge", true),
     flat("cache.ban", "cache", "ban", true),
+    // The blue/green control surface. `read` answers about this process's upstream sides; `switch`
+    // moves traffic from one to the other. Separable because they are separable in authority — a
+    // deployment may let an operator *see* a pair without letting a script cut it over — and because
+    // `switch` is the only route in this whole catalogue whose effect is invisible in a status code
+    // if it goes wrong: a cut-over to a side that is not ready looks exactly like a successful one.
+    flat("upstream.read", "upstream", "read", false),
+    flat("upstream.switch", "upstream", "switch", true),
 ];
 
 impl Method {

@@ -988,13 +988,78 @@ default is what the protocol expects.
 `restart_limit` counts consecutive failures rather than lifetime restarts. A successful
 run resets the count.
 
+### Rolling one: reload, cut over, or restart
+
+A roll (`SIGUSR2`, `POST /workers/restart`, `volucer workers restart`) takes the **cheapest
+mechanism the file allows**, and logs which one it chose:
+
+| The file says | A roll… |
+|---|---|
+| a side names `reload` | runs it. The origin hands over in place, so the overlap is the origin's decision — `gunicorn`'s `SIGHUP` and Puma's `USR2` both keep the old master alive until its requests finish |
+| two sides | **cuts over**: restarts the inactive side from the file, waits for it to answer, flips, then stops the old side |
+| one side, `command` | restarts it, which loses in-flight requests |
+| one side, no `command` | reports *unmanaged* |
+
+An operator with both a `reload` command and a pair gets the reload. Removing `reload` makes
+the next roll a cut-over, which is the whole of the choice.
+
+**A roll of a pair restarts the successor, and a switch does not.** The two are one verb apart
+and mean different things: `volucer workers restart` exists to put new code live, so it stops
+the inactive side and starts it again before flipping — flipping to a process that has been up
+since startup would deploy nothing. `volucer upstream switch` is the on-demand lever, and it
+flips to the successor as it is. A deployment that wants both a manual rollback and automated
+rolls gives each side a `reload` command *and* declares the pair: the roll takes the reload,
+and `upstream switch` remains available for an immediate cut-over.
+
+**A successor that cannot boot leaves the active side serving.** Boot, then probe, *then* flip
+— the order `spawn_cgi` already uses, and for the same reason: a typo costs nothing but the
+attempt, where flipping first would turn it into an outage. Both sides are also started at
+startup, so a bad successor command is a startup failure rather than something discovered
+mid-deploy.
+
+### Cutting over without a restart
+
+The switch is a route rather than a signal, because `SIGHUP` cannot move a dial target — the
+client is built once:
+
+```toml
+[status]
+listen = "127.0.0.1:2114"
+allow = ["upstream.read", "upstream.switch"]
+```
+
+```bash
+curl -XPOST 'http://127.0.0.1:2114/upstream/switch?target=app'
+volucer upstream list; volucer upstream switch app
+```
+
+`GET /upstream` reports both sides, which is active, and each side's pid. A `409` means the
+cut-over did not happen and is **not** retryable: retrying boots a second successor against a
+side already known to be wrong. A `409` is also what a *concurrent* switch gets — one cut-over
+per backend at a time, because the decision and the flip are not one atomic step, and two
+callers racing would each stop the side the other had just started.
+
+**A switch flips; a roll redeploys.** `POST /upstream/switch` moves traffic to the successor as
+it is, which is what a rollback wants. `volucer workers restart` (or `SIGUSR2`) restarts the
+inactive side first, so new code actually lands. Use the first when the new side is already
+good and the second when code has changed.
+
+**In-flight requests to the retired side are cut, and that is a real limitation rather than a
+drain that happens to be fast.** A request already sent to the old origin is inside that
+origin's own connection; Volucer cannot count it, so it does not wait. What the flip gives you
+is that nothing *new* reaches the old side and that the client it held outlives the flip — a
+response not yet started fails and the client retries it, while a body already streaming is
+truncated. A deployment where a single lost request is unacceptable uses `reload`, which hands
+the overlap to the origin that can actually see its own children.
+
+A switch is undone by a restart: `active` says which side a `volucer serve` comes back on.
+
 ### What is different about an upstream
 
 - Request bodies stream without a Volucer size limit. `server.max_body` applies to
   the CGI path, where the request length must be known before `php-cgi` reads the body.
   Configure request limits in the upstream application.
-- Response bodies also stream, supporting server-sent events (SSE) and large downloads.
-- **`request_timeout` bounds the wait for the response head, not the body.** This is the one
+- Response bodies also stream, supporting server-sent events (SSE) and large downloads.- **`request_timeout` bounds the wait for the response head, not the body.** This is the one
   deadline Volucer applies to an origin, and it is deliberately only half of one: an origin that
   accepts the connection and never answers is a wedged process, while a response that takes ten
   minutes is a body being streamed. A whole-exchange deadline would kill SSE and large downloads,

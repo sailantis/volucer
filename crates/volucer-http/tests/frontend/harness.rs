@@ -701,9 +701,8 @@ pub(crate) fn upstream_config(origin: &Origin) -> Config {
         },
         backends: [(
             "node".to_string(),
-            BackendConfig::Upstream(volucer_core::config::UpstreamConfig::new(format!(
-                "http://{}",
-                origin.address
+            BackendConfig::Upstream(Box::new(volucer_core::config::UpstreamConfig::new(
+                format!("http://{}", origin.address),
             ))),
         )]
         .into_iter()

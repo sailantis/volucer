@@ -426,3 +426,178 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// **A blue/green `upstream` pair cut over through the route, on every platform.**
+///
+/// The cross-platform twin of the signal tests in this module, and the one that covers the whole
+/// feature rather than a part of it: two origins on two ports, a config that names both, a switch
+/// through `POST /upstream/switch`, and an assertion that the *answer changed* — which is the only
+/// evidence that a cut-over moved traffic rather than merely reporting success.
+///
+/// Both origins are real `TestOrigin`s, so neither side needs a Python, a Node or a PHP: the
+/// origin is a stdlib listener that answers a fixed body, and the two bodies differ so the test can
+/// tell which one a request reached.
+#[test]
+fn a_blue_green_upstream_pair_cuts_over_through_the_route() {
+    require_binary!(binary);
+    let Some(base_port) = free_port_run(2) else {
+        volucer_testkit::skip_transient("no run of free ports");
+        return;
+    };
+
+    // Two origins, two bodies. `blue` and `green` answer different bytes, which is the whole
+    // measurement: a switch that flipped the target changes the body a client receives.
+    let blue = crate::origins::TestOrigin::start(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nblue",
+    );
+    let green = crate::origins::TestOrigin::start(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\ngreen",
+    );
+    let blue_url = toml_string(&blue.origin_url());
+    let green_url = toml_string(&green.origin_url());
+
+    let root = std::env::temp_dir().join(format!("volucer-upstream-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the working directory");
+    let config = format!(
+        "[server]\ndefault_backend = \"app\"\nhttp = \"127.0.0.1:{base_port}\"\n\
+         document_root = {document_root}\n\
+         \n[status]\nlisten = \"127.0.0.1:0\"\n\
+         allow = [\"upstream.read\", \"upstream.switch\"]\n\
+         \n[backends.app]\nkind = \"upstream\"\nactive = \"blue\"\n\
+         \n[backends.app.blue]\norigin = {blue_url}\n\
+         \n[backends.app.green]\norigin = {green_url}\n",
+        document_root = toml_string(&root.display().to_string()),
+    );
+    let config_path = root.join("volucer.toml");
+    std::fs::write(&config_path, config).expect("write the config");
+    let mut server = Server::start(&binary, &config_path).expect("the server starts");
+    let http = server
+        .http_address
+        .clone()
+        .expect("the config asked for an HTTP listener");
+    let status = server
+        .status_address
+        .clone()
+        .expect("[status] was configured, so it has an address");
+
+    // The pair is reported, and blue is the side the file started on.
+    let listed = http_get(&status, "/upstream");
+    assert_eq!(listed.status, 200, "stderr:\n{}", server.diagnostics());
+    let listed: serde_json::Value =
+        serde_json::from_str(&listed.text()).expect("the upstream list is JSON");
+    let upstream = &listed["upstreams"][0];
+    assert_eq!(upstream["backend"], "app");
+    assert_eq!(upstream["pair"], true, "{}", listed);
+    assert_eq!(upstream["active"], "blue");
+    assert_eq!(upstream["sides"].as_array().map(Vec::len), Some(2));
+
+    // Blue answers, which is the control for the switch below.
+    let before = http_get(&http, "/");
+    assert_eq!(before.status, 200, "stderr:\n{}", server.diagnostics());
+    assert_eq!(before.text(), "blue", "the active side is the one serving");
+
+    // The cut-over.
+    let switched = http_request(&status, "POST", "/upstream/switch", &[]);
+    assert_eq!(
+        switched.status,
+        200,
+        "the cut-over completed: {} — stderr:\n{}",
+        switched.text(),
+        server.diagnostics()
+    );
+    let report: serde_json::Value = serde_json::from_str(&switched.text()).expect("JSON");
+    assert_eq!(report["complete"], true, "{}", switched.text());
+
+    // **The measurement: the same path now reaches the other origin.** A switch that only reported
+    // success would leave this assertion answering "blue".
+    let after = http_get(&http, "/");
+    assert_eq!(after.status, 200, "stderr:\n{}", server.diagnostics());
+    assert_eq!(
+        after.text(),
+        "green",
+        "a request after the switch reaches the side it was switched to; stderr:\n{}",
+        server.diagnostics()
+    );
+
+    // And the route agrees about which side that is, so the report and the traffic cannot disagree.
+    let listed = http_get(&status, "/upstream");
+    let listed: serde_json::Value =
+        serde_json::from_str(&listed.text()).expect("the upstream list is JSON");
+    assert_eq!(listed["upstreams"][0]["active"], "green");
+
+    // Switching back is a rollback rather than a third state, which is what `other(other(x)) == x`
+    // buys: without it a second switch would leave the pair in a side nobody named.
+    let switched = http_request(&status, "POST", "/upstream/switch", &[]);
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    let back = http_get(&http, "/");
+    assert_eq!(
+        back.text(),
+        "blue",
+        "a second switch returns to the first side"
+    );
+
+    // A target that names no upstream is a 400 rather than a success that moved nothing — the
+    // failure a deploy pipeline must never be handed.
+    std::fs::write(root.join("README"), "").expect("keep the directory");
+    let refused = http_request(&status, "POST", "/upstream/switch?target=nope", &[]);
+    assert_eq!(
+        refused.status,
+        400,
+        "an unknown target is refused: {}",
+        refused.text()
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// **An ungranted cut-over route does not exist**, which is the safety property the grant exists for.
+///
+/// A path the file never opened answers `404`, not `403` — the rule every mutation on this listener
+/// follows, because an endpoint that exists and refuses is an endpoint an attacker can enumerate.
+#[test]
+fn an_ungranted_upstream_switch_is_a_404() {
+    require_binary!(binary);
+    let Some(base_port) = free_port_run(1) else {
+        volucer_testkit::skip_transient("no run of free ports");
+        return;
+    };
+    let origin = crate::origins::TestOrigin::start(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let root =
+        std::env::temp_dir().join(format!("volucer-upstream-nogrant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the working directory");
+    let config = format!(
+        "[server]\ndefault_backend = \"app\"\nhttp = \"127.0.0.1:{base_port}\"\n\
+         document_root = {document_root}\n\
+         \n[status]\nlisten = \"127.0.0.1:0\"\n\
+         allow = [\"workers.list\"]\n\
+         \n[backends.app]\nkind = \"upstream\"\norigin = {origin}\n",
+        document_root = toml_string(&root.display().to_string()),
+        origin = toml_string(&origin.origin_url()),
+    );
+    let config_path = root.join("volucer.toml");
+    std::fs::write(&config_path, config).expect("write the config");
+    let server = Server::start(&binary, &config_path).expect("the server starts");
+    let status = server
+        .status_address
+        .clone()
+        .expect("[status] was configured, so it has an address");
+
+    // The route the grant does not name does not exist, in both directions and for both methods.
+    for (method, path) in [("POST", "/upstream/switch"), ("GET", "/upstream")] {
+        let answer = http_request(&status, method, path, &[]);
+        assert_eq!(
+            answer.status,
+            404,
+            "{method} {path} is ungranted and must not exist: {}",
+            answer.text()
+        );
+    }
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}

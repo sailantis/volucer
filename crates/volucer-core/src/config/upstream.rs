@@ -12,7 +12,42 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     /// Where the origin is: `http://host:port`, `https://host:port`, or `unix:/path/to.sock`.
+    ///
+    /// **Empty exactly when this backend names a [`blue`](Self::blue)/[`green`](Self::green) pair
+    /// instead**, which `Config::validate` enforces in both directions. `#[serde(default)]` rather
+    /// than a required key, because a file describing a pair has no single address to name — and a
+    /// required empty string is a worse way to say the same thing than an absent one.
+    #[serde(default)]
     pub origin: String,
+
+    /// Which side of a pair starts active. Absent means [`UpstreamSide::Blue`].
+    ///
+    /// **Read at startup only, and deliberately not reloadable.** This is not an oversight to be
+    /// fixed later: `active` states which side the *file* starts on, while the live answer belongs
+    /// to the running process and moves when a switch is asked for. A reloadable `active` would make
+    /// every unrelated `SIGHUP` — a certificate renewal, a `logrotate` — silently re-assert the file
+    /// and flip traffic back mid-deploy, which is exactly the failure a blue/green pair exists to
+    /// avoid. Refused beside no pair, because it would name a side that does not exist.
+    #[serde(default)]
+    pub active: Option<UpstreamSide>,
+
+    /// The first side of a blue/green pair.
+    ///
+    /// **Exactly one of [`origin`](Self::origin) and this pair.** A pair is how one backend owns two
+    /// addresses so a deploy can move traffic between them without a restart, the way `spawn_cgi`
+    /// already hands a slot's traffic to a successor on a second address.
+    ///
+    /// What a side may *not* state is the reason the split is drawn where it is: a side carries the
+    /// address and the process, and the **hop stays on the backend** (`tls`, `protocol`,
+    /// `preserve_host`, the deadlines, `services`, `strip_headers`). Two sides wanting different TLS
+    /// are two backends, because a deployment whose successor verifies certificates differently is a
+    /// deployment whose cut-over can fail for a reason that has nothing to do with the deploy.
+    #[serde(default)]
+    pub blue: Option<UpstreamSideConfig>,
+
+    /// The second side of a blue/green pair. See [`blue`](Self::blue).
+    #[serde(default)]
+    pub green: Option<UpstreamSideConfig>,
 
     /// How to trust an `https:` origin. An error beside any other scheme, since there is no
     /// handshake for it to describe.
@@ -307,6 +342,175 @@ impl std::fmt::Display for UpstreamRestart {
     }
 }
 
+/// Which half of a blue/green pair a backend, or a message, is talking about.
+///
+/// Two variants and no `Default`-by-`derive`, so "which side is active when the file says nothing"
+/// has exactly one spelling ([`UpstreamSide::Blue`]) rather than a `#[default]` attribute a reader
+/// has to find. The same reasoning [`UpstreamRestart::as_str`] follows: a name an operator greps for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamSide {
+    /// The first side, and the default when `active` is absent.
+    Blue,
+    /// The second side.
+    Green,
+}
+
+impl UpstreamSide {
+    /// The name this is written as in configuration, so a log line and the file agree.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpstreamSide::Blue => "blue",
+            UpstreamSide::Green => "green",
+        }
+    }
+
+    /// Which side is the other. A cut-over is one call, not a table of four entries.
+    pub fn other(self) -> UpstreamSide {
+        match self {
+            UpstreamSide::Blue => UpstreamSide::Green,
+            UpstreamSide::Green => UpstreamSide::Blue,
+        }
+    }
+}
+
+impl std::fmt::Display for UpstreamSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One side of a blue/green pair, as **written**.
+///
+/// The keys here are the ones that differ between a predecessor and its successor: where it listens,
+/// what starts it, and how it is told to hand over. Everything that describes the *hop* — TLS, the
+/// protocol, `preserve_host`, the deadlines, the grants — stays on [`UpstreamConfig`], because those
+/// are a statement about this backend rather than about which of two processes is answering it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamSideConfig {
+    /// Where this side's origin is. Same grammar as [`UpstreamConfig::origin`].
+    pub origin: String,
+
+    /// Command line that starts this side's origin. Absent means somebody else runs it.
+    ///
+    /// [`UPSTREAM_PORT_PLACEHOLDER`] is substituted with the port from this side's `origin`, so the
+    /// address is stated once: `command = 'node server.js --port {port}'`. A command that also
+    /// carried the port literally would be a second statement of one fact, and the two can only
+    /// disagree.
+    #[serde(default)]
+    pub command: Option<String>,
+
+    /// Working directory for this side's process. Defaults to volucer's own.
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+
+    /// Extra environment variables for this side's process, merged over `[server.env]`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+
+    /// A command that makes this side hand over in place, for a roll.
+    ///
+    /// The [`ExternalConfig::reload`] key, on the kind that can now honour it. [`UPSTREAM_PID_PLACEHOLDER`]
+    /// is substituted with the pid volucer started, which is how `gunicorn`'s and Puma's own
+    /// `SIGHUP`/`USR2` hand-overs are named — and it is refused when there is no `command`, because
+    /// volucer cannot know the pid of a process it did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<String>,
+
+    /// How long this side's `reload` command may take before it is killed and reported as failed.
+    #[serde(default)]
+    pub reload_timeout: Option<TimeSpan>,
+}
+
+impl UpstreamSideConfig {
+    /// A side that points at an address somebody else serves.
+    pub fn new(origin: impl Into<String>) -> Self {
+        UpstreamSideConfig {
+            origin: origin.into(),
+            command: None,
+            working_dir: None,
+            env: BTreeMap::new(),
+            reload: None,
+            reload_timeout: None,
+        }
+    }
+
+    /// How long a `reload` command may take when the side names no bound.
+    ///
+    /// Thirty seconds, the same order as [`ExternalConfig::reload_timeout`] and for the same reason: a
+    /// hand-over boots a process, and an application that takes longer to boot than a request may take
+    /// to run is still a legitimate application.
+    ///
+    /// [`ExternalConfig::reload_timeout`]: crate::config::ExternalConfig
+    pub fn default_reload_timeout() -> std::time::Duration {
+        std::time::Duration::from_secs(30)
+    }
+}
+
+/// A side with every default resolved, so the server, `check` and the docs read one answer.
+///
+/// Built by [`UpstreamConfig::sides`] rather than stored, for the reason every other resolved value in
+/// this file is: the configuration model deserialises straight from TOML and a derived field would
+/// have to be filled in after every load, including on a reload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedUpstreamSide {
+    /// Which side this is. `Blue` for a single-origin backend, which has no pair to be a half of.
+    pub side: UpstreamSide,
+    /// The address, exactly as written.
+    pub origin: String,
+    /// What starts it, when volucer owns the process.
+    pub command: Option<String>,
+    /// Where it is started.
+    pub working_dir: Option<PathBuf>,
+    /// What it is started with.
+    pub env: BTreeMap<String, String>,
+    /// How it is told to hand over in place.
+    pub reload: Option<String>,
+    /// How long that may take.
+    pub reload_timeout: std::time::Duration,
+}
+
+impl ResolvedUpstreamSide {
+    /// Whether volucer starts and supervises this side's process.
+    pub fn is_supervised(&self) -> bool {
+        self.command.is_some()
+    }
+
+    /// This side's command line with the placeholders substituted, for a process volucer starts.
+    ///
+    /// `None` when there is no command. The substitution rules are [`UPSTREAM_PORT_PLACEHOLDER`] and
+    /// [`UPSTREAM_ADDRESS_PLACEHOLDER`], applied by [`UpstreamConfig::substitute`] so the supervisor
+    /// and `check` cannot build two different command lines from one file — the argument
+    /// [`crate::program`] makes about the program itself.
+    pub fn command_with(&self, origin: &OriginSpec) -> std::result::Result<Option<String>, String> {
+        let Some(command) = &self.command else {
+            return Ok(None);
+        };
+        UpstreamConfig::substitute(command, origin, None).map(Some)
+    }
+
+    /// This side's reload command with `{pid}` substituted, when the file names one.
+    ///
+    /// Refused without a `command` by [`Config::validate`](crate::config::Config::validate), so the
+    /// `pid` here is always the one the supervisor started.
+    pub fn reload_with(
+        &self,
+        origin: &OriginSpec,
+        pid: u32,
+    ) -> std::result::Result<Option<String>, String> {
+        let Some(reload) = &self.reload else {
+            return Ok(None);
+        };
+        UpstreamConfig::substitute(reload, origin, Some(pid)).map(Some)
+    }
+
+    /// Whether this side named a `reload` command, so a roll prefers it to a cut-over.
+    pub fn reloads(&self) -> bool {
+        self.reload.is_some()
+    }
+}
+
 impl UpstreamConfig {
     /// An origin that is somebody else's process, with no supervisor keys set.
     ///
@@ -318,6 +522,9 @@ impl UpstreamConfig {
     pub fn new(origin: impl Into<String>) -> Self {
         UpstreamConfig {
             origin: origin.into(),
+            active: None,
+            blue: None,
+            green: None,
             tls: None,
             protocol: None,
             preserve_host: false,
@@ -371,6 +578,189 @@ impl UpstreamConfig {
             .filter(|span| !span.is_zero())
             .map(TimeSpan::as_duration)
     }
+
+    /// Whether this backend names a blue/green pair rather than a single origin.
+    ///
+    /// One predicate rather than a `blue.is_some() || green.is_some()` at each of a dozen call sites,
+    /// so "how many addresses does this backend own" has one answer.
+    pub fn is_pair(&self) -> bool {
+        self.blue.is_some() || self.green.is_some()
+    }
+
+    /// Every side this backend owns, with defaults resolved: one for a single origin, two for a pair.
+    ///
+    /// **The one place a `blue`/`green` pair becomes a list**, so the server does not resolve the
+    /// defaults, `check` does not resolve them a second way, and a doc that says "`green` is the
+    /// successor" cannot describe an ordering the code does not have. Ordered blue-then-green, which
+    /// is the order the sides are logged and reported in.
+    ///
+    /// A backend that names neither state is *not* an error here — `Config::validate` refuses it, and
+    /// this answers an empty list rather than inventing an address, for the reason every resolved
+    /// accessor in this file does not panic: a `Config` built by hand in a test reaches here without
+    /// having been validated.
+    pub fn sides(&self) -> Vec<ResolvedUpstreamSide> {
+        let reload_timeout = UpstreamSideConfig::default_reload_timeout();
+        if !self.is_pair() {
+            return if self.origin.is_empty() {
+                Vec::new()
+            } else {
+                vec![ResolvedUpstreamSide {
+                    side: UpstreamSide::Blue,
+                    origin: self.origin.clone(),
+                    command: self.command.clone(),
+                    working_dir: self.working_dir.clone(),
+                    env: self.env.clone(),
+                    // A single-origin backend has no per-side table to name a reload command, and it
+                    // is not offered one: the pair is what a cut-over needs, and a reload alone is
+                    // what `external`'s key exists for.
+                    reload: None,
+                    reload_timeout,
+                }]
+            };
+        }
+
+        let mut sides = Vec::with_capacity(2);
+        for (side, written) in [
+            (UpstreamSide::Blue, self.blue.as_ref()),
+            (UpstreamSide::Green, self.green.as_ref()),
+        ] {
+            let Some(written) = written else { continue };
+            sides.push(ResolvedUpstreamSide {
+                side,
+                origin: written.origin.clone(),
+                command: written.command.clone(),
+                working_dir: written.working_dir.clone(),
+                // **The side's own `env` over `self.env`**, which is where
+                // [`BackendConfig::with_server_env`] puts `[server.env]`. A pair states its
+                // environment per side, so reading only `written.env` here would silently drop the
+                // server-wide baseline for both origins — the single most likely way this feature
+                // breaks in production, since the credentials live there and the side boots without
+                // them. Merged here rather than in `with_server_env` because a pair has no single
+                // `env` field for that method to write.
+                //
+                // [`BackendConfig::with_server_env`]: crate::config::BackendConfig::with_server_env
+                env: merge_env(&self.env, &written.env),
+                reload: written.reload.clone(),
+                reload_timeout: written
+                    .reload_timeout
+                    .filter(|span| !span.is_zero())
+                    .map(TimeSpan::as_duration)
+                    .unwrap_or(reload_timeout),
+            });
+        }
+        sides
+    }
+
+    /// Which side starts active. [Blue](UpstreamSide::Blue) when the file says nothing.
+    ///
+    /// The one resolution of [`Self::active`]'s `None`, so a log line, the status route and the
+    /// switch's own default cannot disagree about which side a process started on.
+    pub fn active(&self) -> UpstreamSide {
+        self.active.unwrap_or(UpstreamSide::Blue)
+    }
+
+    /// One side, by name, when it exists.
+    pub fn side(&self, side: UpstreamSide) -> Option<ResolvedUpstreamSide> {
+        self.sides()
+            .into_iter()
+            .find(|resolved| resolved.side == side)
+    }
+
+    /// The address of one side, parsed. `None` when that side does not exist.
+    ///
+    /// Parsed per call rather than stored, for the reason [`BackendConfig::origin`] gives: the model
+    /// deserialises straight from TOML, and every call site of this one is a startup or diagnostic
+    /// path rather than a request.
+    ///
+    /// [`BackendConfig::origin`]: crate::config::BackendConfig::origin
+    pub fn origin_of(&self, side: UpstreamSide) -> Option<std::result::Result<OriginSpec, String>> {
+        let resolved = self.side(side)?;
+        Some(
+            OriginSpec::parse_with(&resolved.origin, self.tls.clone(), self.protocol)
+                .map(|spec| spec.with_preserve_host(self.preserve_host)),
+        )
+    }
+
+    /// Substitute the placeholders a side's commands may carry.
+    ///
+    /// Three substitutions and no shell: [`UPSTREAM_PORT_PLACEHOLDER`], [`UPSTREAM_ADDRESS_PLACEHOLDER`]
+    /// and — only where a pid is known — [`UPSTREAM_PID_PLACEHOLDER`]. A command that needs anything
+    /// else writes a script and names it, the same rule
+    /// [`crate::program::split_command`] follows for a worker.
+    ///
+    /// **A `{port}` on a `unix:` origin is an error rather than an empty string**, because the
+    /// alternative is a command line that reaches a program as `--port ` with a blank argument, which
+    /// fails somewhere far less obvious than here.
+    ///
+    /// `{workers}`-style unknown braces are left exactly as written, for the reason
+    /// [`SpawnCgiConfig::command`] gives: a command may legitimately carry one (`--json {"a":1}`), and
+    /// a placeholder checker invented here would refuse a working deployment.
+    ///
+    /// [`SpawnCgiConfig::command`]: crate::config::SpawnCgiConfig
+    pub fn substitute(
+        command: &str,
+        origin: &OriginSpec,
+        pid: Option<u32>,
+    ) -> std::result::Result<String, String> {
+        let mut out = command.to_string();
+        if out.contains(UPSTREAM_PORT_PLACEHOLDER) {
+            match origin.port() {
+                Some(port) => out = out.replace(UPSTREAM_PORT_PLACEHOLDER, &port.to_string()),
+                None => {
+                    return Err(format!(
+                    "{UPSTREAM_PORT_PLACEHOLDER} is used in {command:?}, but this side's origin \
+                         has no port to substitute — a unix socket has a path instead. Use \
+                         {UPSTREAM_ADDRESS_PLACEHOLDER}, or remove the placeholder"
+                ))
+                }
+            }
+        }
+        if out.contains(UPSTREAM_ADDRESS_PLACEHOLDER) {
+            out = out.replace(UPSTREAM_ADDRESS_PLACEHOLDER, &side_address(origin));
+        }
+        if let Some(pid) = pid {
+            out = out.replace(UPSTREAM_PID_PLACEHOLDER, &pid.to_string());
+        }
+        Ok(out)
+    }
+}
+
+/// Merge a side's own environment over the backend's, the side winning.
+///
+/// The order [`ServerConfig::env_for`] states for a single-origin backend, applied to a pair whose
+/// baseline lands in the same field it does. Written here so the two shapes cannot resolve
+/// differently — a blue/green migration whose new side booted without the server's `DATABASE_URL` is
+/// the failure this prevents.
+///
+/// [`ServerConfig::env_for`]: crate::config::ServerConfig::env_for
+fn merge_env(
+    baseline: &std::collections::BTreeMap<String, String>,
+    own: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut merged = baseline.clone();
+    merged.extend(own.clone());
+    merged
+}
+
+/// A side's address as a program would be told it: `host:port`, or the socket's path.
+///
+/// The path without the `unix:` prefix, because that is the form `php-cgi -b` and `gunicorn --bind`
+/// both take — the same convention [`FCGI_ADDRESS_ENV`] follows. The prefix is volucer's own spelling
+/// for the configuration file, not something an application server parses.
+///
+/// Public because [`UPSTREAM_ADDRESS_ENV`] needs the same string the `{address}` placeholder
+/// becomes: a supervisor that computed it a second way could export one address and substitute
+/// another.
+///
+/// [`FCGI_ADDRESS_ENV`]: crate::config::FCGI_ADDRESS_ENV
+pub fn side_address(origin: &OriginSpec) -> String {
+    match origin.host_port() {
+        Some((host, port)) => format!("{host}:{port}"),
+        None => origin
+            .socket_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    }
 }
 
 pub(super) fn default_upstream_restart_limit() -> u32 {
@@ -384,6 +774,38 @@ pub(super) fn default_upstream_restart_backoff() -> TimeSpan {
 pub(super) fn default_upstream_ready_timeout() -> TimeSpan {
     TimeSpan::from_secs(30)
 }
+
+/// The placeholder in a side's `command` that becomes the port from that side's `origin`.
+///
+/// One placeholder rather than a second command per side, and the same shape `spawn_cgi` settled on
+/// (`{address}`, [`FCGI_ADDRESS_ENV`]): the address is stated once, in `origin`, and a command that
+/// repeated the port would be a second statement of one fact that the two can only disagree about.
+///
+/// [`FCGI_ADDRESS_ENV`]: crate::config::FCGI_ADDRESS_ENV
+pub const UPSTREAM_PORT_PLACEHOLDER: &str = "{port}";
+
+/// The placeholder in a side's `command` that becomes its whole address: `host:port`, or a socket path.
+///
+/// The generic form, for a program that wants the address in one argument rather than a host and a
+/// port separately.
+pub const UPSTREAM_ADDRESS_PLACEHOLDER: &str = "{address}";
+
+/// The placeholder in a side's `reload` command that becomes the pid volucer started.
+///
+/// `reload = "kill -HUP {pid}"` is `gunicorn`'s hand-over and `reload = "kill -USR2 {pid}"` is Puma's,
+/// which is the whole reason it exists: both are better than killing the process, and neither can be
+/// written without naming the process. Refused when the side names no `command`, because volucer does
+/// not know the pid of a process it did not start.
+pub const UPSTREAM_PID_PLACEHOLDER: &str = "{pid}";
+
+/// The environment variable a supervised side's process is told its address through.
+///
+/// Exported beside the command line rather than instead of a placeholder, for the reason
+/// [`FCGI_ADDRESS_ENV`](crate::config::FCGI_ADDRESS_ENV) is: a program that reads its address from the
+/// environment needs no substitution at all, and one that takes it as an argument uses the placeholder.
+/// Written *after* a configured `env`, so a table cannot point the program at an address the client is
+/// not dialling.
+pub const UPSTREAM_ADDRESS_ENV: &str = "VOLUCER_UPSTREAM_ADDRESS";
 
 /// The longest a restart backoff grows to.
 ///
@@ -696,6 +1118,19 @@ impl OriginSpec {
     pub fn host_port(&self) -> Option<(String, u16)> {
         match self {
             OriginSpec::Network { host, port, .. } => Some((host.clone(), *port)),
+            #[cfg(unix)]
+            OriginSpec::Socket { .. } => None,
+        }
+    }
+
+    /// The port this origin is dialled at, when it has one.
+    ///
+    /// One accessor over both variants for the reason [`OriginSpec::protocol`] gives: the question is
+    /// "what port would a command be told", and a socket has none. The `{port}` placeholder resolves
+    /// through this, so a substitution and a dial cannot name different ports.
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            OriginSpec::Network { port, .. } => Some(*port),
             #[cfg(unix)]
             OriginSpec::Socket { .. } => None,
         }

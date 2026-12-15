@@ -46,6 +46,62 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Blue/green for an `upstream` backend, and a `reload` command for each side.** One backend can now
+  own two addresses — `[backends.<n>.blue]` and `[backends.<n>.green]`, each with its own `origin` and
+  optional `command` — so a deploy moves traffic between two live processes instead of restarting one.
+  `active` names the side a *restart* starts on, and it is deliberately **not** reloadable: the live
+  answer belongs to the running process and moves only when a switch asks for it, so an unrelated
+  `SIGHUP` cannot flip traffic back mid-deploy.
+
+  Moving traffic is a route, because `SIGHUP` cannot move a dial target — the client is built once:
+  `POST /upstream/switch?target=app` and `GET /upstream`, gated by the new `upstream.switch` and
+  `upstream.read` methods in `[status] allow`, with `volucer upstream list` and `volucer upstream
+  switch` beside them. A `409` means the cut-over did not happen and is not retryable; it is also the
+  answer to a **concurrent** switch on the same backend, because the decision and the flip are not one
+  atomic step and two callers racing would each stop the side the other had just started.
+
+  **A switch flips; a roll redeploys.** `POST /upstream/switch` moves traffic to the successor as it is,
+  which is what a rollback wants. `volucer workers restart` (and `SIGUSR2`) restarts the inactive side
+  from the file *before* flipping, because a roll's purpose is to put new code live and a successor
+  that has been running since startup is still serving the old code — without that, a documented
+  `workers restart` on a pair deployed nothing.
+
+  A roll now takes the cheapest mechanism the file allows and logs which: a side's `reload` command
+  (with `{pid}` substituted, so `gunicorn`'s `SIGHUP` and Puma's `USR2` are expressible) → a cut-over →
+  a restart → unmanaged. A successor that cannot boot leaves the active side serving, and both sides
+  are started at `serve`, so a bad successor command is a startup failure rather than a mid-deploy one.
+  `reload` is written inline in the side's own table (there is no `[backends.<n>.blue.reload]`
+  sub-table), and `ready_timeout`, `restart`, `restart_limit` and `restart_backoff` stay backend-wide
+  and are inherited by both sides.
+
+  A side's `command` may use `{port}` (from its own `origin`) and `{address}`, and the address is also
+  exported to the child as `VOLUCER_UPSTREAM_ADDRESS`. `[server.env]` reaches both sides, which matters
+  because a side states only its own additions and the deployment's credentials live in the
+  server-wide table. What a side *may not* state is the hop: `tls`, `protocol`,
+  `preserve_host`, the deadlines and the grants stay on the backend, because two sides verifying
+  certificates differently is a cut-over that can fail for a reason unrelated to the deploy. Half a
+  pair, `origin` beside a pair, two sides on one address, `active` with no pair, `reload` without a
+  `command`, and `{port}` on a `unix:` origin are all refused at startup, each naming the key.
+
+  **The in-flight contract is stated rather than implied, and it is weaker than an earlier draft
+  claimed.** A flip does not drain: a request already sent to the old origin is inside that origin's
+  connection, and Volucer has no counter to wait on — and because the retired side is stopped after the
+  flip, a body already streaming is *truncated* rather than finished. What the flip guarantees is that
+  nothing new reaches the old side. A deployment where a single lost request matters uses `reload`,
+  which hands the overlap to the origin that can see its own children.
+
+  **`active` is startup-only, and the answer for a bare-metal deployment is the service definition.**
+  `active = "${UPSTREAM_SIDE:-blue}"` plus a systemd `Environment=` or drop-in keeps one source of
+  truth that survives a restart; Volucer keeps no runtime state on disk and will not rewrite your
+  configuration file, so a restart after a switch comes back on the side the file or the environment
+  names. That is documented rather than solved with a state file, because one instance's state file
+  cannot answer for a second instance while a unit definition answers for every process it starts.
+
+- **`ExternalReload` moved to `reload_command`, shared by `external` and `upstream`.** Both kinds now
+  run an operator-written hand-over command, and two copies of the drain-both-pipes, bound-it,
+  kill-it-by-group discipline would be two places for the drain to be forgotten — the failure it
+  prevents is a reload that hangs because nobody read its stderr.
+
 - **An HTTP cache, configured under `[server.cache]` and independent of the route table.** A bounded,
   sharded, in-memory store answers `GET` and `HEAD` without reaching the origin, with cache keys built
   from the URL and the response's own `Vary`, freshness from `s-maxage`/`max-age`/`Expires` or from an

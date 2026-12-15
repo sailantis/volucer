@@ -960,3 +960,443 @@ fn an_upstream_has_the_request_deadline_the_other_kinds_have() {
         Some(Duration::from_millis(30_000))
     );
 }
+
+/// A config with a blue/green pair, for the tests below.
+///
+/// Separate from `upstream_config` because the sides are `[backends.node.blue]` tables, which cannot be
+/// written through a body parameter that is already inside `[backends.node]`.
+fn pair_config(backend_body: &str, blue: &str, green: &str) -> String {
+    format!(
+        r#"
+[server]
+default_backend = "node"
+http = "127.0.0.1:8080"
+[backends.node]
+kind = "upstream"
+{backend_body}
+
+[backends.node.blue]
+{blue}
+
+[backends.node.green]
+{green}
+"#
+    )
+}
+
+/// The ordinary pair, which every test below varies one key of.
+fn plain_pair() -> String {
+    pair_config(
+        "",
+        "origin = \"http://127.0.0.1:3000\"",
+        "origin = \"http://127.0.0.1:3001\"",
+    )
+}
+
+#[test]
+fn a_blue_green_pair_parses_and_resolves_both_sides() {
+    let config = Config::from_toml(&plain_pair()).expect("parses");
+    config.validate().expect("validates");
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("the fixture's `node` is an upstream")
+    };
+
+    assert!(upstream.is_pair());
+    // Absent `active` means blue, and that has to be one answer rather than a default spread across
+    // the status route, the switch and the log.
+    assert_eq!(upstream.active(), UpstreamSide::Blue);
+
+    let sides = upstream.sides();
+    assert_eq!(sides.len(), 2, "a pair resolves to two sides");
+    assert_eq!(sides[0].side, UpstreamSide::Blue);
+    assert_eq!(sides[1].side, UpstreamSide::Green);
+    assert_eq!(sides[0].origin, "http://127.0.0.1:3000");
+    assert_eq!(sides[1].origin, "http://127.0.0.1:3001");
+    // Neither side names a command, so volucer proxies to both and supervises neither.
+    assert!(!sides[0].is_supervised());
+    assert!(!sides[1].is_supervised());
+
+    // And the address each side is dialled at, which the switch swaps between.
+    let blue = upstream
+        .origin_of(UpstreamSide::Blue)
+        .expect("blue exists")
+        .expect("blue parses");
+    assert_eq!(blue.host_port(), Some(("127.0.0.1".to_string(), 3000)));
+}
+
+#[test]
+fn active_chooses_the_starting_side_and_defaults_to_blue() {
+    for (written, expected) in [
+        ("", UpstreamSide::Blue),
+        ("active = \"blue\"", UpstreamSide::Blue),
+        ("active = \"green\"", UpstreamSide::Green),
+    ] {
+        let config = Config::from_toml(&pair_config(
+            written,
+            "origin = \"http://127.0.0.1:3000\"",
+            "origin = \"http://127.0.0.1:3001\"",
+        ))
+        .expect("parses");
+        config.validate().expect("validates");
+        let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+            panic!("upstream")
+        };
+        assert_eq!(upstream.active(), expected, "{written:?}");
+    }
+}
+
+#[test]
+fn an_side_is_the_other_way_round_and_names_itself() {
+    // The switch calls `other()` once rather than carrying a four-entry table, so the round trip is
+    // worth pinning: `other(other(x)) == x` is what makes a second switch return to the first side.
+    assert_eq!(UpstreamSide::Blue.other(), UpstreamSide::Green);
+    assert_eq!(UpstreamSide::Green.other(), UpstreamSide::Blue);
+    assert_eq!(UpstreamSide::Blue.as_str(), "blue");
+    assert_eq!(UpstreamSide::Green.to_string(), "green");
+}
+
+#[test]
+fn a_side_command_substitutes_the_port_and_the_address() {
+    let config = Config::from_toml(&pair_config(
+        "",
+        "origin = \"http://127.0.0.1:3000\"\ncommand = \"node server.js --port {port}\"",
+        "origin = \"http://127.0.0.1:3001\"\ncommand = \"node server.js --bind {address}\"",
+    ))
+    .expect("parses");
+    config.validate().expect("validates");
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("upstream")
+    };
+
+    let blue = upstream.side(UpstreamSide::Blue).expect("blue exists");
+    let origin = upstream
+        .origin_of(UpstreamSide::Blue)
+        .expect("blue exists")
+        .expect("blue parses");
+    assert_eq!(
+        blue.command_with(&origin).expect("substitutes"),
+        Some("node server.js --port 3000".to_string()),
+        "the port comes from the side's own origin, so the address is stated once"
+    );
+
+    let green = upstream.side(UpstreamSide::Green).expect("green exists");
+    let origin = upstream
+        .origin_of(UpstreamSide::Green)
+        .expect("green exists")
+        .expect("green parses");
+    assert_eq!(
+        green.command_with(&origin).expect("substitutes"),
+        Some("node server.js --bind 127.0.0.1:3001".to_string())
+    );
+}
+
+#[test]
+fn a_reload_command_substitutes_the_pid_and_needs_a_command() {
+    let config = Config::from_toml(&pair_config(
+        "",
+        "origin = \"http://127.0.0.1:3000\"\ncommand = \"gunicorn app.wsgi\"\n\
+         reload = \"kill -HUP {pid}\"",
+        "origin = \"http://127.0.0.1:3001\"",
+    ))
+    .expect("parses");
+    config.validate().expect("validates");
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("upstream")
+    };
+    let blue = upstream.side(UpstreamSide::Blue).expect("blue exists");
+    assert!(blue.is_supervised());
+    assert!(blue.reloads());
+    let origin = upstream
+        .origin_of(UpstreamSide::Blue)
+        .expect("blue exists")
+        .expect("blue parses");
+    assert_eq!(
+        blue.reload_with(&origin, 4242).expect("substitutes"),
+        Some("kill -HUP 4242".to_string())
+    );
+
+    // The green side names neither, so a roll must fall through to the cut-over rather than trying
+    // to reload a process nobody started.
+    let green = upstream.side(UpstreamSide::Green).expect("green exists");
+    assert!(!green.reloads());
+    assert_eq!(
+        green.reload_with(&origin, 4242).expect("nothing to do"),
+        None
+    );
+}
+
+/// Every way a pair is written wrongly, and the sentence that says so.
+///
+/// One table rather than a test per rule, because the failures are the point and a reader comparing
+/// five near-identical tests learns less than a reader comparing five rows.
+#[test]
+fn a_pair_is_refused_when_it_cannot_be_switched_between() {
+    struct Case {
+        what: &'static str,
+        body: &'static str,
+        blue: &'static str,
+        green: &'static str,
+        expect: &'static str,
+    }
+
+    let cases = [
+        Case {
+            what: "origin beside a pair",
+            body: "origin = \"http://127.0.0.1:3000\"",
+            blue: "origin = \"http://127.0.0.1:3000\"",
+            green: "origin = \"http://127.0.0.1:3001\"",
+            expect: "states two different origins",
+        },
+        Case {
+            what: "the two sides are one address",
+            body: "",
+            blue: "origin = \"http://127.0.0.1:3000\"",
+            green: "origin = \"http://127.0.0.1:3000\"",
+            expect: "an address to itself",
+        },
+        Case {
+            what: "the same address spelled two ways",
+            body: "",
+            blue: "origin = \"http://127.0.0.1:80\"",
+            green: "origin = \"http://127.0.0.1\"",
+            expect: "an address to itself",
+        },
+        Case {
+            what: "the backend's own command inside a pair",
+            body: "command = \"node server.js\"",
+            blue: "origin = \"http://127.0.0.1:3000\"",
+            green: "origin = \"http://127.0.0.1:3001\"",
+            expect: "states them per side",
+        },
+        Case {
+            what: "a reload command with no process to reload",
+            body: "",
+            blue: "origin = \"http://127.0.0.1:3000\"\nreload = \"kill -HUP {pid}\"",
+            green: "origin = \"http://127.0.0.1:3001\"",
+            expect: "no process to reload",
+        },
+        Case {
+            what: "a reload timeout with no command to bound",
+            body: "",
+            blue:
+                "origin = \"http://127.0.0.1:3000\"\ncommand = \"node x\"\nreload_timeout = \"5s\"",
+            green: "origin = \"http://127.0.0.1:3001\"",
+            expect: "no `reload` command for it to bound",
+        },
+        Case {
+            what: "working_dir without a command",
+            body: "",
+            blue: "origin = \"http://127.0.0.1:3000\"\nworking_dir = \"/srv/app\"",
+            green: "origin = \"http://127.0.0.1:3001\"",
+            expect: "no process for them to describe",
+        },
+    ];
+
+    for case in cases {
+        let text = pair_config(case.body, case.blue, case.green);
+        let err = Config::from_toml(&text)
+            .unwrap_or_else(|err| panic!("{}: must parse, got {err}", case.what))
+            .validate()
+            .expect_err(&format!("{}: must be refused", case.what));
+        assert!(
+            err.to_string().contains(case.expect),
+            "{}: the message must say {:?}, got {err}",
+            case.what,
+            case.expect
+        );
+    }
+}
+
+#[test]
+fn active_with_no_pair_is_refused_rather_than_describing_a_side_that_does_not_exist() {
+    let text = upstream_config("origin = \"http://127.0.0.1:3000\"\nactive = \"green\"");
+    let err = Config::from_toml(&text)
+        .expect("the file parses")
+        .validate()
+        .expect_err("a single-origin backend has no sides");
+    assert!(
+        err.to_string()
+            .contains("`active` chooses which side of a pair starts"),
+        "{err}"
+    );
+}
+
+#[test]
+fn half_a_pair_is_refused_because_active_could_name_a_side_that_does_not_exist() {
+    // Two shapes, because the missing half can be either one and the message has to name the one that
+    // is absent rather than the table that is there.
+    let missing_green = upstream_config("blue = { origin = \"http://127.0.0.1:3000\" }\n");
+    let err = Config::from_toml(&missing_green)
+        .expect("the file parses")
+        .validate()
+        .expect_err("half a pair cannot be switched");
+    assert!(
+        err.to_string().contains("add [backends.node.green]"),
+        "{err}"
+    );
+
+    let missing_blue = upstream_config("green = { origin = \"http://127.0.0.1:3001\" }\n");
+    let err = Config::from_toml(&missing_blue)
+        .expect("the file parses")
+        .validate()
+        .expect_err("half a pair cannot be switched");
+    assert!(
+        err.to_string().contains("add [backends.node.blue]"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_upstream_with_no_address_at_all_is_refused_by_name() {
+    // `[backends.node]` with `kind` and nothing else. `origin` is `#[serde(default)]` so that a pair
+    // can omit it, which means the empty case has to be refused by validation rather than by `toml`.
+    let err = Config::from_toml(&upstream_config(""))
+        .expect("the file parses — `origin` defaults to empty")
+        .validate()
+        .expect_err("a backend with no address cannot serve");
+    assert!(
+        err.to_string()
+            .contains("has no `origin` and no blue/green pair"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_port_placeholder_on_a_socket_side_is_refused_rather_than_left_blank() {
+    // A `{port}` on a `unix:` origin has no port to become. Refused here rather than substituted to
+    // nothing, which would reach a program as `--port ` and fail somewhere much less obvious.
+    let text = pair_config(
+        "",
+        "origin = \"unix:/run/blue.sock\"\ncommand = \"node server.js --port {port}\"",
+        "origin = \"unix:/run/green.sock\"",
+    );
+    let err = Config::from_toml(&text)
+        .expect("the file parses")
+        .validate()
+        .expect_err("a socket has no port");
+    assert!(
+        err.to_string().contains("has no port to substitute"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_pair_is_cut_over_between_so_the_hop_is_stated_once() {
+    // The control for the table above: a correctly written pair validates, and the keys that describe
+    // the *hop* are the backend's rather than each side's — which is the whole reason two sides are one
+    // backend instead of two.
+    let text = pair_config(
+        "active = \"green\"\ntls = { http2 = false }\nrequest_timeout = \"5s\"",
+        "origin = \"https://blue.internal:8443\"\ncommand = \"node server.js --port {port}\"",
+        "origin = \"https://green.internal:8443\"\ncommand = \"node server.js --port {port}\"",
+    );
+    let config = Config::from_toml(&text).expect("parses");
+    config
+        .validate()
+        .expect("two sides that differ only in address and process is the whole configuration");
+
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("upstream")
+    };
+    assert_eq!(upstream.active(), UpstreamSide::Green);
+    // Both sides inherit the backend's TLS table, so a side that verified nothing is not expressible.
+    for side in upstream.sides() {
+        let origin = upstream
+            .origin_of(side.side)
+            .expect("every side exists")
+            .expect("every side parses");
+        assert!(origin.is_tls(), "{:?} inherits the hop", side.side);
+        assert!(
+            !origin.tls().expect("https").http2(),
+            "{:?} inherits `http2 = false`",
+            side.side
+        );
+    }
+}
+
+#[test]
+fn server_env_reaches_both_sides_of_a_pair() {
+    // **The failure this prevents is the classic blue/green migration bug**: `[server.env]` carries the
+    // deployment's credentials, `BackendConfig::with_server_env` writes them into the backend's own
+    // `env` field, and a pair reads its environment *per side*. A `sides()` that read only the side's
+    // table would boot the new side without `DATABASE_URL` while the single-origin backend next to it
+    // worked — so the two shapes are asserted together.
+    let text = r#"
+[server]
+default_backend = "node"
+http = "127.0.0.1:8080"
+[server.env]
+DATABASE_URL = "postgres://shared"
+SHARED = "yes"
+[backends.node]
+kind = "upstream"
+active = "blue"
+[backends.node.blue]
+origin = "http://127.0.0.1:3000"
+command = "node server.js --port {port}"
+env = { SHARED = "blue-wins", TAG = "blue" }
+[backends.node.green]
+origin = "http://127.0.0.1:3001"
+command = "node server.js --port {port}"
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config.validate().expect("validates");
+
+    let merged = config.backends["node"].with_server_env(&config.server);
+    let BackendConfig::Upstream(upstream) = &merged else {
+        panic!("upstream")
+    };
+
+    let blue = upstream.side(UpstreamSide::Blue).expect("blue exists");
+    assert_eq!(
+        blue.env.get("DATABASE_URL").map(String::as_str),
+        Some("postgres://shared"),
+        "the server-wide baseline reaches a side that states nothing"
+    );
+    assert_eq!(
+        blue.env.get("SHARED").map(String::as_str),
+        Some("blue-wins"),
+        "and a side's own key wins over the baseline"
+    );
+    assert_eq!(blue.env.get("TAG").map(String::as_str), Some("blue"));
+
+    let green = upstream.side(UpstreamSide::Green).expect("green exists");
+    assert_eq!(
+        green.env.get("DATABASE_URL").map(String::as_str),
+        Some("postgres://shared"),
+        "including the side that names no `env` at all"
+    );
+    assert_eq!(
+        green.env.get("TAG"),
+        None,
+        "and nothing leaks from its sibling"
+    );
+}
+
+#[test]
+fn the_supervisor_keys_are_inherited_by_both_sides_of_a_pair() {
+    // The documented shape: `ready_timeout` is backend-wide, and the deploying guide says so in a
+    // comment ("both sides inherit it"). Refusing it for a pair made the example unusable, and the
+    // refusal pointed at adding a `command` that a pair rejects in any case.
+    let text = pair_config(
+        "active = \"blue\"\nready_timeout = \"20s\"\nrestart = \"always\"\nrestart_limit = 4",
+        "origin = \"http://127.0.0.1:3000\"\ncommand = \"node server.js --port {port}\"",
+        "origin = \"http://127.0.0.1:3001\"\ncommand = \"node server.js --port {port}\"",
+    );
+    let config = Config::from_toml(&text).expect("parses");
+    config.validate().expect(
+        "the supervisor knobs describe the pair's two processes, so they are inherited rather than \
+         refused",
+    );
+
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("upstream")
+    };
+    assert_eq!(
+        upstream.ready_timeout.as_duration(),
+        Duration::from_secs(20)
+    );
+    assert_eq!(upstream.restart_policy(), UpstreamRestart::Always);
+    assert_eq!(upstream.restart_limit, 4);
+}

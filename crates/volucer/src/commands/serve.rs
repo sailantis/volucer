@@ -630,10 +630,27 @@ pub(crate) fn serve(
         &config,
     )));
 
+    // **And one upstream gate**, on the same rule as the two above: the listener and the reloader hold one cell, so
+    // `[status] allow` can open or close a cut-over without restarting. Built here rather than in `start_status` for
+    // the reason `reset_gate` is documented with — two gates would be two answers to one question.
+    let upstream_gate = Arc::new(match &config.status {
+        Some(status) => {
+            volucer_http::UpstreamSwitchGate::open(crate::runtime::upstream_grant(status))
+        }
+        None => volucer_http::UpstreamSwitchGate::closed(),
+    });
+
     // The cache stores are handed over as well, because a scrape is the one place they are read: the front-ends
     // write the counters and nothing else publishes them, so a process that did not pass them here would describe
     // a family of meters that never appears on the page.
-    let status = start_status(&config, &dispatcher, &reset_gate, &cache_gate, &cache_pools)?;
+    let status = start_status(
+        &config,
+        &dispatcher,
+        &reset_gate,
+        &cache_gate,
+        &upstream_gate,
+        &cache_pools,
+    )?;
 
     // The consumer side of the queues, when the deployment consumes anything. **Started before the
     // listeners**, so a consumer pool that cannot boot its processes is a startup failure rather than a
@@ -925,6 +942,7 @@ pub(crate) fn serve(
             sendfile: Arc::clone(&sendfile),
             reset_gate,
             cache_gate,
+            upstream_gate,
             pools: Arc::clone(&cache_pools),
         },
         Roller {

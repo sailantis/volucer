@@ -320,7 +320,10 @@ impl Server {
             },
             backends: [(
                 "node".to_string(),
-                BackendConfig::Upstream(UpstreamConfig::new(format!("http://{}", origin.address))),
+                BackendConfig::Upstream(Box::new(UpstreamConfig::new(format!(
+                    "http://{}",
+                    origin.address
+                )))),
             )]
             .into_iter()
             .collect(),

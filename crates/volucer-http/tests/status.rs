@@ -1726,3 +1726,179 @@ fn a_sweep_with_no_pool_is_still_a_404_when_it_is_ungranted() {
         running.stop();
     }
 }
+
+/// A fake `UpstreamControl`, so the routes are tested without a dispatcher or a process.
+struct FakeUpstream {
+    states: Vec<volucer_server::UpstreamState>,
+    switched: std::sync::Mutex<Vec<String>>,
+}
+
+impl FakeUpstream {
+    fn with(pair: bool) -> Self {
+        FakeUpstream {
+            states: vec![volucer_server::UpstreamState {
+                backend: "app".to_string(),
+                pair,
+                active: volucer_core::config::UpstreamSide::Blue,
+                sides: vec![volucer_server::UpstreamSideState {
+                    side: volucer_core::config::UpstreamSide::Blue,
+                    origin: "http://127.0.0.1:3000".to_string(),
+                    active: true,
+                    supervised: false,
+                    pid: None,
+                    reloads: false,
+                    port: Some(3000),
+                }],
+            }],
+            switched: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl volucer_http::UpstreamControl for FakeUpstream {
+    fn upstreams(&self) -> Vec<volucer_server::UpstreamState> {
+        self.states.clone()
+    }
+
+    fn switch_upstream(
+        &self,
+        _selector: &volucer_server::RespawnSelector,
+    ) -> Vec<volucer_server::RespawnReport> {
+        self.switched
+            .lock()
+            .expect("not poisoned")
+            .push("app".to_string());
+        Vec::new()
+    }
+
+    fn backend_names(&self) -> Vec<String> {
+        vec!["app".to_string()]
+    }
+}
+
+/// **The upstream routes are absent until a grant names them**, in both directions.
+///
+/// The same assertion the worker routes get, and the reason it is worth repeating: `upstream.switch`
+/// is a mutation that moves live traffic, so an ungranted one has to be a 404 rather than a route that
+/// exists and refuses. A test that only checked "not 200" would pass against a 403.
+#[test]
+fn the_upstream_routes_are_absent_until_they_are_granted() {
+    let control = Arc::new(FakeUpstream::with(true));
+    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
+        volucer_http::UpstreamGrant::NONE,
+    ));
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            upstream: Some(Arc::clone(&control) as Arc<dyn volucer_http::UpstreamControl>),
+            upstream_gate: Some(Arc::clone(&gate)),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    for (method, path) in [("GET", "/upstream"), ("POST", "/upstream/switch")] {
+        let (head, _) = request(running.local_addr(), method, path);
+        assert!(
+            head.starts_with("HTTP/1.1 404"),
+            "{method} {path} is ungranted and must be a 404, not a route that exists and refuses:\n{head}"
+        );
+    }
+
+    // Granted, exactly as a reload would.
+    let _ = gate.set(volucer_http::UpstreamGrant::ALL);
+    let (head, body) = get(running.local_addr(), "/upstream");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("app"), "the report names the backend: {body}");
+    assert!(body.contains("blue"), "and the side that is active: {body}");
+
+    // Withdrawn again, which is the direction that lets an operator close a cut-over surface.
+    let _ = gate.set(volucer_http::UpstreamGrant::NONE);
+    let (head, _) = request(running.local_addr(), "POST", "/upstream/switch");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    running.stop();
+}
+
+/// A list may be granted without the switch, which is the half that makes the grant a list.
+///
+/// A deployment should be able to *see* its pair without arming the lever that moves traffic.
+#[test]
+fn the_upstream_list_may_be_granted_alone() {
+    let control = Arc::new(FakeUpstream::with(true));
+    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
+        volucer_http::UpstreamGrant {
+            read: true,
+            switch: false,
+        },
+    ));
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            upstream: Some(Arc::clone(&control) as Arc<dyn volucer_http::UpstreamControl>),
+            upstream_gate: Some(Arc::clone(&gate)),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    let (head, _) = get(running.local_addr(), "/upstream");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (head, _) = request(running.local_addr(), "POST", "/upstream/switch");
+    assert!(
+        head.starts_with("HTTP/1.1 404"),
+        "the switch was not granted:\n{head}"
+    );
+    assert!(
+        control.switched.lock().expect("not poisoned").is_empty(),
+        "no switch may be attempted while the route is ungranted"
+    );
+    running.stop();
+}
+
+/// A `GET` on the switch path is a 405, because the path *is* routed — which is what tells a caller
+/// who typed `curl` instead of `curl -XPOST` what they did wrong.
+#[test]
+fn a_get_on_the_switch_path_is_a_405() {
+    let control = Arc::new(FakeUpstream::with(true));
+    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
+        volucer_http::UpstreamGrant::ALL,
+    ));
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            upstream: Some(Arc::clone(&control) as Arc<dyn volucer_http::UpstreamControl>),
+            upstream_gate: Some(Arc::clone(&gate)),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+    let (head, _) = get(running.local_addr(), "/upstream/switch");
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    running.stop();
+}
+
+/// A granted route on a deployment with no `upstream` backend answers an empty list, and a switch
+/// there is a 404 — "there is nothing to switch" rather than "not granted".
+#[test]
+fn a_granted_upstream_route_with_no_upstream_backend_answers_honestly() {
+    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
+        volucer_http::UpstreamGrant::ALL,
+    ));
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            upstream: None,
+            upstream_gate: Some(Arc::clone(&gate)),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+    let (head, body) = get(running.local_addr(), "/upstream");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("[]"), "no upstreams: {body}");
+
+    let (head, body) = request(running.local_addr(), "POST", "/upstream/switch");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert!(body.contains("no `upstream` backend"), "{body}");
+    running.stop();
+}

@@ -1,6 +1,6 @@
 //! The `volucer` command line interface.
 
-use runtime::{cache_settings, init_tracing, service_command, worker_grant};
+use runtime::{cache_settings, init_tracing, service_command, upstream_grant, worker_grant};
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -358,6 +358,48 @@ enum Command {
         action: WorkersAction,
     },
 
+    /// Inspect a blue/green `upstream` pair and cut over between its two sides.
+    ///
+    /// **A client of the `[status]` routes, not a second implementation of them.** The server must
+    /// have granted `upstream.read` (for `list`) or `upstream.switch` (for `switch`) in
+    /// `[status] allow`; one that did not answers 404, the same answer an ungranted worker route
+    /// gives. This exists so a deploy script needs no `curl`, no JSON and no address computed from a
+    /// TOML file — the reason `workers restart` exists beside `POST /workers/restart`.
+    ///
+    /// ```text
+    /// volucer upstream list              # both sides, which one is active, both pids
+    /// volucer upstream switch            # every pair this deployment has
+    /// volucer upstream switch app        # one backend, by name
+    /// volucer upstream switch app       --json
+    /// ```
+    ///
+    /// A `switch` moves traffic; it does not restart anything. The retired side is stopped after the
+    /// flip, so a request already in flight to it can finish — see `docs/02-BACKENDS.md`.
+    Upstream {
+        #[command(subcommand)]
+        action: UpstreamAction,
+
+        /// The status listener to talk to, when it is not the one in `--config`.
+        #[arg(long = "status-url", global = true)]
+        status_url: Option<String>,
+
+        /// Path to the configuration file, to find the status listener and its grants.
+        #[arg(short, long, global = true)]
+        config: Option<PathBuf>,
+
+        /// Print the server's JSON rather than a summary.
+        #[arg(long, global = true)]
+        json: bool,
+
+        /// How long to wait for the answer, in milliseconds.
+        ///
+        /// Longer than the health probe's default by an order of magnitude, because a `switch` boots
+        /// a successor and waits for its readiness gate — up to the backend's own `ready_timeout`,
+        /// which is thirty seconds unless the file says otherwise.
+        #[arg(long, default_value_t = 45_000, global = true)]
+        timeout: u64,
+    },
+
     /// Invalidate the HTTP cache: purge one URL, ban a selector, or clear every pool.
     ///
     /// **A client of the `[status]` routes, not a second implementation of them.** The routes are where the pools are,
@@ -645,6 +687,64 @@ enum WorkersAction {
     },
 }
 
+/// What `volucer upstream` can be asked to do.
+///
+/// A nested subcommand for the reason `WorkersAction` is one: the namespace is a noun with verbs.
+/// Two verbs and no third — a "restart" is what `workers restart` already does, and adding one here
+/// would be two spellings for a roll.
+#[derive(Subcommand, Debug)]
+enum UpstreamAction {
+    /// Report every `upstream` backend: both sides, which one is active, and each side's process.
+    ///
+    /// Answers from the same state `POST /upstream/switch` moves, so a `list` before and after a
+    /// switch is the whole record of what changed. Requires `[status] allow` to name
+    /// `upstream.read`; a deployment that granted nothing answers 404.
+    List,
+
+    /// Cut the named backends over to the other side of their blue/green pair.
+    ///
+    /// **The runtime lever, and it does not touch the file.** `active` says which side a *restart*
+    /// comes back on, so a switch is undone by the next `volucer serve` — which is deliberate: a
+    /// deploy that changes `active` and restarts is a different operation from one that moves traffic
+    /// in a running process, and only the second can be undone by restarting.
+    ///
+    /// Requires `[status] allow` to name `upstream.switch`.
+    Switch {
+        /// Which upstream backends to switch. Omit for every pair this deployment has.
+        ///
+        /// Each value is a backend name, and the names are checked against `--config` before anything
+        /// is sent — so a typo is an error from this command rather than a request the server answers
+        /// with "nothing matched".
+        #[arg(value_name = "TARGET")]
+        targets: Vec<String>,
+
+        /// The URL of the status listener, e.g. `http://127.0.0.1:2114`.
+        ///
+        /// The base address; `/upstream/switch` is appended. Wins over `--config`.
+        #[arg(long, conflicts_with = "config")]
+        url: Option<String>,
+
+        /// Take the address from this configuration file's `[status] listen`.
+        ///
+        /// Also accepted before the subcommand, where it is the group's own `--config`; spelled
+        /// here as well because a flag written *after* the verb reads as that verb's, and an
+        /// `unexpected argument` for `upstream switch -c …` is a usage error no script deserves.
+        #[arg(short, long, conflicts_with = "url")]
+        config: Option<PathBuf>,
+
+        /// Write the report to stdout instead of only its one-line summary.
+        #[arg(long)]
+        json: bool,
+
+        /// How long to wait for the cut-over, in milliseconds.
+        ///
+        /// A switch boots the successor and waits for its readiness gate, so the default is the same
+        /// order as a backend's `ready_timeout` rather than a list's.
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
@@ -751,6 +851,52 @@ fn main() -> ExitCode {
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
             }),
+        },
+        Command::Upstream {
+            action,
+            status_url,
+            config,
+            json,
+            timeout,
+        } => match action {
+            UpstreamAction::List => commands::upstream::upstream_list(
+                status_url.as_deref(),
+                config.as_deref(),
+                json,
+                timeout,
+            )
+            .map_err(|err| ServerError::Probe {
+                reason: err.to_string(),
+            }),
+            UpstreamAction::Switch {
+                targets,
+                url,
+                config: action_config,
+                json: action_json,
+                timeout: action_timeout,
+            } => {
+                // The global flags are the fallback and the subcommand's own win, because both are
+                // spellings of one decision and a `--config` written after `switch` reads as the
+                // subcommand's. Resolved here rather than in clap so the rule lives in one place — the
+                // same one `--status-url` and `--config` follow on `cache`.
+                let url = url.or(status_url);
+                let config = action_config.or(config);
+                // `or`, not `max`: a `--timeout` written on the subcommand is a bound the caller
+                // asked for, and `max` would silently discard a value *lower* than the global
+                // default — so `--timeout 500` could never shorten a wait that is exactly the case
+                // worth bounding.
+                let timeout = action_timeout.unwrap_or(timeout);
+                commands::upstream::upstream_switch(
+                    &targets,
+                    url.as_deref(),
+                    config.as_deref(),
+                    json || action_json,
+                    timeout,
+                )
+                .map_err(|err| ServerError::Probe {
+                    reason: err.to_string(),
+                })
+            }
         },
         Command::Cache {
             action,
@@ -1019,6 +1165,21 @@ enum HealthError {
         /// busy slot. A sweep that could not boot the new code was telling the operator to sweep
         /// again, which cannot fix it — the same class of defect as `check` accepting a
         /// configuration `serve` refuses. The cause is now read from the report.
+        reason: String,
+    },
+
+    #[error(
+        "the upstream side was not switched: {reason}\n  \
+         the active side is still serving, so the deployment is intact — but it is the side that \
+         was serving before, and the new one is not carrying traffic"
+    )]
+    SwitchRefused {
+        /// What the report said, read from its own fields rather than assumed.
+        ///
+        /// A `409` from `POST /upstream/switch` means the cut-over did not happen: a backend that is
+        /// not a pair, or a successor that did not answer. It is **not** a retryable `202` the way an
+        /// incomplete sweep is — retrying boots a second successor against a side already known to be
+        /// wrong — so it is an error the exit status carries.
         reason: String,
     },
 
@@ -1666,6 +1827,32 @@ impl volucer_http::WorkerControl for PoolControl {
             .collect()
     }
 }
+
+impl volucer_http::UpstreamControl for PoolControl {
+    fn upstreams(&self) -> Vec<volucer_server::UpstreamState> {
+        self.dispatcher.upstream_states()
+    }
+
+    fn switch_upstream(
+        &self,
+        selector: &volucer_server::RespawnSelector,
+    ) -> Vec<volucer_server::RespawnReport> {
+        // Through the dispatcher, so `POST /upstream/switch` and the `upstream` arm of a roll reach one
+        // implementation of a cut-over. A second one here is how the signal and the route came to
+        // disagree about a worker sweep once already.
+        self.dispatcher.switch_upstream(selector)
+    }
+
+    fn backend_names(&self) -> Vec<String> {
+        // The same list the sweep answers with: a switch names a backend, so the two verbs must accept
+        // the same spelling or a `target` that works on one route would be a 400 on the other.
+        self.dispatcher
+            .backend_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+}
 /// Set on the first Ctrl-C, SIGTERM, or service stop, so a listener that cannot be told directly can
 /// still be waited on.
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -1810,6 +1997,14 @@ struct Reloader {
     /// would empty the cache and be a stampede nobody asked for — so the only thing to do with this
     /// handle is compare it against the policy and report a pool nothing will ever fill.
     pools: Arc<volucer_cache::Pools>,
+    /// The upstream-control grant, so `[status] allow` can open or close a cut-over route.
+    ///
+    /// The **same cell the status listener reads**, for the reason `reset_gate` and `cache_gate` are:
+    /// the listener asks it per request, so a granted switch answers on the very next request rather
+    /// than at the next restart. The *sides* themselves are restart-only and deliberately not reachable
+    /// from here — a reload cannot move a dial target, only the door to the route that moves it, and
+    /// `active` is not reloadable for the reason that key's own note gives.
+    upstream_gate: Arc<volucer_http::UpstreamSwitchGate>,
 }
 
 /// The three things a running server can be asked to do, as **one** implementation each.
@@ -2231,6 +2426,34 @@ impl Reloader {
             );
         }
 
+        // **The upstream-control surface, sixth and independent of the five above.** `[status] allow`
+        // decides which of the two routes exist, and both directions matter: a granted switch makes
+        // `POST /upstream/switch` answer on the next request, and a withdrawn one makes it a 404 — the
+        // same rail the worker and cache grants follow, and the reason a deployment can close a
+        // cut-over surface without restarting a serving process.
+        //
+        // The *sides* are not here and must not be: a side is a process and a client, both of which are
+        // restart-only, and `active` is deliberately not reloadable either — see the key's own note.
+        // What moves here is only the gate.
+        let granted = match &config.status {
+            Some(status) => upstream_grant(status),
+            None => volucer_http::UpstreamGrant::NONE,
+        };
+        let was = self.upstream_gate.set(granted);
+        if was != granted {
+            tracing::info!(
+                read = granted.read,
+                switch = granted.switch,
+                "this reload changed the upstream-control surface: {} GET /upstream, {} POST /upstream/switch",
+                if granted.read { "granted" } else { "removed" },
+                if granted.switch {
+                    "granted"
+                } else {
+                    "removed"
+                }
+            );
+        }
+
         for line in restart_only() {
             tracing::info!("{line}");
         }
@@ -2258,6 +2481,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: [server.access_log] path, format and request_id_header (SIGHUP closes and reopens the log a rotation moved, but the destination is chosen at startup)",
         "a reload does not change: [server.cache.pools], max_bytes, driver and shards (the stores are allocated once and own bytes, so replacing one would empty it — the cache *rules* and bypass tables are reloadable, and `volucer check` reports which pool each site uses)",
         "a reload does not change: [status] listen (the listener is bound, so a new address is a new socket)",
+        "a reload does not change: an upstream backend's `origin`, blue/green sides and `active` — a side is a process and a client, both built once, and `active` is the side a *restart* starts on. Use `POST /upstream/switch` (or `volucer upstream switch`) to move traffic in a running process; only the status grants above move on a reload",
     ]
 }
 /// Signal handling, split by platform because the *mechanism* is — the behaviour is not.

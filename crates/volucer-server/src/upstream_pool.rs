@@ -44,11 +44,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use volucer_core::config::{
-    OriginSpec, UpstreamConfig, UpstreamRestart, UPSTREAM_RESTART_BACKOFF_CAP,
+    OriginSpec, ResolvedUpstreamSide, UpstreamConfig, UpstreamRestart, UpstreamSide,
+    UPSTREAM_RESTART_BACKOFF_CAP,
 };
 use volucer_core::program::{resolve_program, split_command};
 use volucer_fcgi::Endpoint;
+use volucer_watch::Swappable;
 
+use crate::backend::UpstreamBody;
 use crate::error::{Hint, Result, ServerError};
 use crate::lifecycle::{configure_command, spawn, LifecycleGuard};
 
@@ -84,6 +87,9 @@ struct Spec {
     args: Vec<String>,
     working_dir: Option<PathBuf>,
     env: std::collections::BTreeMap<String, String>,
+    /// The side's address, exported as [`volucer_core::config::UPSTREAM_ADDRESS_ENV`]. Carried here
+    /// because `spawn` runs on the watcher thread after a restart, where nothing else holds the side.
+    origin: OriginSpec,
 }
 
 /// How the child is restarted.
@@ -159,8 +165,17 @@ impl Shared {
         for (key, value) in &self.spec.env {
             command.env(key, value);
         }
-        // Last, so a configured `env` cannot shadow it — see `VERSION_ENV`.
+        // Last, so a configured `env` cannot shadow them — see `VERSION_ENV` and
+        // `UPSTREAM_ADDRESS_ENV`, both of which state a fact about this process rather than a setting.
         command.env(volucer_core::config::VERSION_ENV, crate::build::VERSION);
+        // **The address is exported, not only substituted.** A program that reads it from the
+        // environment needs no placeholder in its command, and the two spellings must agree: this is
+        // the same `side_address` the `{address}` placeholder becomes, so a side cannot be launched
+        // believing an address the client is not dialling.
+        command.env(
+            volucer_core::config::UPSTREAM_ADDRESS_ENV,
+            volucer_core::config::side_address(&self.spec.origin),
+        );
         // Both pipes drained rather than nulled, the same courtesy the worker pool extends to PHP
         // and for the same reason: an application's own diagnostics are the only thing that
         // explains a 502 it caused, and a process whose pipe fills up blocks for ever on its next
@@ -220,11 +235,12 @@ pub struct Supervisor {
 impl Supervisor {
     /// Start the configured origin and wait until it answers.
     ///
-    /// The readiness gate is the last thing here, so a failure to start is reported as itself
-    /// rather than as a timeout: a command that exits immediately is a `StartupExited` naming the
-    /// binary, not a thirty-second wait ending in `StartupTimeout`.
+    /// The single-origin entry point, kept because `Backend::from_config_full` and the tests call it.
+    /// It resolves the one command a single-origin backend has and hands the work to
+    /// [`Supervisor::start_side`], so there is one spawn path rather than two that could disagree
+    /// about the readiness gate.
     pub fn start(name: &str, config: &UpstreamConfig, origin: &OriginSpec) -> Result<Self> {
-        let Some(command) = config.command.as_deref() else {
+        let Some(command) = config.command.clone() else {
             // Not reachable from the dispatcher, which builds a supervisor only when a command is
             // configured — but a supervisor with nothing to supervise would be a silent no-op, and
             // naming the reason costs less than a panic nobody expects.
@@ -232,6 +248,50 @@ impl Supervisor {
                 backend: name.to_string(),
                 reason: "no `command` is configured, so there is no origin process to supervise"
                     .to_string(),
+            });
+        };
+        // A single-origin backend has no per-side table, so the side is the backend's own keys under
+        // the `Blue` name — which is what `UpstreamConfig::sides` returns for it too.
+        let side = volucer_core::config::ResolvedUpstreamSide {
+            side: UpstreamSide::Blue,
+            origin: config.origin.clone(),
+            command: Some(command),
+            working_dir: config.working_dir.clone(),
+            env: config.env.clone(),
+            reload: None,
+            reload_timeout: volucer_core::config::UpstreamSideConfig::default_reload_timeout(),
+        };
+        Supervisor::start_side(name, config, &side, origin)
+    }
+
+    /// Start one side of a pair, with its `{port}`/`{address}` placeholders substituted.
+    ///
+    /// The readiness gate is the last thing here, so a failure to start is reported as itself
+    /// rather than as a timeout: a command that exits immediately is a `StartupExited` naming the
+    /// binary, not a thirty-second wait ending in `StartupTimeout`.
+    ///
+    /// **The command is substituted before it is split**, so a placeholder cannot become two
+    /// arguments — `--port {port}` and `--port 3000` are the same shape, but `{address}` on a path with
+    /// a space in it is not, and doing the substitution first means the tokenizer sees the final text.
+    pub fn start_side(
+        name: &str,
+        config: &UpstreamConfig,
+        side: &volucer_core::config::ResolvedUpstreamSide,
+        origin: &OriginSpec,
+    ) -> Result<Self> {
+        let resolved = side
+            .command_with(origin)
+            .map_err(|reason| ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason,
+            })?;
+        let Some(command) = resolved.as_deref() else {
+            return Err(ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: format!(
+                    "the {} side names no `command`, so there is no origin process to supervise",
+                    side.side
+                ),
             });
         };
         let (program, args) =
@@ -254,7 +314,7 @@ impl Supervisor {
                 ),
             });
         }
-        if let Some(dir) = &config.working_dir {
+        if let Some(dir) = &side.working_dir {
             if !dir.is_dir() {
                 return Err(ServerError::Misconfigured {
                     backend: name.to_string(),
@@ -263,12 +323,13 @@ impl Supervisor {
             }
         }
 
-        let guard = LifecycleGuard::new(&format!("volucer-{name}")).map_err(|source| {
-            ServerError::Misconfigured {
-                backend: name.to_string(),
-                reason: format!("could not create the process lifecycle guard: {source}"),
-            }
-        })?;
+        let guard =
+            LifecycleGuard::new(&format!("volucer-{name}-{}", side.side)).map_err(|source| {
+                ServerError::Misconfigured {
+                    backend: name.to_string(),
+                    reason: format!("could not create the process lifecycle guard: {source}"),
+                }
+            })?;
 
         let shared = Arc::new(Shared {
             // A placeholder replaced below, before anything can observe it: the child has to exist
@@ -281,8 +342,9 @@ impl Supervisor {
             spec: Spec {
                 binary,
                 args,
-                working_dir: config.working_dir.clone(),
-                env: config.env.clone(),
+                working_dir: side.working_dir.clone(),
+                env: side.env.clone(),
+                origin: origin.clone(),
             },
             policy: Policy {
                 restart: config.restart_policy(),
@@ -336,8 +398,9 @@ impl Supervisor {
 
         tracing::info!(
             backend = %name,
+            side = %side.side,
             binary = %shared.spec.binary.display(),
-            origin = %config.origin,
+            origin = %side.origin,
             restart = %config.restart_policy(),
             "supervised origin started"
         );
@@ -358,6 +421,31 @@ impl Supervisor {
             .unwrap_or_else(|p| p.into_inner())
             .child
             .id()
+    }
+
+    /// Whether this supervisor's process is still the one it started, rather than one it stopped.
+    ///
+    /// **Not the same question as "is there a live child"**, and a cut-over must ask the other one:
+    /// this answers whether a *deliberate* stop was recorded, while a process that exited on its own —
+    /// and whose watcher then gave up after `restart_limit` — leaves the flag clear with nothing
+    /// running. Use [`Self::is_alive`] to decide whether a side needs starting.
+    pub fn is_stopped(&self) -> bool {
+        self.shared.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Whether a process is running right now.
+    ///
+    /// The question a cut-over has to ask before it treats a successor as ready to receive traffic: a
+    /// side whose watcher gave up is *not* stopped, and flipping to it because `is_stopped` was false
+    /// would hand traffic to an address with nothing behind it. A `try_wait` that fails answers `false`
+    /// — the unknown case is treated as "not running", so the successor is started rather than trusted.
+    pub fn is_alive(&self) -> bool {
+        let mut process = self
+            .shared
+            .process
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(process.child.try_wait(), Ok(None))
     }
 
     /// Stop the origin and start it again, on the same terms it was started with.
@@ -427,6 +515,47 @@ impl Supervisor {
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
+    }
+
+    /// Run this side's `reload` command, if the file names one.
+    ///
+    /// **The cheap mechanism, and the reason a roll prefers it to a cut-over.** A reload hands the
+    /// overlap decision to the origin, which knows which of its own children may still be serving —
+    /// `gunicorn`'s `SIGHUP` and Puma's `USR2` both keep the old master alive until its requests
+    /// finish. That is strictly better than this server's own cut-over, which cannot see inside the
+    /// origin and therefore has to bound the old side by a clock.
+    ///
+    /// The pid substituted for `{pid}` is the one this supervisor started, read under the same lock
+    /// the watcher uses so the two cannot disagree about which process is current. A `Some` command
+    /// and a `None` are both reachable: the caller decides whether an absent reload means "fall
+    /// through to a cut-over" or "report it as unmanaged", and this answers rather than deciding.
+    pub fn reload(
+        &self,
+        side: &volucer_core::config::ResolvedUpstreamSide,
+        origin: &OriginSpec,
+    ) -> Result<bool> {
+        let pid = self.pid();
+        let Some(command) =
+            side.reload_with(origin, pid)
+                .map_err(|reason| ServerError::Misconfigured {
+                    backend: self.shared.name.clone(),
+                    reason,
+                })?
+        else {
+            return Ok(false);
+        };
+        crate::reload_command::ExternalReload::new(command, side.reload_timeout)
+            .run()
+            .map_err(|reason| ServerError::Misconfigured {
+                backend: self.shared.name.clone(),
+                reason,
+            })?;
+        Ok(true)
+    }
+
+    /// The name this supervisor reports under, so a caller building a message need not pass it.
+    pub fn name(&self) -> &str {
+        &self.shared.name
     }
 }
 
@@ -617,6 +746,540 @@ fn watch(shared: Arc<Shared>) {
             }
         }
     }
+}
+
+/// The live dial target of an `upstream` backend: which side is answering, and the client for it.
+///
+/// # Why a swappable target rather than two whole clients
+///
+/// For a single-origin backend this is one entry that never moves. For a blue/green pair it is the
+/// thing a cut-over flips, and both properties come from one design:
+///
+/// - **A request that loaded a target keeps it for the whole exchange**, body included, because
+///   [`Swappable::load`] hands back an owned `Arc` and the client is inside it. So a flip cannot
+///   truncate a response that has already started — only killing the process can, which is why the
+///   old side is stopped *after* the flip and not before.
+/// - **`replace` returns the previous value**, so the retiring side's connection pool is still alive
+///   in the caller's hand while it is being stopped. Dropping it there is the point: a pool dropped
+///   before the flip would close keep-alive connections a request was about to use.
+///
+/// [`Swappable`] rather than an `ArcSwap` of this crate's own, because `volucer-server` already depends
+/// on `volucer-watch`, the request path already pays one `load_full` to reach `Reloaded`, and a second
+/// swap type would be a second thing to keep correct.
+pub struct UpstreamSlots {
+    /// The backend's own name, so a message about a side names the backend it belongs to.
+    name: String,
+    /// The configuration this was built from, kept for one reason: switching or replacing a side
+    /// needs the restart policy, the readiness gate and the idle timeout, and threading three values
+    /// through every call would be three chances for one of them to drift from the file.
+    config: UpstreamConfig,
+    /// The configured sides, fixed for the life of the process. `sides[0]` is always the starting
+    /// side, so a single-origin backend and a pair differ only in `len()`.
+    sides: Vec<ResolvedUpstreamSide>,
+    /// The parsed address of each side, in the same order. Parsed once here rather than per request.
+    origins: Vec<OriginSpec>,
+    /// Which side is answering now, and the client to it.
+    target: Swappable<DialTarget>,
+    /// Each supervised side's process, by its index in `sides`. `None` where volucer does not start it.
+    ///
+    /// Behind a `Mutex` for the reason the original single `supervisor` field was: the process has to
+    /// be killable from `shutdown` while a watcher thread polls it.
+    supervisors: Vec<Option<Mutex<Box<Supervisor>>>>,
+    /// Serializes a cut-over, because the decision and the flip are not one atomic step.
+    ///
+    /// A `try_lock` rather than a queueing lock: a second caller is told one is in progress, so a
+    /// supervisor's retry cannot immediately undo the switch it was retrying.
+    switching: std::sync::Mutex<()>,
+}
+
+/// One `upstream` backend's blue/green state, for the status route and the CLI.
+///
+/// Serialized, because `GET /upstream` and `volucer upstream list` both publish it and the CLI reads
+/// it back through this same type — the arrangement `WorkerStatus` already has, and for the same
+/// reason: a hand-written JSON shape on the client side is a second definition that drifts silently.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpstreamState {
+    /// The backend's configured name.
+    pub backend: String,
+    /// Whether this backend declares two sides. `false` for the ordinary single-origin upstream,
+    /// which reports one side so a reader still learns its address and pid.
+    pub pair: bool,
+    /// Which side is answering now.
+    pub active: UpstreamSide,
+    /// Every side, in declaration order.
+    pub sides: Vec<UpstreamSideState>,
+}
+
+/// One side of an `upstream` backend, as the status route reports it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpstreamSideState {
+    /// Which side this is.
+    pub side: UpstreamSide,
+    /// The address as written in the file, because that is what an operator compares against it.
+    pub origin: String,
+    /// Whether this side is the one answering.
+    pub active: bool,
+    /// Whether volucer starts this side's process.
+    pub supervised: bool,
+    /// The process id, when volucer started one. `None` for a side somebody else runs, which is the
+    /// difference between "there is no pid" and "there is a pid and it is 0".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Whether this side names a `reload` command, so a roll runs it instead of cutting over.
+    pub reloads: bool,
+    /// The port, when the address has one. Printed so a reader can check it against the side's own
+    /// `{port}` substitution without parsing the URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// What a caller receives when it asks a dispatcher for an upstream backend's client.
+///
+/// A side and an owned client, rather than a borrow of the backend: see
+/// [`crate::Dispatcher::upstream`] for why the ownership is required rather than tidier. The side is
+/// carried too, so a log line about a failed request can name which half of a pair answered it — which
+/// is the first thing an operator asks when a cut-over looks wrong.
+#[derive(Clone, Debug)]
+pub struct UpstreamTarget {
+    /// Which side this client points at.
+    pub side: UpstreamSide,
+    /// The pooled client. Held across the request so a flip cannot move it mid-exchange.
+    pub client: Arc<volucer_upstream::UpstreamClient<UpstreamBody>>,
+}
+
+/// The answer to "where does a request go right now".
+#[derive(Clone)]
+pub struct DialTarget {
+    /// Which side this is. `Blue` for a single-origin backend, which has no pair to be a half of.
+    pub side: UpstreamSide,
+    /// The pooled client. Behind an `Arc` so `Swappable` can hand out a shared snapshot and a request
+    /// can hold it across an `.await` — `UpstreamClient` is `Send` but not `Sync` without its body, so
+    /// a `&` borrow would not survive the boundary the dispatch crosses.
+    pub client: Arc<volucer_upstream::UpstreamClient<UpstreamBody>>,
+}
+
+impl std::fmt::Debug for DialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the client: `hyper-util`'s `Debug` prints a builder nobody reads, and the one fact a
+        // log line wants is which side is answering.
+        f.debug_struct("DialTarget")
+            .field("side", &self.side)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for UpstreamSlots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamSlots")
+            .field("sides", &self.sides.len())
+            .field("active", &self.active())
+            .field(
+                "supervised",
+                &self
+                    .supervisors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, slot)| slot.as_ref().map(|_| self.sides[index].side))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl UpstreamSlots {
+    /// Build every side, start the supervised ones, and publish the starting target.
+    ///
+    /// **The active side is started last**, and that ordering is the whole startup contract: a
+    /// successor that cannot boot must not leave the deployment with a running predecessor and a
+    /// half-started pair. Building the inactive side first means a bad command there is a startup
+    /// failure naming that side, before anything is listening on the address a request would reach.
+    ///
+    /// The client for **each** side is built here, so a CA that cannot be read or an `https:` origin
+    /// with a typo is a startup failure rather than a 502 on the first request — the rule every other
+    /// kind follows for its own transport.
+    pub fn start(name: &str, config: &UpstreamConfig) -> Result<Self> {
+        let sides = config.sides();
+        if sides.is_empty() {
+            return Err(ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: "this upstream declares neither an `origin` nor a blue/green pair"
+                    .to_string(),
+            });
+        }
+        let active = config.active();
+
+        let mut origins = Vec::with_capacity(sides.len());
+        for side in &sides {
+            // The same parse `Config::validate` ran, repeated here because a `Backend` can be built
+            // from a `BackendConfig` that never went through it — the rule `from_config_full` states.
+            let spec = OriginSpec::parse_with(&side.origin, config.tls.clone(), config.protocol)
+                .map_err(|reason| ServerError::Misconfigured {
+                    backend: name.to_string(),
+                    reason: format!("origin of {}: {reason}", side.side),
+                })?;
+            origins.push(spec.with_preserve_host(config.preserve_host));
+        }
+
+        // **The inactive side first**, so a deployment with one broken command reports the broken one.
+        let order: Vec<usize> = (0..sides.len())
+            .filter(|index| sides[*index].side != active)
+            .chain((0..sides.len()).filter(|index| sides[*index].side == active))
+            .collect();
+
+        let mut supervisors: Vec<Option<Mutex<Box<Supervisor>>>> =
+            (0..sides.len()).map(|_| None).collect();
+        let mut clients: Vec<Option<Arc<volucer_upstream::UpstreamClient<UpstreamBody>>>> =
+            (0..sides.len()).map(|_| None).collect();
+
+        for index in order {
+            let side = &sides[index];
+            let origin = &origins[index];
+            let idle_timeout =
+                (!config.idle_timeout.is_zero()).then(|| config.idle_timeout.as_duration());
+            let client = volucer_upstream::UpstreamClient::new(
+                volucer_upstream::Origin::from_spec(origin).map_err(|source| {
+                    ServerError::Misconfigured {
+                        backend: name.to_string(),
+                        reason: format!("{}: {source}", side.side),
+                    }
+                })?,
+                idle_timeout,
+            )
+            .map_err(|source| ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: format!("{}: {source}", side.side),
+            })?;
+            clients[index] = Some(Arc::new(client));
+            if side.is_supervised() {
+                // **The side is named in a failure**, because a pair with two commands and an error
+                // that says only "the origin died" leaves an operator diffing two lines. `start_side`
+                // reports *what* went wrong — a missing binary, an immediate exit, a readiness timeout
+                // — and this says *which side* it went wrong on.
+                let started =
+                    Supervisor::start_side(name, config, side, origin).map_err(|err| {
+                        ServerError::Misconfigured {
+                            backend: name.to_string(),
+                            reason: format!("the {} side could not be started: {err}", side.side),
+                        }
+                    })?;
+                supervisors[index] = Some(Mutex::new(Box::new(started)));
+            }
+        }
+
+        let active_index = sides
+            .iter()
+            .position(|side| side.side == active)
+            .ok_or_else(|| ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: format!(
+                    "`active` names the side {active}, which this backend does not declare"
+                ),
+            })?;
+        let client = clients[active_index]
+            .take()
+            .expect("every side's client was built above");
+        let target = Swappable::new(DialTarget {
+            side: active,
+            client,
+        });
+
+        Ok(UpstreamSlots {
+            name: name.to_string(),
+            config: config.clone(),
+            sides,
+            origins,
+            target,
+            supervisors,
+            switching: std::sync::Mutex::new(()),
+        })
+    }
+
+    /// The target to dial right now. One `Arc` bump on the request path.
+    pub fn target(&self) -> Arc<DialTarget> {
+        self.target.load()
+    }
+
+    /// Which side would receive the next request.
+    pub fn active(&self) -> UpstreamSide {
+        self.target.load().side
+    }
+
+    /// Every configured side, in declaration order.
+    pub fn sides(&self) -> &[ResolvedUpstreamSide] {
+        &self.sides
+    }
+
+    /// Whether this backend declares a blue/green pair.
+    pub fn is_pair(&self) -> bool {
+        self.sides.len() > 1
+    }
+
+    /// Whether any side names a `reload` command, so a roll may run it instead of cutting over.
+    pub fn reloads(&self) -> bool {
+        self.sides.iter().any(|side| side.reloads())
+    }
+
+    /// The index of a side.
+    fn index_of(&self, side: UpstreamSide) -> Option<usize> {
+        self.sides
+            .iter()
+            .position(|configured| configured.side == side)
+    }
+
+    /// The parsed origin of a side.
+    pub fn origin_of(&self, side: UpstreamSide) -> Option<&OriginSpec> {
+        self.index_of(side).map(|index| &self.origins[index])
+    }
+
+    /// A supervised side's pid, for the status route and for a diagnostic.
+    pub fn pid_of(&self, side: UpstreamSide) -> Option<u32> {
+        let index = self.index_of(side)?;
+        let supervisor = self.supervisors[index].as_ref()?;
+        Some(
+            supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pid(),
+        )
+    }
+
+    /// Whether volucer starts this side's process.
+    pub fn supervises(&self, side: UpstreamSide) -> bool {
+        self.index_of(side)
+            .is_some_and(|index| self.supervisors[index].is_some())
+    }
+
+    /// Whether this side has a process running right now.
+    ///
+    /// Distinct from [`Self::pid_of`], which keeps answering with the last pid a supervisor knew even
+    /// after the process was reaped — a `Child` handle outlives the process it names. A reader asking
+    /// "is this side up" needs the liveness, and so does the cut-over.
+    pub fn is_alive(&self, side: UpstreamSide) -> bool {
+        self.index_of(side)
+            .and_then(|index| self.supervisors[index].as_ref())
+            .is_some_and(|supervisor| {
+                supervisor
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_alive()
+            })
+    }
+
+    /// Run the active side's `reload` command, in place.
+    ///
+    /// `Ok(false)` means nobody named one, so the caller falls through to whatever it does next. A
+    /// reload does **not** move the dial target: the address is unchanged, which is the whole point of
+    /// asking the origin to hand over rather than replacing it.
+    pub fn reload_active(&self) -> std::result::Result<bool, String> {
+        let side = self.active();
+        let index = self
+            .index_of(side)
+            .ok_or_else(|| format!("the active side {side} is not configured"))?;
+        let Some(supervisor) = self.supervisors[index].as_ref() else {
+            return Err(format!(
+                "the {side} side names a `reload` command but no `command`, so volucer has no \
+                 process to reload"
+            ));
+        };
+        let origin = &self.origins[index];
+        let supervisor = supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        supervisor
+            .reload(&self.sides[index], origin)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Cut over to the other side: boot it, wait for it to answer, flip, then stop the old one.
+    ///
+    /// # The order, and why it cannot be reordered
+    ///
+    /// 1. **Boot the successor and wait for it.** A successor that fails here costs nothing but the
+    ///    attempt — the active side has not been touched, so the deployment keeps serving. Flipping
+    ///    first would turn a typo in a command into an outage, which is the same argument
+    ///    `CgiPool::graceful_swap` makes for `spawn_cgi`.
+    /// 2. **Flip.** `Swappable::replace` is atomic and returns the old target, so a request either
+    ///    sees the old client or the new one and never a mixture.
+    /// 3. **Stop the retired side, if volucer started it**, after the flip so the old client outlives
+    ///    it.
+    ///
+    /// # One switch at a time, and the reason it is a refusal rather than a queue
+    ///
+    /// The whole sequence runs under [`Self::switching`], because every step of it reads `active` and
+    /// then acts on that reading: two callers arriving together would compute the same successor,
+    /// each boot it, each flip, and each stop "the side it retired" — so one caller kills the process a
+    /// peer has just started and the last writer wins with no regard for who has a live child. The
+    /// status listener is a multi-threaded runtime, so `POST /upstream/switch` genuinely overlaps.
+    ///
+    /// A concurrent caller is answered with an error rather than queued. A queue would make a
+    /// supervisor's timeout retry into a *second* cut-over a moment later, immediately undoing the
+    /// first; and this is a lever a human pulls, so "one is already in progress" is the answer that
+    /// tells them the truth. The route maps it to `409`.
+    ///
+    /// # In-flight requests to the retired side are cut, and the docs say so
+    ///
+    /// A request already *sent* to the old origin is inside that origin's own connection; volucer has
+    /// no counter to wait on. So this does not drain: nothing new reaches the old side, a response
+    /// that has not started yet is retried by the client, and a body already streaming is truncated by
+    /// step 3. A deployment where that is unacceptable gives the side a `reload` command, which hands
+    /// the overlap to the origin that can actually see its own children.
+    pub fn switch(&self) -> std::result::Result<UpstreamSide, String> {
+        self.cut_over(false)
+    }
+
+    /// A deploy's cut-over: **restart the inactive side, then flip to it.**
+    ///
+    /// The difference from [`Self::switch`] is one flag and it is not cosmetic. A roll's purpose is to
+    /// put new code live, and a successor that is already running is serving whatever it booted with —
+    /// so flipping to it deploys nothing. This stops the inactive side and starts it again from the
+    /// file, which is what makes `volucer workers restart` mean the same thing for a pair as for every
+    /// other backend: the processes are new.
+    ///
+    /// Boot-before-flip still holds: a successor that will not start leaves the active side serving.
+    pub fn roll(&self) -> std::result::Result<UpstreamSide, String> {
+        self.cut_over(true)
+    }
+
+    /// The cut-over both [`Self::switch`] and [`Self::roll`] are.
+    fn cut_over(&self, redeploy: bool) -> std::result::Result<UpstreamSide, String> {
+        if !self.is_pair() {
+            return Err(
+                "this backend declares a single origin, so there is no other side to switch to; \
+                 declare [backends.<n>.blue] and [backends.<n>.green] to cut over between two"
+                    .to_string(),
+            );
+        }
+        // **Held for the whole sequence**, including the boot and its readiness gate. See the note on
+        // `switch`: the flip is atomic, but the decision that leads to it is not.
+        let _guard = self.switching.try_lock().map_err(|_| {
+            "a cut-over of this backend is already in progress, so this one was not started; a \
+             second switch would compete with the first over the same two sides"
+                .to_string()
+        })?;
+
+        let current = self.active();
+        let next = current.other();
+        let next_index = self
+            .index_of(next)
+            .ok_or_else(|| format!("the {next} side is not configured"))?;
+        let next_side = &self.sides[next_index];
+        let origin = &self.origins[next_index];
+
+        // 1. Boot the successor if volucer owns it, and wait for it to answer. A side somebody else
+        //    runs is probed rather than started, which is the only thing this server can do for it.
+        if next_side.is_supervised() {
+            // **A successor with no live process is booted**, and `is_alive` rather than `is_stopped`
+            // is the question: a side whose watcher gave up after `restart_limit` recorded no
+            // deliberate stop, so trusting the flag would flip traffic to an address with nothing
+            // behind it. A roll boots unconditionally — that is the point of it.
+            let needs_start = redeploy || !self.is_alive(next);
+            if needs_start {
+                let started =
+                    Supervisor::start_side(&self.name, &self.config, next_side, origin)
+                        .map_err(|err| format!("the {next} side could not be started: {err}"))?;
+                let mut slot = self.supervisors[next_index]
+                    .as_ref()
+                    .expect("a supervised pair has a slot for every supervised side")
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Stopped before adopting the new one: the old box is either the process an earlier
+                // switch retired or the one this roll is replacing, and leaving it running would put
+                // two origins on one address.
+                slot.shutdown();
+                **slot = started;
+            }
+        } else if !probe(origin) {
+            return Err(format!(
+                "the {next} side at {} is not answering, so the cut-over was not made; the {current} \
+                 side is still serving",
+                next_side.origin
+            ));
+        }
+
+        // 2. Flip. Built before it is installed, so a client that cannot be constructed is an error
+        //    rather than a target that is half-changed — the whole-or-nothing rule a reload follows.
+        let client = {
+            let idle_timeout = (!self.config.idle_timeout.is_zero())
+                .then(|| self.config.idle_timeout.as_duration());
+            Arc::new(
+                volucer_upstream::UpstreamClient::new(
+                    volucer_upstream::Origin::from_spec(origin)
+                        .map_err(|source| format!("the {next} side's origin: {source}"))?,
+                    idle_timeout,
+                )
+                .map_err(|source| {
+                    format!("the {next} side's client could not be built: {source}")
+                })?,
+            )
+        };
+        let retired = self.target.replace(DialTarget { side: next, client });
+
+        // 3. Stop the side just retired, if it was ours, but **only while it is still the retired
+        //    side**: under the lock it always is, and this is the guard that keeps that true if the
+        //    sequence ever grows a step that releases the lock.
+        if retired.side != self.active() {
+            if let Some(index) = self.index_of(retired.side) {
+                if let Some(supervisor) = self.supervisors[index].as_ref() {
+                    supervisor
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .shutdown();
+                }
+            }
+        }
+        drop(retired);
+
+        Ok(next)
+    }
+
+    /// Restart the active side's process in place: kill it, start it again, wait for it to answer.
+    ///
+    /// The single-origin answer, and today's for a `command` with no `reload` and no pair. Unlike a
+    /// cut-over this *does* lose in-flight requests — there is no second address to serve them from —
+    /// so `respawn_idle_selected` warns before calling it.
+    pub fn restart_active(&self) -> std::result::Result<(), String> {
+        let side = self.active();
+        let index = self
+            .index_of(side)
+            .ok_or_else(|| format!("the active side {side} is not configured"))?;
+        let Some(supervisor) = self.supervisors[index].as_ref() else {
+            return Err(format!(
+                "the {side} side is not supervised by volucer, so there is no process to restart"
+            ));
+        };
+        supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .restart()
+            .map_err(|err| err.to_string())
+    }
+
+    /// Stop every supervised side. Called once, from `Backend::shutdown`.
+    pub fn shutdown(&mut self) {
+        for supervisor in self.supervisors.iter_mut().flatten() {
+            supervisor
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .shutdown();
+        }
+    }
+}
+
+/// Whether an origin accepts a connection, for a side volucer does not start.
+///
+/// The same probe `Supervisor`'s readiness gate uses, so a cut-over and a startup agree about what
+/// "answering" means. No TLS handshake is attempted: an origin listening for TLS answers a TCP
+/// connection, and verifying a certificate here would be checking this file's `tls` table rather than
+/// the origin's readiness.
+fn probe(origin: &OriginSpec) -> bool {
+    let address = match origin {
+        OriginSpec::Network { host, port, .. } => format!("{host}:{port}"),
+        #[cfg(unix)]
+        OriginSpec::Socket { path, .. } => format!("unix:{}", path.display()),
+    };
+    Endpoint::parse(&address)
+        .ok()
+        .is_some_and(|endpoint| endpoint.connect(Some(PROBE_TIMEOUT)).is_ok())
 }
 
 /// Forward an origin's output to the log.
@@ -910,5 +1573,309 @@ origin = "http://127.0.0.1:3000"
         assert!(!policy.is_stable(Duration::from_millis(10)));
         assert!(policy.is_stable(STABLE_RUN));
         assert!(policy.is_stable(STABLE_RUN + Duration::from_secs(1)));
+    }
+
+    /// A pair config, for the switch tests: two sides, both supervised by a listener command.
+    ///
+    /// The sides get their **own** ports, which is the whole point — the tests assert that a request
+    /// after the switch reaches the other one, and they can only tell them apart if the addresses
+    /// differ.
+    fn pair_config(blue_port: u16, green_port: u16, interpreter: &str) -> UpstreamConfig {
+        let mut config = UpstreamConfig::new("");
+        config.active = Some(UpstreamSide::Blue);
+        config.blue = Some(volucer_core::config::UpstreamSideConfig {
+            origin: format!("http://127.0.0.1:{blue_port}"),
+            command: Some(listener_command(interpreter, blue_port)),
+            working_dir: None,
+            env: Default::default(),
+            reload: None,
+            reload_timeout: None,
+        });
+        config.green = Some(volucer_core::config::UpstreamSideConfig {
+            origin: format!("http://127.0.0.1:{green_port}"),
+            command: Some(listener_command(interpreter, green_port)),
+            working_dir: None,
+            env: Default::default(),
+            reload: None,
+            reload_timeout: None,
+        });
+        config.ready_timeout = volucer_core::TimeSpan::from_millis(5_000);
+        config
+    }
+
+    #[test]
+    fn a_single_origin_backend_reports_itself_as_one_unsupervised_side() {
+        // The regression that matters most: today's shape must not move. A single `origin` reports one
+        // side, is not a pair, and a switch refuses it with a message naming the fix.
+        let slots = UpstreamSlots::start("app", &UpstreamConfig::new("http://127.0.0.1:3000"))
+            .expect("a loopback origin builds");
+        assert_eq!(slots.sides().len(), 1);
+        assert!(!slots.is_pair());
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert!(!slots.supervises(UpstreamSide::Blue));
+        assert_eq!(slots.pid_of(UpstreamSide::Blue), None);
+        assert!(!slots.reloads());
+
+        let err = slots
+            .switch()
+            .expect_err("a single origin has no other side");
+        assert!(err.contains("single origin"), "{err}");
+        assert!(
+            err.contains("blue") && err.contains("green"),
+            "the message names the fix: {err}"
+        );
+    }
+
+    #[test]
+    fn a_pair_starts_on_the_active_side_and_switches_to_the_other() {
+        let Some(interpreter) = python() else {
+            eprintln!(
+                "skipping: no python binary on PATH, so there are no origins to switch between"
+            );
+            return;
+        };
+        let blue = free_port();
+        let green = free_port();
+        let config = pair_config(blue, green, interpreter);
+        let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
+
+        assert!(slots.is_pair());
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        // **Both sides are supervised and both are running**, because the inactive side was booted at
+        // startup too — a successor that only boots on a switch is a successor whose command has never
+        // been proven to work, and finding that out mid-deploy is the failure this avoids.
+        assert!(slots.supervises(UpstreamSide::Blue));
+        assert!(slots.supervises(UpstreamSide::Green));
+        assert!(slots.pid_of(UpstreamSide::Blue).is_some_and(|pid| pid > 0));
+        assert!(slots.pid_of(UpstreamSide::Green).is_some_and(|pid| pid > 0));
+        let green_pid = slots.pid_of(UpstreamSide::Green).expect("green has a pid");
+
+        let next = slots.switch().expect("the cut-over succeeds");
+        assert_eq!(next, UpstreamSide::Green);
+        assert_eq!(slots.active(), UpstreamSide::Green);
+        // The retired blue side was stopped; the successor was not.
+        assert_eq!(
+            slots.pid_of(UpstreamSide::Green),
+            Some(green_pid),
+            "the side that just became active was not restarted by the switch"
+        );
+        slots.shutdown();
+        // Both released their ports, so nothing was left running behind the switch.
+        for port in [blue, green] {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect("every side released its port when it was stopped");
+        }
+    }
+
+    #[test]
+    fn a_switch_back_returns_to_the_side_it_started_on() {
+        // `other(other(x)) == x` is what makes a second switch a rollback rather than a third state.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let config = pair_config(free_port(), free_port(), interpreter);
+        let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        slots.switch().expect("blue to green");
+        assert_eq!(slots.active(), UpstreamSide::Green);
+        slots.switch().expect("green to blue");
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        slots.shutdown();
+    }
+
+    #[test]
+    fn a_successor_that_cannot_boot_leaves_the_active_side_serving() {
+        // **The property that makes a cut-over worth doing rather than a roll**, asserted *mid-life*
+        // rather than at startup. An earlier version of this test only proved that
+        // `UpstreamSlots::start` refuses a pair with one broken side — true, and not the scenario that
+        // fails: the dangerous case is a successor that is not answering *after* startup, and a test
+        // named for the safety property that never performs a cut-over hides exactly the defect it
+        // claims to cover.
+        //
+        // The successor here is a side **somebody else runs** (no `command`), pointed at a port with
+        // nothing behind it. That is the deterministic shape of "the successor is not answering": no
+        // process to race, no watcher to restart it, and the probe is the only thing being measured.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let blue = free_port();
+        let green = free_port();
+        let mut config = pair_config(blue, green, interpreter);
+        if let Some(green_side) = config.green.as_mut() {
+            green_side.command = None;
+        }
+
+        let mut slots = UpstreamSlots::start("app", &config).expect("the pair starts");
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        // Nothing is listening on green, so the cut-over must refuse rather than flip.
+        let err = slots
+            .switch()
+            .expect_err("a successor that is not answering must not take the traffic");
+        assert!(err.contains("green"), "the error names the side: {err}");
+        assert_eq!(
+            slots.active(),
+            UpstreamSide::Blue,
+            "the side that was serving is still the one serving"
+        );
+        slots.shutdown();
+    }
+
+    #[test]
+    fn a_supervisor_that_lost_its_process_is_not_alive_but_is_not_stopped_either() {
+        // The two questions a cut-over must not confuse. `is_stopped` is "was a deliberate stop
+        // recorded", and a side whose watcher gave up after `restart_limit` has none — so trusting it
+        // flipped traffic to an address with nothing behind it. `is_alive` is the question to ask.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let port = free_port();
+        let mut supervisor = Supervisor::start(
+            "app",
+            &config(&listener_command(interpreter, port)),
+            &origin(port),
+        )
+        .expect("the origin starts and answers");
+        assert!(supervisor.is_alive(), "a freshly started origin is running");
+        assert!(!supervisor.is_stopped(), "and nothing has stopped it");
+
+        supervisor.shutdown();
+        assert!(!supervisor.is_alive(), "a stopped origin is not alive");
+        assert!(supervisor.is_stopped(), "and its stop was deliberate");
+    }
+
+    #[test]
+    fn a_roll_replaces_the_successor_process_while_a_switch_does_not() {
+        // **The difference the deploy guide depends on.** `workers restart` on a pair has to put new
+        // code live, which is impossible by flipping to a process that has been running since startup.
+        // So a roll restarts the inactive side and a switch does not — asserted through the successor's
+        // pid, the only observable that distinguishes the two.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let mut slots =
+            UpstreamSlots::start("app", &pair_config(free_port(), free_port(), interpreter))
+                .expect("both sides start");
+
+        let green_pid = slots.pid_of(UpstreamSide::Green).expect("green has a pid");
+        slots.switch().expect("blue to green");
+        assert_eq!(slots.active(), UpstreamSide::Green);
+        assert_eq!(
+            slots.pid_of(UpstreamSide::Green),
+            Some(green_pid),
+            "a switch flips to the successor without restarting it"
+        );
+
+        // A roll restarts the (now inactive) blue side from the file and flips to it. Blue was killed
+        // by the switch, so it must come back as a *new* process — that is what deploys the code.
+        let next = slots.roll().expect("the roll completes");
+        assert_eq!(next, UpstreamSide::Blue);
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        // The successor that took over is a *new* blue process — that is what makes a roll deploy
+        // anything at all — and the green process it replaced is gone.
+        assert!(
+            slots.pid_of(UpstreamSide::Blue).is_some_and(|pid| pid > 0),
+            "the rolled-to side is running"
+        );
+        assert!(
+            !slots.is_alive(UpstreamSide::Green),
+            "and the side the roll retired has no process"
+        );
+        slots.shutdown();
+    }
+
+    #[test]
+    fn a_second_concurrent_cut_over_is_refused_rather_than_racing_the_first() {
+        // Two callers arriving together each read `active`, each boot the same successor, each flip,
+        // and each stop "the side it retired" — so one kills the process a peer just started and the
+        // pair is left reporting success with nothing behind it. The lock has to answer one of them
+        // with an error. Asserted by holding it, because a genuinely racy test would be flaky.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let slots =
+            UpstreamSlots::start("app", &pair_config(free_port(), free_port(), interpreter))
+                .expect("both sides start");
+        let held = slots.switching.lock().expect("the switch lock");
+        let err = slots
+            .switch()
+            .expect_err("a switch while another is in progress is a refusal");
+        assert!(err.contains("already in progress"), "{err}");
+        // The pair is untouched: the refusal happened before anything read `active`.
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        drop(held);
+
+        // A lock rather than a one-way flag: with it released the cut-over proceeds, so the guard did
+        // not latch on a poisoned or permanently-held mutex.
+        let mut slots = slots;
+        assert_eq!(
+            slots.switch().expect("the lock is released"),
+            UpstreamSide::Green
+        );
+        slots.shutdown();
+    }
+
+    #[test]
+    fn a_reload_command_runs_for_the_active_side_and_reports_whether_it_was_named() {
+        // A side with a `reload` command is the cheap mechanism: the roll runs it instead of cutting
+        // over. Asserted through the command's own effect rather than by watching the supervisor, so
+        // the test is the same on every platform — `true`/`exit 0` succeeds and `false`/`exit 1`
+        // fails, and the two are the only outcomes a roll distinguishes.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let blue = free_port();
+        let green = free_port();
+        let mut config = pair_config(blue, green, interpreter);
+        let reload_command = if cfg!(windows) {
+            "cmd /C exit 0"
+        } else {
+            "sh -c \"exit 0\""
+        };
+        if let Some(blue_side) = config.blue.as_mut() {
+            blue_side.reload = Some(reload_command.to_string());
+        }
+        let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
+        assert!(slots.reloads());
+        assert!(slots.reload_active().expect("the command runs"));
+        // The dial target did not move: a reload is the origin handing over in place, and the address
+        // it answers on is unchanged.
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        slots.shutdown();
+
+        // And with no `reload` anywhere, `reloads()` answers false so a roll falls through to the
+        // cut-over — the ladder's first rung is chosen by this one predicate.
+        let config = pair_config(free_port(), free_port(), interpreter);
+        let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
+        assert!(!slots.reloads());
+        slots.shutdown();
+    }
+
+    #[test]
+    fn a_reload_command_that_fails_is_reported_rather_than_swallowed() {
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let mut config = pair_config(free_port(), free_port(), interpreter);
+        let failing = if cfg!(windows) {
+            "cmd /C exit 1"
+        } else {
+            "sh -c \"exit 1\""
+        };
+        if let Some(blue_side) = config.blue.as_mut() {
+            blue_side.reload = Some(failing.to_string());
+        }
+        let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
+        let err = slots
+            .reload_active()
+            .expect_err("a reload that exits non-zero did not happen");
+        assert!(err.contains("exited with"), "{err}");
+        slots.shutdown();
     }
 }

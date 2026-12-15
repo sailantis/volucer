@@ -14,8 +14,9 @@ use crate::calls::MethodRegistry;
 use crate::embedded::EmbeddedPool;
 use crate::error::{Result, ServerError};
 use crate::pool::CgiPool;
-use crate::upstream_pool::Supervisor;
+use crate::upstream_pool::{UpstreamSideState, UpstreamSlots, UpstreamState};
 use crate::worker_pool::WorkerPool;
+use volucer_core::config::UpstreamSide;
 
 /// How many idle connections to an external backend to hold open, **in total across both paths**.
 ///
@@ -558,18 +559,19 @@ pub enum Backend {
     /// dispatcher needs.
     Upstream {
         name: String,
-        /// The pooled client to the origin.
+        /// Every side this origin owns, and which one is answering now.
         ///
         /// Boxed, and that is a measurement rather than a preference: on Linux the unboxed client made
         /// this variant the largest in the enum and `clippy::large_enum_variant` fired — a warning that
         /// was **already** present before this variant grew a `supervisor` field, so the fix belongs
-        /// here rather than in the new field. A boxed client is one indirection per request, and the
-        /// client is a pool of connections where per-request cost is a syscall anyway.
+        /// here rather than in the new field. One indirection per request, and the thing behind it is a
+        /// pool of connections where per-request cost is a syscall anyway.
         ///
-        /// The alternative was boxing the `supervisor` and leaving this: that keeps the enum the size
-        /// of a connection pool, which is the thing a `Backend` is used *per request* through. The
-        /// client is reached on the request path; the supervisor is reached once, at shutdown.
-        client: Box<volucer_upstream::UpstreamClient<UpstreamBody>>,
+        /// **The live target lives in here rather than on the enum**, because a cut-over has to move
+        /// it while requests are in flight: a plain field would need `&mut self`, and the dispatcher is
+        /// shared. `UpstreamSlots::target` is an `ArcSwap` read, so the request path is one atomic load
+        /// and a flip never blocks it.
+        slots: Box<UpstreamSlots>,
         /// How long the origin has to produce a response head, resolved from
         /// `request_timeout_ms`.
         ///
@@ -584,12 +586,6 @@ pub enum Backend {
         /// routinely wants one without the other: an SSE stream needs no body deadline at all and
         /// still wants to fail fast against a wedged origin.
         stream_idle_timeout: Option<std::time::Duration>,
-        /// The origin's process, when this backend was asked to start one.
-        ///
-        /// Behind a `Mutex`, because the process has to be killable from `shutdown` while a watcher
-        /// thread is polling it. `None` is the original shape of an upstream: somebody else's process,
-        /// which is nginx's or systemd's job, and still the common case.
-        supervisor: Option<Mutex<Box<Supervisor>>>,
     },
     /// An interpreter loaded into this process as a native module.
     ///
@@ -606,103 +602,12 @@ pub enum Backend {
     },
 }
 
-/// A `reload` command for an `external` backend: what to run, and how long to give it.
+/// A `reload` command for an `external` backend, re-exported from the shared module.
 ///
-/// A value rather than two fields on [`Backend::External`], because the two travel together: a
-/// command with no deadline, or a deadline with no command, is a configuration the file cannot
-/// express and the sweep would have to guess about.
-#[derive(Debug, Clone)]
-pub struct ExternalReload {
-    /// The command line, split on whitespace exactly as `spawn_cgi`'s `command` is — so a quoted path
-    /// with a space in it needs `command` rather than this, and the refusal for a command that cannot
-    /// be split says so.
-    pub command: String,
-    /// How long it may take before it is killed and reported as a failed replacement.
-    pub timeout: std::time::Duration,
-}
-
-impl ExternalReload {
-    /// Run the reload command, reporting what happened rather than propagating a reason.
-    ///
-    /// **Spawned through [`crate::lifecycle::spawn`]** so a reload command inherits the same
-    /// "dies with us" protection as a slot: a `systemctl reload` that hangs while the server is
-    /// being stopped must not outlive it. Its output is drained to the log for the reason
-    /// [`spawn_cgi`'s slots](crate::CgiPool) drain theirs — the sentence explaining why php-fpm would
-    /// not reload is in one of those two pipes, and a full pipe would deadlock the very command that
-    /// has the answer.
-    fn run(&self) -> std::result::Result<(), String> {
-        let mut parts = self.command.split_whitespace();
-        let Some(program) = parts.next() else {
-            return Err("the reload command is empty".to_string());
-        };
-        let mut command = std::process::Command::new(program);
-        command
-            .args(parts)
-            // Nothing volucer starts reads a terminal, and a program that blocks waiting for one
-            // would hold the sweep rather than fail it.
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = crate::lifecycle::spawn(command).map_err(|err| {
-            format!("could not run the reload command {program:?} ({err}); check the path")
-        })?;
-        if let Some(stdout) = child.stdout.take() {
-            drain_reload(child.id(), stdout, "reload stdout");
-        }
-        if let Some(stderr) = child.stderr.take() {
-            drain_reload(child.id(), stderr, "reload stderr");
-        }
-        let deadline = std::time::Instant::now() + self.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => return Err(format!("the reload command exited with {status}")),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Ok(None) => {
-                    // Killed by group, so a shell wrapper's children go too — the same rule
-                    // `CgiPool` follows for a slot that will not die.
-                    let _ = crate::lifecycle::kill(&mut child);
-                    let _ = child.wait();
-                    return Err(format!(
-                        "the reload command did not finish within {} ms; it was killed",
-                        self.timeout.as_millis()
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!("could not wait for the reload command: {err}"));
-                }
-            }
-        }
-    }
-}
-
-/// Read a reload command's output into the log until it closes, so a full pipe cannot block it.
-fn drain_reload<R: std::io::Read + Send + 'static>(pid: u32, mut pipe: R, what: &'static str) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("reload-{what}"))
-        .spawn(move || {
-            use std::io::BufRead;
-            let mut reader = std::io::BufReader::new(&mut pipe);
-            let mut line = String::new();
-            while let Ok(read) = reader.read_line(&mut line) {
-                if read == 0 {
-                    break;
-                }
-                let text = line.trim_end();
-                if !text.is_empty() {
-                    tracing::info!(pid, pipe = what, "reload: {text}");
-                }
-                line.clear();
-            }
-        });
-    // Reported rather than ignored, because a reload whose output nobody reads is a reload whose
-    // failure explanation is lost.
-    if let Err(err) = spawned {
-        tracing::warn!(pid, pipe = what, %err, "could not read a reload command's output");
-    }
-}
+/// `external` was its only user when the type was written; an `upstream` side now names the same key,
+/// and both need the same drain-and-bound discipline. Re-exported rather than renamed so every call
+/// site and doc link that says `ExternalReload` still resolves.
+pub use crate::reload_command::ExternalReload;
 
 /// The body an inbound HTTP request carries on its way to an origin.
 ///
@@ -834,57 +739,25 @@ impl Backend {
                 )?),
             }),
             BackendConfig::Upstream(upstream) => {
-                // Validated rather than accepted on faith: `Config::validate` refuses a bad origin,
-                // but a `Backend` can be built from a `BackendConfig` that never went through it,
-                // and an origin that cannot parse would otherwise become a 502 on every request for
-                // a reason the log does not name.
-                let spec = volucer_core::config::OriginSpec::parse_with(
-                    &upstream.origin,
-                    upstream.tls.clone(),
-                    upstream.protocol,
-                )
-                .map_err(|reason| ServerError::Misconfigured {
-                    backend: name.to_string(),
-                    reason: format!("backends.{name}.origin: {reason}"),
-                })?;
-                let origin = volucer_upstream::Origin::from_spec(&spec).map_err(|source| {
-                    ServerError::Misconfigured {
-                        backend: name.to_string(),
-                        reason: source.to_string(),
-                    }
-                })?;
-                // The client is built here, so a CA that cannot be read is a startup failure rather
-                // than a 502 on the first request — the same rule `ClientPool::new` follows for a
-                // php-fpm socket and `CgiPool::start` for a binary.
+                // **Every side is built here, and the active one is started last.** Validated rather
+                // than accepted on faith: `Config::validate` refuses a bad origin, but a `Backend` can
+                // be built from a `BackendConfig` that never went through it, and an origin that
+                // cannot parse would otherwise become a 502 on every request for a reason the log does
+                // not name. `UpstreamSlots::start` also builds one client per side, so a CA that
+                // cannot be read is a startup failure rather than a 502 on the first request — the
+                // same rule `ClientPool::new` follows for a php-fpm socket.
+                //
                 // Pooled, and that is the default because an HTTP origin expects `keep-alive`:
                 // reconnecting per request throws away a handshake the origin has already paid for.
                 // Measured on a hello-world page with 12 Fastify origins, 73,476 rps pooled against
-                // 18,073 with pooling off. `idle_timeout_ms = 0` restores the dial-per-request
-                // behaviour for an origin that closes connections itself.
-                let idle_timeout =
-                    (!upstream.idle_timeout.is_zero()).then(|| upstream.idle_timeout.as_duration());
-                let client = volucer_upstream::UpstreamClient::new(origin, idle_timeout).map_err(
-                    |source| ServerError::Misconfigured {
-                        backend: name.to_string(),
-                        reason: source.to_string(),
-                    },
-                )?;
-                // Started *after* the client, so a `command` that cannot be resolved is reported
-                // rather than leaving a running process behind a failure, and *before* the backend
-                // is returned, so the readiness gate is inside startup — a deployment is not serving
-                // until its origin answers.
-                let supervisor = match &upstream.command {
-                    Some(_) => Some(Mutex::new(Box::new(Supervisor::start(
-                        name, upstream, &spec,
-                    )?))),
-                    None => None,
-                };
+                // 18,073 with pooling off. `idle_timeout = 0` restores the dial-per-request behaviour
+                // for an origin that closes connections itself.
+                let slots = Box::new(UpstreamSlots::start(name, upstream)?);
                 Ok(Backend::Upstream {
                     name: name.to_string(),
-                    client: Box::new(client),
+                    slots,
                     request_timeout: upstream.request_timeout(),
                     stream_idle_timeout: upstream.stream_idle_timeout(),
-                    supervisor,
                 })
             }
             BackendConfig::EmbeddedLanguage(embedded) => Ok(Backend::Embedded {
@@ -1296,8 +1169,7 @@ impl Backend {
         matches!(self, Backend::Worker { .. })
     }
 
-    /// Whether this backend can serve a request right now.
-    ///
+    /// Whether this backend can serve a request right now.    ///
     /// **False for a worker pool with no free slot, and true for everything else**, which is the
     /// asymmetry a readiness probe needs rather than a general statement about health. A pool whose
     /// workers are all busy is ready in the sense that matters — it will answer, possibly after a
@@ -1467,56 +1339,193 @@ impl Backend {
                 }
                 report
             }
-            Backend::Upstream {
-                name,
-                supervisor: Some(supervisor),
-                ..
-            } => {
+            Backend::Upstream { name, slots, .. } => {
                 // An origin has no slots, so its only index is 0 — which is the number the report
                 // uses for it. Asking for `origin.0` is how a script targets exactly one origin.
                 if !selector.is_all() && !selector.selects(name, Some(0)) {
                     return crate::respawn::RespawnReport::new(name.clone());
                 }
                 let mut report = crate::respawn::RespawnReport::new(name.clone());
-                // **Loud, because this arm is the one that loses work.** A `worker`, `attach` or
-                // `spawn_cgi` sweep replaces processes that have an idle state; an HTTP origin has
-                // none, so its restart truncates whatever is in flight. An operator who sent
-                // `SIGUSR2` expecting "no request dropped" — which is what the documentation
-                // promises for the other kinds — has to be told that this backend is different,
-                // at the moment it happens rather than in a table they may not have read.
-                tracing::warn!(
-                    backend = %name,
-                    "rolling restart: this `upstream` origin is being restarted and its in-flight \
-                     requests will be lost; an HTTP origin has no idle state to wait for"
-                );
-                let supervisor = supervisor
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match supervisor.restart() {
-                    Ok(()) => report.replaced.push(0),
-                    Err(err) => {
-                        tracing::error!(backend = %name, %err, "could not restart the origin");
-                        report.failed.push(0);
+
+                // **The ladder, cheapest first.** Each rung is a mechanism the deployment has
+                // explicitly made available, and the order is the order of what it costs to use:
+                //
+                // 1. A `reload` command, which hands the overlap to the origin. Strictly better than
+                //    anything below it because the origin knows which of its own children may still be
+                //    serving — the reason `external`'s key exists at all.
+                // 2. A blue/green pair, which boots a successor on its own address and flips. Nothing
+                //    in flight is lost *by the flip*; only the stop of the retired side can reach it.
+                // 3. A restart, which is today's answer and does lose in-flight requests.
+                //
+                // An operator with a reload command *and* a pair gets the reload, which is stated in
+                // the log below rather than left to be inferred: the two are one key apart, and a
+                // deploy that silently took the other path would be a surprise at the worst moment.
+                if slots.reloads() {
+                    match slots.reload_active() {
+                        Ok(true) => {
+                            tracing::info!(
+                                backend = %name,
+                                side = %slots.active(),
+                                "rolling restart: ran this side's `reload` command; in-flight \
+                                 requests are the origin's to drain, which is why this is preferred \
+                                 to a restart"
+                            );
+                            report.replaced.push(0);
+                        }
+                        Ok(false) => {
+                            // Unreachable: `reloads()` answered true, so the active side names one —
+                            // unless the *inactive* side does and the active one does not, which is a
+                            // pair where only one successor is reloadable. Named rather than silent.
+                            tracing::warn!(
+                                backend = %name,
+                                side = %slots.active(),
+                                "the active side names no `reload` command; a roll of this backend \
+                                 needs one on every side, or no `reload` at all so it can cut over"
+                            );
+                            report.failed.push(0);
+                        }
+                        Err(err) => {
+                            tracing::error!(backend = %name, %err, "the reload command failed");
+                            report.failed.push(0);
+                        }
                     }
+                    return report;
                 }
-                report
-            }
-            Backend::Upstream {
-                name,
-                supervisor: None,
-                ..
-            } => {
-                if !selector.is_all() && !selector.selects(name, Some(0)) {
-                    return crate::respawn::RespawnReport::new(name.clone());
+
+                if slots.is_pair() {
+                    // **`roll`, not `switch`.** A roll exists to put new code live; flipping to a
+                    // successor that has been running since startup would deploy nothing while
+                    // reporting success. `roll` restarts the inactive side from the file first, so a
+                    // pair behaves like every other backend under `workers restart`.
+                    match slots.roll() {
+                        Ok(next) => {
+                            tracing::info!(
+                                backend = %name,
+                                side = %next,
+                                "rolling restart: restarted the inactive side and cut over to it; the \
+                                 retired side was stopped after the flip"
+                            );
+                            report.replaced.push(0);
+                        }
+                        // A successor that could not boot leaves the active side serving, which is
+                        // the property that makes this worth doing: the deploy fails, the site does
+                        // not. Reported as `failed` so a pipeline stops rather than retries.
+                        Err(err) => {
+                            tracing::error!(backend = %name, %err, "the cut-over could not be made");
+                            report.failed.push(0);
+                        }
+                    }
+                    return report;
                 }
+
+                // One side, one process, and volucer owns it: today's answer.
+                if slots.supervises(slots.active()) {
+                    // **Loud, because this arm is the one that loses work.** A `worker`, `attach` or
+                    // `spawn_cgi` sweep replaces processes that have an idle state; an HTTP origin has
+                    // none, so its restart truncates whatever is in flight. An operator who sent
+                    // `SIGUSR2` expecting "no request dropped" — which is what the documentation
+                    // promises for the other kinds — has to be told that this backend is different,
+                    // at the moment it happens rather than in a table they may not have read.
+                    tracing::warn!(
+                        backend = %name,
+                        "rolling restart: this `upstream` origin is being restarted and its in-flight \
+                         requests will be lost; an HTTP origin has no idle state to wait for. Add a \
+                         `reload` command or a blue/green pair to avoid that"
+                    );
+                    match slots.restart_active() {
+                        Ok(()) => report.replaced.push(0),
+                        Err(err) => {
+                            tracing::error!(backend = %name, %err, "could not restart the origin");
+                            report.failed.push(0);
+                        }
+                    }
+                    return report;
+                }
+
                 crate::respawn::RespawnReport::unmanaged_by(
                     name.clone(),
                     0,
-                    "this backend proxies to an origin volucer did not start (no `command` is \
-                     configured), so restarting it is the origin's own deploy's job"
-                        .to_string(),
+                    if slots.is_pair() {
+                        "this backend proxies to a blue/green pair volucer did not start (neither \
+                         side names a `command`), so there is nothing here to restart; add a \
+                         `command` to a side to have a roll boot the successor, or redeploy the \
+                         origin yourself and switch with `volucer upstream switch`"
+                            .to_string()
+                    } else {
+                        "this backend proxies to an origin volucer did not start (no `command` is \
+                         configured), so restarting it is the origin's own deploy's job"
+                            .to_string()
+                    },
                 )
             }
+        }
+    }
+
+    /// Cut this backend over to its other side, if it declares a blue/green pair.
+    ///
+    /// The runtime verb behind `POST /upstream/switch` and `volucer upstream switch`, and the only way
+    /// to move a live target that is not a roll. A roll uses the same call through
+    /// [`UpstreamSlots::switch`], so the route and `SIGUSR2` cannot disagree about what a cut-over is —
+    /// the rule the worker sweep already follows for [`Backend::respawn_idle`].
+    ///
+    /// `Err` for a backend that is not a pair, and the message says so rather than pretending a
+    /// single-origin backend has an other side.
+    pub fn switch_upstream(&self) -> std::result::Result<UpstreamSide, String> {
+        match self {
+            Backend::Upstream { slots, .. } => slots.switch(),
+            other => Err(format!(
+                "backend {:?} is a `{}` and not an `upstream`, so it has no side to switch to",
+                other.name(),
+                other.kind()
+            )),
+        }
+    }
+
+    /// Cut this backend over to its other side, replacing the successor's process first.
+    ///
+    /// What a **roll** means for a pair, as distinct from [`Self::switch_upstream`]: a deploy's job is
+    /// to put new code live, and a successor that is already running is still serving whatever it
+    /// booted with. Restarting it from the file before the flip is what makes a roll deploy anything.
+    pub fn roll_upstream(&self) -> std::result::Result<UpstreamSide, String> {
+        match self {
+            Backend::Upstream { slots, .. } => slots.roll(),
+            other => Err(format!(
+                "backend {:?} is a `{}` and not an `upstream`, so it has no side to switch to",
+                other.name(),
+                other.kind()
+            )),
+        }
+    }
+
+    /// This backend's blue/green state, for the status route and `volucer upstream list`.
+    ///
+    /// `None` for every kind that is not an upstream. The `Option` is the answer to "is this backend
+    /// even a candidate", which is a different question from "is it a pair" — a single-origin upstream
+    /// reports one side, and the pair flag is a field.
+    pub fn upstream_state(&self) -> Option<UpstreamState> {
+        match self {
+            Backend::Upstream { name, slots, .. } => Some(UpstreamState {
+                backend: name.clone(),
+                pair: slots.is_pair(),
+                active: slots.active(),
+                sides: slots
+                    .sides()
+                    .iter()
+                    .map(|side| {
+                        let origin = slots.origin_of(side.side);
+                        UpstreamSideState {
+                            side: side.side,
+                            origin: side.origin.clone(),
+                            active: side.side == slots.active(),
+                            supervised: slots.supervises(side.side),
+                            pid: slots.pid_of(side.side),
+                            reloads: side.reloads(),
+                            port: origin.and_then(|origin| origin.port()),
+                        }
+                    })
+                    .collect(),
+            }),
+            _ => None,
         }
     }
 
@@ -1890,17 +1899,16 @@ impl Backend {
                     ),
                 }
             }
-            Backend::Upstream { supervisor, .. } => {
+            Backend::Upstream { slots, .. } => {
                 // Nothing was started unless a `command` asked for it, and then what was started is
                 // ours to stop: the readiness gate has already been passed, so the process is
                 // running and would otherwise hold the socket until the machine rebooted on a
                 // platform where the lifecycle guard does nothing (which is every Unix).
-                if let Some(supervisor) = supervisor {
-                    supervisor
-                        .get_mut()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .shutdown();
-                }
+                //
+                // **Every side, not only the active one.** A cut-over that retired a side and was
+                // interrupted can leave a successor running, and a pair whose inactive side was
+                // started on demand has a process of its own.
+                slots.shutdown();
             }
             Backend::External { pool, .. } => {
                 // Nothing was started, so there is nothing to stop; closing the connections is the

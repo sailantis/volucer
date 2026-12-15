@@ -106,6 +106,45 @@ pub trait WorkerControl: Send + Sync {
     }
 }
 
+/// What the upstream-control routes can do, without the listener knowing what an `upstream` backend is.
+///
+/// The same seam as [`WorkerControl`] and for the same reason: `volucer-http` declares the trait and
+/// `volucer-server` never learns that a status listener exists.
+///
+/// **`switch` is blocking by nature** — it boots a successor process and waits for it to answer, which
+/// may be as long as `ready_timeout` — so the listener calls it through `spawn_blocking` rather than
+/// inline. A cut-over on the listener's own runtime thread would stall the readiness probe an
+/// orchestrator is asking, turning a maintenance action into an outage it acts on.
+pub trait UpstreamControl: Send + Sync {
+    /// Every upstream backend, its sides, and which side is answering.
+    ///
+    /// Empty for a deployment with no `upstream` backend, which the route answers as an empty array —
+    /// the same honest answer `GET /workers` gives for a deployment with no pool.
+    fn upstreams(&self) -> Vec<volucer_server::UpstreamState>;
+
+    /// Switch the backends a selector names to their other side.
+    ///
+    /// Blocking, and the reports are the sweep's own shape so a caller prints one line for either
+    /// verb. The default returns nothing, which the route reads as "this listener cannot switch",
+    /// and that is the safe direction: a fixture that has not been taught about switching does not
+    /// silently move traffic.
+    fn switch_upstream(
+        &self,
+        selector: &volucer_server::RespawnSelector,
+    ) -> Vec<volucer_server::RespawnReport> {
+        let _ = selector;
+        Vec::new()
+    }
+
+    /// Every backend a switch could name, so a `target` can be parsed against real names.
+    ///
+    /// The same question [`WorkerControl::backend_names`] answers, and defaulted the same way: a
+    /// caller with no deployment behind it reads "cannot check" rather than refusing a valid target.
+    fn backend_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 /// The routes the worker-control surface adds, and what they answer.
 ///
 /// Declared as constants rather than assembled at each use, so a test and the router cannot disagree
@@ -278,6 +317,14 @@ pub struct StatusServices {
     /// Separated from [`StatusServices::cache_control`] for the reason `reset_gate` is separated from `workers`: a
     /// reload may change `[status] allow` without dropping the handler.
     pub cache_gate: Option<Arc<CacheControlGate>>,
+    /// The upstream-control routes' implementation, or `None` to serve none of them.
+    ///
+    /// `None` exactly when the process has no `upstream` backend — there is nothing to report and no
+    /// side to switch. Distinct from the gate, which answers "may a caller reach it now"; this answers
+    /// "is there anything to reach". The same pair-of-questions `cache_control` and `cache_gate` are.
+    pub upstream: Option<Arc<dyn UpstreamControl>>,
+    /// Which upstream-control routes answer.
+    pub upstream_gate: Option<Arc<UpstreamSwitchGate>>,
 }
 
 impl Default for StatusServices {
@@ -293,6 +340,8 @@ impl Default for StatusServices {
             reset_gate: None,
             cache_control: None,
             cache_gate: None,
+            upstream: None,
+            upstream_gate: None,
         }
     }
 }
@@ -405,6 +454,82 @@ impl WorkerResetGate {
     /// what makes the *open* direction safe to reach through a reload.
     #[must_use]
     pub fn set(&self, routes: WorkerGrant) -> WorkerGrant {
+        *self.open.replace(routes)
+    }
+}
+
+/// Whether each upstream-control route answers at all.
+///
+/// **Its own gate rather than a field of [`WorkerGrant`]**, for the reason `CacheGrant` is: a cut-over
+/// is not a lever on a worker pool, it is a statement about which of two addresses this process will
+/// reach next. The two methods are separable because `read` is not a mutation at all — a deployment
+/// should be able to *see* its pair without arming the switch, exactly as it can list workers without
+/// arming the reset.
+///
+/// **A route with no pair behind it does not exist**, the same way `/workers` does not exist without a
+/// pool: only a two-sided upstream can be switched, and `GET /upstream` reports a single-origin backend
+/// as one side with `pair = false` so a reader can tell the two apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UpstreamGrant {
+    /// `GET /upstream` — every upstream backend, both sides, and which is active.
+    pub read: bool,
+    /// `POST /upstream/switch` — cut over to the other side.
+    pub switch: bool,
+}
+
+impl UpstreamGrant {
+    /// Every route, which is what a grant of the whole namespace means.
+    pub const ALL: Self = UpstreamGrant {
+        read: true,
+        switch: true,
+    };
+
+    /// None, which is what a deployment that never wrote `[status] allow` gets.
+    pub const NONE: Self = UpstreamGrant {
+        read: false,
+        switch: false,
+    };
+
+    /// Whether any route exists.
+    pub fn any(self) -> bool {
+        self.read || self.switch
+    }
+}
+
+/// The live [`UpstreamGrant`], in a form a reload can replace.
+///
+/// The same shape as [`WorkerResetGate`] and for the same reason: `[status] allow` is reloadable in
+/// both directions, so a cut-over route added or withdrawn takes effect on the next request rather
+/// than at the next restart. Validation's wildcard refusal covers `upstream.switch` automatically,
+/// because it keys off "the first mutating method".
+#[derive(Debug)]
+pub struct UpstreamSwitchGate {
+    open: Swappable<UpstreamGrant>,
+}
+
+impl UpstreamSwitchGate {
+    /// A gate with these routes open — the deployment asked for them at startup.
+    pub fn open(routes: UpstreamGrant) -> Self {
+        UpstreamSwitchGate {
+            open: Swappable::new(routes),
+        }
+    }
+
+    /// A gate with no route, which is every deployment until one asks.
+    pub fn closed() -> Self {
+        UpstreamSwitchGate {
+            open: Swappable::new(UpstreamGrant::NONE),
+        }
+    }
+
+    /// Which routes answer right now.
+    pub fn routes(&self) -> UpstreamGrant {
+        *self.open.load()
+    }
+
+    /// Replace the granted routes, returning what they were.
+    #[must_use]
+    pub fn set(&self, routes: UpstreamGrant) -> UpstreamGrant {
         *self.open.replace(routes)
     }
 }
@@ -1135,6 +1260,33 @@ async fn answer(
         }
     }
 
+    // **The upstream surface is checked here**, beside the cache and for the same reason: it must be
+    // *before* the method guard below, because `POST /upstream/switch` is a `POST` and the guard
+    // answers every non-`GET` with a 405. A mutation route placed after it is a route that can never
+    // be reached — the mistake the guard's own comment records from a `POST /metrics`.
+    //
+    // **Entered whenever the deployment asked for either route, including an ungranted one**, so a
+    // `POST /upstream/switch` with no `upstream.switch` in the file is a **404** rather than falling
+    // through to that guard's 405. The distinction is the whole safety of this listener: a path the
+    // file never opened does not exist, while a 405 would tell a caller the path is there.
+    let upstream_grant = services
+        .upstream_gate
+        .as_ref()
+        .map_or(UpstreamGrant::NONE, |gate| gate.routes());
+    if upstream_grant.any() || services.upstream.is_some() {
+        if let Some(response) = upstream_route(
+            &method,
+            path,
+            query,
+            services.upstream.as_ref(),
+            upstream_grant,
+        )
+        .await
+        {
+            return response;
+        }
+    }
+
     // **The method guard is here, before any read-only route, rather than beside the 404 below.**
     // It was written in the latter place first, and a `POST /metrics` answered `200` with the whole
     // exposition — a request that appears to have worked, from a test that caught it. A guard that
@@ -1419,6 +1571,141 @@ async fn sweep_response(
             "backends": reports,
         }),
     )
+}
+
+/// The upstream-control routes, for the methods the deployment granted.
+///
+/// `None` means "this path is not mine", and the caller falls through — the same contract
+/// [`worker_route`] has, and for the same reason: `/health`, `/ready` and `/metrics` are served by the
+/// same listener, so an unmatched path has to be the last word rather than this function's.
+///
+/// **An ungranted route is a 404, not a 403.** A path the file never opened does not exist, which is
+/// the rule `[status] allow` states for every mutation on this listener — an endpoint that exists and
+/// refuses is an endpoint an attacker can enumerate.
+async fn upstream_route(
+    method: &hyper::Method,
+    path: &str,
+    query: Option<&str>,
+    control: Option<&Arc<dyn UpstreamControl>>,
+    grant: UpstreamGrant,
+) -> Option<Response<Full<Bytes>>> {
+    /// `GET /upstream` — every upstream backend, both sides, and which is answering.
+    const PATH: &str = "/upstream";
+    /// `POST /upstream/switch` — cut over to the other side.
+    const SWITCH: &str = "/upstream/switch";
+
+    if path != PATH && path != SWITCH {
+        // `/upstream/{name}` is deliberately not a route: a pair is addressed by `?target=`, which is
+        // the grammar `POST /workers/restart` already uses, so one selector parser serves both and a
+        // path segment cannot disagree with a query parameter about how a name is spelled.
+        return None;
+    }
+
+    if path == PATH {
+        if !grant.read {
+            return Some(not_found());
+        }
+        if *method != hyper::Method::GET && *method != hyper::Method::HEAD {
+            return Some(method_not_allowed());
+        }
+        let Some(control) = control else {
+            // A deployment that granted `upstream.read` and configured no upstream. An empty array
+            // rather than a 404: the route was asked for, and "there are none" is the true answer.
+            return Some(json(
+                StatusCode::OK,
+                &serde_json::json!({ "upstreams": [] }),
+            ));
+        };
+        return Some(json(
+            StatusCode::OK,
+            &serde_json::json!({ "upstreams": control.upstreams() }),
+        ));
+    }
+
+    // The switch.
+    if !grant.switch {
+        return Some(not_found());
+    }
+    if *method != hyper::Method::POST {
+        // 405 rather than 404: the path *is* routed, and the difference is what tells a caller who
+        // typed `curl` instead of `curl -XPOST` what they did wrong.
+        return Some(method_not_allowed());
+    }
+    let Some(control) = control else {
+        return Some(json(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({
+                "error": "this deployment configures no `upstream` backend, so there is no side to switch",
+            }),
+        ));
+    };
+
+    // The selector, parsed against the backend names the deployment has — so a typo is a 400 that
+    // names it rather than a switch that silently matched nothing and reported success. The same
+    // grammar, the same refusal and the same helper `POST /workers/restart` answers with, so the two
+    // cannot drift about how a target is spelled.
+    let selector = match selector_from(query, &control.backend_names()) {
+        Ok(selector) => selector,
+        Err(reason) => {
+            return Some(json(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": reason }),
+            ))
+        }
+    };
+
+    // **`spawn_blocking`, because a switch boots a successor and waits for it.** The bound is the
+    // backend's own `ready_timeout`, which can be thirty seconds; run inline it would own a runtime
+    // worker for that long, and the readiness probe this listener exists to answer would be behind it.
+    // The same boundary `reset` and the sweep cross.
+    let control = Arc::clone(control);
+    let reports =
+        match tokio::task::spawn_blocking(move || control.switch_upstream(&selector)).await {
+            Ok(reports) => reports,
+            Err(err) => {
+                return Some(json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": format!("the switch task failed: {err}") }),
+                ))
+            }
+        };
+
+    // **Nothing to switch is a 400, not a 200.** An empty report means the selector matched no
+    // backend — and the parser above already refused an unknown *name*, so this is a deployment whose
+    // names exist but none of which is an upstream. Reporting success for a cut-over that touched
+    // nothing would be the one answer a deploy pipeline must never be given.
+    if reports.is_empty() {
+        return Some(json(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({
+                "error": "no `upstream` backend matched the target, so nothing was switched",
+            }),
+        ));
+    }
+
+    // A report per backend, the same shape a sweep answers with, so a client parses one document for
+    // either verb. `is_complete` is false when a `reason` is set, which is how a backend that is not a
+    // pair — or one whose successor would not answer — comes back as a failed switch rather than a
+    // silent success.
+    let complete = reports
+        .iter()
+        .all(volucer_server::RespawnReport::is_complete);
+    let status = if complete {
+        StatusCode::OK
+    } else {
+        // **`409`, not `202`.** A sweep's `202` means "run it again and it will finish"; a cut-over
+        // that failed does not finish by being retried, and a client told to retry would boot a second
+        // successor against a side that is already wrong. This is the sweep's `failed` in a different
+        // verb, and it wants a human.
+        StatusCode::CONFLICT
+    };
+    Some(json(
+        status,
+        &serde_json::json!({
+            "complete": complete,
+            "backends": reports,
+        }),
+    ))
 }
 
 /// The listener's own 404, so an ungranted route and an unknown path read the same.

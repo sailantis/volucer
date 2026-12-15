@@ -47,7 +47,14 @@ pub enum BackendConfig {
     /// HTTP request and relay the answer. This is a *fifth* shape rather than a variation on the
     /// four above because it shares none of their machinery: there is no CGI environment, no
     /// FastCGI record and no volucer protocol, only hyper's client.
-    Upstream(UpstreamConfig),
+    ///
+    /// **Boxed, and that is a size decision rather than a stylistic one.** A blue/green pair gave this
+    /// table two optional side sub-tables plus `active`, which took it to ~592 bytes — past `Attach`'s
+    /// 320 and enough for `clippy::large_enum_variant` to fire on the enum every other kind lives in.
+    /// A box is one indirection on a value read at startup, never on the request path: `Backend` has
+    /// already resolved what a request needs, and the dispatcher's own `UpstreamSlots` is boxed for
+    /// the same reason on the other side of that boundary.
+    Upstream(Box<UpstreamConfig>),
     /// An interpreter loaded into this process as a native module: the `mod_php` shape.
     ///
     /// This is a *sixth* shape, and the only one that removes the transport hop. A request is handed
@@ -269,11 +276,28 @@ impl BackendConfig {
     pub fn origin(&self) -> Option<std::result::Result<OriginSpec, String>> {
         match self {
             BackendConfig::Upstream(upstream) => Some(
-                OriginSpec::parse_with(&upstream.origin, upstream.tls.clone(), upstream.protocol)
-                    // Set here rather than threaded through `parse_with` as a fourth argument: the
-                    // one caller that has the backend's own table is the one caller that knows, and
-                    // the four sites that parse a bare address should not have to state an opinion.
-                    .map(|spec| spec.with_preserve_host(upstream.preserve_host)),
+                // **The active side, for a pair**, because this answer is "where does a request go" and
+                // a pair has two addresses with one of them current. The *other* side's address is
+                // reachable through `UpstreamConfig::origin_of`, which is what the switch and the
+                // status route ask — this one is the dialling answer a caller who does not care which
+                // half it is needs.
+                match upstream.origin_of(upstream.active()) {
+                    Some(parsed) => parsed,
+                    None => {
+                        return Some(
+                            OriginSpec::parse_with(
+                                &upstream.origin,
+                                upstream.tls.clone(),
+                                upstream.protocol,
+                            )
+                            // Set here rather than threaded through `parse_with` as a fourth
+                            // argument: the one caller that has the backend's own table is the one
+                            // caller that knows, and the four sites that parse a bare address should
+                            // not have to state an opinion.
+                            .map(|spec| spec.with_preserve_host(upstream.preserve_host)),
+                        );
+                    }
+                },
             ),
             _ => None,
         }

@@ -774,38 +774,62 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                 // cheap to notice. A malformed origin is *not* reported here — `Config::validate`
                 // refuses it outright, so repeating it as a warning would be a weaker second
                 // answer to a question already answered.
-                let Ok(origin) = OriginSpec::parse_with(
-                    &upstream.origin,
-                    upstream.tls.clone(),
-                    upstream.protocol,
-                ) else {
-                    continue;
-                };
-                if let Some(path) = origin.socket_path() {
-                    if !path.exists() {
+                //
+                // **Every side is inspected, not only the active one.** A successor whose socket does
+                // not exist is exactly the thing a cut-over needs to know *before* the deploy rather
+                // than during it, and this is the one command that runs before there is traffic.
+                for side in upstream.sides() {
+                    let Ok(origin) = OriginSpec::parse_with(
+                        &side.origin,
+                        upstream.tls.clone(),
+                        upstream.protocol,
+                    ) else {
+                        continue;
+                    };
+                    let label = if upstream.is_pair() {
+                        format!("backends.{name}.{}", side.side)
+                    } else {
+                        format!("backends.{name}")
+                    };
+                    if let Some(path) = origin.socket_path() {
+                        if !path.exists() {
+                            warnings.push(Warning::with_hint(
+                                format!("{label}: nothing is listening on {} yet", side.origin),
+                                "start the application before serving, or ignore this if it starts \
+                                 first",
+                            ));
+                        }
+                    }
+                    // The one thing an origin cannot state about itself, and the reason this is a
+                    // warning rather than silence: an operator who wrote `http://` for a hop that
+                    // crosses a network has made a security decision, possibly without noticing it.
+                    // Loopback and a socket are excluded, because neither leaves the host.
+                    if !origin.is_tls() && !origin.is_local() {
                         warnings.push(Warning::with_hint(
                             format!(
-                                "backends.{name}: nothing is listening on {} yet",
-                                upstream.origin
+                                "{label}: {:?} sends the request in clear text to another host",
+                                side.origin
                             ),
-                            "start the application before serving, or ignore this if it starts \
-                             first",
+                            "use `https://` if this hop crosses a network you do not control; \
+                             `http://` is fine for a loopback address or a unix socket",
                         ));
                     }
                 }
-                // The one thing an origin cannot state about itself, and the reason this is a
-                // warning rather than silence: an operator who wrote `http://` for a hop that
-                // crosses a network has made a security decision, possibly without noticing it.
-                // Loopback and a socket are excluded, because neither leaves the host.
-                if !origin.is_tls() && !origin.is_local() {
-                    warnings.push(Warning::with_hint(
-                        format!(
-                            "backends.{name}: {:?} sends the request in clear text to another host",
-                            upstream.origin
-                        ),
-                        "use `https://` if this hop crosses a network you do not control; \
-                         `http://` is fine for a loopback address or a unix socket",
-                    ));
+                // The remaining warnings are about the **hop** rather than a side — the spoofing trap
+                // and the `tls` table — so they are reported once, and the active side is what stands
+                // for the pair for the reason `validate_backend` gives.
+                let representative = upstream.origin_of(upstream.active()).or_else(|| {
+                    upstream
+                        .sides()
+                        .first()
+                        .and_then(|side| upstream.origin_of(side.side))
+                });
+                // The origin itself is not read past this point: the two warnings below are about the
+                // *hop*, and what they need from a side is which one stands for the pair. The
+                // substitution is the guard, so an origin that cannot be parsed skips the rest rather
+                // than reporting a hop for an address this file never validated.
+                if !matches!(representative, Some(Ok(_))) {
+                    continue;
                 }
                 // **The one warning that names the spoofing trap rather than a mistake in the file.**
                 // An origin that reads the *first* `X-Forwarded-For` element — which is what an
@@ -863,6 +887,46 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                         upstream.ready_timeout,
                         upstream.restart_policy()
                     )));
+                }
+                // **Each supervised side of a pair, with the port already substituted**, because the
+                // whole point of the pair is that a roll runs one of these two command lines and the
+                // deploy should read back the one it will actually run rather than the template.
+                for side in upstream.sides() {
+                    if side.command.is_none() {
+                        continue;
+                    }
+                    let label = if upstream.is_pair() {
+                        format!("backends.{name}.{}", side.side)
+                    } else {
+                        format!("backends.{name}")
+                    };
+                    // An `if let` chain rather than a `match`, because the two failure arms are the
+                    // same answer — a side that cannot be described is not reported at all here, and
+                    // `Config::validate` has already refused it.
+                    let Some(Ok(origin)) = upstream.origin_of(side.side) else {
+                        continue;
+                    };
+                    match side.command_with(&origin) {
+                        Ok(Some(substituted)) => warnings.push(Warning::plain(format!(
+                            "{label}: volucer starts {substituted:?}, waits up to {} for it to \
+                             answer, and restarts it {}{}",
+                            upstream.ready_timeout,
+                            upstream.restart_policy(),
+                            if side.reloads() {
+                                ", reloading it in place on a roll"
+                            } else if upstream.is_pair() {
+                                ", cutting over to the other side on a roll"
+                            } else {
+                                ""
+                            }
+                        ))),
+                        // A placeholder that cannot be substituted is `Config::validate`'s refusal, so
+                        // reaching it means a configuration that was never checked.
+                        Ok(None) => {}
+                        Err(reason) => warnings.push(Warning::plain(format!(
+                            "{label}: the command cannot be resolved: {reason}"
+                        ))),
+                    }
                 }
             }
             BackendConfig::EmbeddedLanguage(embedded) => {

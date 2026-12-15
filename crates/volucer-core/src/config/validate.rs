@@ -249,6 +249,9 @@ impl Config {
                 // the catalogue's `verbs_of("cache")` because that would accept a verb no route answers — the same
                 // drift the `workers` arm is written to avoid.
                 const CACHE_STATUS_VERBS: &[&str] = &["read", "purge", "ban"];
+                // And the `upstream` namespace's, for the same reason: a verb the catalogue lists and
+                // this listener has no route for would be a grant of an answer nobody wrote.
+                const UPSTREAM_STATUS_VERBS: &[&str] = &["read", "switch"];
                 // An empty list is a line an operator wrote expecting an endpoint. Answering 404 to
                 // the route it configured would be the "looks supported and cannot work" failure,
                 // and the fix is either a name or no key at all.
@@ -276,7 +279,9 @@ impl Config {
                             if (namespace == "workers"
                                 && Method::verbs_of("workers").contains(&verb.as_str()))
                                 || (namespace == "cache"
-                                    && CACHE_STATUS_VERBS.contains(&verb.as_str())) =>
+                                    && CACHE_STATUS_VERBS.contains(&verb.as_str()))
+                                || (namespace == "upstream"
+                                    && UPSTREAM_STATUS_VERBS.contains(&verb.as_str())) =>
                         {
                             // The name is kept, not just a flag, because the refusal below has to
                             // say *which* route it is about. It used to say `workers.reset`
@@ -292,8 +297,10 @@ impl Config {
                                  listener serves; they are \"workers.list\" (GET /workers), \
                                  \"workers.reset\" (POST /workers/{{index}}/reset), \
                                  \"workers.restart\" (POST /workers/restart), \
-                                 \"cache.read\" (GET /cache), \"cache.purge\" (POST /cache/purge) and \
-                                 \"cache.ban\" (POST /cache/ban, POST /cache/clear)"
+                                 \"cache.read\" (GET /cache), \"cache.purge\" (POST /cache/purge), \
+                                 \"cache.ban\" (POST /cache/ban, POST /cache/clear), \
+                                 \"upstream.read\" (GET /upstream) and \
+                                 \"upstream.switch\" (POST /upstream/switch)"
                             )));
                         }
                     }
@@ -329,9 +336,10 @@ impl Config {
                     if broad {
                         return Err(Error::Config(format!(
                             "status.allow names {granted:?} and status.listen is {}, which \
-                             binds every interface; the worker-control routes replace processes and \
-                             have no authentication, so give [status] a loopback or private address \
-                             and reach it through the orchestrator's own network",
+                             binds every interface; the control routes replace processes or move \
+                             traffic between them and have no authentication, so give [status] a \
+                             loopback or private address and reach it through the orchestrator's \
+                             own network",
                             status.listen
                         )));
                     }

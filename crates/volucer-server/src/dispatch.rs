@@ -22,6 +22,7 @@ use crate::calls::{
 };
 use crate::error::{Result, ServerError};
 use crate::rpc::RpcGrants;
+use crate::upstream_pool::UpstreamTarget;
 
 /// Whether this backend kind can answer **without parking a thread**.
 ///
@@ -1497,18 +1498,26 @@ impl Dispatcher {
             .unwrap_or(false)
     }
 
-    /// The client for a named upstream backend.
+    /// The client for a named upstream backend, and which side it points at.
     ///
-    /// `None` for the three CGI kinds, so a caller that asks for the wrong one cannot accidentally
-    /// reach an origin — and the client is borrowed rather than cloned, because it shares its pool
-    /// through `&self` and cloning it per request would be an `Arc` bump for nothing. Deref through
-    /// the box happens here, once, so no caller has to know the field is boxed.
-    pub fn upstream(
-        &self,
-        backend: &str,
-    ) -> Option<&volucer_upstream::UpstreamClient<UpstreamBody>> {
+    /// **`None` for the four CGI-and-worker-shaped kinds**, so a caller that asks for the wrong one
+    /// cannot accidentally reach an origin.
+    ///
+    /// **Owned rather than borrowed, and that is the blue/green change.** A borrow of the dispatcher
+    /// would pin the *target the request started with* for as long as the guard lived, which is right;
+    /// but a borrow of a field inside a boxed struct cannot outlive an `.await` boundary the dispatch
+    /// crosses, and the whole point of an `ArcSwap` target is that a request holds the one it loaded
+    /// while a flip moves the next one. So this hands back the `Arc` a request already needs, and the
+    /// cost is one refcount bump on a path that then does a syscall.
+    pub fn upstream(&self, backend: &str) -> Option<UpstreamTarget> {
         match self.backends.get(backend) {
-            Some(Backend::Upstream { client, .. }) => Some(client),
+            Some(Backend::Upstream { slots, .. }) => {
+                let target = slots.target();
+                Some(UpstreamTarget {
+                    side: target.side,
+                    client: Arc::clone(&target.client),
+                })
+            }
             _ => None,
         }
     }
@@ -1547,7 +1556,7 @@ impl Dispatcher {
         backend: &str,
         request: volucer_upstream::UpstreamRequest<UpstreamBody>,
     ) -> Result<volucer_upstream::UpstreamResponse> {
-        let Some(client) = self.upstream(backend) else {
+        let Some(target) = self.upstream(backend) else {
             // Reached only if a caller asked for the wrong kind, which the front-end's own branch
             // makes unreachable in practice. Naming it rather than panicking keeps a future caller's
             // mistake a 500 with a reason instead of a crashed server.
@@ -1560,6 +1569,7 @@ impl Dispatcher {
                 },
             });
         };
+        let client = &target.client;
         let (request_timeout, stream_idle_timeout) = match self.backends.get(backend) {
             Some(Backend::Upstream {
                 request_timeout,
@@ -1625,6 +1635,67 @@ impl Dispatcher {
         self.backends
             .values()
             .any(|backend| matches!(backend, Backend::Upstream { .. }))
+    }
+
+    /// Whether this deployment declares any blue/green pair, so a switch verb has something to do.
+    ///
+    /// A separate question from [`Self::has_upstream`]: an ordinary single-origin upstream is a valid
+    /// deployment a switch cannot touch, and `[status] allow = ["upstream.switch"]` on one is a route
+    /// that only ever answers "this backend declares a single origin".
+    pub fn has_pair(&self) -> bool {
+        self.backends
+            .values()
+            .any(|backend| matches!(backend, Backend::Upstream { slots, .. } if slots.is_pair()))
+    }
+
+    /// Cut the named upstream backends over to their other side.
+    ///
+    /// The one implementation behind `POST /upstream/switch`, `volucer upstream switch` and — through
+    /// [`Backend::respawn_idle_selected`] — a roll, so a route and a signal cannot disagree about what
+    /// a cut-over is. Answers one report per **asked-for** backend, in the same shape a sweep does, so
+    /// a caller prints the same line for either.
+    ///
+    /// **An unknown name is a `failed` slot rather than an empty report**, and that is the direction
+    /// that matters: a switch is an operator telling this process to move traffic, so a name that
+    /// matches nothing has to be a refusal they can see rather than a success that changed nothing.
+    pub fn switch_upstream(
+        &self,
+        selector: &crate::RespawnSelector,
+    ) -> Vec<crate::respawn::RespawnReport> {
+        let mut reports = Vec::new();
+        for (name, backend) in &self.backends {
+            if !selector.selects(name, None) {
+                continue;
+            }
+            let mut report = crate::respawn::RespawnReport::new(name.clone());
+            match backend.switch_upstream() {
+                Ok(next) => {
+                    tracing::info!(backend = %name, side = %next, "switched upstream side");
+                    report.replaced.push(0);
+                }
+                Err(err) => {
+                    // **`reason` rather than `failed`**, because this is a property of the
+                    // *deployment* — a backend that is not a pair, or a successor that would not
+                    // answer — and not of one slot among several. A `failed` slot index would imply
+                    // there are others.
+                    tracing::warn!(backend = %name, %err, "the upstream side was not switched");
+                    report.reason = Some(err);
+                }
+            }
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// Every upstream backend's blue/green state, for `GET /upstream` and the CLI.
+    ///
+    /// Sorted by name because `backends` is a `BTreeMap`, so the answer is stable across calls and a
+    /// test can assert on it without a sort of its own.
+    pub fn upstream_states(&self) -> Vec<crate::upstream_pool::UpstreamState> {
+        self.backends
+            .values()
+            .filter_map(Backend::upstream_state)
+            .collect()
     }
 
     /// [`Dispatcher::backend_for`], against a site's own route table.
@@ -2881,8 +2952,8 @@ url = "redis://127.0.0.1:6379"
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
         let port = listener.local_addr().expect("address").port();
         drop(listener);
-        BackendConfig::Upstream(volucer_core::config::UpstreamConfig::new(format!(
-            "http://127.0.0.1:{port}"
+        BackendConfig::Upstream(Box::new(volucer_core::config::UpstreamConfig::new(
+            format!("http://127.0.0.1:{port}"),
         )))
     }
 
@@ -2918,7 +2989,9 @@ url = "redis://127.0.0.1:6379"
         let config = config_with(
             &[(
                 "node",
-                BackendConfig::Upstream(volucer_core::config::UpstreamConfig::new("not-an-origin")),
+                BackendConfig::Upstream(Box::new(volucer_core::config::UpstreamConfig::new(
+                    "not-an-origin",
+                ))),
             )],
             "node",
         );
@@ -2935,7 +3008,7 @@ url = "redis://127.0.0.1:6379"
         let config = config_with(
             &[(
                 "node",
-                BackendConfig::Upstream({
+                BackendConfig::Upstream(Box::new({
                     let mut upstream =
                         volucer_core::config::UpstreamConfig::new("https://node.internal:8443");
                     upstream.tls = Some(volucer_core::config::UpstreamTlsConfig {
@@ -2946,7 +3019,7 @@ url = "redis://127.0.0.1:6379"
                         http2: true,
                     });
                     upstream
-                }),
+                })),
             )],
             "node",
         );

@@ -213,6 +213,7 @@ pub(crate) fn build_status(
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
     cache_gate: &Arc<volucer_http::CacheControlGate>,
+    upstream_gate: &Arc<volucer_http::UpstreamSwitchGate>,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
@@ -271,6 +272,11 @@ pub(crate) fn build_status(
         // reach, the gate says whether a caller may reach it now.
         cache_control: cache_control(pools),
         cache_gate: Some(Arc::clone(cache_gate)),
+        // **The upstream routes exist only when an upstream does**, for the reason the cache ones do: a
+        // deployment with no `upstream` backend has no side to report and none to switch, which is a
+        // different answer from "not granted".
+        upstream: upstream_control(dispatcher),
+        upstream_gate: Some(Arc::clone(upstream_gate)),
     };
 
     RunningStatus::start(&status.listen, services)
@@ -286,10 +292,13 @@ pub(crate) fn build_status(
 /// readiness trait, and for the same reason as those: the configuration model stays free of the
 /// crate that serves, so `volucer-core` remains the leaf every other crate depends on.
 ///
-/// An unknown name is ignored with an error rather than asserted on: `Config::validate` refuses one
-/// before a configuration is ever served, so the arm is unreachable from a running server — but this
-/// is also reachable from a `Config` built in a test and never validated, and a panic in a startup
-/// path is a worse answer there than the route simply not existing.
+/// **A name outside this namespace is skipped silently**, because one `allow` list names the methods
+/// of three routes and each reader is given the whole list. Logging every foreign name as an error
+/// made `allow = ["workers.list", "cache.read", "upstream.switch"]` produce three spurious errors at
+/// startup — one per reader — while the routes worked perfectly. Within the namespace an unknown
+/// name *is* an error, because `Config::validate` refuses it before a server exists; the arm is only
+/// reachable from a `Config` built in a test and never validated, and the route simply not existing is
+/// a better answer there than a panic in a startup path.
 pub(crate) fn worker_grant(
     status: &volucer_core::config::StatusConfig,
 ) -> volucer_http::WorkerGrant {
@@ -302,10 +311,41 @@ pub(crate) fn worker_grant(
             "workers.list" => grant.list = true,
             "workers.reset" => grant.reset = true,
             "workers.restart" => grant.restart = true,
+            // Another namespace's method, which its own reader handles.
+            other if !other.starts_with("workers.") => {}
             other => tracing::error!(
                 method = other,
-                "[status] allow names a method this listener does not serve; validation refuses \
-                 one, so this configuration was never checked. The route is not granted"
+                "[status] allow names a worker method this listener does not serve; validation \
+                 refuses one, so this configuration was never checked. The route is not granted"
+            ),
+        }
+    }
+    grant
+}
+
+/// The upstream-control methods a deployment's `[status] allow` grants.
+///
+/// The same seam as [`worker_grant`], and the same reason: `volucer-core` cannot know about the
+/// listener's grant type. A name outside this namespace is skipped silently, and one inside it that is
+/// unknown is an error, for the reasons given there — one `allow` list serves three readers, and
+/// validation refuses a genuinely wrong name before a running server exists.
+pub(crate) fn upstream_grant(
+    status: &volucer_core::config::StatusConfig,
+) -> volucer_http::UpstreamGrant {
+    let mut grant = volucer_http::UpstreamGrant::NONE;
+    let Some(allow) = &status.allow else {
+        return grant;
+    };
+    for method in allow {
+        match method.as_str() {
+            "upstream.read" => grant.read = true,
+            "upstream.switch" => grant.switch = true,
+            // Another namespace's method, which its own reader handles.
+            other if !other.starts_with("upstream.") => {}
+            other => tracing::error!(
+                method = other,
+                "[status] allow names an upstream method this listener does not serve; validation \
+                 refuses one, so this configuration was never checked. The route is not granted"
             ),
         }
     }
@@ -383,6 +423,23 @@ pub(crate) fn workers_control(
     }))
 }
 
+/// The [`UpstreamControl`](volucer_http::UpstreamControl) handle, or `None` when this deployment has no
+/// `upstream` backend.
+///
+/// The same shape as [`workers_control`], and the same asymmetry documented there: the *handle* exists
+/// whenever there is something to report, and the *gate* separately decides whether a caller may reach
+/// it. A deployment with an upstream and no `[status] allow` entry gets a listener that answers 404.
+pub(crate) fn upstream_control(
+    dispatcher: &Arc<Dispatcher>,
+) -> Option<Arc<dyn volucer_http::UpstreamControl>> {
+    if !dispatcher.has_upstream() {
+        return None;
+    }
+    Some(Arc::new(PoolControl {
+        dispatcher: Arc::clone(dispatcher),
+    }))
+}
+
 /// Start the metrics and status listener, when the configuration asks for one, and say where it
 /// came up.
 ///
@@ -394,9 +451,17 @@ pub(crate) fn start_status(
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
     cache_gate: &Arc<volucer_http::CacheControlGate>,
+    upstream_gate: &Arc<volucer_http::UpstreamSwitchGate>,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
-    let running = build_status(config, dispatcher, reset_gate, cache_gate, pools)?;
+    let running = build_status(
+        config,
+        dispatcher,
+        reset_gate,
+        cache_gate,
+        upstream_gate,
+        pools,
+    )?;
     if let Some(listener) = &running {
         println!("  status:           {}", listener.local_addr());
     }

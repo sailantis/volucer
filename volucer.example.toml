@@ -1201,8 +1201,69 @@ socket = "unix:/run/php/php-fpm.sock"
 # kind = "upstream"
 # origin = "http://127.0.0.1:3000"
 #
+# ---------------------------------------------------------------------------
+# Blue/green: two addresses for one backend, so a deploy moves traffic instead of
+# restarting a process.
+#
+# The pair replaces `origin` -- a backend owns one address *or* two, and a file
+# that states both is refused because it gives two answers to one question. What
+# differs between the sides is the address and the process; **the hop stays on
+# the backend**, so `tls`, `protocol`, `preserve_host`, the deadlines and the
+# service grants are stated once and inherited by both. Two sides wanting
+# different TLS are two backends.
+#
+# `active` says which side a *restart* starts on. It is deliberately NOT
+# reloadable: the live answer belongs to the running process and moves when a
+# switch is asked for, so a reload that re-read `active` would let an unrelated
+# `SIGHUP` -- a certificate renewal, a logrotate -- silently flip traffic back
+# mid-deploy.
+#
+# A side's `command` may use `{port}` (from that side's own `origin`) or
+# `{address}` (`host:port`, or a socket's path), so the address is written once.
+# The same values are exported as VOLUCER_UPSTREAM_ADDRESS for a program that
+# reads its address from the environment.
+#
+# A roll then takes the cheapest mechanism the file allows, and logs which:
+#   1. a side naming `reload`  -> run it; the origin hands over in place
+#   2. two sides               -> boot the inactive one, wait for it, flip, stop
+#                                 the old one (a request already in flight to the
+#                                 old side finishes on it)
+#   3. one side + `command`    -> restart it, which loses in-flight requests
+#   4. otherwise               -> report it as unmanaged
+#
+# A side whose successor cannot boot leaves the active side serving: the deploy
+# fails, the site does not.
+# ---------------------------------------------------------------------------
+# [backends.app]
+# kind = "upstream"
+# active = "blue"                    # optional; `blue` when absent
+#
+# [backends.app.blue]
+# origin  = "http://127.0.0.1:3000"
+# command = 'node server.js --port {port}'
+#
+# [backends.app.green]
+# origin  = "http://127.0.0.1:3001"
+# command = 'node server.js --port {port}'
+#
+# `reload` is the cheap path, and the one to prefer when a request in flight must
+# not be lost: `{pid}` is the process volucer started, so gunicorn's own SIGHUP
+# and Puma's USR2 are both expressible. It is refused without a `command`,
+# because volucer cannot know the pid of a process it did not start. Inline in the
+# side's own table -- there is no `[backends.<n>.blue.reload]` sub-table:
+#   [backends.app.blue]
+#   reload = "kill -HUP {pid}"
+#   reload_timeout = "30s"             # how long it may take before it is killed
+#
+# Moving traffic in a running process is a route, not a signal -- a reload cannot
+# do it, because a side is a process and a client and both are built once:
+#   curl -XPOST 'http://127.0.0.1:2114/upstream/switch?target=app'
+#   volucer upstream list; volucer upstream switch app
+# Both need a grant: [status] allow = ["upstream.read", "upstream.switch"].
+#
 # A unix socket instead of a loopback port, where the platform has them. Strictly
 # less exposed than TCP: there is no address for a stray process to connect to.
+# `{port}` is refused on one, because a socket has a path instead.
 # origin = "unix:/run/node.sock"
 #
 # An `https:` origin is supported and always verified -- there is no

@@ -17,6 +17,7 @@ pub mod listener;
 pub mod params;
 pub mod pool;
 pub mod relay;
+pub mod reload_command;
 pub mod respawn;
 pub mod rpc;
 pub mod upstream_pool;
@@ -44,5 +45,7 @@ pub use pool::{CgiPool, Delivery};
 pub use relay::Relayed;
 pub use respawn::{RespawnReport, RespawnSelector, RespawnTarget, Unmanaged};
 pub use rpc::{new_secret, RpcGrants, RpcListener, RpcStats, RpcStopHandle, Token, TokenHandler};
-pub use upstream_pool::Supervisor;
+pub use upstream_pool::{
+    Supervisor, UpstreamSideState, UpstreamSlots, UpstreamState, UpstreamTarget,
+};
 pub use worker_pool::WorkerPool;
