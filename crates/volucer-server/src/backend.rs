@@ -13,10 +13,11 @@ use volucer_fcgi::{Endpoint, Request, Response};
 use crate::calls::MethodRegistry;
 use crate::embedded::EmbeddedPool;
 use crate::error::{Result, ServerError};
+use crate::pair_state::{PairSideState, PairState};
 use crate::pool::CgiPool;
-use crate::upstream_pool::{UpstreamSideState, UpstreamSlots, UpstreamState};
+use crate::upstream_pool::UpstreamSlots;
 use crate::worker_pool::WorkerPool;
-use volucer_core::config::UpstreamSide;
+use volucer_core::config::PairSide;
 
 /// How many idle connections to an external backend to hold open, **in total across both paths**.
 ///
@@ -1471,7 +1472,7 @@ impl Backend {
     ///
     /// `Err` for a backend that is not a pair, and the message says so rather than pretending a
     /// single-origin backend has an other side.
-    pub fn switch_upstream(&self) -> std::result::Result<UpstreamSide, String> {
+    pub fn switch_pair(&self) -> std::result::Result<PairSide, String> {
         match self {
             Backend::Upstream { slots, .. } => slots.switch(),
             other => Err(format!(
@@ -1482,12 +1483,25 @@ impl Backend {
         }
     }
 
+    /// Which kind of pair this backend is, if it can be one.
+    ///
+    /// `None` for the four kinds that cannot: a worker pool, an attached pool, a `spawn_cgi` pool and an
+    /// embedded interpreter all replace *processes*, not addresses, so there is no second address for a
+    /// request to be moved to. The three are not missing a feature — see `02-BACKENDS.md`, whose table
+    /// says what each one uses instead.
+    pub fn pair_kind(&self) -> Option<volucer_core::config::PairKind> {
+        match self {
+            Backend::Upstream { .. } => Some(volucer_core::config::PairKind::Upstream),
+            _ => None,
+        }
+    }
+
     /// Cut this backend over to its other side, replacing the successor's process first.
     ///
-    /// What a **roll** means for a pair, as distinct from [`Self::switch_upstream`]: a deploy's job is
+    /// What a **roll** means for a pair, as distinct from [`Self::switch_pair`]: a deploy's job is
     /// to put new code live, and a successor that is already running is still serving whatever it
     /// booted with. Restarting it from the file before the flip is what makes a roll deploy anything.
-    pub fn roll_upstream(&self) -> std::result::Result<UpstreamSide, String> {
+    pub fn roll_upstream(&self) -> std::result::Result<PairSide, String> {
         match self {
             Backend::Upstream { slots, .. } => slots.roll(),
             other => Err(format!(
@@ -1498,15 +1512,16 @@ impl Backend {
         }
     }
 
-    /// This backend's blue/green state, for the status route and `volucer upstream list`.
+    /// This backend's blue/green state, for the status route and the CLI.
     ///
-    /// `None` for every kind that is not an upstream. The `Option` is the answer to "is this backend
-    /// even a candidate", which is a different question from "is it a pair" — a single-origin upstream
+    /// `None` for every kind that cannot be a pair. The `Option` is the answer to "is this backend
+    /// even a candidate", which is a different question from "is it a pair" — a single-address backend
     /// reports one side, and the pair flag is a field.
-    pub fn upstream_state(&self) -> Option<UpstreamState> {
+    pub fn pair_state(&self) -> Option<PairState> {
         match self {
-            Backend::Upstream { name, slots, .. } => Some(UpstreamState {
+            Backend::Upstream { name, slots, .. } => Some(PairState {
                 backend: name.clone(),
+                kind: volucer_core::config::PairKind::Upstream,
                 pair: slots.is_pair(),
                 active: slots.active(),
                 sides: slots
@@ -1514,9 +1529,9 @@ impl Backend {
                     .iter()
                     .map(|side| {
                         let origin = slots.origin_of(side.side);
-                        UpstreamSideState {
+                        PairSideState {
                             side: side.side,
-                            origin: side.origin.clone(),
+                            address: side.origin.clone(),
                             active: side.side == slots.active(),
                             supervised: slots.supervises(side.side),
                             pid: slots.pid_of(side.side),

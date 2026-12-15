@@ -20,7 +20,7 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub origin: String,
 
-    /// Which side of a pair starts active. Absent means [`UpstreamSide::Blue`].
+    /// Which side of a pair starts active. Absent means [`PairSide::Blue`].
     ///
     /// **Read at startup only, and deliberately not reloadable.** This is not an oversight to be
     /// fixed later: `active` states which side the *file* starts on, while the live answer belongs
@@ -29,7 +29,7 @@ pub struct UpstreamConfig {
     /// and flip traffic back mid-deploy, which is exactly the failure a blue/green pair exists to
     /// avoid. Refused beside no pair, because it would name a side that does not exist.
     #[serde(default)]
-    pub active: Option<UpstreamSide>,
+    pub active: Option<PairSide>,
 
     /// The first side of a blue/green pair.
     ///
@@ -365,44 +365,6 @@ impl std::fmt::Display for UpstreamRestart {
     }
 }
 
-/// Which half of a blue/green pair a backend, or a message, is talking about.
-///
-/// Two variants and no `Default`-by-`derive`, so "which side is active when the file says nothing"
-/// has exactly one spelling ([`UpstreamSide::Blue`]) rather than a `#[default]` attribute a reader
-/// has to find. The same reasoning [`UpstreamRestart::as_str`] follows: a name an operator greps for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpstreamSide {
-    /// The first side, and the default when `active` is absent.
-    Blue,
-    /// The second side.
-    Green,
-}
-
-impl UpstreamSide {
-    /// The name this is written as in configuration, so a log line and the file agree.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            UpstreamSide::Blue => "blue",
-            UpstreamSide::Green => "green",
-        }
-    }
-
-    /// Which side is the other. A cut-over is one call, not a table of four entries.
-    pub fn other(self) -> UpstreamSide {
-        match self {
-            UpstreamSide::Blue => UpstreamSide::Green,
-            UpstreamSide::Green => UpstreamSide::Blue,
-        }
-    }
-}
-
-impl std::fmt::Display for UpstreamSide {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// One side of a blue/green pair, as **written**.
 ///
 /// The keys here are the ones that differ between a predecessor and its successor: where it listens,
@@ -479,7 +441,7 @@ impl UpstreamSideConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedUpstreamSide {
     /// Which side this is. `Blue` for a single-origin backend, which has no pair to be a half of.
-    pub side: UpstreamSide,
+    pub side: PairSide,
     /// The address, exactly as written.
     pub origin: String,
     /// What starts it, when volucer owns the process.
@@ -630,7 +592,7 @@ impl UpstreamConfig {
                 Vec::new()
             } else {
                 vec![ResolvedUpstreamSide {
-                    side: UpstreamSide::Blue,
+                    side: PairSide::Blue,
                     origin: self.origin.clone(),
                     command: self.command.clone(),
                     working_dir: self.working_dir.clone(),
@@ -652,8 +614,8 @@ impl UpstreamConfig {
 
         let mut sides = Vec::with_capacity(2);
         for (side, written) in [
-            (UpstreamSide::Blue, self.blue.as_ref()),
-            (UpstreamSide::Green, self.green.as_ref()),
+            (PairSide::Blue, self.blue.as_ref()),
+            (PairSide::Green, self.green.as_ref()),
         ] {
             let Some(written) = written else { continue };
             sides.push(ResolvedUpstreamSide {
@@ -682,16 +644,16 @@ impl UpstreamConfig {
         sides
     }
 
-    /// Which side starts active. [Blue](UpstreamSide::Blue) when the file says nothing.
+    /// Which side starts active. [Blue](PairSide::Blue) when the file says nothing.
     ///
     /// The one resolution of [`Self::active`]'s `None`, so a log line, the status route and the
     /// switch's own default cannot disagree about which side a process started on.
-    pub fn active(&self) -> UpstreamSide {
-        self.active.unwrap_or(UpstreamSide::Blue)
+    pub fn active(&self) -> PairSide {
+        self.active.unwrap_or(PairSide::Blue)
     }
 
     /// One side, by name, when it exists.
-    pub fn side(&self, side: UpstreamSide) -> Option<ResolvedUpstreamSide> {
+    pub fn side(&self, side: PairSide) -> Option<ResolvedUpstreamSide> {
         self.sides()
             .into_iter()
             .find(|resolved| resolved.side == side)
@@ -704,7 +666,7 @@ impl UpstreamConfig {
     /// path rather than a request.
     ///
     /// [`BackendConfig::origin`]: crate::config::BackendConfig::origin
-    pub fn origin_of(&self, side: UpstreamSide) -> Option<std::result::Result<OriginSpec, String>> {
+    pub fn origin_of(&self, side: PairSide) -> Option<std::result::Result<OriginSpec, String>> {
         let resolved = self.side(side)?;
         Some(
             OriginSpec::parse_with(&resolved.origin, self.tls.clone(), self.protocol)

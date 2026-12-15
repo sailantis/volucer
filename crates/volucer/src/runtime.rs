@@ -213,7 +213,7 @@ pub(crate) fn build_status(
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
     cache_gate: &Arc<volucer_http::CacheControlGate>,
-    upstream_gate: &Arc<volucer_http::UpstreamSwitchGate>,
+    pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
@@ -272,11 +272,10 @@ pub(crate) fn build_status(
         // reach, the gate says whether a caller may reach it now.
         cache_control: cache_control(pools),
         cache_gate: Some(Arc::clone(cache_gate)),
-        // **The upstream routes exist only when an upstream does**, for the reason the cache ones do: a
-        // deployment with no `upstream` backend has no side to report and none to switch, which is a
-        // different answer from "not granted".
-        upstream: upstream_control(dispatcher),
-        upstream_gate: Some(Arc::clone(upstream_gate)),
+        // **A pair route exists only when a backend of that kind does**, for the reason the cache ones
+        // do: a deployment with no `upstream` backend has no side to report and none to switch, which
+        // is a different answer from "not granted".
+        pairs: pair_routes(dispatcher, pair_gates),
     };
 
     RunningStatus::start(&status.listen, services)
@@ -323,32 +322,46 @@ pub(crate) fn worker_grant(
     grant
 }
 
-/// The upstream-control methods a deployment's `[status] allow` grants.
+/// The pair-control methods a deployment's `[status] allow` grants, for one backend kind.
 ///
 /// The same seam as [`worker_grant`], and the same reason: `volucer-core` cannot know about the
 /// listener's grant type. A name outside this namespace is skipped silently, and one inside it that is
-/// unknown is an error, for the reasons given there — one `allow` list serves three readers, and
-/// validation refuses a genuinely wrong name before a running server exists.
-pub(crate) fn upstream_grant(
+/// unknown is an error, for the reasons given there — one `allow` list serves one reader per route
+/// family, and validation refuses a genuinely wrong name before a running server exists.
+///
+/// **Both switches in one function**, because the names differ only in their prefix: a second copy of
+/// this loop would be a second place to forget the namespace skip, which is the bug that made
+/// `allow = ["workers.list", "cache.read", "upstream.switch"]` log three spurious errors at startup.
+pub(crate) fn pair_grant(
+    kind: volucer_core::config::PairKind,
     status: &volucer_core::config::StatusConfig,
-) -> volucer_http::UpstreamGrant {
-    let mut grant = volucer_http::UpstreamGrant::NONE;
+) -> volucer_http::PairGrant {
+    let mut grant = volucer_http::PairGrant::NONE;
     let Some(allow) = &status.allow else {
         return grant;
     };
+    // Built rather than written out, so the two names cannot disagree with the namespace the routes
+    // actually answer under.
+    let read = format!("{}.read", kind.namespace());
+    let switch = format!("{}.switch", kind.namespace());
+    let prefix = format!("{}.", kind.namespace());
     for method in allow {
-        match method.as_str() {
-            "upstream.read" => grant.read = true,
-            "upstream.switch" => grant.switch = true,
+        if method == &read {
+            grant.read = true;
+        } else if method == &switch {
+            grant.switch = true;
+        } else if !method.starts_with(&prefix) {
             // Another namespace's method, which its own reader handles.
-            other if !other.starts_with("upstream.") => {}
-            other => tracing::error!(
-                method = other,
-                "[status] allow names an upstream method this listener does not serve; validation \
+        } else {
+            tracing::error!(
+                method = %method,
+                %kind,
+                "[status] allow names a pair method this listener does not serve; validation \
                  refuses one, so this configuration was never checked. The route is not granted"
-            ),
+            );
         }
     }
+    // Named so a doc link and a future kind both have something to refer to.
     grant
 }
 
@@ -423,21 +436,119 @@ pub(crate) fn workers_control(
     }))
 }
 
-/// The [`UpstreamControl`](volucer_http::UpstreamControl) handle, or `None` when this deployment has no
-/// `upstream` backend.
+/// The [`PairControl`](volucer_http::PairControl) handle, or `None` when this deployment has no backend
+/// that can be a pair.
 ///
 /// The same shape as [`workers_control`], and the same asymmetry documented there: the *handle* exists
 /// whenever there is something to report, and the *gate* separately decides whether a caller may reach
 /// it. A deployment with an upstream and no `[status] allow` entry gets a listener that answers 404.
-pub(crate) fn upstream_control(
+pub(crate) fn pair_control(
     dispatcher: &Arc<Dispatcher>,
-) -> Option<Arc<dyn volucer_http::UpstreamControl>> {
-    if !dispatcher.has_upstream() {
+) -> Option<Arc<dyn volucer_http::PairControl>> {
+    if !volucer_core::config::PairKind::ALL
+        .iter()
+        .any(|kind| dispatcher.has_kind(*kind))
+    {
         return None;
     }
     Some(Arc::new(PoolControl {
         dispatcher: Arc::clone(dispatcher),
     }))
+}
+
+/// One reloadable [`PairSwitchGate`](volucer_http::PairSwitchGate) per backend kind.
+///
+/// A struct rather than a `BTreeMap<PairKind, Arc<…>>`, because the two are built once in `serve` and
+/// read on every request: a map lookup per request for a set of two would be a hash for a value the
+/// compiler could have put in a field. The fields are named by kind so `serve` and a reload name the
+/// same one, and [`Self::get`] is what the router uses.
+pub(crate) struct PairGates {
+    upstream: Arc<volucer_http::PairSwitchGate>,
+    external: Arc<volucer_http::PairSwitchGate>,
+}
+
+impl PairGates {
+    /// Build both, from one `[status] allow` list.
+    ///
+    /// Both are always built, even for a deployment with neither backend: a gate exists before a
+    /// method can be granted, because a reload must not have to rebuild a listener — the rule
+    /// `workers_control` and `cache_control` already follow.
+    pub(crate) fn new(status: Option<&volucer_core::config::StatusConfig>) -> Self {
+        use volucer_core::config::PairKind;
+
+        let gate = |kind: PairKind| {
+            let routes = status.map_or(volucer_http::PairGrant::NONE, |status| {
+                pair_grant(kind, status)
+            });
+            Arc::new(volucer_http::PairSwitchGate::open(kind, routes))
+        };
+        PairGates {
+            upstream: gate(PairKind::Upstream),
+            external: gate(PairKind::External),
+        }
+    }
+
+    /// The gate for one kind.
+    pub(crate) fn get(
+        &self,
+        kind: volucer_core::config::PairKind,
+    ) -> Arc<volucer_http::PairSwitchGate> {
+        match kind {
+            volucer_core::config::PairKind::Upstream => Arc::clone(&self.upstream),
+            volucer_core::config::PairKind::External => Arc::clone(&self.external),
+        }
+    }
+
+    /// Re-read `[status] allow` after a reload, returning the kinds that changed.
+    ///
+    /// The same whole-or-nothing rule a configuration reload follows: both gates are replaced from one
+    /// list, so a reload cannot move one kind's routes and leave the other's behind.
+    pub(crate) fn set(
+        &self,
+        status: Option<&volucer_core::config::StatusConfig>,
+    ) -> Vec<(volucer_core::config::PairKind, bool)> {
+        use volucer_core::config::PairKind;
+
+        let mut changed = Vec::new();
+        for kind in PairKind::ALL {
+            let routes = status.map_or(volucer_http::PairGrant::NONE, |status| {
+                pair_grant(kind, status)
+            });
+            let previous = self.get(kind).set(routes);
+            if previous != routes {
+                changed.push((kind, true));
+            }
+        }
+        changed
+    }
+}
+
+/// The pair entries for the status listener, one per kind this deployment could answer for.
+///
+/// **A kind is listed when there is a backend of it or its routes were granted.** Listing only the
+/// kinds with a *pair* would make a single-origin upstream's `GET /upstream` a 404, contradicting the
+/// route's own promise that a single-address backend reports one side; listing every kind always would
+/// make `/external` exist on a deployment that never mentioned it, which is the surface this listener
+/// deliberately keeps small.
+pub(crate) fn pair_routes(
+    dispatcher: &Arc<Dispatcher>,
+    gates: &PairGates,
+) -> Vec<volucer_http::PairRoutes> {
+    use volucer_core::config::PairKind;
+
+    let control = pair_control(dispatcher);
+    let mut routes = Vec::new();
+    for kind in PairKind::ALL {
+        let gate = gates.get(kind);
+        if dispatcher.has_kind(kind) || gate.routes().any() {
+            routes.push(volucer_http::PairRoutes {
+                kind,
+                control: control.as_ref().map(Arc::clone),
+                gate: Some(gate),
+            });
+        }
+    }
+    routes
 }
 
 /// Start the metrics and status listener, when the configuration asks for one, and say where it
@@ -451,16 +562,11 @@ pub(crate) fn start_status(
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
     cache_gate: &Arc<volucer_http::CacheControlGate>,
-    upstream_gate: &Arc<volucer_http::UpstreamSwitchGate>,
+    pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let running = build_status(
-        config,
-        dispatcher,
-        reset_gate,
-        cache_gate,
-        upstream_gate,
-        pools,
+        config, dispatcher, reset_gate, cache_gate, pair_gates, pools,
     )?;
     if let Some(listener) = &running {
         println!("  status:           {}", listener.local_addr());

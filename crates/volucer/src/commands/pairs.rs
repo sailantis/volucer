@@ -1,28 +1,37 @@
-//! The `upstream` subcommands: `upstream list` and `upstream switch`.
+//! The `upstream` and `external` pair subcommands: `list` and `switch`.
 //!
-//! They speak HTTP to a running server, the same routes `GET /upstream` and `POST /upstream/switch`
-//! answer, for the reason the sibling `workers` commands do: a listener that is not running still has a
-//! valid configuration, and a container image with no shell still needs to ask.
+//! They speak HTTP to a running server, the same routes `GET /<kind>` and `POST /<kind>/switch` answer,
+//! for the reason the sibling `workers` commands do: a listener that is not running still has a valid
+//! configuration, and a container image with no shell still needs to ask.
+//!
+//! # One module for two kinds
+//!
+//! An `upstream` pair and an `external` pair are the same two questions with a different route prefix,
+//! so the implementation is parameterised by [`PairKind`] rather than copied. Two copies would be two
+//! places for the exit-status rule to drift, and the exit status is the part a deploy script reads:
+//! `0` only for a cut-over that actually happened.
 //!
 //! # Why a switch is not a reload
 //!
-//! `upstream switch` moves traffic from one side of a blue/green pair to the other. Its sibling
-//! `workers restart` replaces processes, which for an `upstream` is one of the *cheapest* things a roll
-//! can do only when no pair and no `reload` command exist — see `02-BACKENDS.md`. The two verbs are
-//! separate because they mean different things: a restart may kill a request, and a switch does not
-//! unless the retired side is stopped with one in flight.
+//! `switch` moves traffic from one side of a blue/green pair to the other. Its sibling `workers restart`
+//! replaces processes, which is the cheapest thing a roll can do only when the backend has no pair and
+//! no `reload` command — see `02-BACKENDS.md`. The two verbs are separate because they mean different
+//! things: a switch does not restart anything, and for an `external` pair it cannot, because volucer
+//! starts neither FastCGI server.
 
 use crate::commands::workers::{
     encode_targets, percent_encode, round_trip, status_base, why_incomplete,
 };
 use crate::*;
+use volucer_core::config::PairKind;
 
-/// `upstream list` prints what `GET /upstream` answers, read back through the *server's own* type.
+/// `<kind> list` prints what `GET /<kind>` answers, read back through the *server's own* type.
 ///
-/// Deserialized into [`volucer_server::UpstreamState`] rather than walked as a `serde_json::Value`,
-/// so the client cannot disagree with the server about a field name — the rule `workers list` follows
-/// and the reason both use the crate's own `Serialize`/`Deserialize` pair.
-pub(crate) fn upstream_list(
+/// Deserialized into [`volucer_server::PairState`] rather than walked as a `serde_json::Value`, so the
+/// client cannot disagree with the server about a field name — the rule `workers list` follows and the
+/// reason both use the crate's own `Serialize`/`Deserialize` pair.
+pub(crate) fn pair_list(
+    kind: PairKind,
     url: Option<&str>,
     config: Option<&Path>,
     json: bool,
@@ -32,7 +41,7 @@ pub(crate) fn upstream_list(
     if !base.starts_with("http://") {
         return Err(HealthError::NotHttp { url: base });
     }
-    let url = format!("{}/upstream", base.trim_end_matches('/'));
+    let url = format!("{}/{}", base.trim_end_matches('/'), kind.as_str());
     let (authority, status, body) = round_trip(&url, "GET", None, timeout)?;
     if status != 200 {
         return Err(HealthError::SweepRefused {
@@ -47,35 +56,42 @@ pub(crate) fn upstream_list(
     }
 
     let value: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-    let upstreams: Vec<volucer_server::UpstreamState> = value
-        .get("upstreams")
+    let states: Vec<volucer_server::PairState> = value
+        .get(kind.collection())
         .and_then(|list| serde_json::from_value(list.clone()).ok())
         .unwrap_or_default();
-    if upstreams.is_empty() {
-        println!("this deployment configures no `upstream` backend");
+    if states.is_empty() {
+        println!("this deployment configures no `{}` backend", kind.as_str());
         return Ok(());
     }
-    for upstream in upstreams {
+    for state in states {
         println!(
             "{}: {} ({})",
-            upstream.backend,
-            upstream.active,
-            if upstream.pair {
+            state.backend,
+            state.active,
+            if state.pair {
                 "blue/green pair"
             } else {
-                "single origin"
+                "single address"
             }
         );
-        for side in upstream.sides {
+        for side in state.sides {
             let mut line = format!("  {}", side.side);
             if side.active {
                 line.push_str(" *");
             }
-            line.push_str(&format!("  {}", side.origin));
+            line.push_str(&format!("  {}", side.address));
             if let Some(pid) = side.pid {
                 line.push_str(&format!("  pid {pid}"));
             } else {
-                line.push_str("  (not supervised)");
+                // Two different things, and the distinction is the one an operator needs: an
+                // `external` side is *never* supervised (systemd started it), while an `upstream` side
+                // with no `command` is somebody else's process by choice.
+                line.push_str(if kind == PairKind::External {
+                    "  (systemd)"
+                } else {
+                    "  (not supervised)"
+                });
             }
             if side.reloads {
                 line.push_str("  reload: yes");
@@ -86,13 +102,14 @@ pub(crate) fn upstream_list(
     Ok(())
 }
 
-/// `upstream switch` asks a running server to cut over to the other side.
+/// `<kind> switch` asks a running server to cut over to the other side.
 ///
 /// **The exit status distinguishes a cut-over from a refusal**, which is what a deploy script reads: `0`
 /// for one that completed, and an error for one the server refused or could not finish. A `409` is the
-/// interesting case and is reported as a failure rather than a success — see `status.rs` on why a
-/// failed switch is not a retryable `202` the way an incomplete sweep is.
-pub(crate) fn upstream_switch(
+/// interesting case and is reported as a failure rather than a success — see `status.rs` on why a failed
+/// switch is not a retryable `202` the way an incomplete sweep is.
+pub(crate) fn pair_switch(
+    kind: PairKind,
     targets: &[String],
     url: Option<&str>,
     config: Option<&Path>,
@@ -132,7 +149,12 @@ pub(crate) fn upstream_switch(
             }
         }
     };
-    let url = format!("{}/upstream/switch{}", base.trim_end_matches('/'), query);
+    let url = format!(
+        "{}/{}/switch{}",
+        base.trim_end_matches('/'),
+        kind.as_str(),
+        query
+    );
 
     let (authority, status, body) = round_trip(&url, "POST", None, timeout)?;
     if !matches!(status, 200 | 409) {
@@ -151,10 +173,13 @@ pub(crate) fn upstream_switch(
         match value.get("backends").and_then(|b| b.as_array()) {
             Some(backends) if !backends.is_empty() => {
                 for backend in backends {
-                    println!("{}", describe_switch(backend));
+                    println!("{}", describe_switch(kind, backend));
                 }
             }
-            _ => println!("the server reported no `upstream` backend to switch"),
+            _ => println!(
+                "the server reported no `{}` backend to switch",
+                kind.as_str()
+            ),
         }
     }
 
@@ -173,7 +198,7 @@ pub(crate) fn upstream_switch(
 ///
 /// The same shape [`describe_sweep`] prints, because the two reports are the same type — so a pipeline
 /// that parses one log line parses the other.
-fn describe_switch(report: &serde_json::Value) -> String {
+fn describe_switch(kind: PairKind, report: &serde_json::Value) -> String {
     let backend = report
         .get("backend")
         .and_then(|name| name.as_str())
@@ -185,7 +210,14 @@ fn describe_switch(report: &serde_json::Value) -> String {
         .get("replaced")
         .is_some_and(|list| list.as_array().is_some_and(|list| !list.is_empty()))
     {
-        return format!("{backend}: switched");
+        // Named per kind because the sentence is the one log line a deploy reads: "switched" for an
+        // `upstream` means a dial target moved, and for an `external` it means the next request goes to
+        // the other FastCGI socket. Same verb, different thing moved, and an operator troubleshooting
+        // one should not have to remember which.
+        return match kind {
+            PairKind::Upstream => format!("{backend}: switched"),
+            PairKind::External => format!("{backend}: switched (both fpm pools keep running)"),
+        };
     }
     format!("{backend}: unchanged")
 }

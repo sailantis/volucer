@@ -43,6 +43,7 @@ use hyper_util::rt::TokioIo;
 use volucer_metrics::Registry;
 
 use crate::error::{HttpError, Result};
+use volucer_core::config::PairKind;
 use volucer_watch::Swappable;
 /// What the worker-control routes can do, without the listener knowing what a worker pool is.
 ///
@@ -106,33 +107,41 @@ pub trait WorkerControl: Send + Sync {
     }
 }
 
-/// What the upstream-control routes can do, without the listener knowing what an `upstream` backend is.
+/// What a pair-control route can do, without the listener knowing what an `upstream` or an `external`
+/// backend is.
 ///
 /// The same seam as [`WorkerControl`] and for the same reason: `volucer-http` declares the trait and
 /// `volucer-server` never learns that a status listener exists.
 ///
-/// **`switch` is blocking by nature** — it boots a successor process and waits for it to answer, which
-/// may be as long as `ready_timeout` — so the listener calls it through `spawn_blocking` rather than
-/// inline. A cut-over on the listener's own runtime thread would stall the readiness probe an
-/// orchestrator is asking, turning a maintenance action into an outage it acts on.
-pub trait UpstreamControl: Send + Sync {
-    /// Every upstream backend, its sides, and which side is answering.
+/// **One trait for two routes**, because the two kinds answer the same questions about the same kind
+/// of state: which backends this kind has, which side is answering, and move it. The `kind` argument
+/// is what keeps them apart — `/upstream` asks for [`PairKind::Upstream`], `/external` for
+/// [`PairKind::External`] — so a deployment with both cannot have one route answer for the other.
+///
+/// **`switch` is blocking by nature** — for an `upstream` it boots a successor process and waits for
+/// it to answer, which may be as long as `ready_timeout` — so the listener calls it through
+/// `spawn_blocking` rather than inline. A cut-over on the listener's own runtime thread would stall
+/// the readiness probe an orchestrator is asking, turning a maintenance action into an outage it acts
+/// on.
+pub trait PairControl: Send + Sync {
+    /// Every backend of this kind, its sides, and which side is answering.
     ///
-    /// Empty for a deployment with no `upstream` backend, which the route answers as an empty array —
-    /// the same honest answer `GET /workers` gives for a deployment with no pool.
-    fn upstreams(&self) -> Vec<volucer_server::UpstreamState>;
+    /// Empty for a deployment with no backend of that kind, which the route answers as an empty
+    /// array — the same honest answer `GET /workers` gives for a deployment with no pool.
+    fn pairs(&self, kind: PairKind) -> Vec<volucer_server::PairState>;
 
-    /// Switch the backends a selector names to their other side.
+    /// Switch the backends of this kind that a selector names to their other side.
     ///
     /// Blocking, and the reports are the sweep's own shape so a caller prints one line for either
     /// verb. The default returns nothing, which the route reads as "this listener cannot switch",
     /// and that is the safe direction: a fixture that has not been taught about switching does not
     /// silently move traffic.
-    fn switch_upstream(
+    fn switch_pair(
         &self,
+        kind: PairKind,
         selector: &volucer_server::RespawnSelector,
     ) -> Vec<volucer_server::RespawnReport> {
-        let _ = selector;
+        let _ = (kind, selector);
         Vec::new()
     }
 
@@ -317,14 +326,35 @@ pub struct StatusServices {
     /// Separated from [`StatusServices::cache_control`] for the reason `reset_gate` is separated from `workers`: a
     /// reload may change `[status] allow` without dropping the handler.
     pub cache_gate: Option<Arc<CacheControlGate>>,
-    /// The upstream-control routes' implementation, or `None` to serve none of them.
+    /// The pair-control routes, one entry per backend kind that has a pair.
     ///
-    /// `None` exactly when the process has no `upstream` backend — there is nothing to report and no
-    /// side to switch. Distinct from the gate, which answers "may a caller reach it now"; this answers
-    /// "is there anything to reach". The same pair-of-questions `cache_control` and `cache_gate` are.
-    pub upstream: Option<Arc<dyn UpstreamControl>>,
-    /// Which upstream-control routes answer.
-    pub upstream_gate: Option<Arc<UpstreamSwitchGate>>,
+    /// **A `Vec` keyed by `PairKind` rather than two fields**, so the router can walk them and a third
+    /// kind would be a third entry rather than a fourth field every call site has to learn. A kind
+    /// with no pair is absent, and a kind that is present but granted nothing answers 404 — the two
+    /// questions `cache_control`/`cache_gate` split, folded into one entry because no kind here has a
+    /// handler worth keeping without a gate.
+    pub pairs: Vec<PairRoutes>,
+}
+
+/// One kind's pair-control handle and the gate that opens its routes.
+pub struct PairRoutes {
+    /// Which kind these routes are for.
+    pub kind: PairKind,
+    /// The implementation, or `None` to serve the routes with nothing behind them.
+    ///
+    /// `None` still routes: `GET /upstream` on a deployment with no upstream answers an empty array,
+    /// which is the honest answer to a route the file did open. That is why this is a field rather
+    /// than the reason to omit the entry.
+    pub control: Option<Arc<dyn PairControl>>,
+    /// Which of the two routes answer, in a form a reload can replace.
+    pub gate: Option<Arc<PairSwitchGate>>,
+}
+
+impl StatusServices {
+    /// The pair entry for one kind, if this deployment has one.
+    pub fn pair(&self, kind: PairKind) -> Option<&PairRoutes> {
+        self.pairs.iter().find(|pairs| pairs.kind == kind)
+    }
 }
 
 impl Default for StatusServices {
@@ -340,8 +370,7 @@ impl Default for StatusServices {
             reset_gate: None,
             cache_control: None,
             cache_gate: None,
-            upstream: None,
-            upstream_gate: None,
+            pairs: Vec::new(),
         }
     }
 }
@@ -458,7 +487,7 @@ impl WorkerResetGate {
     }
 }
 
-/// Whether each upstream-control route answers at all.
+/// Whether each pair-control route answers at all, for **one backend kind**.
 ///
 /// **Its own gate rather than a field of [`WorkerGrant`]**, for the reason `CacheGrant` is: a cut-over
 /// is not a lever on a worker pool, it is a statement about which of two addresses this process will
@@ -467,25 +496,29 @@ impl WorkerResetGate {
 /// arming the reset.
 ///
 /// **A route with no pair behind it does not exist**, the same way `/workers` does not exist without a
-/// pool: only a two-sided upstream can be switched, and `GET /upstream` reports a single-origin backend
+/// pool: only a two-sided backend can be switched, and the list route reports a single-address backend
 /// as one side with `pair = false` so a reader can tell the two apart.
+///
+/// **One type, two gates.** An `upstream` pair and an `external` pair answer the same two questions, so
+/// the grant is the same shape; what differs is which `[status] allow` names feed it, and that is
+/// [`PairSwitchGate`]'s caller's business rather than this type's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct UpstreamGrant {
-    /// `GET /upstream` — every upstream backend, both sides, and which is active.
+pub struct PairGrant {
+    /// `GET /<kind>` — every backend of this kind, both sides, and which is active.
     pub read: bool,
-    /// `POST /upstream/switch` — cut over to the other side.
+    /// `POST /<kind>/switch` — cut over to the other side.
     pub switch: bool,
 }
 
-impl UpstreamGrant {
+impl PairGrant {
     /// Every route, which is what a grant of the whole namespace means.
-    pub const ALL: Self = UpstreamGrant {
+    pub const ALL: Self = PairGrant {
         read: true,
         switch: true,
     };
 
     /// None, which is what a deployment that never wrote `[status] allow` gets.
-    pub const NONE: Self = UpstreamGrant {
+    pub const NONE: Self = PairGrant {
         read: false,
         switch: false,
     };
@@ -496,40 +529,49 @@ impl UpstreamGrant {
     }
 }
 
-/// The live [`UpstreamGrant`], in a form a reload can replace.
+/// The live [`PairGrant`], in a form a reload can replace.
 ///
 /// The same shape as [`WorkerResetGate`] and for the same reason: `[status] allow` is reloadable in
 /// both directions, so a cut-over route added or withdrawn takes effect on the next request rather
-/// than at the next restart. Validation's wildcard refusal covers `upstream.switch` automatically,
+/// than at the next restart. Validation's wildcard refusal covers the switch names automatically,
 /// because it keys off "the first mutating method".
 #[derive(Debug)]
-pub struct UpstreamSwitchGate {
-    open: Swappable<UpstreamGrant>,
+pub struct PairSwitchGate {
+    /// Which kind this gate opens routes for, so a diagnostic names the right one.
+    kind: PairKind,
+    open: Swappable<PairGrant>,
 }
 
-impl UpstreamSwitchGate {
+impl PairSwitchGate {
     /// A gate with these routes open — the deployment asked for them at startup.
-    pub fn open(routes: UpstreamGrant) -> Self {
-        UpstreamSwitchGate {
+    pub fn open(kind: PairKind, routes: PairGrant) -> Self {
+        PairSwitchGate {
+            kind,
             open: Swappable::new(routes),
         }
     }
 
     /// A gate with no route, which is every deployment until one asks.
-    pub fn closed() -> Self {
-        UpstreamSwitchGate {
-            open: Swappable::new(UpstreamGrant::NONE),
+    pub fn closed(kind: PairKind) -> Self {
+        PairSwitchGate {
+            kind,
+            open: Swappable::new(PairGrant::NONE),
         }
     }
 
+    /// Which kind this gate is for.
+    pub fn kind(&self) -> PairKind {
+        self.kind
+    }
+
     /// Which routes answer right now.
-    pub fn routes(&self) -> UpstreamGrant {
+    pub fn routes(&self) -> PairGrant {
         *self.open.load()
     }
 
     /// Replace the granted routes, returning what they were.
     #[must_use]
-    pub fn set(&self, routes: UpstreamGrant) -> UpstreamGrant {
+    pub fn set(&self, routes: PairGrant) -> PairGrant {
         *self.open.replace(routes)
     }
 }
@@ -1260,26 +1302,30 @@ async fn answer(
         }
     }
 
-    // **The upstream surface is checked here**, beside the cache and for the same reason: it must be
-    // *before* the method guard below, because `POST /upstream/switch` is a `POST` and the guard
-    // answers every non-`GET` with a 405. A mutation route placed after it is a route that can never
-    // be reached — the mistake the guard's own comment records from a `POST /metrics`.
+    // **The pair surfaces are checked here**, beside the cache and for the same reason: they must be
+    // *before* the method guard below, because `POST /<kind>/switch` is a `POST` and the guard answers
+    // every non-`GET` with a 405. A mutation route placed after it is a route that can never be
+    // reached — the mistake the guard's own comment records from a `POST /metrics`.
     //
     // **Entered whenever the deployment asked for either route, including an ungranted one**, so a
     // `POST /upstream/switch` with no `upstream.switch` in the file is a **404** rather than falling
     // through to that guard's 405. The distinction is the whole safety of this listener: a path the
     // file never opened does not exist, while a 405 would tell a caller the path is there.
-    let upstream_grant = services
-        .upstream_gate
-        .as_ref()
-        .map_or(UpstreamGrant::NONE, |gate| gate.routes());
-    if upstream_grant.any() || services.upstream.is_some() {
-        if let Some(response) = upstream_route(
+    //
+    // One call per configured kind, because the paths are derived from the kind and the two must not
+    // answer for each other.
+    for pairs in &services.pairs {
+        let grant = pairs
+            .gate
+            .as_ref()
+            .map_or(PairGrant::NONE, |gate| gate.routes());
+        if let Some(response) = pair_route(
+            pairs.kind,
             &method,
             path,
             query,
-            services.upstream.as_ref(),
-            upstream_grant,
+            pairs.control.as_ref(),
+            grant,
         )
         .await
         {
@@ -1573,7 +1619,7 @@ async fn sweep_response(
     )
 }
 
-/// The upstream-control routes, for the methods the deployment granted.
+/// The pair-control routes for one backend kind, for the methods the deployment granted.
 ///
 /// `None` means "this path is not mine", and the caller falls through — the same contract
 /// [`worker_route`] has, and for the same reason: `/health`, `/ready` and `/metrics` are served by the
@@ -1582,43 +1628,45 @@ async fn sweep_response(
 /// **An ungranted route is a 404, not a 403.** A path the file never opened does not exist, which is
 /// the rule `[status] allow` states for every mutation on this listener — an endpoint that exists and
 /// refuses is an endpoint an attacker can enumerate.
-async fn upstream_route(
+async fn pair_route(
+    kind: PairKind,
     method: &hyper::Method,
     path: &str,
     query: Option<&str>,
-    control: Option<&Arc<dyn UpstreamControl>>,
-    grant: UpstreamGrant,
+    control: Option<&Arc<dyn PairControl>>,
+    grant: PairGrant,
 ) -> Option<Response<Full<Bytes>>> {
-    /// `GET /upstream` — every upstream backend, both sides, and which is answering.
-    const PATH: &str = "/upstream";
-    /// `POST /upstream/switch` — cut over to the other side.
-    const SWITCH: &str = "/upstream/switch";
-
-    if path != PATH && path != SWITCH {
-        // `/upstream/{name}` is deliberately not a route: a pair is addressed by `?target=`, which is
-        // the grammar `POST /workers/restart` already uses, so one selector parser serves both and a
-        // path segment cannot disagree with a query parameter about how a name is spelled.
+    // The two paths are derived from the kind rather than written twice, so `/upstream` and
+    // `/external` cannot drift in spelling. They are built here rather than as constants because a
+    // `const` cannot be formatted, and a `static` would be a `String` per process for a string that
+    // lives as long as one request.
+    //
+    // **`/…/{name}` is deliberately not a route**: a pair is addressed by `?target=`, which is the
+    // grammar `POST /workers/restart` already uses, so one selector parser serves both and a path
+    // segment cannot disagree with a query parameter about how a name is spelled.
+    let base = format!("/{}", kind.namespace());
+    let switch_path = format!("{base}/switch");
+    if path != base && path != switch_path {
         return None;
     }
 
-    if path == PATH {
+    if path == base {
         if !grant.read {
             return Some(not_found());
         }
         if *method != hyper::Method::GET && *method != hyper::Method::HEAD {
             return Some(method_not_allowed());
         }
-        let Some(control) = control else {
-            // A deployment that granted `upstream.read` and configured no upstream. An empty array
-            // rather than a 404: the route was asked for, and "there are none" is the true answer.
-            return Some(json(
-                StatusCode::OK,
-                &serde_json::json!({ "upstreams": [] }),
-            ));
-        };
+        // The key is derived from the kind, so `upstreams` keeps answering `GET /upstream` exactly as
+        // it did before a second kind existed.
+        //
+        // **An empty array rather than `null` when there is no control**: a granted route on a
+        // deployment with no backend of that kind was asked for, and "there are none" is the true
+        // answer. `null` would make a client distinguish two spellings of the same fact.
+        let states = control.map_or_else(Vec::new, |control| control.pairs(kind));
         return Some(json(
             StatusCode::OK,
-            &serde_json::json!({ "upstreams": control.upstreams() }),
+            &serde_json::json!({ kind.collection(): states }),
         ));
     }
 
@@ -1635,7 +1683,9 @@ async fn upstream_route(
         return Some(json(
             StatusCode::NOT_FOUND,
             &serde_json::json!({
-                "error": "this deployment configures no `upstream` backend, so there is no side to switch",
+                "error": format!(
+                    "this deployment configures no `{kind}` backend, so there is no side to switch"
+                ),
             }),
         ));
     };
@@ -1654,13 +1704,13 @@ async fn upstream_route(
         }
     };
 
-    // **`spawn_blocking`, because a switch boots a successor and waits for it.** The bound is the
-    // backend's own `ready_timeout`, which can be thirty seconds; run inline it would own a runtime
-    // worker for that long, and the readiness probe this listener exists to answer would be behind it.
-    // The same boundary `reset` and the sweep cross.
+    // **`spawn_blocking`, because a switch may boot a successor and wait for it.** For an `upstream`
+    // the bound is the backend's own `ready_timeout`, which can be thirty seconds; run inline it would
+    // own a runtime worker for that long, and the readiness probe this listener exists to answer would
+    // be behind it. The same boundary `reset` and the sweep cross.
     let control = Arc::clone(control);
     let reports =
-        match tokio::task::spawn_blocking(move || control.switch_upstream(&selector)).await {
+        match tokio::task::spawn_blocking(move || control.switch_pair(kind, &selector)).await {
             Ok(reports) => reports,
             Err(err) => {
                 return Some(json(
@@ -1672,13 +1722,15 @@ async fn upstream_route(
 
     // **Nothing to switch is a 400, not a 200.** An empty report means the selector matched no
     // backend — and the parser above already refused an unknown *name*, so this is a deployment whose
-    // names exist but none of which is an upstream. Reporting success for a cut-over that touched
+    // names exist but none of which is of this kind. Reporting success for a cut-over that touched
     // nothing would be the one answer a deploy pipeline must never be given.
     if reports.is_empty() {
         return Some(json(
             StatusCode::BAD_REQUEST,
             &serde_json::json!({
-                "error": "no `upstream` backend matched the target, so nothing was switched",
+                "error": format!(
+                    "no `{kind}` backend matched the target, so nothing was switched"
+                ),
             }),
         ));
     }
@@ -1707,7 +1759,6 @@ async fn upstream_route(
         }),
     ))
 }
-
 /// The listener's own 404, so an ungranted route and an unknown path read the same.
 fn not_found() -> Response<Full<Bytes>> {
     text(

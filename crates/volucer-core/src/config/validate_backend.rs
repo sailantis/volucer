@@ -280,7 +280,7 @@ impl Config {
                 // rather than each side's — which is exactly why the two sides of a pair cannot
                 // disagree about the hop. Blue is the representative, and it is the one
                 // `validate_upstream_sides` has already parsed.
-                let origin = match u.side(UpstreamSide::Blue) {
+                let origin = match u.side(PairSide::Blue) {
                     Some(side) => OriginSpec::parse_with(&side.origin, u.tls.clone(), u.protocol)
                         .map_err(|reason| {
                         Error::Config(format!("backends.{name}.origin: {reason}"))
@@ -554,7 +554,7 @@ impl Config {
                 // Checked with a placeholder pid, so the substituted line is validated the way the
                 // roll will build it.
                 if let Some(origin) = u
-                    .origin_of(UpstreamSide::Blue)
+                    .origin_of(PairSide::Blue)
                     .and_then(std::result::Result::ok)
                 {
                     UpstreamConfig::substitute(reload, &origin, Some(0)).map_err(|reason| {
@@ -572,7 +572,7 @@ impl Config {
         }
 
         // Each side, parsed and checked on its own terms.
-        let mut parsed: Vec<(UpstreamSide, OriginSpec)> = Vec::with_capacity(2);
+        let mut parsed: Vec<(PairSide, OriginSpec)> = Vec::with_capacity(2);
         for side in u.sides() {
             let label = side.side;
             let origin = OriginSpec::parse_with(&side.origin, u.tls.clone(), u.protocol).map_err(
@@ -594,7 +594,7 @@ impl Config {
                 })?;
             }
 
-            let written = if label == UpstreamSide::Blue {
+            let written = if label == PairSide::Blue {
                 u.blue.as_ref()
             } else {
                 u.green.as_ref()

@@ -14,6 +14,7 @@ pub mod frontend;
 pub mod jobs;
 pub mod lifecycle;
 pub mod listener;
+pub mod pair_state;
 pub mod params;
 pub mod pool;
 pub mod relay;
@@ -40,12 +41,11 @@ pub use frontend::fastcgi::{self, IncomingRequest};
 pub use jobs::Consumers;
 pub use lifecycle::LifecycleGuard;
 pub use listener::{FastCgiListener, Limits, ShutdownHandle, Stats};
+pub use pair_state::{PairSideState, PairState};
 pub use params::{decode_base64, encode_base64, Params};
 pub use pool::{CgiPool, Delivery};
 pub use relay::Relayed;
 pub use respawn::{RespawnReport, RespawnSelector, RespawnTarget, Unmanaged};
 pub use rpc::{new_secret, RpcGrants, RpcListener, RpcStats, RpcStopHandle, Token, TokenHandler};
-pub use upstream_pool::{
-    Supervisor, UpstreamSideState, UpstreamSlots, UpstreamState, UpstreamTarget,
-};
+pub use upstream_pool::{Supervisor, UpstreamSlots, UpstreamTarget};
 pub use worker_pool::WorkerPool;

@@ -1004,12 +1004,12 @@ fn a_blue_green_pair_parses_and_resolves_both_sides() {
     assert!(upstream.is_pair());
     // Absent `active` means blue, and that has to be one answer rather than a default spread across
     // the status route, the switch and the log.
-    assert_eq!(upstream.active(), UpstreamSide::Blue);
+    assert_eq!(upstream.active(), PairSide::Blue);
 
     let sides = upstream.sides();
     assert_eq!(sides.len(), 2, "a pair resolves to two sides");
-    assert_eq!(sides[0].side, UpstreamSide::Blue);
-    assert_eq!(sides[1].side, UpstreamSide::Green);
+    assert_eq!(sides[0].side, PairSide::Blue);
+    assert_eq!(sides[1].side, PairSide::Green);
     assert_eq!(sides[0].origin, "http://127.0.0.1:3000");
     assert_eq!(sides[1].origin, "http://127.0.0.1:3001");
     // Neither side names a command, so volucer proxies to both and supervises neither.
@@ -1018,7 +1018,7 @@ fn a_blue_green_pair_parses_and_resolves_both_sides() {
 
     // And the address each side is dialled at, which the switch swaps between.
     let blue = upstream
-        .origin_of(UpstreamSide::Blue)
+        .origin_of(PairSide::Blue)
         .expect("blue exists")
         .expect("blue parses");
     assert_eq!(blue.host_port(), Some(("127.0.0.1".to_string(), 3000)));
@@ -1027,9 +1027,9 @@ fn a_blue_green_pair_parses_and_resolves_both_sides() {
 #[test]
 fn active_chooses_the_starting_side_and_defaults_to_blue() {
     for (written, expected) in [
-        ("", UpstreamSide::Blue),
-        ("active = \"blue\"", UpstreamSide::Blue),
-        ("active = \"green\"", UpstreamSide::Green),
+        ("", PairSide::Blue),
+        ("active = \"blue\"", PairSide::Blue),
+        ("active = \"green\"", PairSide::Green),
     ] {
         let config = Config::from_toml(&pair_config(
             written,
@@ -1049,10 +1049,10 @@ fn active_chooses_the_starting_side_and_defaults_to_blue() {
 fn an_side_is_the_other_way_round_and_names_itself() {
     // The switch calls `other()` once rather than carrying a four-entry table, so the round trip is
     // worth pinning: `other(other(x)) == x` is what makes a second switch return to the first side.
-    assert_eq!(UpstreamSide::Blue.other(), UpstreamSide::Green);
-    assert_eq!(UpstreamSide::Green.other(), UpstreamSide::Blue);
-    assert_eq!(UpstreamSide::Blue.as_str(), "blue");
-    assert_eq!(UpstreamSide::Green.to_string(), "green");
+    assert_eq!(PairSide::Blue.other(), PairSide::Green);
+    assert_eq!(PairSide::Green.other(), PairSide::Blue);
+    assert_eq!(PairSide::Blue.as_str(), "blue");
+    assert_eq!(PairSide::Green.to_string(), "green");
 }
 
 #[test]
@@ -1068,9 +1068,9 @@ fn a_side_command_substitutes_the_port_and_the_address() {
         panic!("upstream")
     };
 
-    let blue = upstream.side(UpstreamSide::Blue).expect("blue exists");
+    let blue = upstream.side(PairSide::Blue).expect("blue exists");
     let origin = upstream
-        .origin_of(UpstreamSide::Blue)
+        .origin_of(PairSide::Blue)
         .expect("blue exists")
         .expect("blue parses");
     assert_eq!(
@@ -1079,9 +1079,9 @@ fn a_side_command_substitutes_the_port_and_the_address() {
         "the port comes from the side's own origin, so the address is stated once"
     );
 
-    let green = upstream.side(UpstreamSide::Green).expect("green exists");
+    let green = upstream.side(PairSide::Green).expect("green exists");
     let origin = upstream
-        .origin_of(UpstreamSide::Green)
+        .origin_of(PairSide::Green)
         .expect("green exists")
         .expect("green parses");
     assert_eq!(
@@ -1103,11 +1103,11 @@ fn a_reload_command_substitutes_the_pid_and_needs_a_command() {
     let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
         panic!("upstream")
     };
-    let blue = upstream.side(UpstreamSide::Blue).expect("blue exists");
+    let blue = upstream.side(PairSide::Blue).expect("blue exists");
     assert!(blue.is_supervised());
     assert!(blue.reloads());
     let origin = upstream
-        .origin_of(UpstreamSide::Blue)
+        .origin_of(PairSide::Blue)
         .expect("blue exists")
         .expect("blue parses");
     assert_eq!(
@@ -1117,7 +1117,7 @@ fn a_reload_command_substitutes_the_pid_and_needs_a_command() {
 
     // The green side names neither, so a roll must fall through to the cut-over rather than trying
     // to reload a process nobody started.
-    let green = upstream.side(UpstreamSide::Green).expect("green exists");
+    let green = upstream.side(PairSide::Green).expect("green exists");
     assert!(!green.reloads());
     assert_eq!(
         green.reload_with(&origin, 4242).expect("nothing to do"),
@@ -1299,7 +1299,7 @@ fn a_pair_is_cut_over_between_so_the_hop_is_stated_once() {
     let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
         panic!("upstream")
     };
-    assert_eq!(upstream.active(), UpstreamSide::Green);
+    assert_eq!(upstream.active(), PairSide::Green);
     // Both sides inherit the backend's TLS table, so a side that verified nothing is not expressible.
     for side in upstream.sides() {
         let origin = upstream
@@ -1348,7 +1348,7 @@ command = "node server.js --port {port}"
         panic!("upstream")
     };
 
-    let blue = upstream.side(UpstreamSide::Blue).expect("blue exists");
+    let blue = upstream.side(PairSide::Blue).expect("blue exists");
     assert_eq!(
         blue.env.get("DATABASE_URL").map(String::as_str),
         Some("postgres://shared"),
@@ -1361,7 +1361,7 @@ command = "node server.js --port {port}"
     );
     assert_eq!(blue.env.get("TAG").map(String::as_str), Some("blue"));
 
-    let green = upstream.side(UpstreamSide::Green).expect("green exists");
+    let green = upstream.side(PairSide::Green).expect("green exists");
     assert_eq!(
         green.env.get("DATABASE_URL").map(String::as_str),
         Some("postgres://shared"),
@@ -1433,7 +1433,7 @@ fn a_single_origin_may_name_a_reload_command() {
 
     // And the reload is substituted the same way a pair's side is.
     let origin = upstream
-        .origin_of(UpstreamSide::Blue)
+        .origin_of(PairSide::Blue)
         .expect("the one side exists")
         .expect("and parses");
     assert_eq!(

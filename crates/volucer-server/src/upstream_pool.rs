@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use volucer_core::config::{
-    OriginSpec, ResolvedUpstreamSide, UpstreamConfig, UpstreamRestart, UpstreamSide,
+    OriginSpec, PairSide, ResolvedUpstreamSide, UpstreamConfig, UpstreamRestart,
     UPSTREAM_RESTART_BACKOFF_CAP,
 };
 use volucer_core::program::{resolve_program, split_command};
@@ -253,7 +253,7 @@ impl Supervisor {
         // A single-origin backend has no per-side table, so the side is the backend's own keys under
         // the `Blue` name — which is what `UpstreamConfig::sides` returns for it too.
         let side = volucer_core::config::ResolvedUpstreamSide {
-            side: UpstreamSide::Blue,
+            side: PairSide::Blue,
             origin: config.origin.clone(),
             command: Some(command),
             working_dir: config.working_dir.clone(),
@@ -792,47 +792,6 @@ pub struct UpstreamSlots {
     switching: std::sync::Mutex<()>,
 }
 
-/// One `upstream` backend's blue/green state, for the status route and the CLI.
-///
-/// Serialized, because `GET /upstream` and `volucer upstream list` both publish it and the CLI reads
-/// it back through this same type — the arrangement `WorkerStatus` already has, and for the same
-/// reason: a hand-written JSON shape on the client side is a second definition that drifts silently.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct UpstreamState {
-    /// The backend's configured name.
-    pub backend: String,
-    /// Whether this backend declares two sides. `false` for the ordinary single-origin upstream,
-    /// which reports one side so a reader still learns its address and pid.
-    pub pair: bool,
-    /// Which side is answering now.
-    pub active: UpstreamSide,
-    /// Every side, in declaration order.
-    pub sides: Vec<UpstreamSideState>,
-}
-
-/// One side of an `upstream` backend, as the status route reports it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct UpstreamSideState {
-    /// Which side this is.
-    pub side: UpstreamSide,
-    /// The address as written in the file, because that is what an operator compares against it.
-    pub origin: String,
-    /// Whether this side is the one answering.
-    pub active: bool,
-    /// Whether volucer starts this side's process.
-    pub supervised: bool,
-    /// The process id, when volucer started one. `None` for a side somebody else runs, which is the
-    /// difference between "there is no pid" and "there is a pid and it is 0".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    /// Whether this side names a `reload` command, so a roll runs it instead of cutting over.
-    pub reloads: bool,
-    /// The port, when the address has one. Printed so a reader can check it against the side's own
-    /// `{port}` substitution without parsing the URL.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-}
-
 /// What a caller receives when it asks a dispatcher for an upstream backend's client.
 ///
 /// A side and an owned client, rather than a borrow of the backend: see
@@ -842,7 +801,7 @@ pub struct UpstreamSideState {
 #[derive(Clone, Debug)]
 pub struct UpstreamTarget {
     /// Which side this client points at.
-    pub side: UpstreamSide,
+    pub side: PairSide,
     /// The pooled client. Held across the request so a flip cannot move it mid-exchange.
     pub client: Arc<volucer_upstream::UpstreamClient<UpstreamBody>>,
 }
@@ -851,7 +810,7 @@ pub struct UpstreamTarget {
 #[derive(Clone)]
 pub struct DialTarget {
     /// Which side this is. `Blue` for a single-origin backend, which has no pair to be a half of.
-    pub side: UpstreamSide,
+    pub side: PairSide,
     /// The pooled client. Behind an `Arc` so `Swappable` can hand out a shared snapshot and a request
     /// can hold it across an `.await` — `UpstreamClient` is `Send` but not `Sync` without its body, so
     /// a `&` borrow would not survive the boundary the dispatch crosses.
@@ -1000,7 +959,7 @@ impl UpstreamSlots {
     }
 
     /// Which side would receive the next request.
-    pub fn active(&self) -> UpstreamSide {
+    pub fn active(&self) -> PairSide {
         self.target.load().side
     }
 
@@ -1020,19 +979,19 @@ impl UpstreamSlots {
     }
 
     /// The index of a side.
-    fn index_of(&self, side: UpstreamSide) -> Option<usize> {
+    fn index_of(&self, side: PairSide) -> Option<usize> {
         self.sides
             .iter()
             .position(|configured| configured.side == side)
     }
 
     /// The parsed origin of a side.
-    pub fn origin_of(&self, side: UpstreamSide) -> Option<&OriginSpec> {
+    pub fn origin_of(&self, side: PairSide) -> Option<&OriginSpec> {
         self.index_of(side).map(|index| &self.origins[index])
     }
 
     /// A supervised side's pid, for the status route and for a diagnostic.
-    pub fn pid_of(&self, side: UpstreamSide) -> Option<u32> {
+    pub fn pid_of(&self, side: PairSide) -> Option<u32> {
         let index = self.index_of(side)?;
         let supervisor = self.supervisors[index].as_ref()?;
         Some(
@@ -1044,7 +1003,7 @@ impl UpstreamSlots {
     }
 
     /// Whether volucer starts this side's process.
-    pub fn supervises(&self, side: UpstreamSide) -> bool {
+    pub fn supervises(&self, side: PairSide) -> bool {
         self.index_of(side)
             .is_some_and(|index| self.supervisors[index].is_some())
     }
@@ -1054,7 +1013,7 @@ impl UpstreamSlots {
     /// Distinct from [`Self::pid_of`], which keeps answering with the last pid a supervisor knew even
     /// after the process was reaped — a `Child` handle outlives the process it names. A reader asking
     /// "is this side up" needs the liveness, and so does the cut-over.
-    pub fn is_alive(&self, side: UpstreamSide) -> bool {
+    pub fn is_alive(&self, side: PairSide) -> bool {
         self.index_of(side)
             .and_then(|index| self.supervisors[index].as_ref())
             .is_some_and(|supervisor| {
@@ -1123,7 +1082,7 @@ impl UpstreamSlots {
     /// that has not started yet is retried by the client, and a body already streaming is truncated by
     /// step 3. A deployment where that is unacceptable gives the side a `reload` command, which hands
     /// the overlap to the origin that can actually see its own children.
-    pub fn switch(&self) -> std::result::Result<UpstreamSide, String> {
+    pub fn switch(&self) -> std::result::Result<PairSide, String> {
         self.cut_over(false)
     }
 
@@ -1136,12 +1095,12 @@ impl UpstreamSlots {
     /// other backend: the processes are new.
     ///
     /// Boot-before-flip still holds: a successor that will not start leaves the active side serving.
-    pub fn roll(&self) -> std::result::Result<UpstreamSide, String> {
+    pub fn roll(&self) -> std::result::Result<PairSide, String> {
         self.cut_over(true)
     }
 
     /// The cut-over both [`Self::switch`] and [`Self::roll`] are.
-    fn cut_over(&self, redeploy: bool) -> std::result::Result<UpstreamSide, String> {
+    fn cut_over(&self, redeploy: bool) -> std::result::Result<PairSide, String> {
         if !self.is_pair() {
             return Err(
                 "this backend declares a single origin, so there is no other side to switch to; \
@@ -1582,7 +1541,7 @@ origin = "http://127.0.0.1:3000"
     /// differ.
     fn pair_config(blue_port: u16, green_port: u16, interpreter: &str) -> UpstreamConfig {
         let mut config = UpstreamConfig::new("");
-        config.active = Some(UpstreamSide::Blue);
+        config.active = Some(PairSide::Blue);
         config.blue = Some(volucer_core::config::UpstreamSideConfig {
             origin: format!("http://127.0.0.1:{blue_port}"),
             command: Some(listener_command(interpreter, blue_port)),
@@ -1611,9 +1570,9 @@ origin = "http://127.0.0.1:3000"
             .expect("a loopback origin builds");
         assert_eq!(slots.sides().len(), 1);
         assert!(!slots.is_pair());
-        assert_eq!(slots.active(), UpstreamSide::Blue);
-        assert!(!slots.supervises(UpstreamSide::Blue));
-        assert_eq!(slots.pid_of(UpstreamSide::Blue), None);
+        assert_eq!(slots.active(), PairSide::Blue);
+        assert!(!slots.supervises(PairSide::Blue));
+        assert_eq!(slots.pid_of(PairSide::Blue), None);
         assert!(!slots.reloads());
 
         let err = slots
@@ -1640,22 +1599,22 @@ origin = "http://127.0.0.1:3000"
         let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
 
         assert!(slots.is_pair());
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         // **Both sides are supervised and both are running**, because the inactive side was booted at
         // startup too — a successor that only boots on a switch is a successor whose command has never
         // been proven to work, and finding that out mid-deploy is the failure this avoids.
-        assert!(slots.supervises(UpstreamSide::Blue));
-        assert!(slots.supervises(UpstreamSide::Green));
-        assert!(slots.pid_of(UpstreamSide::Blue).is_some_and(|pid| pid > 0));
-        assert!(slots.pid_of(UpstreamSide::Green).is_some_and(|pid| pid > 0));
-        let green_pid = slots.pid_of(UpstreamSide::Green).expect("green has a pid");
+        assert!(slots.supervises(PairSide::Blue));
+        assert!(slots.supervises(PairSide::Green));
+        assert!(slots.pid_of(PairSide::Blue).is_some_and(|pid| pid > 0));
+        assert!(slots.pid_of(PairSide::Green).is_some_and(|pid| pid > 0));
+        let green_pid = slots.pid_of(PairSide::Green).expect("green has a pid");
 
         let next = slots.switch().expect("the cut-over succeeds");
-        assert_eq!(next, UpstreamSide::Green);
-        assert_eq!(slots.active(), UpstreamSide::Green);
+        assert_eq!(next, PairSide::Green);
+        assert_eq!(slots.active(), PairSide::Green);
         // The retired blue side was stopped; the successor was not.
         assert_eq!(
-            slots.pid_of(UpstreamSide::Green),
+            slots.pid_of(PairSide::Green),
             Some(green_pid),
             "the side that just became active was not restarted by the switch"
         );
@@ -1676,11 +1635,11 @@ origin = "http://127.0.0.1:3000"
         };
         let config = pair_config(free_port(), free_port(), interpreter);
         let mut slots = UpstreamSlots::start("app", &config).expect("both sides start");
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         slots.switch().expect("blue to green");
-        assert_eq!(slots.active(), UpstreamSide::Green);
+        assert_eq!(slots.active(), PairSide::Green);
         slots.switch().expect("green to blue");
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         slots.shutdown();
     }
 
@@ -1708,7 +1667,7 @@ origin = "http://127.0.0.1:3000"
         }
 
         let mut slots = UpstreamSlots::start("app", &config).expect("the pair starts");
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         // Nothing is listening on green, so the cut-over must refuse rather than flip.
         let err = slots
             .switch()
@@ -1716,7 +1675,7 @@ origin = "http://127.0.0.1:3000"
         assert!(err.contains("green"), "the error names the side: {err}");
         assert_eq!(
             slots.active(),
-            UpstreamSide::Blue,
+            PairSide::Blue,
             "the side that was serving is still the one serving"
         );
         slots.shutdown();
@@ -1760,11 +1719,11 @@ origin = "http://127.0.0.1:3000"
             UpstreamSlots::start("app", &pair_config(free_port(), free_port(), interpreter))
                 .expect("both sides start");
 
-        let green_pid = slots.pid_of(UpstreamSide::Green).expect("green has a pid");
+        let green_pid = slots.pid_of(PairSide::Green).expect("green has a pid");
         slots.switch().expect("blue to green");
-        assert_eq!(slots.active(), UpstreamSide::Green);
+        assert_eq!(slots.active(), PairSide::Green);
         assert_eq!(
-            slots.pid_of(UpstreamSide::Green),
+            slots.pid_of(PairSide::Green),
             Some(green_pid),
             "a switch flips to the successor without restarting it"
         );
@@ -1772,16 +1731,16 @@ origin = "http://127.0.0.1:3000"
         // A roll restarts the (now inactive) blue side from the file and flips to it. Blue was killed
         // by the switch, so it must come back as a *new* process — that is what deploys the code.
         let next = slots.roll().expect("the roll completes");
-        assert_eq!(next, UpstreamSide::Blue);
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(next, PairSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         // The successor that took over is a *new* blue process — that is what makes a roll deploy
         // anything at all — and the green process it replaced is gone.
         assert!(
-            slots.pid_of(UpstreamSide::Blue).is_some_and(|pid| pid > 0),
+            slots.pid_of(PairSide::Blue).is_some_and(|pid| pid > 0),
             "the rolled-to side is running"
         );
         assert!(
-            !slots.is_alive(UpstreamSide::Green),
+            !slots.is_alive(PairSide::Green),
             "and the side the roll retired has no process"
         );
         slots.shutdown();
@@ -1806,7 +1765,7 @@ origin = "http://127.0.0.1:3000"
             .expect_err("a switch while another is in progress is a refusal");
         assert!(err.contains("already in progress"), "{err}");
         // The pair is untouched: the refusal happened before anything read `active`.
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         drop(held);
 
         // A lock rather than a one-way flag: with it released the cut-over proceeds, so the guard did
@@ -1814,7 +1773,7 @@ origin = "http://127.0.0.1:3000"
         let mut slots = slots;
         assert_eq!(
             slots.switch().expect("the lock is released"),
-            UpstreamSide::Green
+            PairSide::Green
         );
         slots.shutdown();
     }
@@ -1845,7 +1804,7 @@ origin = "http://127.0.0.1:3000"
         assert!(slots.reload_active().expect("the command runs"));
         // The dial target did not move: a reload is the origin handing over in place, and the address
         // it answers on is unchanged.
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         slots.shutdown();
 
         // And with no `reload` anywhere, `reloads()` answers false so a roll falls through to the
@@ -1902,7 +1861,7 @@ origin = "http://127.0.0.1:3000"
 
         let mut slots = UpstreamSlots::start("app", &config).expect("the origin starts");
         let pid = slots
-            .pid_of(UpstreamSide::Blue)
+            .pid_of(PairSide::Blue)
             .expect("a supervised single origin has a pid");
 
         assert!(!slots.is_pair(), "and this is the plain shape");
@@ -1912,11 +1871,11 @@ origin = "http://127.0.0.1:3000"
         // **The whole point**: the reload did not restart the process. A `restart_active` here would
         // give a different pid and lose whatever was in flight.
         assert_eq!(
-            slots.pid_of(UpstreamSide::Blue),
+            slots.pid_of(PairSide::Blue),
             Some(pid),
             "a reload hands over in place, so the process is the same one"
         );
-        assert_eq!(slots.active(), UpstreamSide::Blue);
+        assert_eq!(slots.active(), PairSide::Blue);
         slots.shutdown();
     }
 
@@ -1939,13 +1898,13 @@ origin = "http://127.0.0.1:3000"
         });
 
         let mut slots = UpstreamSlots::start("app", &config).expect("the origin starts");
-        let pid = slots.pid_of(UpstreamSide::Blue).expect("a pid");
+        let pid = slots.pid_of(PairSide::Blue).expect("a pid");
         let err = slots
             .reload_active()
             .expect_err("a reload that exits non-zero did not happen");
         assert!(err.contains("exited with"), "{err}");
         assert_eq!(
-            slots.pid_of(UpstreamSide::Blue),
+            slots.pid_of(PairSide::Blue),
             Some(pid),
             "and the origin is still the one it was, not a replacement"
         );

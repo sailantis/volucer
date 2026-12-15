@@ -1631,21 +1631,41 @@ impl Dispatcher {
     /// `serve` would have to reject every deployment, including the ones that never mention an
     /// upstream. It answers for the *deployment*, not for a route, because the thing that is
     /// missing is a request path rather than a routing decision.
-    pub fn has_upstream(&self) -> bool {
+    pub fn has_pairs(&self) -> bool {
         self.backends
             .values()
             .any(|backend| matches!(backend, Backend::Upstream { .. }))
     }
 
-    /// Whether this deployment declares any blue/green pair, so a switch verb has something to do.
+    /// Whether this deployment has any backend of this kind, whether or not it is a pair.
     ///
-    /// A separate question from [`Self::has_upstream`]: an ordinary single-origin upstream is a valid
-    /// deployment a switch cannot touch, and `[status] allow = ["upstream.switch"]` on one is a route
-    /// that only ever answers "this backend declares a single origin".
-    pub fn has_pair(&self) -> bool {
+    /// The question a route's *existence* turns on: an ordinary single-origin upstream still answers
+    /// `GET /upstream`, with one side and `pair = false`, so the route must exist for it. Whether the
+    /// backend can be *switched* is [`Self::has_pair`], which is a different and stricter question.
+    pub fn has_kind(&self, kind: volucer_core::config::PairKind) -> bool {
         self.backends
             .values()
-            .any(|backend| matches!(backend, Backend::Upstream { slots, .. } if slots.is_pair()))
+            .any(|backend| backend.pair_kind() == Some(kind))
+    }
+
+    /// Whether this deployment declares any blue/green pair, so a switch verb has something to do.
+    ///
+    /// A separate question from [`Self::has_kind`]: an ordinary single-origin upstream is a valid
+    /// deployment a switch cannot touch, and `[status] allow = ["upstream.switch"]` on one is a route
+    /// that only ever answers "this backend declares a single origin".
+    pub fn has_pair(&self, kind: volucer_core::config::PairKind) -> bool {
+        use volucer_core::config::PairKind;
+
+        self.backends.values().any(|backend| match kind {
+            PairKind::Upstream => matches!(
+                backend,
+                Backend::Upstream { slots, .. } if slots.is_pair()
+            ),
+            // No `external` backend can be a pair yet, so this answer is honest rather than a
+            // placeholder: the arm exists so the match is exhaustive over the kinds, and it becomes a
+            // real check when that kind gains one.
+            PairKind::External => false,
+        })
     }
 
     /// Cut the named upstream backends over to their other side.
@@ -1658,8 +1678,9 @@ impl Dispatcher {
     /// **An unknown name is a `failed` slot rather than an empty report**, and that is the direction
     /// that matters: a switch is an operator telling this process to move traffic, so a name that
     /// matches nothing has to be a refusal they can see rather than a success that changed nothing.
-    pub fn switch_upstream(
+    pub fn switch_pair(
         &self,
+        kind: volucer_core::config::PairKind,
         selector: &crate::RespawnSelector,
     ) -> Vec<crate::respawn::RespawnReport> {
         let mut reports = Vec::new();
@@ -1667,10 +1688,16 @@ impl Dispatcher {
             if !selector.selects(name, None) {
                 continue;
             }
+            if backend.pair_kind() != Some(kind) {
+                // A backend of the other kind is not this route's to move. Filtered rather than
+                // reported, so `/upstream/switch` naming an `external` backend is a 400 from the
+                // empty-report check rather than a cut-over of somebody else's pair.
+                continue;
+            }
             let mut report = crate::respawn::RespawnReport::new(name.clone());
-            match backend.switch_upstream() {
+            match backend.switch_pair() {
                 Ok(next) => {
-                    tracing::info!(backend = %name, side = %next, "switched upstream side");
+                    tracing::info!(backend = %name, side = %next, %kind, "switched pair side");
                     report.replaced.push(0);
                 }
                 Err(err) => {
@@ -1678,7 +1705,7 @@ impl Dispatcher {
                     // *deployment* — a backend that is not a pair, or a successor that would not
                     // answer — and not of one slot among several. A `failed` slot index would imply
                     // there are others.
-                    tracing::warn!(backend = %name, %err, "the upstream side was not switched");
+                    tracing::warn!(backend = %name, %err, %kind, "the pair side was not switched");
                     report.reason = Some(err);
                 }
             }
@@ -1687,14 +1714,20 @@ impl Dispatcher {
         reports
     }
 
-    /// Every upstream backend's blue/green state, for `GET /upstream` and the CLI.
+    /// Every backend's blue/green state of one kind, for the list route and the CLI.
     ///
     /// Sorted by name because `backends` is a `BTreeMap`, so the answer is stable across calls and a
-    /// test can assert on it without a sort of its own.
-    pub fn upstream_states(&self) -> Vec<crate::upstream_pool::UpstreamState> {
+    /// test can assert on it without a sort of its own. Filtered by kind because one route answers for
+    /// one kind: a deployment with both an `upstream` pair and an `external` pair must not have
+    /// `/upstream` report the fpm one.
+    pub fn pair_states(
+        &self,
+        kind: volucer_core::config::PairKind,
+    ) -> Vec<crate::pair_state::PairState> {
         self.backends
             .values()
-            .filter_map(Backend::upstream_state)
+            .filter_map(Backend::pair_state)
+            .filter(|state| state.is(kind))
             .collect()
     }
 
@@ -3132,7 +3165,7 @@ url = "redis://127.0.0.1:6379"
         // which is why this is not "does any route name one".
         let plain = config_with(&[("app", unreachable_backend())], "app");
         let dispatcher = Dispatcher::from_config(&plain, cgi::Routing::default()).unwrap();
-        assert!(!dispatcher.has_upstream());
+        assert!(!dispatcher.has_pairs());
 
         let with_upstream = config_with(
             &[
@@ -3142,6 +3175,6 @@ url = "redis://127.0.0.1:6379"
             "app",
         );
         let dispatcher = Dispatcher::from_config(&with_upstream, cgi::Routing::default()).unwrap();
-        assert!(dispatcher.has_upstream());
+        assert!(dispatcher.has_pairs());
     }
 }

@@ -1,6 +1,6 @@
 //! The `volucer` command line interface.
 
-use runtime::{cache_settings, init_tracing, service_command, upstream_grant, worker_grant};
+use runtime::{cache_settings, init_tracing, service_command, worker_grant};
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -373,8 +373,9 @@ enum Command {
     /// volucer upstream switch app       --json
     /// ```
     ///
-    /// A `switch` moves traffic; it does not restart anything. The retired side is stopped after the
-    /// flip, so a request already in flight to it can finish — see `docs/02-BACKENDS.md`.
+    /// A `switch` moves traffic; it does not restart anything. For an `upstream` the successor is
+    /// already running (or is started and probed first), and the retired side is stopped after the
+    /// flip — see `docs/02-BACKENDS.md`.
     Upstream {
         #[command(subcommand)]
         action: UpstreamAction,
@@ -396,6 +397,46 @@ enum Command {
         /// Longer than the health probe's default by an order of magnitude, because a `switch` boots
         /// a successor and waits for its readiness gate — up to the backend's own `ready_timeout`,
         /// which is thirty seconds unless the file says otherwise.
+        #[arg(long, default_value_t = 45_000, global = true)]
+        timeout: u64,
+    },
+
+    /// Inspect a blue/green `external` FastCGI pair and cut over between its two sides.
+    ///
+    /// The same two verbs as [`Command::Upstream`], with `external.read` / `external.switch` as the
+    /// grants and `/external` as the route. **Nothing is restarted by a switch**, and for this kind
+    /// nothing *can* be: volucer starts neither FastCGI server, so both pools keep running under
+    /// systemd and a cut-over only changes which socket the next request is sent to.
+    ///
+    /// ```text
+    /// volucer external list              # both sockets, which one is active
+    /// volucer external switch            # every external pair this deployment has
+    /// volucer external switch fpm        # one backend, by name
+    /// ```
+    ///
+    /// The case this exists for is a **PHP version upgrade**: reloading a systemd unit keeps the same
+    /// binary, so the new interpreter has to be a second pool on a second socket.
+    External {
+        #[command(subcommand)]
+        action: UpstreamAction,
+
+        /// The status listener to talk to, when it is not the one in `--config`.
+        #[arg(long = "status-url", global = true)]
+        status_url: Option<String>,
+
+        /// Path to the configuration file, to find the status listener and its grants.
+        #[arg(short, long, global = true)]
+        config: Option<PathBuf>,
+
+        /// Print the server's JSON rather than a summary.
+        #[arg(long, global = true)]
+        json: bool,
+
+        /// How long to wait for the answer, in milliseconds.
+        ///
+        /// The same generous default as `upstream switch`, although a cut-over here cannot boot
+        /// anything: a `reload` command run as part of a roll is what takes the time, and this verb
+        /// does not run one.
         #[arg(long, default_value_t = 45_000, global = true)]
         timeout: u64,
     },
@@ -738,11 +779,66 @@ enum UpstreamAction {
 
         /// How long to wait for the cut-over, in milliseconds.
         ///
-        /// A switch boots the successor and waits for its readiness gate, so the default is the same
+        /// A switch may boot the successor and wait for its readiness gate, so the default is the same
         /// order as a backend's `ready_timeout` rather than a list's.
         #[arg(long)]
         timeout: Option<u64>,
     },
+}
+
+/// Run one `<kind> list` / `<kind> switch`, for either pair kind.
+///
+/// Extracted rather than duplicated because the two `match` arms were identical except for the kind,
+/// and the flag-precedence rules below are the sort of thing that must not be got right twice.
+fn pair_command(
+    kind: volucer_core::config::PairKind,
+    action: UpstreamAction,
+    status_url: Option<String>,
+    config: Option<PathBuf>,
+    json: bool,
+    timeout: u64,
+) -> Result<(), ServerError> {
+    match action {
+        UpstreamAction::List => commands::pairs::pair_list(
+            kind,
+            status_url.as_deref(),
+            config.as_deref(),
+            json,
+            timeout,
+        )
+        .map_err(|err| ServerError::Probe {
+            reason: err.to_string(),
+        }),
+        UpstreamAction::Switch {
+            targets,
+            url,
+            config: action_config,
+            json: action_json,
+            timeout: action_timeout,
+        } => {
+            // The global flags are the fallback and the subcommand's own win, because both are
+            // spellings of one decision and a `--config` written after `switch` reads as the
+            // subcommand's. Resolved here rather than in clap so the rule lives in one place — the
+            // same one `--status-url` and `--config` follow on `cache`.
+            let url = url.or(status_url);
+            let config = action_config.or(config);
+            // `or`, not `max`: a `--timeout` written on the subcommand is a bound the caller asked
+            // for, and `max` would silently discard a value *lower* than the global default — so
+            // `--timeout 500` could never shorten a wait that is exactly the case worth bounding.
+            let timeout = action_timeout.unwrap_or(timeout);
+            commands::pairs::pair_switch(
+                kind,
+                &targets,
+                url.as_deref(),
+                config.as_deref(),
+                json || action_json,
+                timeout,
+            )
+            .map_err(|err| ServerError::Probe {
+                reason: err.to_string(),
+            })
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -858,46 +954,28 @@ fn main() -> ExitCode {
             config,
             json,
             timeout,
-        } => match action {
-            UpstreamAction::List => commands::upstream::upstream_list(
-                status_url.as_deref(),
-                config.as_deref(),
-                json,
-                timeout,
-            )
-            .map_err(|err| ServerError::Probe {
-                reason: err.to_string(),
-            }),
-            UpstreamAction::Switch {
-                targets,
-                url,
-                config: action_config,
-                json: action_json,
-                timeout: action_timeout,
-            } => {
-                // The global flags are the fallback and the subcommand's own win, because both are
-                // spellings of one decision and a `--config` written after `switch` reads as the
-                // subcommand's. Resolved here rather than in clap so the rule lives in one place — the
-                // same one `--status-url` and `--config` follow on `cache`.
-                let url = url.or(status_url);
-                let config = action_config.or(config);
-                // `or`, not `max`: a `--timeout` written on the subcommand is a bound the caller
-                // asked for, and `max` would silently discard a value *lower* than the global
-                // default — so `--timeout 500` could never shorten a wait that is exactly the case
-                // worth bounding.
-                let timeout = action_timeout.unwrap_or(timeout);
-                commands::upstream::upstream_switch(
-                    &targets,
-                    url.as_deref(),
-                    config.as_deref(),
-                    json || action_json,
-                    timeout,
-                )
-                .map_err(|err| ServerError::Probe {
-                    reason: err.to_string(),
-                })
-            }
-        },
+        } => pair_command(
+            volucer_core::config::PairKind::Upstream,
+            action,
+            status_url,
+            config,
+            json,
+            timeout,
+        ),
+        Command::External {
+            action,
+            status_url,
+            config,
+            json,
+            timeout,
+        } => pair_command(
+            volucer_core::config::PairKind::External,
+            action,
+            status_url,
+            config,
+            json,
+            timeout,
+        ),
         Command::Cache {
             action,
             status_url,
@@ -1828,19 +1906,20 @@ impl volucer_http::WorkerControl for PoolControl {
     }
 }
 
-impl volucer_http::UpstreamControl for PoolControl {
-    fn upstreams(&self) -> Vec<volucer_server::UpstreamState> {
-        self.dispatcher.upstream_states()
+impl volucer_http::PairControl for PoolControl {
+    fn pairs(&self, kind: volucer_core::config::PairKind) -> Vec<volucer_server::PairState> {
+        self.dispatcher.pair_states(kind)
     }
 
-    fn switch_upstream(
+    fn switch_pair(
         &self,
+        kind: volucer_core::config::PairKind,
         selector: &volucer_server::RespawnSelector,
     ) -> Vec<volucer_server::RespawnReport> {
-        // Through the dispatcher, so `POST /upstream/switch` and the `upstream` arm of a roll reach one
+        // Through the dispatcher, so `POST /<kind>/switch` and the roll of that backend reach one
         // implementation of a cut-over. A second one here is how the signal and the route came to
         // disagree about a worker sweep once already.
-        self.dispatcher.switch_upstream(selector)
+        self.dispatcher.switch_pair(kind, selector)
     }
 
     fn backend_names(&self) -> Vec<String> {
@@ -1997,14 +2076,14 @@ struct Reloader {
     /// would empty the cache and be a stampede nobody asked for — so the only thing to do with this
     /// handle is compare it against the policy and report a pool nothing will ever fill.
     pools: Arc<volucer_cache::Pools>,
-    /// The upstream-control grant, so `[status] allow` can open or close a cut-over route.
+    /// The pair-control grants, so `[status] allow` can open or close a cut-over route.
     ///
-    /// The **same cell the status listener reads**, for the reason `reset_gate` and `cache_gate` are:
-    /// the listener asks it per request, so a granted switch answers on the very next request rather
+    /// The **same cells the status listener reads**, for the reason `reset_gate` and `cache_gate` are:
+    /// the listener asks them per request, so a granted switch answers on the very next request rather
     /// than at the next restart. The *sides* themselves are restart-only and deliberately not reachable
     /// from here — a reload cannot move a dial target, only the door to the route that moves it, and
     /// `active` is not reloadable for the reason that key's own note gives.
-    upstream_gate: Arc<volucer_http::UpstreamSwitchGate>,
+    pair_gates: Arc<crate::runtime::PairGates>,
 }
 
 /// The three things a running server can be asked to do, as **one** implementation each.
@@ -2426,25 +2505,22 @@ impl Reloader {
             );
         }
 
-        // **The upstream-control surface, sixth and independent of the five above.** `[status] allow`
-        // decides which of the two routes exist, and both directions matter: a granted switch makes
-        // `POST /upstream/switch` answer on the next request, and a withdrawn one makes it a 404 — the
-        // same rail the worker and cache grants follow, and the reason a deployment can close a
+        // **The pair-control surfaces, sixth and independent of the five above.** `[status] allow`
+        // decides which of the routes exist per kind, and both directions matter: a granted switch
+        // makes `POST /<kind>/switch` answer on the next request, and a withdrawn one makes it a 404 —
+        // the same rail the worker and cache grants follow, and the reason a deployment can close a
         // cut-over surface without restarting a serving process.
         //
         // The *sides* are not here and must not be: a side is a process and a client, both of which are
         // restart-only, and `active` is deliberately not reloadable either — see the key's own note.
         // What moves here is only the gate.
-        let granted = match &config.status {
-            Some(status) => upstream_grant(status),
-            None => volucer_http::UpstreamGrant::NONE,
-        };
-        let was = self.upstream_gate.set(granted);
-        if was != granted {
+        for (kind, _) in self.pair_gates.set(config.status.as_ref()) {
+            let granted = self.pair_gates.get(kind).routes();
             tracing::info!(
+                %kind,
                 read = granted.read,
                 switch = granted.switch,
-                "this reload changed the upstream-control surface: {} GET /upstream, {} POST /upstream/switch",
+                "this reload changed the pair-control surface: {} GET /{kind}, {} POST /{kind}/switch",
                 if granted.read { "granted" } else { "removed" },
                 if granted.switch {
                     "granted"

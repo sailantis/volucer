@@ -630,15 +630,10 @@ pub(crate) fn serve(
         &config,
     )));
 
-    // **And one upstream gate**, on the same rule as the two above: the listener and the reloader hold one cell, so
-    // `[status] allow` can open or close a cut-over without restarting. Built here rather than in `start_status` for
-    // the reason `reset_gate` is documented with — two gates would be two answers to one question.
-    let upstream_gate = Arc::new(match &config.status {
-        Some(status) => {
-            volucer_http::UpstreamSwitchGate::open(crate::runtime::upstream_grant(status))
-        }
-        None => volucer_http::UpstreamSwitchGate::closed(),
-    });
+    // **And one pair gate per kind**, on the same rule as the two above: the listener and the reloader hold one cell,
+    // so `[status] allow` can open or close a cut-over without restarting. Built here rather than in `start_status`
+    // for the reason `reset_gate` is documented with — two gates would be two answers to one question.
+    let pair_gates = crate::runtime::PairGates::new(config.status.as_ref());
 
     // The cache stores are handed over as well, because a scrape is the one place they are read: the front-ends
     // write the counters and nothing else publishes them, so a process that did not pass them here would describe
@@ -648,7 +643,7 @@ pub(crate) fn serve(
         &dispatcher,
         &reset_gate,
         &cache_gate,
-        &upstream_gate,
+        &pair_gates,
         &cache_pools,
     )?;
 
@@ -942,7 +937,7 @@ pub(crate) fn serve(
             sendfile: Arc::clone(&sendfile),
             reset_gate,
             cache_gate,
-            upstream_gate,
+            pair_gates: Arc::new(pair_gates),
             pools: Arc::clone(&cache_pools),
         },
         Roller {

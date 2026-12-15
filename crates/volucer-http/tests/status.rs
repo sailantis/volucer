@@ -16,7 +16,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use volucer_core::config::PairKind;
 use volucer_http::status::{Readiness, RunningStatus, StatusServices, WorkerControl, WorkerGrant};
+
+/// A [`StatusServices`] with exactly one pair entry, for the upstream kind.
+///
+/// One helper rather than five `pairs: vec![…]` literals: the entries grew a `PairRoutes` wrapper when
+/// the second kind arrived, and a test that spelled the wrapper out would have to be edited five times
+/// the next time it changes.
+fn pairs_for(
+    control: Option<Arc<dyn volucer_http::PairControl>>,
+    gate: Option<Arc<volucer_http::PairSwitchGate>>,
+) -> Vec<volucer_http::PairRoutes> {
+    vec![volucer_http::PairRoutes {
+        kind: PairKind::Upstream,
+        control,
+        gate,
+    }]
+}
 
 /// One HTTP/1.1 GET, returning the whole response as text.
 ///
@@ -1727,22 +1744,23 @@ fn a_sweep_with_no_pool_is_still_a_404_when_it_is_ungranted() {
     }
 }
 
-/// A fake `UpstreamControl`, so the routes are tested without a dispatcher or a process.
+/// A fake `PairControl`, so the routes are tested without a dispatcher or a process.
 struct FakeUpstream {
-    states: Vec<volucer_server::UpstreamState>,
+    states: Vec<volucer_server::PairState>,
     switched: std::sync::Mutex<Vec<String>>,
 }
 
 impl FakeUpstream {
     fn with(pair: bool) -> Self {
         FakeUpstream {
-            states: vec![volucer_server::UpstreamState {
+            states: vec![volucer_server::PairState {
                 backend: "app".to_string(),
+                kind: volucer_core::config::PairKind::Upstream,
                 pair,
-                active: volucer_core::config::UpstreamSide::Blue,
-                sides: vec![volucer_server::UpstreamSideState {
-                    side: volucer_core::config::UpstreamSide::Blue,
-                    origin: "http://127.0.0.1:3000".to_string(),
+                active: volucer_core::config::PairSide::Blue,
+                sides: vec![volucer_server::PairSideState {
+                    side: volucer_core::config::PairSide::Blue,
+                    address: "http://127.0.0.1:3000".to_string(),
                     active: true,
                     supervised: false,
                     pid: None,
@@ -1755,13 +1773,18 @@ impl FakeUpstream {
     }
 }
 
-impl volucer_http::UpstreamControl for FakeUpstream {
-    fn upstreams(&self) -> Vec<volucer_server::UpstreamState> {
-        self.states.clone()
+impl volucer_http::PairControl for FakeUpstream {
+    fn pairs(&self, kind: PairKind) -> Vec<volucer_server::PairState> {
+        self.states
+            .iter()
+            .filter(|state| state.is(kind))
+            .cloned()
+            .collect()
     }
 
-    fn switch_upstream(
+    fn switch_pair(
         &self,
+        _kind: PairKind,
         _selector: &volucer_server::RespawnSelector,
     ) -> Vec<volucer_server::RespawnReport> {
         self.switched
@@ -1784,14 +1807,18 @@ impl volucer_http::UpstreamControl for FakeUpstream {
 #[test]
 fn the_upstream_routes_are_absent_until_they_are_granted() {
     let control = Arc::new(FakeUpstream::with(true));
-    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
-        volucer_http::UpstreamGrant::NONE,
+    let gate = Arc::new(volucer_http::PairSwitchGate::open(
+        PairKind::Upstream,
+        volucer_http::PairGrant::NONE,
     ));
     let running = RunningStatus::start(
         "127.0.0.1:0",
         StatusServices {
-            upstream: Some(Arc::clone(&control) as Arc<dyn volucer_http::UpstreamControl>),
-            upstream_gate: Some(Arc::clone(&gate)),
+            pairs: pairs_for(
+                Some(Arc::clone(&control) as Arc<dyn volucer_http::PairControl>),
+                Some(Arc::clone(&gate)),
+            ),
+
             ..StatusServices::default()
         },
     )
@@ -1806,14 +1833,14 @@ fn the_upstream_routes_are_absent_until_they_are_granted() {
     }
 
     // Granted, exactly as a reload would.
-    let _ = gate.set(volucer_http::UpstreamGrant::ALL);
+    let _ = gate.set(volucer_http::PairGrant::ALL);
     let (head, body) = get(running.local_addr(), "/upstream");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(body.contains("app"), "the report names the backend: {body}");
     assert!(body.contains("blue"), "and the side that is active: {body}");
 
     // Withdrawn again, which is the direction that lets an operator close a cut-over surface.
-    let _ = gate.set(volucer_http::UpstreamGrant::NONE);
+    let _ = gate.set(volucer_http::PairGrant::NONE);
     let (head, _) = request(running.local_addr(), "POST", "/upstream/switch");
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");
     running.stop();
@@ -1825,8 +1852,9 @@ fn the_upstream_routes_are_absent_until_they_are_granted() {
 #[test]
 fn the_upstream_list_may_be_granted_alone() {
     let control = Arc::new(FakeUpstream::with(true));
-    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
-        volucer_http::UpstreamGrant {
+    let gate = Arc::new(volucer_http::PairSwitchGate::open(
+        PairKind::Upstream,
+        volucer_http::PairGrant {
             read: true,
             switch: false,
         },
@@ -1834,8 +1862,11 @@ fn the_upstream_list_may_be_granted_alone() {
     let running = RunningStatus::start(
         "127.0.0.1:0",
         StatusServices {
-            upstream: Some(Arc::clone(&control) as Arc<dyn volucer_http::UpstreamControl>),
-            upstream_gate: Some(Arc::clone(&gate)),
+            pairs: pairs_for(
+                Some(Arc::clone(&control) as Arc<dyn volucer_http::PairControl>),
+                Some(Arc::clone(&gate)),
+            ),
+
             ..StatusServices::default()
         },
     )
@@ -1860,14 +1891,18 @@ fn the_upstream_list_may_be_granted_alone() {
 #[test]
 fn a_get_on_the_switch_path_is_a_405() {
     let control = Arc::new(FakeUpstream::with(true));
-    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
-        volucer_http::UpstreamGrant::ALL,
+    let gate = Arc::new(volucer_http::PairSwitchGate::open(
+        PairKind::Upstream,
+        volucer_http::PairGrant::ALL,
     ));
     let running = RunningStatus::start(
         "127.0.0.1:0",
         StatusServices {
-            upstream: Some(Arc::clone(&control) as Arc<dyn volucer_http::UpstreamControl>),
-            upstream_gate: Some(Arc::clone(&gate)),
+            pairs: pairs_for(
+                Some(Arc::clone(&control) as Arc<dyn volucer_http::PairControl>),
+                Some(Arc::clone(&gate)),
+            ),
+
             ..StatusServices::default()
         },
     )
@@ -1881,14 +1916,14 @@ fn a_get_on_the_switch_path_is_a_405() {
 /// there is a 404 — "there is nothing to switch" rather than "not granted".
 #[test]
 fn a_granted_upstream_route_with_no_upstream_backend_answers_honestly() {
-    let gate = Arc::new(volucer_http::UpstreamSwitchGate::open(
-        volucer_http::UpstreamGrant::ALL,
+    let gate = Arc::new(volucer_http::PairSwitchGate::open(
+        PairKind::Upstream,
+        volucer_http::PairGrant::ALL,
     ));
     let running = RunningStatus::start(
         "127.0.0.1:0",
         StatusServices {
-            upstream: None,
-            upstream_gate: Some(Arc::clone(&gate)),
+            pairs: pairs_for(None, Some(Arc::clone(&gate))),
             ..StatusServices::default()
         },
     )

@@ -70,9 +70,8 @@ pub use listener::{
 };
 pub use status::{
     AlwaysReady, CacheControl, CacheControlGate, CacheGrant, CacheOutcome, CacheSettings,
-    MetricsSource, PoolCacheControl, Readiness, RunningStatus, StatusServices, StatusShutdown,
-    UpstreamControl, UpstreamGrant, UpstreamSwitchGate, WorkerControl, WorkerGrant,
-    WorkerResetGate,
+    MetricsSource, PairControl, PairGrant, PairRoutes, PairSwitchGate, PoolCacheControl, Readiness,
+    RunningStatus, StatusServices, StatusShutdown, WorkerControl, WorkerGrant, WorkerResetGate,
 };
 pub use tls::{
     CertificateSet, Certs, ServerCertificate, SiteCertificate, SiteCertificatePair, SniResolver,
