@@ -764,6 +764,35 @@ All four are **refused by name beside `driver = "memory"`**, where nothing would
 them — a `url` on a memory pool is a client nobody constructs, and left silent it is an
 operator who believes the cache is in Redis.
 
+#### What the Redis user has to be allowed to run
+
+Volucer connects as whatever user the `url` names, so a restricted ACL user has to be
+granted the commands it actually issues. The list below was derived by running every
+Redis-backed suite under such a user and adding what it refused; the two entries marked
+below are the ones that are not obvious.
+
+```text
++ping +get +set +del +expire +pttl +scan +mget +time      # connections, KV, key reads
++eval +evalsha +script                                     # the driver scripts
++multi +exec +discard +watch +unwatch                      # redis-rs pipelines — see below
++select +echo +client                                      # connection setup
++hget +hset +hdel +hexists +hlen +hgetall +hincrby         # locks and the job's hash
++lpush +rpush +lpop +llen +zadd +zrem +zcount +zrangebyscore
+~volucer:*                                                 # the whole namespace
+```
+
+- **`+multi`/`+exec` are required even for a single command.** `redis-rs` opens a
+  `MULTI`/`EXEC` around several call sites, and without them the failure is not a clean
+  `NOPERM`: `redis-rs` 1.7 underflows computing an error offset and panics with
+  *attempt to subtract with overflow*, so the symptom points at the client rather than at
+  the missing permission.
+- **`+ping` is required, and it is not in most hand-written ACLs.** Every driver pings on
+  connect, so a user without it fails at startup with `NOPERM … 'ping'`.
+
+A user that is meant to hold **only** the cache's epoch needs much less — `~<key_prefix>*`,
+`+get`, `+set`, `+eval`, `+evalsha`, `+script`, `+ping`. The cache keeps its entries in
+memory; the epoch is the single key it reads and writes.
+
 #### What a shared pool does **not** enforce
 
 `max_bytes` and `eviction` describe a heap. On Redis the bound is `maxmemory` and the
