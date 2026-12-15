@@ -516,10 +516,7 @@ impl Config {
         #[cfg(feature = "redis")]
         if let Some(LockConfig::Redis(redis)) = &self.lock {
             validate_redis("lock", &redis.url, redis.pool_size)?;
-            if redis.read_timeout == 0 {
-                // Zero is refused rather than read as "no deadline": a command with no deadline is a
-                // worker that hangs on a Redis that went away, which is the failure this key exists to
-                // bound. An operator who wrote it meant "wait for ever", and that is not on offer.
+            if redis.read_timeout.is_zero() {
                 return Err(Error::Config(
                     "lock.read_timeout is 0, so a lock command would have no deadline and a worker \
                      blocked on it could not be told the outcome; remove the key for the five-second \
@@ -553,7 +550,7 @@ impl Config {
                         &redis.url,
                         redis.pool_size,
                     )?;
-                    if redis.read_timeout == 0 {
+                    if redis.read_timeout.is_zero() {
                         return Err(Error::Config(format!(
                             "[jobs.pipelines.{name}] sets read_timeout = 0, which would make every \
                              command time out the instant it was sent; leave it out for the default"

@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
-#[cfg(any(feature = "redis", feature = "amqp"))]
+// Only the AMQP pipeline takes a `Duration` now: the Redis tables' deadlines became `TimeSpan` with
+// the unit migration, and are passed as `as_duration()`. Gated on `amqp` alone rather than either, so a
+// `redis`-only build does not carry an import it cannot use.
+#[cfg(feature = "amqp")]
 use std::time::Duration;
 
 use volucer_core::config::{
@@ -448,7 +451,7 @@ fn build_locks(config: &Config) -> Result<Option<Arc<dyn volucer_lock::Locks>>> 
             let locks = volucer_lock::RedisLocks::connect(
                 &redis.url,
                 redis.pool_size,
-                std::time::Duration::from_millis(redis.read_timeout),
+                redis.read_timeout.as_duration(),
             )
             .map_err(|err| ServerError::Misconfigured {
                 backend: "lock".to_string(),
@@ -501,7 +504,7 @@ fn build_queues(config: &Config) -> Result<Option<Arc<JobsPlane>>> {
                 let driver = volucer_jobs::RedisDriver::connect(
                     &redis.url,
                     redis.pool_size,
-                    Duration::from_millis(redis.read_timeout),
+                    redis.read_timeout.as_duration(),
                     [name.clone()],
                 )
                 .map_err(|err| ServerError::Misconfigured {
@@ -2681,7 +2684,10 @@ url = "redis://127.0.0.1:6379"
         let LockConfig::Redis(redis) = lock else {
             panic!("the driver is redis");
         };
-        assert_eq!(redis.read_timeout, 5000);
+        assert_eq!(
+            redis.read_timeout,
+            volucer_core::quantity::TimeSpan::from_millis(5000)
+        );
         assert_eq!(
             redis.pool_size, 16,
             "and the pool default is the KV one, written out here because this crate cannot name a \

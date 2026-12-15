@@ -1102,6 +1102,55 @@ pub struct CachePoolPlan {
     pub shards: usize,
     /// The sites whose entries live here, by name, `"<default>"` for `[server]`.
     pub sites: Vec<String>,
+    /// Where a shared driver keeps it, or `None` for a heap.
+    ///
+    /// Carried on the plan rather than resolved again by the store, for the reason the plan exists at
+    /// all: two resolutions of "which server, which prefix" would be two answers, and the one a
+    /// `clear` used would eventually be the wrong one.
+    pub shared: Option<SharedCacheSettings>,
+}
+
+/// Where a shared pool's entries live, and how long its commands may take.
+///
+/// One struct rather than four fields on the plan, so a memory pool cannot carry a half of one — a
+/// store opened against an empty URL is the shape of failure nobody notices until the first miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedCacheSettings {
+    /// The Redis URL. **Carries a credential**, so it is never printed: see [`Self::redacted_url`].
+    pub url: String,
+    /// How many connections to keep.
+    pub pool_size: usize,
+    /// How long one command may take before the lookup fails open.
+    pub read_timeout: TimeSpan,
+    /// The prefix every key of this pool carries, **already including the pool's name**.
+    ///
+    /// Resolved here rather than in the driver so two pools of one deployment cannot be given the same
+    /// prefix by a file that names one for both: the pool's name is appended unconditionally.
+    pub key_prefix: String,
+}
+
+impl SharedCacheSettings {
+    /// The URL with any userinfo removed, for `check`, logs and `config.describe`.
+    ///
+    /// The same rule `RedisKvConfig::url` states: the address is what an operator is checking, and a
+    /// password in a report is a password in a log file, a terminal scrollback and a support ticket.
+    /// A malformed URL is reported as `"redis://<unparseable>"` rather than truncated at an `@` that
+    /// may not be a userinfo separator at all.
+    pub fn redacted_url(&self) -> String {
+        let Some((scheme, rest)) = self.url.split_once("://") else {
+            return "<unparseable>".to_string();
+        };
+        const SCHEMES: [&str; 2] = ["redis", "rediss"];
+        if !SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+            return "<unparseable>".to_string();
+        }
+        match rest.rsplit_once('@') {
+            // The host is everything after the last `@`, which is the only reading that cannot leak a
+            // password containing an `@` of its own.
+            Some((_, host)) => format!("{scheme}://{host}"),
+            None => self.url.clone(),
+        }
+    }
 }
 
 impl CachePoolPlan {
@@ -1147,6 +1196,30 @@ impl CachePools {
                 Some(pool) => pool.resolved_against(cache),
                 None => cache.default_pool(),
             };
+            // **Only a shared driver carries a location, and a shared pool without one is a pool that
+            // cannot be built.** Validation refuses a `driver = "redis"` with no `url`, so the `None`
+            // here is a caller that skipped it: the pool is planned with no location and `serve`
+            // refuses to allocate it, which is louder than a store opened against an empty URL.
+            let shared = if resolved.driver.unwrap_or_default().is_shared() {
+                resolved.url.as_deref().map(|url| SharedCacheSettings {
+                    url: url.to_string(),
+                    pool_size: resolved
+                        .pool_size
+                        .unwrap_or(crate::config::DEFAULT_CACHE_REDIS_POOL_SIZE),
+                    read_timeout: resolved.read_timeout.unwrap_or_default(),
+                    // The pool's name is appended unconditionally, so a file that gives two pools one
+                    // prefix still cannot make them share entries.
+                    key_prefix: format!(
+                        "{}{name}:",
+                        resolved
+                            .key_prefix
+                            .as_deref()
+                            .unwrap_or(crate::config::DEFAULT_CACHE_KEY_PREFIX)
+                    ),
+                })
+            } else {
+                None
+            };
             let mut assigned = Vec::new();
             if name == DEFAULT_POOL_NAME {
                 assigned.push(crate::config::DEFAULT_SITE_KEY.to_string());
@@ -1174,6 +1247,7 @@ impl CachePools {
                 lock_wait: resolved.lock_wait.unwrap_or_default(),
                 shards: shards[index],
                 sites: assigned,
+                shared,
             });
         }
         CachePools { pools }

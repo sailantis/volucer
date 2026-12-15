@@ -177,7 +177,7 @@ driver = "redis"
     let err = with("url = \"redis://127.0.0.1:6379\"\nread_timeout = \"0s\"")
         .expect_err("a zero deadline is a command that can never be resolved");
     let message = err.to_string();
-    assert!(message.contains("lock.read_timeout_ms"), "{message}");
+    assert!(message.contains("lock.read_timeout"), "{message}");
     assert!(
         message.contains("five-second"),
         "and it must quote the default back: {message}"
@@ -203,7 +203,11 @@ url = "redis://127.0.0.1:6379"
     let LockConfig::Redis(redis) = lock else {
         panic!("the driver is redis");
     };
-    assert_eq!(redis.read_timeout, 5000);
+    assert_eq!(
+        redis.read_timeout,
+        TimeSpan::from_millis(5000),
+        "a deadline that drifted would be a stall nobody could predict from the file"
+    );
     assert_eq!(
         redis.pool_size,
         default_redis_pool_size(),

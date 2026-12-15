@@ -514,7 +514,7 @@ fastcgi = "127.0.0.1:9080"
 #
 # [server.cache]
 # enabled = true
-# driver = "memory"              # the only driver; one per process
+# driver = "memory"              # "memory" (this process's heap) or "redis" (--features redis)
 # max_bytes = "256MiB"           # body bytes plus metadata, not the map's own overhead
 # max_object_bytes = "2MiB"      # a larger response is streamed and never committed
 # eviction = "lru"               # or "ttl-first"; what to evict when an entry does not fit
@@ -527,6 +527,22 @@ fastcgi = "127.0.0.1:9080"
 # stale_if_error = "60s"          # serve a stale entry when the origin returns 5xx or cannot be reached
 # allow_static = false           # static files use the filesystem path unless this is on
 # diagnostic = false             # write X-Volucer-Cache (HIT/MISS/STALE/REFRESH/ERROR/UNCACHED)
+#
+# A shared cache, so several Volucer instances hold one working set and one
+# invalidation. Only in a build with `--features redis`; without it the line is a
+# parse error naming the driver it does not have. The four keys below are refused
+# by name beside `driver = "memory"`, where nothing would read them.
+#
+# `max_bytes` and `eviction` are **not** enforced for a redis pool: `maxmemory` and
+# `maxmemory-policy` belong to that server and cover every user of it, so `check`
+# prints the owner and names those two keys as ignored. `max_object_bytes` still
+# applies, because it is checked at admission, before the store is asked.
+#
+# driver = "redis"
+# url = "redis://127.0.0.1:6379/0"   # a password needs rediss://, never redis://
+# pool_size = 16                     # connections; the request path is async, so this bounds concurrency
+# read_timeout = "2s"                # past this the lookup fails open to the origin, never stalls it
+# key_prefix = "volucer:cache:"      # this pool's name is appended, so two pools cannot share keys
 #
 # The hard deny-list, consulted **before any rule** and impossible to loosen from a
 # site: a site's lists are added to these. `Authorization`, any `Cookie` and `Range`

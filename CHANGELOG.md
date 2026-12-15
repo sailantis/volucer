@@ -9,6 +9,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The `redis` cargo feature has not compiled since the unit-value migration.** `52f8d7b` turned
+  every `read_timeout` from a millisecond integer into a `TimeSpan` and updated the default and the
+  accessor, but left five `#[cfg(feature = "redis")]` sites comparing it to `0`
+  (`config/validate.rs` twice, `volucer-server/src/dispatch.rs` twice) and two test assertions
+  comparing it to `5000`. Because the feature is off by default, `cargo test` never saw it — so
+  `cargo build --features redis`, which is what `cargo install volucer --features redis` runs, was
+  broken while the default build stayed green. Fixed, and the same four `&Request` calls in
+  `worker_pool.rs`'s Redis-lock test were corrected to the by-value signature `dispatch` has had.
+  `cargo clippy --workspace --all-targets --features redis -D warnings` is now part of what this
+  change was verified against, which is the check that would have caught it.
+
 - **A `url-prefix` ban of `""` or `"/"` emptied every pool while skipping the confirmation
   `/cache/clear` requires for the same effect.** Both are prefixes of every path, so the route whose
   example bodies all look harmless was the cheapest way to trigger the thundering herd the clear rail
@@ -45,6 +56,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so the advice is "measure both at your own slot count" rather than a default in either direction.
 
 ### Added
+
+- **`driver = "redis"` for the HTTP cache, so several Volucer instances share one working set and
+  one invalidation.** Behind the `redis` cargo feature, like every other driver in this tree: without
+  it `driver = "redis"` is a parse error naming the driver it does not have, rather than a table whose
+  store cannot be built. Four keys sit flat beside `driver` — `url`, `pool_size` (16), `read_timeout`
+  (`"2s"`) and `key_prefix` (`"volucer:cache:"`, with the pool's own name appended so two pools cannot
+  share entries whatever a file says) — and each is **refused by name beside `driver = "memory"`**,
+  where a `url` would be a client nobody constructs.
+
+  The bound is the part that needed a decision rather than a mapping. `max_bytes` and `eviction`
+  describe a heap; on Redis the bound is `maxmemory` and the policy is `maxmemory-policy`, both
+  properties of the *server* and shared with every other user of it. So `volucer check` prints the
+  owner — `bound: by Redis` — and names the keys the file wrote that change nothing, rather than
+  printing a number this process does not enforce. They are reported rather than refused, because one
+  file may name either driver. `max_object_bytes` still applies unchanged, because admission checks it
+  before the store is asked, and so does `lock_wait`, because request collapse is never distributed.
+
+  `check` also prints the address with the userinfo removed and the resolved key prefix, which is what
+  an operator needs to find the keys.
 
 - **Blue/green for an `external` backend, and a `reload` per side.** Two `php-fpm` pools on two
   sockets — `[backends.<n>.blue]` and `[backends.<n>.green]`, each with a `socket` and an optional

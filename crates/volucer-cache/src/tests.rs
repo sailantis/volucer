@@ -34,6 +34,9 @@ fn plan(max_bytes: usize, max_object_bytes: usize, eviction: CacheEviction) -> C
         lock_wait: volucer_core::quantity::TimeSpan::from_secs(1),
         shards: 1,
         sites: vec!["<default>".to_string()],
+        // A heap pool: where a shared one keeps its entries is a driver's business, and every test here
+        // is about the store's own accounting.
+        shared: None,
     }
 }
 

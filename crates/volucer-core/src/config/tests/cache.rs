@@ -949,3 +949,304 @@ diagnostic = true
         "the refusal must name the key and the site: {error}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// The shared driver
+//
+// `driver = "redis"` is a storage choice, and the tests below pin the three things a file can get
+// wrong about one: writing its keys beside a heap driver, naming no server, and expecting a heap's
+// bound to apply. The fourth — that the whole table is refused by a build without the feature — is
+// the `#[cfg]` pair at the end, because it is a property of the *build* rather than of the file.
+// ---------------------------------------------------------------------------------------------
+
+/// A file with the cache on and one `driver` line, plus whatever a case needs.
+#[cfg(feature = "redis")]
+fn shared(tail: &str) -> String {
+    format!(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "redis"
+url = "redis://127.0.0.1:6379"
+{tail}
+"#
+    )
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_shared_pool_carries_its_location_and_its_name_scoped_prefix() {
+    let config = Config::from_toml(&shared("")).expect("the file parses");
+    config.validate().expect("the configuration is valid");
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    let pool = cache
+        .pools()
+        .get(crate::cache::DEFAULT_POOL_NAME)
+        .expect("the default pool is planned");
+
+    assert_eq!(pool.driver, CacheDriver::Redis);
+    assert!(pool.driver.is_shared());
+    let settings = pool
+        .shared
+        .as_ref()
+        .expect("a shared pool carries where it lives");
+    assert_eq!(settings.url, "redis://127.0.0.1:6379");
+    // **The pool's name is appended, whatever the prefix says.** A file that gave two pools one
+    // prefix would otherwise be a file in which two pools share entries, and a purge in one would
+    // remove the other's.
+    assert_eq!(
+        settings.key_prefix,
+        format!("{}default:", crate::config::DEFAULT_CACHE_KEY_PREFIX)
+    );
+    assert_eq!(settings.read_timeout, TimeSpan::from_secs(2));
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn two_shared_pools_cannot_be_given_one_prefix_even_by_a_file_that_names_it_once() {
+    let config = Config::from_toml(&shared(
+        r#"
+[server.cache.pools.assets]
+key_prefix = "shared:"
+"#,
+    ))
+    .expect("the file parses");
+    config.validate().expect("a pool may state a prefix");
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    let assets = cache.pools().get("assets").expect("the pool is planned");
+    let assets = assets.shared.as_ref().expect("it is shared");
+
+    assert_eq!(assets.key_prefix, "shared:assets:");
+    assert!(
+        !assets.key_prefix.starts_with(&format!(
+            "{}default:",
+            crate::config::DEFAULT_CACHE_KEY_PREFIX
+        )),
+        "a pool's own prefix replaces the default rather than nesting inside it"
+    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_redis_key_beside_a_heap_driver_is_refused_because_nothing_would_read_it() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+url = "redis://127.0.0.1:6379"
+"#;
+    let error = refuse(text);
+    assert!(
+        error.contains("url is stated while driver is \"memory\""),
+        "the refusal must name the key and the driver: {error}"
+    );
+    assert!(
+        error.contains("add driver = \"redis\""),
+        "and must name the fix, because the missing driver line is the usual cause: {error}"
+    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_shared_pool_with_no_url_is_refused_rather_than_opened_against_an_empty_one() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "redis"
+"#;
+    let error = refuse(text);
+    assert!(
+        error.contains("no url is stated"),
+        "the refusal must say what is missing: {error}"
+    );
+    // The inheritance hint, because a deployment with several pools states the URL once.
+    assert!(
+        error.contains("state it once on [server.cache]"),
+        "and must name the inheritance that makes one URL enough: {error}"
+    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_pool_that_names_a_different_server_may_do_so_and_inherits_what_it_omits() {
+    let config = Config::from_toml(&shared(
+        r#"
+pool_size = 8
+
+[server.cache.pools.other]
+url = "rediss://10.0.0.2:6380"
+read_timeout = "500ms"
+"#,
+    ))
+    .expect("the file parses");
+    config.validate().expect("two pools may name two servers");
+
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    let other = cache.pools().get("other").expect("the pool is planned");
+    let other = other.shared.as_ref().expect("it is shared");
+    assert_eq!(other.url, "rediss://10.0.0.2:6380");
+    assert_eq!(other.read_timeout, TimeSpan::from_millis(500));
+    // Inherited, because the pool stated no count.
+    assert_eq!(other.pool_size, 8);
+
+    let default = cache
+        .pools()
+        .get(crate::cache::DEFAULT_POOL_NAME)
+        .and_then(|pool| pool.shared.as_ref())
+        .expect("the default pool is shared too");
+    assert_eq!(default.url, "redis://127.0.0.1:6379");
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_shared_bound_is_reported_as_ignored_rather_than_silently_unenforced() {
+    // The bound is stated and legal: `max_bytes` on a shared pool is a key the server owns, so it is
+    // reported rather than refused — an operator may be writing one file that names either driver.
+    let config = Config::from_toml(&shared("max_bytes = \"64MiB\"\neviction = \"lru\""))
+        .expect("the file parses");
+    config.validate().expect("the configuration is valid");
+    let declared = config.server.cache.default_pool();
+    assert_eq!(
+        declared.stated_keys_ignored_by(CacheDriver::Redis),
+        vec!["max_bytes", "eviction"],
+        "both keys describe a heap and neither reaches Redis"
+    );
+    // The same pool under a heap driver enforces them, so nothing is ignored.
+    assert!(declared
+        .stated_keys_ignored_by(CacheDriver::Memory)
+        .is_empty());
+    // And the two that do apply to both drivers are not in the list.
+    assert!(
+        !declared
+            .stated_keys_ignored_by(CacheDriver::Redis)
+            .contains(&"max_object_bytes"),
+        "the object bound is checked at admission, before the store is asked, so it applies unchanged"
+    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_credential_in_a_shared_url_is_never_printed_by_a_report() {
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "redis"
+url = "rediss://user:hunter2@cache.internal:6379/2"
+"#,
+    )
+    .expect("the file parses");
+    config
+        .validate()
+        .expect("a credential over an encrypted connection is legal");
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    let settings = cache
+        .pools()
+        .get(crate::cache::DEFAULT_POOL_NAME)
+        .and_then(|pool| pool.shared.as_ref())
+        .expect("the pool is shared");
+
+    let redacted = settings.redacted_url();
+    assert_eq!(redacted, "rediss://cache.internal:6379/2");
+    assert!(
+        !redacted.contains("hunter2") && !redacted.contains("user"),
+        "a report must carry the address and not the credential: {redacted}"
+    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_password_over_a_plaintext_shared_connection_is_refused_like_every_other_redis_table() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "redis"
+url = "redis://user:hunter2@cache.internal:6379"
+"#;
+    let error = refuse(text);
+    assert!(
+        error.contains("carries a credential"),
+        "the same refusal the KV, lock and jobs tables give: {error}"
+    );
+    assert!(
+        !error.contains("hunter2"),
+        "and it must not repeat the credential it is refusing: {error}"
+    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_zero_pool_size_or_timeout_is_refused_rather_than_becoming_a_cache_that_never_hits() {
+    let size = refuse(&shared("pool_size = 0"));
+    assert!(
+        size.contains("pool_size is 0"),
+        "a pool of no connections can never answer a lookup: {size}"
+    );
+
+    let timeout = refuse(&shared("read_timeout = \"0s\""));
+    assert!(
+        timeout.contains("read_timeout is 0"),
+        "a zero deadline is a command that expires before it is sent: {timeout}"
+    );
+}
+
+/// `driver = "redis"` in a build without the feature is a **parse** error, not a runtime one.
+///
+/// Written as one test with two `cfg` halves because the two answers are one question — "what does a
+/// file naming a feature-gated driver do" — and the answer must differ by the *build* rather than by
+/// the file. A configuration that named `redis` and silently got no store would be worse than either
+/// answer: `check` would pass and every lookup would miss.
+#[test]
+fn a_shared_driver_is_refused_by_a_build_that_cannot_construct_it() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "redis"
+url = "redis://127.0.0.1:6379"
+"#;
+    let parsed = Config::from_toml(text);
+
+    #[cfg(feature = "redis")]
+    {
+        parsed
+            .expect("the feature is compiled in, so this parses")
+            .validate()
+            .expect("and it is a valid configuration");
+    }
+
+    #[cfg(not(feature = "redis"))]
+    {
+        let error = parsed.expect_err("the feature is not compiled in, so this must not parse");
+        let error = error.to_string();
+        // The same assertion the KV table's own test makes, for the same reason: the refusal must say
+        // the driver is *unknown* to this build rather than misspelled, and list what it does have.
+        // Serde's message names both, and the KV, lock and jobs tables rely on that deliberately rather
+        // than hand-writing a fourth version of it.
+        assert!(
+            error.contains("unknown variant `redis`"),
+            "the refusal must name the variant, so an operator knows the driver is absent rather \
+             than misspelled: {error}"
+        );
+        assert!(
+            error.contains("`memory`"),
+            "and list what this build does have: {error}"
+        );
+    }
+}

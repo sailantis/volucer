@@ -2367,7 +2367,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held): Re
         configured.lock = Some(LockConfig::Redis(volucer_core::config::RedisLockConfig {
             url: url.clone(),
             pool_size: 2,
-            read_timeout: 5000,
+            read_timeout: volucer_core::quantity::TimeSpan::from_millis(5000),
         }));
         configured
     };
@@ -2379,7 +2379,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held): Re
 
     let held = json_body(
         &first
-            .dispatch(&get(&format!("/hold?resource={resource}")))
+            .dispatch(get(&format!("/hold?resource={resource}")))
             .expect("the hold is served"),
     );
     assert_eq!(held["acquired"], true, "{held}");
@@ -2391,7 +2391,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held): Re
     // The second server, whose own process has never seen this lock.
     let contended = json_body(
         &second
-            .dispatch(&get(&format!("/contend?resource={resource}")))
+            .dispatch(get(&format!("/contend?resource={resource}")))
             .expect("the contention is served"),
     );
     assert_eq!(
@@ -2407,7 +2407,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held): Re
 
     let released = json_body(
         &first
-            .dispatch(&get(&format!("/release?resource={resource}")))
+            .dispatch(get(&format!("/release?resource={resource}")))
             .expect("the release is served"),
     );
     assert_eq!(released["released"], true, "{released}");
@@ -2416,7 +2416,7 @@ $worker->run(static function (Request $request, Worker $worker) use (&$held): Re
     // than only the first server's copy of it.
     let after = json_body(
         &second
-            .dispatch(&get(&format!("/contend?resource={resource}")))
+            .dispatch(get(&format!("/contend?resource={resource}")))
             .expect("the second contention is served"),
     );
     assert_eq!(

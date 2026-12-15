@@ -736,13 +736,53 @@ instead of load-bearing, and `volucer check` prints it as "by response status".
 ### `[server.cache.pools.<name>]`
 
 A second pool, stating **storage only** and inheriting whatever it omits: `driver`,
-`max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`. A site selects one with
+`url`, `pool_size`, `read_timeout`, `key_prefix`, `max_bytes`, `max_object_bytes`,
+`eviction`, `lock_wait`. A site selects one with
 `[sites.<name>.cache] pool = "<name>"`; a pool no site names is reported by `volucer
 check` as memory nothing will fill. The shard budget is divided across pools, so ten
 pools do not multiply the lock count.
 
 `[server.cache]` **is** the default pool. A deployment cannot declare a pool called
 `default`, because then one name would be two tables.
+
+#### `driver`, and the four keys that come with `redis`
+
+`driver = "memory"` (the default) keeps entries in this process's heap.
+`driver = "redis"` keeps them in a server another process owns, so **several Volucer
+instances share one cache and one invalidation**. It exists only in a build compiled with
+`--features redis`; without it, `driver = "redis"` is a parse error naming the driver it
+does not have.
+
+| Key | Applies to | What it does |
+|---|---|---|
+| `url` | `redis` | `redis://host:port/db` or `rediss://…`. A password over plaintext `redis://` is refused — the same rule every other Redis table in this book follows. `check` prints the address with the userinfo removed. |
+| `pool_size` | `redis` | Connections to keep. Default `16`. A cache lookup is not one-per-worker: the request path is asynchronous, so this bounds concurrency rather than matching a worker count. |
+| `read_timeout` | `redis` | How long one command may take before the lookup **fails open to the origin**. Default `"2s"` — a Redis that cannot answer is a miss, never a stall. |
+| `key_prefix` | `redis` | The prefix this pool's keys carry, default `"volucer:cache:"`. **The pool's own name is appended to it**, so two pools of one deployment cannot share entries whatever the file says. Two deployments sharing a Redis namespace each other with this. |
+
+All four are **refused by name beside `driver = "memory"`**, where nothing would read
+them — a `url` on a memory pool is a client nobody constructs, and left silent it is an
+operator who believes the cache is in Redis.
+
+#### What a shared pool does **not** enforce
+
+`max_bytes` and `eviction` describe a heap. On Redis the bound is `maxmemory` and the
+policy is `maxmemory-policy`, both properties of that **server** and shared with every
+other user of it. `volucer check` therefore prints who owns them and names the keys that
+will not take effect:
+
+```
+pool default: 2 MiB max object, 8 shard(s)
+  driver:          redis
+  storage:         redis://cache.internal:6379/3 (key prefix volucer:cache:default:)
+  bound:           by Redis — maxmemory and maxmemory-policy, over the whole server and shared with every pool naming it
+  IGNORED:         max_bytes, eviction — a shared driver's bound and policy belong to the server, so these keys change nothing
+```
+
+They are reported rather than refused, because one file may name either driver. The two
+bounds that **do** apply unchanged are `max_object_bytes`, which is checked at admission
+before the store is asked, and `lock_wait`, because request collapse is never distributed
+— a miss must not wait on a network round trip to decide whether to ask the origin.
 
 ### `[sites.<name>.cache]`
 
