@@ -1202,6 +1202,28 @@ socket = "unix:/run/php/php-fpm.sock"
 # origin = "http://127.0.0.1:3000"
 #
 # ---------------------------------------------------------------------------
+# A reload: the origin hands over in place, so a roll loses no request.
+#
+# **This does not need a blue/green pair.** One address, one process, one
+# `reload` command -- which is the shape to start with, because blue/green is
+# what you move to when a deploy must also be *reversible*, not the price of a
+# reload. `{pid}` is the process volucer started, so gunicorn's own SIGHUP
+# (`kill -HUP {pid}`), Puma's USR2 (`kill -USR2 {pid}`) and a systemd unit's
+# reload are all expressible. Refused without a `command`: volucer cannot know
+# the pid of a process it did not start.
+#
+# A reload is preferred to every other mechanism below it, and one that exits
+# non-zero *fails the roll* rather than falling through to a restart -- falling
+# through would kill the origin the command had just declined to hand over.
+# ---------------------------------------------------------------------------
+# [backends.node]
+# kind    = "upstream"
+# origin  = "http://127.0.0.1:3000"
+# command = 'gunicorn myapp.wsgi --bind {address}'
+# reload  = "kill -HUP {pid}"
+# reload_timeout = "30s"             # how long it may take before it is killed
+#
+# ---------------------------------------------------------------------------
 # Blue/green: two addresses for one backend, so a deploy moves traffic instead of
 # restarting a process.
 #
@@ -1224,12 +1246,16 @@ socket = "unix:/run/php/php-fpm.sock"
 # reads its address from the environment.
 #
 # A roll then takes the cheapest mechanism the file allows, and logs which:
-#   1. a side naming `reload`  -> run it; the origin hands over in place
-#   2. two sides               -> boot the inactive one, wait for it, flip, stop
-#                                 the old one (a request already in flight to the
-#                                 old side finishes on it)
-#   3. one side + `command`    -> restart it, which loses in-flight requests
-#   4. otherwise               -> report it as unmanaged
+#   1. a `reload` is named   -> run it; the origin hands over in place
+#   2. two sides             -> restart the inactive one, wait for it, flip to
+#                               it, stop the old one
+#   3. one side + `command`  -> restart it, which loses in-flight requests
+#   4. otherwise             -> report it as unmanaged
+#
+# `reload` is stated per side here because a pair's two sides are two
+# processes; a backend-level `reload` beside a pair is refused rather than
+# silently applying to neither. A single-origin backend states it on the
+# backend -- see the block above.
 #
 # A side whose successor cannot boot leaves the active side serving: the deploy
 # fails, the site does not.

@@ -510,6 +510,16 @@ impl Config {
             if !u.env.is_empty() {
                 misplaced.push("env");
             }
+            // **`reload` too, and this one is a footgun rather than tidiness.** A pair's two sides are
+            // two programs, and a backend-level `reload` beside a pair would be a command that
+            // silently applied to neither — an operator would configure it, see a cut-over happen,
+            // and conclude the reload had been tried and failed.
+            if u.reload.is_some() {
+                misplaced.push("reload");
+            }
+            if u.reload_timeout.is_some() {
+                misplaced.push("reload_timeout");
+            }
             if !misplaced.is_empty() {
                 return bad(format!(
                     "sets {} at the backend, but a blue/green pair states them per side; move each \
@@ -521,6 +531,43 @@ impl Config {
         }
 
         if !pair {
+            // A single-origin backend's `reload` follows the same rule a side's does:
+            // `UPSTREAM_PID_PLACEHOLDER` names the process volucer started, so there has to be one.
+            // Refused here rather than left to substitute nothing, which would run `kill -HUP` with
+            // no argument — the failure `ExternalConfig::reload` already refuses for `external`.
+            if let Some(reload) = &u.reload {
+                if reload.trim().is_empty() {
+                    return bad(
+                        "reload is empty; remove the key to let a roll restart the origin, or write \
+                         the command that makes it hand over in place (for example `kill -HUP {pid}`)"
+                            .to_string(),
+                    );
+                }
+                if u.command.is_none() {
+                    return bad(
+                        "names a `reload` command but no `command`, so volucer has no process to \
+                         reload and no pid to name; add the command that starts the origin, or remove \
+                         `reload` to let a roll restart it"
+                            .to_string(),
+                    );
+                }
+                // Checked with a placeholder pid, so the substituted line is validated the way the
+                // roll will build it.
+                if let Some(origin) = u
+                    .origin_of(UpstreamSide::Blue)
+                    .and_then(std::result::Result::ok)
+                {
+                    UpstreamConfig::substitute(reload, &origin, Some(0)).map_err(|reason| {
+                        Error::Config(format!("backends.{name}.reload: {reason}"))
+                    })?;
+                }
+            } else if u.reload_timeout.is_some() {
+                return bad(
+                    "reload_timeout is set but there is no `reload` command for it to bound; add the \
+                     command, or remove the timeout"
+                        .to_string(),
+                );
+            }
             return Ok(());
         }
 

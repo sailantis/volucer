@@ -1505,6 +1505,8 @@ or Ruby.
 | `command` | string | absent | A command to start the origin with. |
 | `working_dir` | path | absent | The origin's working directory. |
 | `env` | table | empty | Extra environment variables for the origin, merged over `[server.env]`. |
+| `reload` | string | absent | A command that makes the origin hand over in place on a roll. `{pid}` is substituted. Refused without `command`. Use `[backends.<n>.blue]`/`green` instead if this backend is a pair. |
+| `reload_timeout` | duration | `30s` | How long `reload` may take before it is killed and reported as failed. Refused without `reload`. |
 | `protocol` | string | absent | `"h2c"` for HTTP/2 over cleartext, with prior knowledge. |
 | `tls` | table | absent | How to reach an HTTPS origin. |
 | `restart` | string | `"on_failure"` | `"never"`, `"on_failure"` or `"always"`. |
@@ -1517,6 +1519,10 @@ or Ruby.
 
 By default, `restart = "on_failure"` restarts processes that exit with an error. A
 successful `SIGTERM` exit is treated as intentional and is not restarted.
+
+`reload` is the cheapest rung of a roll and does **not** need a pair: on a single origin it means
+the origin hands over in place, so nothing in flight is lost. See
+[Deploying](14-DEPLOYING.md#deploying-an-upstream-with-a-reload) for the command for each runtime.
 
 `request_timeout` limits the wait for the response head. `stream_idle_timeout` optionally
 limits the gap between body frames, allowing long-lived streams such as server-sent events.
@@ -1585,8 +1591,10 @@ Refused at startup, each naming the key:
 - Half a pair — `active` would name a side that does not exist.
 - Both sides resolving to one address (including `http://h:80` against `http://h`).
 - `active` with no pair.
-- A backend-level `command`/`working_dir`/`env` inside a pair, which states them per side.
-- `reload` with no `command`, or `reload_timeout` with no `reload`.
+- A backend-level `command`/`working_dir`/`env`/`reload`/`reload_timeout` inside a pair, which
+  states them per side.
+- `reload` with no `command`, or `reload_timeout` with no `reload` — on a single-origin backend
+  and on a side alike.
 
 **Moving traffic** is a route, not a signal — a reload cannot do it, because a side is a process
 and a client and both are built once:

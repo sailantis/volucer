@@ -1379,8 +1379,9 @@ impl Backend {
                             tracing::warn!(
                                 backend = %name,
                                 side = %slots.active(),
-                                "the active side names no `reload` command; a roll of this backend \
-                                 needs one on every side, or no `reload` at all so it can cut over"
+                                "the active {} names no `reload` command; a roll of this backend \
+                                 needs one on every side, or no `reload` at all so it can cut over",
+                                if slots.is_pair() { "side" } else { "origin" }
                             );
                             report.failed.push(0);
                         }

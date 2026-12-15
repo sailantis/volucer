@@ -995,21 +995,27 @@ mechanism the file allows**, and logs which one it chose:
 
 | The file says | A roll… |
 |---|---|
-| a side names `reload` | runs it. The origin hands over in place, so the overlap is the origin's decision — `gunicorn`'s `SIGHUP` and Puma's `USR2` both keep the old master alive until its requests finish |
-| two sides | **cuts over**: restarts the inactive side from the file, waits for it to answer, flips, then stops the old side |
+| `reload` is named | runs it. The origin hands over in place, so the overlap is the origin's decision — `gunicorn`'s `SIGHUP` and Puma's `USR2` both keep the old master alive until its requests finish |
+| two sides, no `reload` | **cuts over**: restarts the inactive side from the file, waits for it to answer, flips, then stops the old side |
 | one side, `command` | restarts it, which loses in-flight requests |
 | one side, no `command` | reports *unmanaged* |
 
-An operator with both a `reload` command and a pair gets the reload. Removing `reload` makes
-the next roll a cut-over, which is the whole of the choice.
+**`reload` does not need a pair.** A single `origin` with a `command` may name one, which is the
+shape to start with: it is what makes a roll lose nothing, and it costs no second address and no
+second process. A pair is what you move to when a deploy must also be *reversible* — a successor
+that boots but misbehaves can be flipped away from, where a reload has already replaced the only
+generation that worked. Declaring both is a good combination: a pair plus a per-side `reload` gets
+in-place hand-over on automated rolls, and `upstream switch` stays available for a manual rollback.
 
-**A roll of a pair restarts the successor, and a switch does not.** The two are one verb apart
-and mean different things: `volucer workers restart` exists to put new code live, so it stops
-the inactive side and starts it again before flipping — flipping to a process that has been up
-since startup would deploy nothing. `volucer upstream switch` is the on-demand lever, and it
-flips to the successor as it is. A deployment that wants both a manual rollback and automated
-rolls gives each side a `reload` command *and* declares the pair: the roll takes the reload,
-and `upstream switch` remains available for an immediate cut-over.
+```toml
+# One origin that hands over in place. No pair, one port, one process.
+[backends.app]
+kind   = "upstream"
+origin = "http://127.0.0.1:3000"
+command = 'gunicorn myapp.wsgi --bind {address}'
+reload  = "kill -HUP {pid}"
+reload_timeout = "30s"
+```
 
 **A successor that cannot boot leaves the active side serving.** Boot, then probe, *then* flip
 — the order `spawn_cgi` already uses, and for the same reason: a typo costs nothing but the

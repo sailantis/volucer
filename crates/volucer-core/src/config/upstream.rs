@@ -155,6 +155,29 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 
+    /// A command that makes the origin hand over in place, for a roll.
+    ///
+    /// **The single-origin spelling of the pair's per-side key**, and the reason it is a backend-wide
+    /// key here rather than a per-side one: a backend with one `origin` has one process, so there is
+    /// nothing for a side table to distinguish. A pair states it per side instead — see
+    /// [`UpstreamSideConfig::reload`] — because its two processes may be different programs.
+    ///
+    /// This makes "a roll does not lose a request" available without paying for a second address and
+    /// a second process, which is the reason it exists: blue/green is what you move to when you need
+    /// the deploy to be reversible, not the price of admission for a reload.
+    ///
+    /// [`UPSTREAM_PID_PLACEHOLDER`] is substituted with the pid volucer started, which is how
+    /// `gunicorn`'s and Puma's own `SIGHUP`/`USR2` hand-overs are named — and it is refused when there
+    /// is no `command`, because volucer cannot know the pid of a process it did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<String>,
+
+    /// How long a `reload` command may take before it is killed and reported as failed.
+    ///
+    /// Refused without a `reload` to bound, the rule every dependent key in this file follows.
+    #[serde(default)]
+    pub reload_timeout: Option<TimeSpan>,
+
     /// When to restart the started process after it exits.
     ///
     /// **An `Option` rather than a defaulted enum, and this is the one place in this struct where
@@ -531,6 +554,8 @@ impl UpstreamConfig {
             command: None,
             working_dir: None,
             env: BTreeMap::new(),
+            reload: None,
+            reload_timeout: None,
             restart: None,
             restart_limit: default_upstream_restart_limit(),
             restart_backoff: default_upstream_restart_backoff(),
@@ -610,11 +635,17 @@ impl UpstreamConfig {
                     command: self.command.clone(),
                     working_dir: self.working_dir.clone(),
                     env: self.env.clone(),
-                    // A single-origin backend has no per-side table to name a reload command, and it
-                    // is not offered one: the pair is what a cut-over needs, and a reload alone is
-                    // what `external`'s key exists for.
-                    reload: None,
-                    reload_timeout,
+                    // **The backend-level keys, used as this one side's.** A single-origin backend
+                    // has no side table to put them in, so the backend's own fields are the side's —
+                    // the same relationship `command`, `working_dir` and `env` already have here.
+                    // Without this a reload would be a pair-only feature, which it is not: the
+                    // mechanism needs a pid and a command, and one process has both.
+                    reload: self.reload.clone(),
+                    reload_timeout: self
+                        .reload_timeout
+                        .filter(|span| !span.is_zero())
+                        .map(TimeSpan::as_duration)
+                        .unwrap_or(reload_timeout),
                 }]
             };
         }

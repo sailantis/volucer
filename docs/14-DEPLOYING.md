@@ -478,6 +478,50 @@ For an `upstream` backend the same step takes the cheapest mechanism the file al
 `reload` command, a blue/green cut-over, or a restart. See
 [Rolling one](02-BACKENDS.md#rolling-one-reload-cut-over-or-restart).
 
+## Deploying an `upstream` with a reload
+
+**Start here.** If the origin can hand over in place, one `reload` command gives you a roll
+that loses no request, with one address and one process. No pair, no second port.
+
+```toml
+[backends.app]
+kind    = "upstream"
+origin  = "http://127.0.0.1:3000"
+command = 'gunicorn myapp.wsgi --bind {address}'
+reload  = "kill -HUP {pid}"      # `{pid}` is the process volucer started
+reload_timeout = "30s"
+```
+
+Then a deploy is:
+
+```bash
+# 1. Put the new code where the origin will pick it up.
+# 2. Roll. The reload runs; the origin's own hand-over decides when the old generation may go.
+volucer workers restart app
+```
+
+`volucer workers restart` needs `workers.restart` in `[status] allow`; `SIGHUP` to the server
+works without a grant but rolls **every** backend, which is rarely what a deploy wants.
+
+The right command for each runtime, because the flag is not portable:
+
+| Runtime | `reload` |
+|---|---|
+| `gunicorn` | `kill -HUP {pid}` — the master re-forks, old workers drain |
+| `puma` | `kill -USR2 {pid}` (or `SIGUSR1` for a phased restart) |
+| `uvicorn` / `granian` | no hand-over; use a blue/green pair instead |
+| Node under a cluster manager | your manager's own verb |
+| Anything managed by systemd | `systemctl reload <unit>` — but then volucer does not own the process, so leave `command` out and let the deployment reload it |
+
+**A reload that exits non-zero is a failed roll**, reported as such — it does not fall through to
+a restart. That matters: falling through would kill the origin the command had just declined to
+hand over, and report success for the operation that failed.
+
+**When the reload is not enough, add the pair.** A reload cannot be undone: once the new
+generation is live and misbehaving, the previous one is gone. A pair keeps both running, so
+`volucer upstream switch` is a rollback. The two compose — declare the pair *and* a per-side
+`reload`, and automated rolls hand over in place while a manual cut-over remains available.
+
 ## Deploying a blue/green `upstream`
 
 Two addresses for one backend, so the code moves and the listener does not. The container image

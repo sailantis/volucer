@@ -46,6 +46,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`reload` on a plain `upstream`, with no blue/green pair.** The key was per-side, so an origin
+  could only hand over in place if you paid for a second address and a second process — which
+  conflated two things: blue/green is what makes a deploy *reversible*, and a reload is what makes it
+  lose nothing. `[backends.<n>]` now takes `reload` and `reload_timeout` directly, refused without a
+  `command` (there would be no pid to name) and refused beside a pair (whose two sides are two
+  processes and state it per side). A backend-level `reload` beside a pair used to be a parse error
+  and is now a refusal that names the per-side spelling.
+
 - **Blue/green for an `upstream` backend, and a `reload` command for each side.** One backend can now
   own two addresses — `[backends.<n>.blue]` and `[backends.<n>.green]`, each with its own `origin` and
   optional `command` — so a deploy moves traffic between two live processes instead of restarting one.

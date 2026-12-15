@@ -1878,4 +1878,77 @@ origin = "http://127.0.0.1:3000"
         assert!(err.contains("exited with"), "{err}");
         slots.shutdown();
     }
+
+    #[test]
+    fn a_single_origin_with_a_reload_command_prefers_it_to_a_restart() {
+        // **The plain-reload shape, end to end.** The mechanism is side-agnostic — a pid and a command
+        // — so one origin has everything a pair's side has. Asserted through the pid, because that is
+        // what distinguishes "the origin handed over in place" from "the origin was killed and
+        // restarted": a reload must leave the process it was told to signal untouched.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let port = free_port();
+        let mut config = UpstreamConfig::new(format!("http://127.0.0.1:{port}"));
+        config.command = Some(listener_command(interpreter, port));
+        // The reload only *reports* that it ran; the process it would signal is the supervisor's, and
+        // this test asserts it is not replaced. `exit 0` is the universal success spelling.
+        config.reload = Some(if cfg!(windows) {
+            "cmd /C exit 0".to_string()
+        } else {
+            "sh -c \"exit 0\"".to_string()
+        });
+
+        let mut slots = UpstreamSlots::start("app", &config).expect("the origin starts");
+        let pid = slots
+            .pid_of(UpstreamSide::Blue)
+            .expect("a supervised single origin has a pid");
+
+        assert!(!slots.is_pair(), "and this is the plain shape");
+        assert!(slots.reloads(), "so the roll ladder sees a reload");
+
+        assert!(slots.reload_active().expect("the command runs"));
+        // **The whole point**: the reload did not restart the process. A `restart_active` here would
+        // give a different pid and lose whatever was in flight.
+        assert_eq!(
+            slots.pid_of(UpstreamSide::Blue),
+            Some(pid),
+            "a reload hands over in place, so the process is the same one"
+        );
+        assert_eq!(slots.active(), UpstreamSide::Blue);
+        slots.shutdown();
+    }
+
+    #[test]
+    fn a_single_origin_reload_failure_is_reported_rather_than_falling_through_to_a_restart() {
+        // A reload that exits non-zero did not happen. Falling through to a restart would be worse
+        // than the failure: it would kill the origin the operator's command had just declined to
+        // hand over, and report success for the thing that failed.
+        let Some(interpreter) = python() else {
+            eprintln!("skipping: no python binary on PATH");
+            return;
+        };
+        let port = free_port();
+        let mut config = UpstreamConfig::new(format!("http://127.0.0.1:{port}"));
+        config.command = Some(listener_command(interpreter, port));
+        config.reload = Some(if cfg!(windows) {
+            "cmd /C exit 1".to_string()
+        } else {
+            "sh -c \"exit 1\"".to_string()
+        });
+
+        let mut slots = UpstreamSlots::start("app", &config).expect("the origin starts");
+        let pid = slots.pid_of(UpstreamSide::Blue).expect("a pid");
+        let err = slots
+            .reload_active()
+            .expect_err("a reload that exits non-zero did not happen");
+        assert!(err.contains("exited with"), "{err}");
+        assert_eq!(
+            slots.pid_of(UpstreamSide::Blue),
+            Some(pid),
+            "and the origin is still the one it was, not a replacement"
+        );
+        slots.shutdown();
+    }
 }

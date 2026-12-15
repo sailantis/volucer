@@ -712,6 +712,30 @@ pub(crate) fn check(
                 println!(
                     "      blue/green:        no pair, but `active` is set — this has no effect"
                 );
+            } else if upstream.reload.is_some() {
+                // A single origin with a hand-over command: the one thing about this backend that a
+                // `reload` report would otherwise not mention, because there is no side loop to print
+                // it in. The template is printed as written because there is no process yet.
+                let reload = upstream.reload.as_deref().unwrap_or_default();
+                let timeout = upstream
+                    .reload_timeout
+                    .filter(|span| !span.is_zero())
+                    .map(|span| span.as_millis())
+                    .unwrap_or_else(|| {
+                        volucer_core::config::UpstreamSideConfig::default_reload_timeout()
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(u64::MAX)
+                    });
+                println!(
+                    "      reload:            {reload} (bounded by {timeout} ms; a roll runs this \
+                     instead of restarting the origin{})",
+                    if reload.contains(volucer_core::config::UPSTREAM_PID_PLACEHOLDER) {
+                        ", with `{pid}` replaced by the process it starts"
+                    } else {
+                        ""
+                    }
+                );
             }
         }
         // Concurrency, because it is the first thing an operator tunes and the one place where

@@ -117,14 +117,19 @@ What each backend kind does:
 | `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
 | `attach` (no `command`) | does nothing — the master is somebody else's; reported as *unmanaged*      |
 | `external` (php-fpm) | runs the backend's `reload` command if the file names one; otherwise nothing — reported as *unmanaged* |
-| `upstream` (side with `reload`) | runs that command; the origin hands over in place, in-flight requests are the origin's to drain |
-| `upstream` (blue/green pair) | boots the inactive side, waits for it to answer, flips the dial target, then stops the old side — a request already in flight to the old side finishes on it |
+| `upstream` (`reload` named) | runs that command; the origin hands over in place, in-flight requests are the origin's to drain |
+| `upstream` (blue/green pair) | restarts the inactive side, waits for it to answer, flips the dial target, then stops the old side |
 | `upstream` (one side, `command`) | restarts the origin; in-flight requests are lost |
 | `upstream` (no `command`) | does nothing — the process is somebody else's; reported as *unmanaged*  |
 
 An `upstream` backend takes the **cheapest** mechanism the file allows, in that order, and logs
 which one ran. An operator with both a `reload` command and a pair gets the reload; removing
 `reload` makes the next roll a cut-over.
+
+**`reload` does not require a pair.** A single `origin` with a `command` names it on the backend,
+and a pair names it per side; either way it is preferred to a restart, so a deployment can get a
+zero-loss roll without a second address or a second process. See
+[Deploying an upstream with a reload](14-DEPLOYING.md#deploying-an-upstream-with-a-reload).
 
 **`spawn_cgi` keeps the slot address available during a roll.** Because `php-cgi` cannot share
 a socket, its successor gets a versioned address (for example, `cgi.0.g1.sock`). The old
@@ -137,9 +142,7 @@ as _unmanaged_. A supervised `attach` pool reports each re-dialed slot as `repla
 `stale`. See [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
 A supervised `upstream` origin is restarted only when it has neither a `reload` command nor a
 pair; `volucer` announces which mechanism it chose and, for a restart, that in-flight requests
-will be lost.
-
-### Cutting an `upstream` pair over
+will be lost.### Cutting an `upstream` pair over
 
 A blue/green pair moves traffic without restarting anything, and the lever is a route rather
 than a signal — `SIGHUP` cannot do it, because a side is a process and a client and both are

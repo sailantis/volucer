@@ -1400,3 +1400,89 @@ fn the_supervisor_keys_are_inherited_by_both_sides_of_a_pair() {
     assert_eq!(upstream.restart_policy(), UpstreamRestart::Always);
     assert_eq!(upstream.restart_limit, 4);
 }
+
+#[test]
+fn a_single_origin_may_name_a_reload_command() {
+    // **The plain-reload shape, which is the one an operator reaches for first.** A pair is what a
+    // reversible deploy needs; a reload should not be the price of admission for it. The mechanism —
+    // a pid and a command — needs neither a second address nor a second process.
+    let text = upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\n\
+         command = \"gunicorn myapp.wsgi --bind {address}\"\n\
+         reload = \"kill -HUP {pid}\"\n\
+         reload_timeout = \"10s\"",
+    );
+    let config = Config::from_toml(&text).expect("a single origin may name a reload");
+    config.validate().expect("validates");
+
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("upstream")
+    };
+    assert!(!upstream.is_pair(), "and it is still a single origin");
+    assert_eq!(upstream.reload.as_deref(), Some("kill -HUP {pid}"));
+
+    // The backend's keys are the one side's, which is what makes the roll ladder see it.
+    let sides = upstream.sides();
+    assert_eq!(sides.len(), 1);
+    assert!(
+        sides[0].reloads(),
+        "so a roll prefers the reload to a restart"
+    );
+    assert_eq!(sides[0].reload.as_deref(), Some("kill -HUP {pid}"));
+    assert_eq!(sides[0].reload_timeout, Duration::from_secs(10));
+
+    // And the reload is substituted the same way a pair's side is.
+    let origin = upstream
+        .origin_of(UpstreamSide::Blue)
+        .expect("the one side exists")
+        .expect("and parses");
+    assert_eq!(
+        sides[0].reload_with(&origin, 4242).expect("substitutes"),
+        Some("kill -HUP 4242".to_string())
+    );
+}
+
+#[test]
+fn a_single_origin_reload_without_a_command_is_refused() {
+    // `{pid}` names the process volucer started, and an unsupervised origin has none. Substituting
+    // nothing would run `kill -HUP` with no argument against whatever the shell picked.
+    let text = upstream_config("origin = \"http://127.0.0.1:3000\"\nreload = \"kill -HUP {pid}\"");
+    let message = Config::from_toml(&text)
+        .expect("parses")
+        .validate()
+        .expect_err("a reload needs a process to reload")
+        .to_string();
+    assert!(message.contains("no process to reload"), "{message}");
+}
+
+#[test]
+fn a_reload_timeout_without_a_reload_is_refused_on_a_single_origin() {
+    let text = upstream_config(
+        "origin = \"http://127.0.0.1:3000\"\ncommand = \"node server.js --port {port}\"\n\
+         reload_timeout = \"10s\"",
+    );
+    let message = Config::from_toml(&text)
+        .expect("parses")
+        .validate()
+        .expect_err("a timeout with nothing to bound")
+        .to_string();
+    assert!(message.contains("no `reload` command"), "{message}");
+}
+
+#[test]
+fn a_backend_level_reload_beside_a_pair_is_refused_because_it_could_not_apply() {
+    // A pair's two sides are two processes. A backend-level `reload` would silently apply to neither,
+    // and the operator would see a cut-over and conclude the reload had been tried and failed.
+    let text = pair_config(
+        "active = \"blue\"\nreload = \"kill -HUP {pid}\"",
+        "origin = \"http://127.0.0.1:3000\"\ncommand = \"node a.js --port {port}\"",
+        "origin = \"http://127.0.0.1:3001\"\ncommand = \"node b.js --port {port}\"",
+    );
+    let message = Config::from_toml(&text)
+        .expect("parses")
+        .validate()
+        .expect_err("a pair states reload per side")
+        .to_string();
+    assert!(message.contains("reload"), "{message}");
+    assert!(message.contains("per side"), "{message}");
+}
