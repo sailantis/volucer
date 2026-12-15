@@ -87,6 +87,9 @@ futures-util = { version = "0.3", optional = true }
 # everyone — would ship a pre-1.0 protocol stack to every existing user because one of them might
 # want it.
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:futures-util", "volucer-core/http3"]
+# The shared cache epoch: one `GET` per `epoch_refresh`, and the refusal that keeps `epoch = "shared"` from
+# parsing in a build that cannot read a counter. Named here because the request path is what performs the read.
+redis = ["volucer-cache/redis"]
 
 [dev-dependencies]
 # The skip gate. Shared rather than copied: VOLUCER_E2E=1 has to mean the same thing in every

@@ -94,6 +94,7 @@ impl Config {
 
         self.validate_cache_pools()?;
         self.validate_cache_shared()?;
+        self.validate_cache_epoch()?;
 
         // Every site's cache, resolved and compiled. This is one pass over the rule lists of the
         // deployment and of every site, and it is the place a bad selector, an empty name or an
@@ -175,7 +176,6 @@ impl Config {
             if !driver.is_shared() {
                 continue;
             }
-
             let Some(url) = pool.url.as_deref() else {
                 return Err(Error::Config(format!(
                     "{label}.driver is \"redis\" but no url is stated, so there is nothing to connect \
@@ -225,6 +225,57 @@ impl Config {
         Ok(())
     }
 
+    /// The shared-epoch rules: what it needs, and why a zero refresh would defeat the point.
+    ///
+    /// Three refusals, each of which would otherwise be a deployment that believes its purges are shared:
+    ///
+    /// - `epoch = "shared"` in a build with no `redis` feature cannot read a counter at all;
+    /// - `epoch = "shared"` with no `driver = "redis"` pool has no server to read it from;
+    /// - `epoch_refresh = "0s"` would put a round trip on every hit, which is the cost this design exists to
+    ///   avoid — and a *silently* slow cache is worse than a refused one.
+    ///
+    /// A `shared` epoch does **not** require entries in Redis, and that asymmetry is the point: the counter is
+    /// shared, the bytes are not.
+    fn validate_cache_epoch(&self) -> Result<()> {
+        let cache = &self.server.cache;
+        let epoch = cache.purge.epoch;
+
+        if !epoch.is_shared() {
+            return Ok(());
+        }
+
+        #[cfg(not(feature = "redis"))]
+        return Err(Error::Config(
+            "server.cache.purge.epoch is \"shared\", which needs the Redis client this build does not have; \
+             rebuild with --features redis, or set epoch = \"local\" and purge every instance"
+                .to_string(),
+        ));
+
+        #[cfg(feature = "redis")]
+        {
+            let has_shared_pool = cache.driver.is_shared()
+                || cache
+                    .pools
+                    .values()
+                    .any(|pool| pool.driver.unwrap_or(cache.driver).is_shared());
+            if !has_shared_pool {
+                return Err(Error::Config(
+                    "server.cache.purge.epoch is \"shared\" but no pool has driver = \"redis\", so there is \
+                     no server to read the counter from; set a pool's driver, or set epoch = \"local\""
+                        .to_string(),
+                ));
+            }
+            if cache.purge.epoch_refresh.is_zero() {
+                return Err(Error::Config(
+                    "server.cache.purge.epoch_refresh is \"0s\", which would read the shared counter on every \
+                     cache hit — a network round trip in front of every served byte. Use a value such as \
+                     \"1s\", which is the visibility window a purge costs"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
     /// The pool table: names, bounds and the shard budget.
     fn validate_cache_pools(&self) -> Result<()> {
         let cache = &self.server.cache;

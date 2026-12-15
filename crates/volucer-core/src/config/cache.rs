@@ -646,12 +646,26 @@ pub struct CachePurgeConfig {
     #[serde(default)]
     pub soft_purge: bool,
 
-    /// How an invalidation reaches other processes.
+    /// Whether an invalidation reaches only this process or every instance.
     ///
-    /// `immediate` is the only value that exists, and it is honest rather than narrow: one process
-    /// has nothing to propagate to, and two processes do not share invalidation yet.
+    /// **`local` is the default and answers exactly**, because every purge this process can see also left a
+    /// record here. `shared` makes the counter one key for the fleet, so a purge in one instance is seen by the
+    /// others — and the lookup then also compares an entry's stamp against that counter, which over-invalidates
+    /// rather than risking an entry a peer's purge named.
+    ///
+    /// A `shared` epoch needs the `redis` cargo feature and a `driver = "redis"` pool to reach, but it does
+    /// **not** put entries in Redis: the hit path never touches the network.
     #[serde(default)]
-    pub propagation: CachePropagation,
+    pub epoch: CacheEpoch,
+
+    /// How often a shared epoch is refreshed from the server.
+    ///
+    /// **This is the visibility window, and it is not zero.** A purge in another instance is noticed when this
+    /// process next reads the counter, so a `"1s"` value means up to a second of a peer serving what was just
+    /// invalidated. `"0s"` is refused rather than accepted, because it would put a network round trip on every
+    /// hit — the one thing this design exists to avoid.
+    #[serde(default = "default_cache_epoch_refresh")]
+    pub epoch_refresh: TimeSpan,
 }
 
 impl Default for CachePurgeConfig {
@@ -659,27 +673,47 @@ impl Default for CachePurgeConfig {
         CachePurgeConfig {
             enable_tags: false,
             soft_purge: false,
-            propagation: CachePropagation::Immediate,
+            epoch: CacheEpoch::Local,
+            epoch_refresh: default_cache_epoch_refresh(),
         }
     }
 }
 
-/// How an invalidation reaches other processes.
+/// Where a cache's invalidation epoch lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CachePropagation {
-    /// Applied in this process before the operation answers.
+pub enum CacheEpoch {
+    /// This process's own counter. Correct for one node, and the default.
     #[default]
-    Immediate,
+    Local,
+    /// One counter for the fleet, read from the pool's Redis.
+    ///
+    /// Behind the `redis` cargo feature in effect rather than in name: `validate` refuses it in a build that
+    /// cannot read the counter, because the alternative is a deployment that believes its purges are shared.
+    Shared,
 }
 
-impl CachePropagation {
+impl CacheEpoch {
     /// The value's name, as it is written in configuration.
     pub fn as_str(self) -> &'static str {
         match self {
-            CachePropagation::Immediate => "immediate",
+            CacheEpoch::Local => "local",
+            CacheEpoch::Shared => "shared",
         }
     }
+
+    /// Whether a purge reaches other processes.
+    pub fn is_shared(self) -> bool {
+        matches!(self, CacheEpoch::Shared)
+    }
+}
+
+/// How often a shared epoch is refreshed.
+///
+/// One second: fast enough that an operator who purges and then loads the page sees the new answer, slow
+/// enough that a busy pool reads the counter once per thousand requests rather than once per request.
+fn default_cache_epoch_refresh() -> TimeSpan {
+    TimeSpan::from_secs(1)
 }
 
 /// One ordered cache rule: its selectors, and the policy it applies to what they select.

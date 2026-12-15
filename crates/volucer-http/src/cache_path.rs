@@ -533,6 +533,14 @@ pub(crate) async fn lookup<'a>(
     let Some(store) = pools.for_site(site).cloned() else {
         return Decision::uncached();
     };
+    // **The shared epoch, refreshed before the store is asked.** With a local epoch this is one `Option` check;
+    // with a shared one it is a comparison against `epoch_refresh` and, at most once per interval, one small
+    // read. Doing it here rather than inside the store is what keeps the store synchronous and its tests free
+    // of a runtime — and it means the value is current for the lookup below, which is the only reader of it on
+    // this path.
+    pools
+        .refresh_epoch(&policy_source.pool, std::time::Instant::now())
+        .await;
 
     let key_request = KeyRequest {
         site,

@@ -1116,6 +1116,11 @@ pub struct CachePoolPlan {
     /// here, so a lookup must also compare the entry's stamp against the global counter — over-invalidating
     /// rather than risking serving a copy somebody asked to forget.
     pub shared_epoch: bool,
+    /// How often a shared epoch is re-read, and therefore the window a purge takes to be visible here.
+    ///
+    /// Carried on the plan rather than read per request, so the request path compares two numbers instead of
+    /// consulting a configuration.
+    pub epoch_refresh: TimeSpan,
 }
 
 /// Where a shared pool's entries live, and how long its commands may take.
@@ -1256,9 +1261,11 @@ impl CachePools {
                 shards: shards[index],
                 sites: assigned,
                 shared,
-                // **A cache with no shared epoch answers exactly**, because every purge it can see left a
-                // record here. This is the default and the only behaviour before phase 6.
-                shared_epoch: false,
+                // **A local epoch answers exactly**, because every purge it can see left a record here.
+                // A shared one also compares against the fleet counter, which is what catches a purge another
+                // instance performed — at the cost of over-invalidating rather than under-.
+                shared_epoch: cache.purge.epoch.is_shared(),
+                epoch_refresh: cache.purge.epoch_refresh,
             });
         }
         CachePools { pools }

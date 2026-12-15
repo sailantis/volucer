@@ -35,6 +35,8 @@
 #![forbid(unsafe_code)]
 
 pub mod collapse;
+#[cfg(feature = "redis")]
+pub mod epoch;
 pub mod freshness;
 pub mod key;
 pub mod metrics;
@@ -43,6 +45,8 @@ pub mod store;
 pub(crate) mod value;
 
 pub use collapse::{Collapse, Flight, Waited};
+#[cfg(feature = "redis")]
+pub use epoch::EpochReader;
 pub use freshness::{age_value, Entry, EntryTiming, Freshness, StaleCause};
 pub use key::{hex, KeyRequest, MethodClass, PrimaryKey, UrlParts, UrlSelector, VariantKey};
 pub use metrics::Result;

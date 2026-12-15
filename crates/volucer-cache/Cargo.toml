@@ -33,3 +33,19 @@ tracing.workspace = true
 # socket, a file or a task, so `rt` is deliberately absent — a store that could spawn would be a store that
 # could decide something on its own.
 tokio = { version = "1", features = ["sync", "time"] }
+# The shared epoch's client, and the driver that would need one. Behind the feature for the reason
+# `volucer-kv`, `volucer-lock` and `volucer-jobs` all give: a deployment with no shared epoch links no client,
+# and a build without the feature refuses `epoch = "shared"` by name rather than starting a reader it cannot
+# make.
+#
+# **`tokio-comp` and not `script`.** The epoch is one `GET` and one `SET` — single commands, atomic by
+# construction — so nothing here needs Lua, and the five scripts in `volucer-lock` and `volucer-jobs` stay the
+# only ones in the tree. `connection-manager` reconnects a dropped socket, which is the difference between a
+# server restart being a blip and being a purge that never propagated.
+redis = { workspace = true, features = ["tokio-comp", "connection-manager"], optional = true }
+
+[features]
+default = []
+# The shared epoch. Carried up through `volucer`'s own feature, exactly as the KV, lock and jobs drivers are, so
+# `cargo install volucer --features redis` turns on every Redis-backed table at once.
+redis = ["dep:redis"]

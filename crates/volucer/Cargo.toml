@@ -64,7 +64,7 @@ default = []
 # `cargo install volucer --features redis` produces a server that can serve a `[kv.*]` table naming
 # Redis — and without it, `volucer check` refuses that table by name instead of starting a server whose
 # every `kv.*` call would fail. The feature carries the driver crates up through the tree.
-redis = ["volucer-server/redis", "volucer-core/redis"]
+redis = ["volucer-server/redis", "volucer-core/redis", "volucer-cache/redis", "volucer-http/redis"]
 # The AMQP job driver, following the `redis` precedent exactly: the feature carries the driver up through
 # the tree, so `cargo install volucer --features amqp` produces a server that can serve a
 # `[jobs.pipelines.<name>]` table naming `amqp` — and without it, `volucer check` refuses that table by

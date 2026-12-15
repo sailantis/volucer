@@ -1547,6 +1547,22 @@ pub(crate) fn check(
                 "hard — the entry is removed, so the next request is a miss"
             }
         );
+        // **Where an invalidation reaches, printed because it is the one cache setting an operator cannot see
+        // from a hit ratio.** A `local` epoch is correct for one node and silently narrow for two, and the
+        // difference only shows up as a page that came back — so the window is stated beside it.
+        println!(
+            "      invalidation:    {}",
+            if config.server.cache.purge.epoch.is_shared() {
+                format!(
+                    "shared — a purge reaches every instance within {} (entries stay in this process)",
+                    config.server.cache.purge.epoch_refresh
+                )
+            } else {
+                "local — a purge reaches this process only; purge every instance, or set \
+                 [server.cache.purge] epoch = \"shared\""
+                    .to_string()
+            }
+        );
         let mut key = Vec::new();
         key.push(if policy.key.include_host {
             "host"

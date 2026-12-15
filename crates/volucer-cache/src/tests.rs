@@ -39,6 +39,7 @@ fn plan(max_bytes: usize, max_object_bytes: usize, eviction: CacheEviction) -> C
         shared: None,
         // Local, so a lookup's purge check is exact and an unrelated purge does not disturb a sibling.
         shared_epoch: false,
+        epoch_refresh: volucer_core::quantity::TimeSpan::from_secs(1),
     }
 }
 

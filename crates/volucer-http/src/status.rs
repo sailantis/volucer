@@ -724,6 +724,29 @@ pub trait CacheControl: Send + Sync {
     /// **Only this namespace**, never `volucer-kv`: the two are different stores with different lifetimes, and a
     /// `cache.ban` grant is not authority over an application's sessions.
     fn clear(&self) -> CacheOutcome;
+
+    /// Publish the epoch an operation produced, so a fleet sees it before the answer is sent.
+    ///
+    /// **The reason this is on the trait rather than in the driver**, and asynchronous where every other method
+    /// here is not: with a local epoch there is nothing to do and this returns immediately, while a shared one
+    /// has to reach the server — and the answer `"synchronous"` is only honest if it has. A failure is reported
+    /// rather than swallowed, because a purge one instance applied and no peer heard of is the failure a shared
+    /// epoch exists to prevent.
+    ///
+    /// A boxed future rather than `impl Future`, because this trait is used as `dyn CacheControl` and `impl Trait`
+    /// in a return position is not dyn-compatible. One allocation per invalidation, on a route that already reads a
+    /// JSON body, is not the cost worth optimising.
+    ///
+    /// The default does nothing, which is what a test double and a local deployment both want.
+    fn publish<'a>(
+        &'a self,
+        outcome: &'a CacheOutcome,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    > {
+        let _ = outcome;
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// What one invalidation did, as the routes and the CLI report it.
@@ -851,6 +874,24 @@ impl CacheControl for PoolCacheControl {
             matched,
             generation,
         }
+    }
+
+    fn publish<'a>(
+        &'a self,
+        outcome: &'a CacheOutcome,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            // **Every pool is told, and the first failure is the answer.** A purge names a URL rather than a pool,
+            // so the operation reached all of them; a fleet whose peers only hear about some is the failure this
+            // exists to prevent. The first failure is reported rather than collected, because one message naming
+            // the server is what an operator can act on.
+            for (pool, _) in self.pools.iter() {
+                self.pools.publish_epoch(pool, outcome.generation).await?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1003,6 +1044,9 @@ async fn cache_route(
                     ))
                 }
             };
+            if let Err(reason) = control.publish(&outcome).await {
+                return Some(fleet_unreachable(&reason));
+            }
             Some(json(
                 StatusCode::OK,
                 &outcome.describe(
@@ -1782,6 +1826,23 @@ fn bad_request(reason: &str) -> Response<Full<Bytes>> {
     json(
         StatusCode::BAD_REQUEST,
         &serde_json::json!({ "error": reason }),
+    )
+}
+
+/// `502` for a mutation this process applied but could not tell the fleet about.
+///
+/// **Not a `500`, and not a `200` with a warning.** The operation did happen here, so it is not this server's
+/// failure to perform; it also did not reach the other instances, so a caller that treats it as done will see
+/// the purged page again from a peer. `502` is the honest shape of "a dependency this needed was unreachable",
+/// and it is the only status a deploy script will actually check for.
+fn fleet_unreachable(reason: &str) -> Response<Full<Bytes>> {
+    json(
+        StatusCode::BAD_GATEWAY,
+        &serde_json::json!({
+            "error": reason,
+            "applied": "in this process only",
+            "retry": "the operation is idempotent: send it again once the epoch's server answers",
+        }),
     )
 }
 

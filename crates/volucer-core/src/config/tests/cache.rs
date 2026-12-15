@@ -1250,3 +1250,181 @@ url = "redis://127.0.0.1:6379"
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The shared invalidation epoch
+//
+// `epoch = "shared"` makes a purge reach every instance, and it is the *only* thing that crosses a
+// process boundary: entries stay local, so the hit path never touches a network. Three refusals guard
+// it, and each would otherwise be a deployment that believes its purges are fleet-wide.
+// ---------------------------------------------------------------------------------------------
+
+/// A file with the cache on, a shared pool, and the epoch stated.
+#[cfg(feature = "redis")]
+fn shared_epoch(tail: &str) -> String {
+    format!(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "redis"
+url = "redis://127.0.0.1:6379"
+
+[server.cache.purge]
+epoch = "shared"
+{tail}
+"#
+    )
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_shared_epoch_is_carried_to_the_plan_with_its_refresh_window() {
+    let config =
+        Config::from_toml(&shared_epoch("epoch_refresh = \"250ms\"")).expect("the file parses");
+    config
+        .validate()
+        .expect("a shared epoch beside a shared pool is valid");
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    let pool = cache
+        .pools()
+        .get(crate::cache::DEFAULT_POOL_NAME)
+        .expect("the default pool is planned");
+
+    assert!(
+        pool.shared_epoch,
+        "the plan has to carry it, because the lookup's purge check is what reads it"
+    );
+    assert_eq!(
+        pool.epoch_refresh,
+        TimeSpan::from_millis(250),
+        "and the window, because that is what a purge costs in visibility"
+    );
+}
+
+#[test]
+fn a_local_epoch_is_the_default_and_needs_nothing() {
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+"#,
+    )
+    .expect("the file parses");
+    config.validate().expect("a plain cache is valid");
+
+    assert_eq!(
+        config.server.cache.purge.epoch,
+        CacheEpoch::Local,
+        "an operator who writes nothing keeps this process's counter, which is what every \
+         existing deployment already has"
+    );
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    assert!(
+        !cache
+            .pools()
+            .get(crate::cache::DEFAULT_POOL_NAME)
+            .expect("the default pool")
+            .shared_epoch,
+        "and the lookup therefore compares only against its own records"
+    );
+}
+
+/// `shared` with no `redis` in the build is refused, because the alternative is a deployment that believes
+/// its purges are fleet-wide while they reach one process.
+#[test]
+fn a_shared_epoch_is_refused_by_a_build_that_cannot_read_one() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[server.cache.purge]
+epoch = "shared"
+"#;
+    let config = Config::from_toml(text);
+    let parsed = config
+        .expect("the key parses whatever the build is: it is a configuration, not a driver line");
+
+    #[cfg(feature = "redis")]
+    {
+        let error = parsed
+            .validate()
+            .expect_err("there is no shared pool, so there is no counter to read");
+        let error = error.to_string();
+        assert!(
+            error.contains("no pool has driver = \"redis\""),
+            "the refusal must name the missing server rather than the key: {error}"
+        );
+    }
+
+    #[cfg(not(feature = "redis"))]
+    {
+        let error = parsed
+            .validate()
+            .expect_err("the build has no Redis client");
+        let error = error.to_string();
+        assert!(
+            error.contains("--features redis"),
+            "the refusal must name the build as the reason: {error}"
+        );
+        assert!(
+            error.contains("epoch = \"local\""),
+            "and name the fix, which is the honest default: {error}"
+        );
+    }
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_shared_epoch_with_no_shared_pool_is_refused_rather_than_silently_local() {
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[server.cache.purge]
+epoch = "shared"
+"#,
+    )
+    .expect("the file parses");
+    let error = config
+        .validate()
+        .expect_err("no pool has a server")
+        .to_string();
+    assert!(
+        error.contains("no pool has driver = \"redis\""),
+        "an operator who asked for a shared epoch and wrote no shared pool must be told, rather than \
+         getting a local one under a shared name: {error}"
+    );
+}
+
+/// A zero refresh would put a read in front of every hit, which is the cost this design exists to avoid.
+#[cfg(feature = "redis")]
+#[test]
+fn a_zero_epoch_refresh_is_refused_because_it_is_the_one_cost_the_design_avoids() {
+    let config =
+        Config::from_toml(&shared_epoch("epoch_refresh = \"0s\"")).expect("the file parses");
+    let error = config
+        .validate()
+        .expect_err("a zero window is a read per hit")
+        .to_string();
+    assert!(
+        error.contains("every cache hit"),
+        "the refusal must say what it would cost: {error}"
+    );
+    assert!(
+        error.contains("\"1s\""),
+        "and offer the value that is the point of the key: {error}"
+    );
+}

@@ -455,6 +455,13 @@ pub struct Store {
     /// scan is a handful of comparisons. This is Varnish's ban list with the ordering replaced by an expiry,
     /// and the honesty of it is that a deployment purging every second would rather have a TTL.
     purged: RwLock<HashMap<String, Vec<PurgeRecord>>>,
+    /// When this process last read a shared epoch from its server.
+    ///
+    /// `None` means never, which is also the answer for a local epoch — so the first lookup of a shared pool
+    /// reads the counter rather than waiting out the refresh interval. `Cell` rather than an atomic because it
+    /// is read and written on one thread at a time; a `Relaxed` load of the interval is the whole cost when the
+    /// epoch is local.
+    last_epoch_read: RwLock<Option<Instant>>,
     stats: PoolStats,
 }
 
@@ -492,6 +499,7 @@ impl Store {
             collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
             invalidation: AtomicU64::new(0),
             purged: RwLock::new(HashMap::new()),
+            last_epoch_read: RwLock::new(None),
             stats: PoolStats::default(),
         })
     }
@@ -1199,12 +1207,12 @@ impl Store {
     ///
     /// **The method a shared deployment needs and a local one never calls.** With `epoch = "local"` every purge
     /// this store can see also left a record here, so the counter only ever moves through this store's own
-    /// invalidations. With `epoch = "redis"` the counter is one key for the fleet, and a purge in another
-    /// process moves it without this store knowing — so a reader compares against whatever value arrived most
-    /// recently, which is what makes an entry a peer published during a purge fail its lookup.
+    /// invalidations. With a shared epoch the counter is one key for the fleet, and a purge in another process
+    /// moves it without this store knowing — so a reader compares against whatever value arrived most recently,
+    /// which is what makes an entry a peer published during a purge fail its lookup.
     ///
     /// **Monotonic, deliberately.** A lower reading is ignored rather than stored, because a delayed reply from
-    /// a slower Redis must not walk the counter backwards and make a purged entry look fresh again. That is the
+    /// a slower server must not walk the counter backwards and make a purged entry look fresh again. That is the
     /// fail-closed direction: the cost of ignoring a lower value is one extra revalidation.
     pub fn observe_epoch(&self, epoch: u64) {
         let mut current = self.invalidation.load(Ordering::Acquire);
@@ -1217,6 +1225,40 @@ impl Store {
             ) {
                 Ok(_) => return,
                 Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Whether this pool's epoch should be read from its server, and how often.
+    ///
+    /// `Some(interval)` when the pool is shared **and** the configuration asked for a shared epoch, so the
+    /// caller knows both that a read is wanted and when the last one goes stale. `None` is the ordinary case
+    /// and costs one comparison.
+    pub fn epoch_refresh_every(&self) -> Option<std::time::Duration> {
+        if self.plan.shared_epoch {
+            Some(self.plan.epoch_refresh.as_duration())
+        } else {
+            None
+        }
+    }
+
+    /// Whether a shared epoch is due to be re-read, and mark it as read.
+    ///
+    /// **One call that answers and stamps**, so a caller cannot check the deadline and then forget to record
+    /// the read — two lookups in the same instant would otherwise both fetch the counter.
+    pub fn take_epoch_read(&self, now: Instant) -> bool {
+        let Some(interval) = self.epoch_refresh_every() else {
+            return false;
+        };
+        let mut last = self
+            .last_epoch_read
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *last {
+            Some(previous) if now.duration_since(previous) < interval => false,
+            _ => {
+                *last = Some(now);
+                true
             }
         }
     }

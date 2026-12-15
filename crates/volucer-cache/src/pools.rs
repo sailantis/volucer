@@ -30,6 +30,10 @@ use crate::store::Store;
 pub struct Pools {
     /// The stores, by pool name, in the planner's order.
     stores: BTreeMap<String, Arc<Store>>,
+    /// The shared-epoch readers, by pool name. Empty for every deployment with a local epoch, which is the
+    /// default and costs one empty map.
+    #[cfg(feature = "redis")]
+    epochs: BTreeMap<String, Arc<crate::epoch::EpochReader>>,
     /// Which pool each site uses, by site name.
     by_site: BTreeMap<String, String>,
 }
@@ -49,6 +53,8 @@ impl Default for Pools {
     fn default() -> Self {
         Pools {
             stores: BTreeMap::new(),
+            #[cfg(feature = "redis")]
+            epochs: BTreeMap::new(),
             by_site: BTreeMap::new(),
         }
     }
@@ -68,6 +74,10 @@ impl Pools {
             return Arc::new(Pools::default());
         }
         let mut stores = BTreeMap::new();
+        // A pool's epoch reader is a connection, so it cannot be built here — `from_config` dials it and
+        // `with_epochs` installs it. A `build` with no readers is the local-epoch case, which is the default.
+        #[cfg(feature = "redis")]
+        let epochs = BTreeMap::new();
         for pool in plan.iter() {
             // **An unused pool is not allocated.** `check` reports it as memory nothing will fill; a process
             // that allocated it anyway would be a deployment whose resident size an operator cannot explain
@@ -86,7 +96,12 @@ impl Pools {
                 by_site.insert(site, pool);
             }
         }
-        Arc::new(Pools { stores, by_site })
+        Arc::new(Pools {
+            stores,
+            #[cfg(feature = "redis")]
+            epochs,
+            by_site,
+        })
     }
 
     /// Resolve a configuration's cache into the pair a front-end needs, allocating the stores.
@@ -117,6 +132,42 @@ impl Pools {
         Ok((cache, pools))
     }
 
+    /// Dial every shared epoch this deployment asked for, and install the readers.
+    ///
+    /// **A separate pass because dialling is asynchronous and `from_config` is not.** `serve` calls this once at
+    /// startup and treats a failure as a startup failure — a deployment that asked for a shared epoch and cannot
+    /// reach it must not start believing its purges are fleet-wide. `check` never calls it, because `check` must
+    /// not require a reachable server.
+    ///
+    /// A pool with a local epoch gets no reader, which is what keeps the hit path at one comparison for every
+    /// deployment that did not ask for one.
+    #[cfg(feature = "redis")]
+    pub async fn dial_epochs(
+        pools: Arc<Self>,
+        plan: &volucer_core::cache::CachePools,
+    ) -> Result<Arc<Self>, String> {
+        let mut epochs = BTreeMap::new();
+        for pool in plan.iter() {
+            let (true, Some(settings)) = (pool.shared_epoch, pool.shared.as_ref()) else {
+                continue;
+            };
+            let reader = crate::epoch::EpochReader::connect(settings, &pool.name).await?;
+            // **Read once before serving**, so the first request of a restart compares against the fleet's
+            // counter rather than against zero — which would serve every entry this process stored before the
+            // restart as though no purge had ever happened.
+            let epoch = reader.read(&pool.name).await;
+            if let Some(store) = pools.stores.get(&pool.name) {
+                store.observe_epoch(epoch);
+            }
+            epochs.insert(pool.name.clone(), Arc::new(reader));
+        }
+        Ok(Arc::new(Pools {
+            stores: pools.stores.clone(),
+            epochs,
+            by_site: pools.by_site.clone(),
+        }))
+    }
+
     /// Whether this deployment has a cache at all.
     pub fn is_empty(&self) -> bool {
         self.stores.is_empty()
@@ -137,6 +188,56 @@ impl Pools {
     /// One pool by name.
     pub fn store(&self, pool: &str) -> Option<&Arc<Store>> {
         self.stores.get(pool)
+    }
+
+    /// Refresh a shared epoch if it is due, before a lookup consults it.
+    ///
+    /// **Called once per request, and almost always does nothing.** With a local epoch the whole cost is one
+    /// `Option` check. With a shared one it is a comparison against `epoch_refresh` and, at most once per
+    /// interval, one `GET`.
+    ///
+    /// A failure is deliberately silent here: the reader keeps its last value and logs, and the store then
+    /// compares against an epoch at most one interval old. That is the fail-closed direction for invalidation —
+    /// nothing becomes fresh, it only becomes less promptly stale.
+    #[cfg(feature = "redis")]
+    pub async fn refresh_epoch(&self, pool: &str, now: std::time::Instant) {
+        let Some(store) = self.stores.get(pool) else {
+            return;
+        };
+        let Some(reader) = self.epochs.get(pool) else {
+            return;
+        };
+        if !store.take_epoch_read(now) {
+            return;
+        }
+        let epoch = reader.read(pool).await;
+        store.observe_epoch(epoch);
+    }
+
+    /// The same, for a build that cannot have a shared epoch: nothing to read.
+    #[cfg(not(feature = "redis"))]
+    pub async fn refresh_epoch(&self, _pool: &str, _now: std::time::Instant) {}
+
+    /// Publish an invalidation's epoch so the rest of the fleet sees it.
+    ///
+    /// **Called by every purge, ban and clear, after the store has done its work.** Publishing first would announce
+    /// an invalidation that had not happened yet; publishing last means a failed publish is a purge this instance
+    /// applied and a peer did not hear about, which is why the caller treats it as a failure rather than a warning.
+    ///
+    /// A no-op for a local epoch and for a deployment with no reader, which is every deployment that did not ask
+    /// for one.
+    #[cfg(feature = "redis")]
+    pub async fn publish_epoch(&self, pool: &str, epoch: u64) -> Result<(), String> {
+        match self.epochs.get(pool) {
+            Some(reader) => reader.publish(epoch).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The same, for a build that cannot have a shared epoch.
+    #[cfg(not(feature = "redis"))]
+    pub async fn publish_epoch(&self, _pool: &str, _epoch: u64) -> Result<(), String> {
+        Ok(())
     }
 
     /// Every store, in name order, for a scrape and for `check`.
@@ -251,6 +352,11 @@ impl Pools {
         stores.insert(pool.to_string(), store);
         let mut by_site = BTreeMap::new();
         by_site.insert("<default>".to_string(), pool.to_string());
-        Arc::new(Pools { stores, by_site })
+        Arc::new(Pools {
+            stores,
+            #[cfg(feature = "redis")]
+            epochs: BTreeMap::new(),
+            by_site,
+        })
     }
 }

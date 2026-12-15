@@ -128,6 +128,23 @@ pub(crate) fn serve(
                 reason,
             }
         })?;
+    // **A shared epoch is dialled before any listener binds**, for the same reason the stores are: a deployment
+    // that asked for a fleet-wide epoch and cannot reach its server must learn that at startup rather than from a
+    // purge that only reached one instance. `check` deliberately does not do this — it must not require a
+    // reachable server — so this is the one place the two answer differently, and it is the place that serves.
+    #[cfg(feature = "redis")]
+    let cache_pools = match futures::executor::block_on(volucer_cache::Pools::dial_epochs(
+        cache_pools,
+        site_cache.pools(),
+    )) {
+        Ok(pools) => pools,
+        Err(reason) => {
+            return Err(ServerError::Misconfigured {
+                backend: "<server.cache.purge.epoch>".to_string(),
+                reason,
+            })
+        }
+    };
     if !cache_pools.is_empty() {
         volucer_cache::metrics::describe(crate::metrics_registry());
         println!(
