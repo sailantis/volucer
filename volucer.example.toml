@@ -578,9 +578,10 @@ fastcgi = "127.0.0.1:9080"
 # number makes entries stored under the old one unreachable rather than wrong. It also
 # opens or closes the routes above and re-reads `soft_purge`, both on the next request.
 # What it cannot do is allocate a pool: `enabled`, `max_bytes`, `max_object_bytes`,
-# `shards` and `[server.cache.pools]` are fixed at startup, and a reload that enables
+# `driver` and `[server.cache.pools]` are fixed at startup, and a reload that enables
 # caching where the process allocated no store logs an error naming the pools rather
-# than serving a cache that silently hits nothing.
+# than serving a cache that silently hits nothing. There is no `shards` key — the count
+# is divided evenly across the pools, so it is not a setting that can be mistyped.
 #
 # Ordered rules. Specific first: `static-assets` claims `/assets/*`, so a later rule
 # naming only an extension is partly unreachable — which `check` reports.

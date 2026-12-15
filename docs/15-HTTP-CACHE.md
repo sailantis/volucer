@@ -616,7 +616,7 @@ one worth knowing:
 | `[status] allow` — any of `cache.read` / `cache.purge` / `cache.ban` | **Applied, on the next request.** A route added answers immediately; one removed becomes a 404 immediately. |
 | `[server.cache.purge] soft_purge` | **Applied, on the next purge.** A request that states no `mode` uses the reloaded value. |
 | `[server.cache.purge] enable_tags` | **Applied, on the next response that is stored.** |
-| `[server.cache] enabled`, `driver`, `max_bytes`, `max_object_bytes`, `shards`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. |
+| `[server.cache] enabled`, `driver`, `max_bytes`, `max_object_bytes`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. **There is no `shards` key**: the count is divided evenly across the pools rather than configured, so it is not a setting a file can get wrong. |
 
 The last row is the one that can look like a bug, so it is detected rather than trusted: a reload that enables caching
 where the process allocated no store, or that moves a site onto a pool the plan did not contain, **logs an error naming

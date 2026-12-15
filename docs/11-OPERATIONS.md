@@ -302,7 +302,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.tls]` `min_version` and `alpn`                 | They are baked into the `rustls` server config the acceptor holds                                                              |
 | `[server.proxy]`                                        | Whose forwarded headers are believed is a statement about this deployment's topology                                           |
 | `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
-| `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver`, `shards` | The stores are allocated once and own bytes, so replacing one would empty it. The cache **policy** is reloadable — see above |
+| `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver` | The stores are allocated once and own bytes, so replacing one would empty it. **There is no `shards` key**: the count is derived from how many pools exist, evenly, so it is not something a file can set. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
 | An `upstream` backend's `origin`, `active` and blue/green side tables | A side is a process and a client, both built once, and `active` states which side a *restart* starts on. Use `POST /upstream/switch` to move traffic in a running process |
 | An `external` backend's `socket`, `active` and blue/green side tables | The same rule: a side is a pool and a client, both built once. Use `POST /external/switch` to move traffic in a running process |
@@ -1189,10 +1189,19 @@ Three operational facts matter more than the configuration:
   a reload does *not* do is free those bytes — `max_ttl` is what eventually does — and `[server.cache.pools]`
   is restart-only, because replacing a store would drop every entry in it.
 
-**Nothing in this release purges.** `purge`, `ban` and `clear` are planned, their configuration keys parse,
-and the store implements the two primitives they need, but no route or command reaches them yet. Until
-that lands, `max_ttl` and a restart are the only ways to retire an entry — which is worth knowing before
-giving a page an hour-long lifetime.
+**Invalidation is a real route, not a plan.** `POST /cache/purge` retires one URL in every variant,
+`POST /cache/ban` retires by tag or by path prefix, and `POST /cache/clear` empties every pool — all three
+on the private status listener, behind the `cache.purge` and `cache.ban` grants. `volucer cache
+purge|ban|clear|show` is the same contract from a shell so a deploy script needs no `curl`; `show` is
+`GET /cache`, the occupancy and the invalidation generation. A route exists only when
+`[status] allow` grants it, and otherwise answers `404`. See [The HTTP
+cache](15-HTTP-CACHE.md#purge-and-ban-1) for the bodies and the answers.
+
+Two rails are worth knowing before reaching for them. A `clear` empties everything and turns a warm cache
+into a thundering herd at the origin, so it requires `{"confirm": true}` — and so does a `url-prefix` ban of
+`""` or `"/"`, because every path starts with those and the two would otherwise be one operation wearing two
+names. A purge is also *synchronous*: it has already walked the pools by the time it answers, and the
+`generation` in the reply is what correlates it with a later `refused_total{reason="invalidated"}`.
 
 **A burst is collapsed, and the burst is bounded.** Ten simultaneous requests for an uncached page produce
 one backend request: the first becomes the fill owner and the other nine wait for it, for at most the
