@@ -154,6 +154,29 @@ impl Pools {
         self.stores.values().map(|store| store.len()).sum()
     }
 
+    /// The pools a policy needs that this process never allocated.
+    ///
+    /// **The half of "a reload cannot add a cache" that is detectable.** If the process started with
+    /// `[server.cache] enabled = false` it allocated no stores at all, and a reload that turns caching on resolves a
+    /// policy whose sites name pools nothing holds — so `for_site` answers `None` and every request is served
+    /// uncached. Nothing else fails, which is exactly the shape of a setting an operator believes is applied.
+    ///
+    /// Returned rather than reported here so the caller decides how loud it is: a reload names them at `error`, and
+    /// `check` could list them too. Empty for the ordinary case, including the ordinary `enabled = false`, where the
+    /// policy names no pool either.
+    pub fn unallocated(&self, cache: &volucer_core::cache::SiteCache) -> Vec<String> {
+        cache
+            .iter()
+            // A site whose cache is off needs nothing allocated, which is why this filter matches
+            // `Pools::from_config`'s assignment rather than listing every site name.
+            .filter(|(_, policy)| policy.enabled)
+            .map(|(_, policy)| policy.pool.clone())
+            .filter(|pool| !self.stores.contains_key(pool))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Remove every entry whose URL matches `selector` — or mark it stale, when `soft`.
     ///
     /// **Every pool is asked**, because a URL does not name a pool: the same path may be cached under two sites, and a

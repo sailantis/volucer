@@ -1265,6 +1265,12 @@ name = "catch-all"
 paths = ["/*"]
 ttl = "15s"
 
+# **No `ttl`, deliberately.** The report has to say the number this rule inherits rather than the word
+# "inherited", because the number is the answer an operator came for and it lives on a different line.
+[[sites.shop.cache.rules]]
+name = "inherits-the-default"
+paths = ["/blog/*"]
+
 [[sites.shop.cache.rules]]
 name = "never-reached"
 paths = ["/assets/*"]
@@ -1335,6 +1341,30 @@ default_backend = "app"
         "a rule an earlier one shadows must be reported: {text}"
     );
     assert!(text.contains("never-reached"), "and named: {text}");
+
+    // **The lifetime a rule actually gets, not only the one it states.** "inherited" alone leaves the reader to
+    // work out which number that is from another line — while the reason they are reading is to know what a
+    // response will live for. The site's `default_ttl` is 15s and the catch-all is the only rule with an explicit
+    // `ttl`, so `never-reached` is the one that must show an inherited value rather than the word alone.
+    assert!(
+        text.contains("ttl 15s (inherited)"),
+        "a rule that states no ttl must show the number it inherits: {text}"
+    );
+
+    // The two settings that change what a purge or a collapse *does*, both of which read as configured and behave
+    // surprisingly if an operator assumes the other value.
+    assert!(
+        text.contains("purge mode:"),
+        "the default purge mode has to be reported: {text}"
+    );
+    assert!(
+        text.contains("hard — the entry is removed"),
+        "and its effect, since soft and hard look identical from a purge's answer: {text}"
+    );
+    assert!(
+        text.contains("collapse wait:"),
+        "the one cache setting that can delay a request has to be reported: {text}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

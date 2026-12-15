@@ -7,7 +7,7 @@
 //! `resolved_server_tls` and `resolve_error_pages`.
 
 use crate::runtime::{
-    build_observability_with_exporter, dispatch_controls, install_shutdown_handler,
+    build_observability_with_exporter, cache_settings, dispatch_controls, install_shutdown_handler,
     start_consumers, start_reloaders, start_status, wait_for_shutdown, worker_grant,
 };
 
@@ -622,10 +622,18 @@ pub(crate) fn serve(
         None => volucer_http::WorkerResetGate::closed(),
     });
 
+    // **And one cache gate, built the same way and for the same reason.** The grant and the default purge mode are
+    // read through it per request, so a reload can open or close a route and change what a purge does without
+    // rebuilding the listener. Built here rather than inside `start_status` so the reloader and the listener hold the
+    // same cell — two gates would be two answers to one question.
+    let cache_gate = Arc::new(volucer_http::CacheControlGate::open(cache_settings(
+        &config,
+    )));
+
     // The cache stores are handed over as well, because a scrape is the one place they are read: the front-ends
     // write the counters and nothing else publishes them, so a process that did not pass them here would describe
     // a family of meters that never appears on the page.
-    let status = start_status(&config, &dispatcher, &reset_gate, &cache_pools)?;
+    let status = start_status(&config, &dispatcher, &reset_gate, &cache_gate, &cache_pools)?;
 
     // The consumer side of the queues, when the deployment consumes anything. **Started before the
     // listeners**, so a consumer pool that cannot boot its processes is a startup failure rather than a
@@ -916,6 +924,8 @@ pub(crate) fn serve(
             access,
             sendfile: Arc::clone(&sendfile),
             reset_gate,
+            cache_gate,
+            pools: Arc::clone(&cache_pools),
         },
         Roller {
             dispatcher: Arc::clone(&dispatcher),

@@ -47,7 +47,7 @@ pub use freshness::{age_value, Entry, EntryTiming, Freshness, StaleCause};
 pub use key::{hex, KeyRequest, MethodClass, PrimaryKey, UrlParts, UrlSelector, VariantKey};
 pub use metrics::Result;
 pub use pools::Pools;
-pub use store::{Eviction, Lookup, PoolStats, Refusal, Store};
+pub use store::{Eviction, Lookup, PoolReport, PoolStats, Recount, Refusal, Store};
 pub use value::{CachingMetadata, StoredResponse};
 
 #[cfg(test)]

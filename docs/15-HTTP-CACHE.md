@@ -178,38 +178,26 @@ than allocated silently.
 
 ## Purge and ban
 
-Invalidation is local to this process, and that is worth stating prominently: **two
-Volucer processes do not share cache invalidation.** A deployment behind a load balancer
-must reach every process, and until shared storage exists the honest option is a short
-lifetime instead.
+Invalidation is local to this process: **two Volucer processes do not share it**, so a deployment behind a load
+balancer must reach every process or use a short lifetime.
 
 - **Purge** removes every known variant of one canonical URL.
 - **Ban** invalidates by selector: a tag, or a URL prefix.
 - **Clear** empties the HTTP cache namespace, and never touches `volucer-kv`.
 
-**None of the three is reachable yet.** The store implements the two primitives a purge
-needs — `purge_primary`, which removes every variant of one URL, and `clear` — and a reload
-moves the policy with a new generation number, which makes an old entry unreachable rather
-than wrong. What is missing is the control plane that turns an HTTP request or a CLI
-command into one of those calls. Until it lands, `max_ttl` and a restart are the only ways
-to retire an entry, and a deployment that has tested neither should not use a long TTL.
-
-A hard purge removes the entry immediately. With `soft_purge = true` the entry is marked
-stale instead, so the next request is served the old copy once while one request
-revalidates — which is what a large site wants after a template change. A purge operation
-may state its mode per call.
-
-Tag ingestion is what gives an application a way to say "this page depends on product 7",
-so a change can invalidate it without knowing every URL that mentioned it:
+Tag ingestion is what gives an application a way to say "this page depends on product 7", so a change can invalidate
+it without knowing every URL that mentioned it:
 
 ```toml
 [server.cache.purge]
 enable_tags = true
 ```
 
-With it on, a backend's `Surrogate-Key` / `Cache-Tag` is read, validated and stored, and
-then **stripped before the client sees it** — it is control metadata for this server, not
-something a public client should receive.
+With it on, a backend's `Surrogate-Key` / `Cache-Tag` is read, validated and stored, and then **stripped before the
+client sees it** — it is control metadata for this server, not something a public client should receive.
+
+**The routes, the grants, the race with an in-flight fill and the CLI are below**, under [Purge and ban](#purge-and-ban-1);
+this section is the configuration side.
 
 Changing a cache configuration makes its old entries unreachable rather than wrong,
 because the generation number and the rule's name are both part of the cache key: a rule
@@ -232,9 +220,6 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   distributed invalidation, and it is a later phase.
 - **It does not serve a stale entry** outside the windows below: past `stale_if_error` an
   entry is dead, and the origin's failure is the client's.
-- **It does not purge or ban.** `[server.cache.purge]` is parsed and planned, and
-  `Store::purge_primary` and `Store::clear` exist, but no HTTP route or CLI command
-  reaches them. Until then the only way to retire an entry is `max_ttl` or a restart.
 - **It does not cache an unknown-length response.** A relayed response and an origin's
   chunked answer are passed through untouched, because reading one to see how big it is
   would turn a stream into an out-of-memory. `Content-Length` on the response is what
@@ -243,7 +228,7 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   its status travels in trailers a stored entry has nowhere to put.
 
 A deployment that needs one of these today has one honest option: a short lifetime. The
-next phase is purge and ban.
+shared-storage phase is what removes the last two.
 
 ## Where it sits, precisely
 
@@ -306,21 +291,28 @@ suppresses a `HEAD` body itself and would hide the bug.
       negative ttl:    1m
       max ttl:         365d
       stale:           30s while revalidating, 1m if the origin fails
+      collapse wait:   2s (a request waits this long for another's fill, then asks the origin itself)
       origin headers:  respected (s-maxage/max-age wins up to max ttl)
       static files:    cached (allow_static is on)
       diagnostic:      off (no response says whether it was cached)
+      tags:            Surrogate-Key / Cache-Tag are read and stripped before the client (purge.enable_tags = true)
+      purge routes:    cache.read, cache.purge, cache.ban
+      purge mode:      hard — the entry is removed, so the next request is a miss
       key:             host, scheme, raw query
       bypass on:       any cookie; Authorization, Range; status 400, 401, 403, 500, 502, 503, 504
       bypass paths:    /admin/*, /checkout/*, /login
       rules, first match wins:
         static-assets-long: paths /static/*, /assets/*; extensions .css, .js, .png, ttl 30d, default statuses
-        html-semi-dynamic: paths /*; extensions .html, .htm, ttl 15s, default statuses
+        html-semi-dynamic: paths /*; extensions .html, .htm, ttl 15s (inherited), default statuses
         negative-caching: by response status, ttl 1m, statuses 404, 410
 ```
 
 It prints the resolved values rather than the tables as written, because a rule that
 states no lifetime inherits one and a site that states no rules uses the deployment's —
-and those are exactly the answers an operator cannot get from the file alone.
+and those are exactly the answers an operator cannot get from the file alone. That is why
+an inherited lifetime is printed as **the number plus the word**, not as the word: the
+number is what the operator came for, and `(inherited)` alone would send them to another
+line to find it.
 
 
 ## Concurrent requests, stale copies, and a failing origin
@@ -512,3 +504,70 @@ A deployment where even one client must never wait needs a response the origin h
 produced, which is a short `ttl` and a long `stale_while_revalidate` rather than a
 background task. A true detached refresh, with every rule below suppressed for a request
 nobody made, is a later phase.
+
+## Operating it
+
+Three things an operator needs that the configuration file cannot state: what the control
+routes answer, what a reload does and does not change, and what a request on a deployment
+that never enabled the cache costs.
+
+### Reading the control surface
+
+`GET /cache`, granted by `cache.read`, answers one object per pool:
+
+```json
+{"pools":[{"name":"default","driver":"memory","entries":2841,"bytes":9437184,
+  "max_bytes":268435456,"max_object_bytes":2097152,"tracked_urls":2841,"shards":16,
+  "filling":0,"invalidation":7,"full":false,
+  "evictions":{"expired":412,"lru":0,"ttl":0},
+  "refused":{"too_large":3,"eviction_budget":0,"invalidated":0}}]}
+```
+
+Read the numbers in pairs, because singly they mislead:
+
+- **`bytes` against `max_bytes`** is whether the pool is full. `full` is the same answer precomputed, so a scraper
+  and a human cannot disagree about it.
+- **`evictions` beside that** says whether full is a *problem*. A pool at its bound with `lru` climbing is too small;
+  one at its bound with no evictions is warm, which is the state every pool is meant to reach and stay in.
+- **`refused`** is the responses this pool fetched and then did not keep. `too_large` means one response exceeded
+  `max_object_bytes` — the single most common "why does this page never cache"; `eviction_budget` means making room
+  for it would have evicted more than 64 entries; `invalidated` means a purge landed while the fill was at the origin,
+  which is the counter a deploy script should expect to be non-zero.
+- **`filling`** is requests currently waiting on each other. A build-up here is the one reading that explains a slow
+  deployment no hit ratio accounts for.
+- **`tracked_urls`** is the size of the internal `Vary` index, which is bounded by `entries` — so a number larger than
+  `entries` would be a leak, and this is the field that makes that checkable from outside.
+
+**No URL, key, tag or body appears anywhere in the answer.** An operator needs to know that a pool is full rather than
+which page filled it, and this listener is unauthenticated by default.
+
+### What a reload changes
+
+`SIGHUP` re-reads the file and applies what it can. For the cache that is deliberately a split, and the split is the
+one worth knowing:
+
+| Changed | Effect |
+|---|---|
+| `[server.cache]` rules, `bypass`, `key`, and the policy scalars | **Applied.** A new generation number makes every entry stored under the old policy unreachable rather than wrong — see [Purge and ban](#purge-and-ban). Nothing is freed; `max_ttl` is what eventually reclaims the bytes. |
+| `[status] allow` — any of `cache.read` / `cache.purge` / `cache.ban` | **Applied, on the next request.** A route added answers immediately; one removed becomes a 404 immediately. |
+| `[server.cache.purge] soft_purge` | **Applied, on the next purge.** A request that states no `mode` uses the reloaded value. |
+| `[server.cache.purge] enable_tags` | **Applied, on the next response that is stored.** |
+| `[server.cache] enabled`, `driver`, `max_bytes`, `max_object_bytes`, `shards`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. |
+
+The last row is the one that can look like a bug, so it is detected rather than trusted: a reload that enables caching
+where the process allocated no store, or that moves a site onto a pool the plan did not contain, **logs an error naming
+the pools** and every affected site is served uncached until a restart. Without that line the symptom would be a cache
+that reports zero for everything and looks like it is working.
+
+### What it costs a deployment that does not use it
+
+Every existing deployment gets this code on upgrade, so the disabled path is measured rather than assumed:
+`crates/volucer-http/tests/cache_disabled_cost.rs` asserts that a request on a deployment with no `[server.cache]`
+**allocates nothing at all** — not "little", zero — and that the two questions it does ask cost tens of nanoseconds
+against a request measured in hundreds of microseconds. A refusal (a `POST`, a bypassed path) is asserted the same way,
+because a deployment that *does* cache still refuses most of its traffic and a refusal that allocated would charge
+exactly the requests the feature exists to avoid.
+
+The test fails on a single 38-byte allocation, which is the point: a per-request allocation here would be a heap
+round-trip taken on behalf of a feature nobody asked for, and it would be invisible in a benchmark.
+

@@ -1,6 +1,6 @@
 //! The `volucer` command line interface.
 
-use runtime::{init_tracing, service_command, worker_grant};
+use runtime::{cache_settings, init_tracing, service_command, worker_grant};
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
@@ -1795,6 +1795,21 @@ struct Reloader {
     /// wildcard `[status] address` beside the flag, so the *open* direction is as safe through a
     /// reload as it was at startup.
     reset_gate: Arc<volucer_http::WorkerResetGate>,
+    /// The cache-control grant and default purge mode, so `[status] allow` and
+    /// `[server.cache.purge] soft_purge` can both change by a reload.
+    ///
+    /// The **same cell the status listener reads**, for the reason `reset_gate` is: the listener asks
+    /// it per request, so a route added or removed takes effect on the next request rather than at the
+    /// next restart. It is a separate cell from `reset_gate` because the two surfaces are separately
+    /// granted — one gates levers on the process, the other a statement about what it will serve next.
+    cache_gate: Arc<volucer_http::CacheControlGate>,
+    /// The stores this process allocated, so a reload can say when its policy names a pool that is
+    /// not among them.
+    ///
+    /// **For a diagnosis, not for a replacement.** A reload must never rebuild or drop a store — that
+    /// would empty the cache and be a stampede nobody asked for — so the only thing to do with this
+    /// handle is compare it against the policy and report a pool nothing will ever fill.
+    pools: Arc<volucer_cache::Pools>,
 }
 
 /// The three things a running server can be asked to do, as **one** implementation each.
@@ -2043,7 +2058,24 @@ impl Reloader {
         // govern them. A refused policy is reported rather than passed through, because `None` would silently turn
         // caching off as a side effect of an unrelated edit.
         let cache = match volucer_core::cache::SiteCache::from_config(&config) {
-            Ok(cache) => Some(cache),
+            Ok(cache) => {
+                // **A pool this process never allocated is named, because nothing else fails.** A reload that turns
+                // `[server.cache] enabled` on, or that moves a site onto a pool the plan did not allocate at startup,
+                // resolves a policy whose store does not exist — every request is then served uncached and every
+                // metric stays at zero, which reads as a cache that is working and finding nothing. The plan itself is
+                // restart-only and this is the line that says so in the one case where the operator would not
+                // otherwise know.
+                let missing = self.pools.unallocated(&cache);
+                if !missing.is_empty() {
+                    tracing::error!(
+                        pools = missing.join(", "),
+                        "this configuration enables caching in pools this process never allocated, so those sites \
+                         will be served uncached until a restart: `[server.cache.pools]` and `enabled` are allocated \
+                         once, at startup"
+                    );
+                }
+                Some(cache)
+            }
             Err(reason) => {
                 tracing::error!(
                     %reason,
@@ -2158,6 +2190,44 @@ impl Reloader {
                 } else {
                     "removed"
                 }
+            );
+        }
+
+        // **The cache-control surface, fifth and independent of the four above.** Both halves move here, and both
+        // have to: the grant says which routes exist, and `soft_purge` says what a purge does when the caller states
+        // no mode. Moving one without the other would be a route that answers in the mode the previous file asked
+        // for — a setting that looks applied and is not, which is the failure this whole list exists to prevent.
+        //
+        // The *stores* are not here and must not be: they own bytes and are allocated once, which is why
+        // `[server.cache.pools]` is restart-only and why this only moves what governs them. A removed `[status]`
+        // table closes the surface, for the reason the worker routes close: the grant is the table's, so a table that
+        // is gone grants nothing.
+        let settings = cache_settings(&config);
+        let was = self.cache_gate.set(settings);
+        if was != settings {
+            tracing::info!(
+                read = settings.grant.read,
+                purge = settings.grant.purge,
+                ban = settings.grant.ban,
+                soft_purge = settings.soft_purge,
+                "this reload changed the cache-control surface: {} GET /cache, {} POST /cache/purge, {} the ban \
+                 routes, and an unstated purge mode is now {}",
+                if settings.grant.read {
+                    "granted"
+                } else {
+                    "removed"
+                },
+                if settings.grant.purge {
+                    "granted"
+                } else {
+                    "removed"
+                },
+                if settings.grant.ban {
+                    "granted"
+                } else {
+                    "removed"
+                },
+                if settings.soft_purge { "soft" } else { "hard" }
             );
         }
 

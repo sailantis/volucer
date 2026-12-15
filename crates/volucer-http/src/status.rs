@@ -450,39 +450,75 @@ impl CacheGrant {
     }
 }
 
-/// The live [`CacheGrant`], in a form a reload can replace.
+/// Everything the cache-control surface takes from the configuration, as one value a reload can replace.
+///
+/// **The grant and the default purge mode travel together** because they are two halves of one answer: the grant
+/// says which routes exist, and `soft_purge` says what a purge does when the request states no mode. A reload that
+/// moved one and not the other would leave an operator who added `cache.purge` to `[status] allow` and set
+/// `soft_purge = true` with a route that answers in the mode the previous file asked for — the "looks configured and
+/// behaves differently" failure this codebase names everywhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheSettings {
+    /// Which routes answer.
+    pub grant: CacheGrant,
+    /// What a purge does when the request states no mode: mark, or remove.
+    pub soft_purge: bool,
+}
+
+impl From<CacheGrant> for CacheSettings {
+    /// A grant with a hard purge, which is what a caller that only cares about routes means.
+    ///
+    /// A conversion rather than a second constructor so a test or a bare listener says `CacheGrant::ALL` and gets
+    /// the deployment default, and so there is one way to build the settings rather than two that can disagree.
+    fn from(grant: CacheGrant) -> Self {
+        CacheSettings {
+            grant,
+            soft_purge: false,
+        }
+    }
+}
+
+/// The live [`CacheSettings`], in a form a reload can replace.
 ///
 /// A separate gate from [`WorkerResetGate`] for the reason `CacheGrant` is a separate type: a reload may change
 /// either without the other, and one gate holding both would make every write to one a write to the other.
 #[derive(Debug)]
 pub struct CacheControlGate {
-    open: Swappable<CacheGrant>,
+    open: Swappable<CacheSettings>,
 }
 
 impl CacheControlGate {
-    /// A gate with these routes open.
-    pub fn open(routes: CacheGrant) -> Self {
+    /// A gate with these routes open, and this default purge mode.
+    ///
+    /// Takes anything that converts, so a caller that only has a grant — a test, or a listener built without the
+    /// configuration — says `CacheGrant::ALL` and gets the deployment default rather than a second constructor.
+    pub fn open(settings: impl Into<CacheSettings>) -> Self {
         CacheControlGate {
-            open: Swappable::new(routes),
+            open: Swappable::new(settings.into()),
         }
     }
 
     /// A gate with no route, which is every deployment until one asks.
     pub fn closed() -> Self {
         CacheControlGate {
-            open: Swappable::new(CacheGrant::NONE),
+            open: Swappable::new(CacheSettings::default()),
         }
+    }
+
+    /// What the surface answers with right now.
+    pub fn settings(&self) -> CacheSettings {
+        *self.open.load()
     }
 
     /// Which routes answer right now.
     pub fn routes(&self) -> CacheGrant {
-        *self.open.load()
+        self.settings().grant
     }
 
-    /// Replace the granted routes, returning what they were.
+    /// Replace the settings, returning what they were.
     #[must_use]
-    pub fn set(&self, routes: CacheGrant) -> CacheGrant {
-        *self.open.replace(routes)
+    pub fn set(&self, settings: CacheSettings) -> CacheSettings {
+        *self.open.replace(settings)
     }
 }
 
@@ -550,19 +586,20 @@ impl CacheOutcome {
 ///
 /// **`None` for an empty pool set**, which is the honest answer for a deployment that configured no cache: the
 /// surface does not exist, rather than existing and reporting nothing.
+///
+/// **It holds no policy of its own.** The default purge mode is [`CacheControlGate`]'s, read per request, so a
+/// reload that flips `[server.cache.purge] soft_purge` changes the next call rather than the next restart — and
+/// this type cannot disagree with the gate about it, because it never holds an opinion.
 pub struct PoolCacheControl {
     pools: Arc<volucer_cache::Pools>,
-    /// Whether a purge marks rather than removes when the caller states no mode.
-    soft_purge: bool,
 }
 
 impl PoolCacheControl {
     /// Build the control surface, or `None` when this deployment has no pools.
-    pub fn new(pools: &Arc<volucer_cache::Pools>, soft_purge: bool) -> Option<Self> {
+    pub fn new(pools: &Arc<volucer_cache::Pools>) -> Option<Self> {
         pools.iter().next()?;
         Some(PoolCacheControl {
             pools: Arc::clone(pools),
-            soft_purge,
         })
     }
 }
@@ -572,19 +609,33 @@ impl CacheControl for PoolCacheControl {
         let pools: Vec<serde_json::Value> = self
             .pools
             .iter()
-            .map(|(name, store)| {
-                let stats = store.stats();
+            .map(|(_, store)| {
+                // **One reading, serialized field by field**, so the document cannot report an occupancy from one
+                // moment and an eviction count from another. `store.report()` is where the set of numbers lives; this
+                // is only the encoding, and a field added there is a field an operator sees here.
+                let report = store.report();
                 serde_json::json!({
-                    "name": name,
-                    "entries": store.len(),
-                    "bytes": store.used_bytes(),
-                    "max_bytes": store.plan().max_bytes.as_usize(),
-                    "invalidation": store.invalidation(),
-                    // The counter an operator reads *after* a purge, which is the question a purge raises: did it work,
-                    // and did anything in flight get refused because of it.
-                    "refused_invalidated": stats
-                        .refused_invalidated
-                        .load(std::sync::atomic::Ordering::Relaxed),
+                    "name": report.name,
+                    "driver": report.driver,
+                    "entries": report.entries,
+                    "bytes": report.bytes,
+                    "max_bytes": report.max_bytes,
+                    "max_object_bytes": report.max_object_bytes,
+                    "tracked_urls": report.tracked_urls,
+                    "shards": report.shards,
+                    "filling": report.filling,
+                    "invalidation": report.invalidation,
+                    "full": report.is_full(),
+                    "evictions": {
+                        "expired": report.evicted_expired,
+                        "lru": report.evicted_lru,
+                        "ttl": report.evicted_ttl_first,
+                    },
+                    "refused": {
+                        "too_large": report.refused_too_large,
+                        "eviction_budget": report.refused_eviction_budget,
+                        "invalidated": report.refused_invalidated,
+                    },
                 })
             })
             .collect();
@@ -598,9 +649,7 @@ impl CacheControl for PoolCacheControl {
                 generation: 0,
             };
         };
-        let (matched, generation) = self
-            .pools
-            .purge_selector(&selector, soft || self.soft_purge);
+        let (matched, generation) = self.pools.purge_selector(&selector, soft);
         CacheOutcome {
             matched,
             generation,
@@ -644,7 +693,7 @@ async fn cache_route(
     method: &hyper::Method,
     path: &str,
     control: Option<&Arc<dyn CacheControl>>,
-    grant: CacheGrant,
+    settings: CacheSettings,
     request: Request<hyper::body::Incoming>,
 ) -> Option<Response<Full<Bytes>>> {
     let owned = matches!(
@@ -659,6 +708,7 @@ async fn cache_route(
     if !owned {
         return None;
     }
+    let grant = settings.grant;
 
     if path == CacheRoutes::PATH {
         if !grant.read {
@@ -701,10 +751,12 @@ async fn cache_route(
                 ));
             };
             // **The mode is per operation**, which is what lets an operator override `soft_purge` for one call rather
-            // than editing the file and reloading. Absent means "whatever the deployment configured".
+            // than editing the file and reloading. Absent means "whatever the deployment configured" — read from the
+            // gate rather than captured at startup, so a reload that flipped `soft_purge` applies to the next call.
             let soft = match request_body.get("mode").and_then(|value| value.as_str()) {
                 Some("soft") => true,
-                Some("hard") | None => false,
+                Some("hard") => false,
+                None => settings.soft_purge,
                 Some(other) => {
                     return Some(bad_request(&format!(
                         "a purge mode is \"soft\" or \"hard\", not {other:?}"
@@ -1040,11 +1092,11 @@ async fn answer(
     // **The request moves in**, because a purge names a URL and the URL is in the body. No route below reads a body,
     // so nothing downstream depends on it; the branch is entered only for a deployment with a cache, which is why the
     // move is safe to write here than to thread an `Option<body>` through five call sites.
-    let cache_grant = services
+    let cache_settings = services
         .cache_gate
         .as_ref()
-        .map_or(CacheGrant::NONE, |gate| gate.routes());
-    if cache_grant.any() || services.cache_control.is_some() {
+        .map_or(CacheSettings::default(), |gate| gate.settings());
+    if cache_settings.grant.any() || services.cache_control.is_some() {
         // **The path is rebuilt rather than borrowed**, because the request moves in. `cache_route` needs it and the
         // body, and the body cannot be taken without consuming the request.
         let cache_path = owned_path.clone();
@@ -1052,7 +1104,7 @@ async fn answer(
             &method,
             &cache_path,
             services.cache_control.as_ref(),
-            cache_grant,
+            cache_settings,
             request,
         )
         .await

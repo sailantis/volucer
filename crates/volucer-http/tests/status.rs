@@ -795,7 +795,279 @@ fn a_get_on_a_mutation_route_is_a_method_refusal_rather_than_a_missing_route() {
     running.stop();
 }
 
+/// The cache surface is **reloadable**, in both directions, and the default purge mode moves with it.
 ///
+/// `[status] allow` and `[server.cache.purge] soft_purge` are both read per request off the gate, so a `SIGHUP`
+/// that added a grant or flipped the mode has to take effect on the next request rather than at the next restart —
+/// otherwise the only way to open a route is to restart, which is the failure `WorkerResetGate` exists to avoid for
+/// the workers.
+///
+/// The two directions are both asserted, and the ungranted answer is a 404 rather than a 403: an endpoint that
+/// exists and refuses is an endpoint an attacker can enumerate.
+#[test]
+fn a_reload_opens_and_closes_the_cache_routes_without_a_restart() {
+    let control = Arc::new(FakeCache::new());
+    let gate = Arc::new(volucer_http::CacheControlGate::open(
+        volucer_http::CacheSettings {
+            grant: volucer_http::CacheGrant::NONE,
+            soft_purge: false,
+        },
+    ));
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            cache_control: Some(Arc::clone(&control) as Arc<dyn volucer_http::CacheControl>),
+            cache_gate: Some(Arc::clone(&gate)),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    // Nothing granted: the surface does not exist, and the route that is *not* a mutation agrees.
+    let (head, _) = get(running.local_addr(), "/cache");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+
+    // A reload grants the purge alone, and `soft_purge` — the half that is not a route at all.
+    let previous = gate.set(volucer_http::CacheSettings {
+        grant: volucer_http::CacheGrant {
+            read: false,
+            purge: true,
+            ban: false,
+        },
+        soft_purge: true,
+    });
+    assert_eq!(
+        previous.grant,
+        volucer_http::CacheGrant::NONE,
+        "set must report what it replaced, so the reloader can say whether anything changed"
+    );
+
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page"}"#,
+    );
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "a granted route must answer on the very next request:\n{head}"
+    );
+    assert_eq!(
+        control.purges.lock().expect("not poisoned").as_slice(),
+        &[("https://example.test/page".to_string(), true)],
+        "and an unstated mode must be the **reloaded** soft_purge, not the one the process started with"
+    );
+    // The grant is per route, so the routes it did not name are still absent.
+    let (head, _) = get(running.local_addr(), "/cache");
+    assert!(
+        head.starts_with("HTTP/1.1 404"),
+        "`cache.read` was not granted, so the report must stay absent: {head}"
+    );
+
+    // And closing it again is the same edit in reverse.
+    let _ = gate.set(volucer_http::CacheSettings::default());
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert_eq!(
+        control.purges.lock().expect("not poisoned").len(),
+        1,
+        "and a closed route must not reach the store"
+    );
+    running.stop();
+}
+
+/// An explicit mode beats the configured one in **both** directions.
+///
+/// The rule is "the request's mode, else the deployment's", and the half that is easy to get wrong is
+/// `"mode": "hard"` beside `soft_purge = true`: written as `soft || configured` it would ask for a hard purge and
+/// run a soft one, which is the failure mode nobody inspects because the purge *appears* to work — the page goes
+/// stale and is refreshed, just not forgotten.
+#[test]
+fn an_explicit_purge_mode_overrides_the_configured_default() {
+    let control = Arc::new(FakeCache::new());
+    let gate = Arc::new(volucer_http::CacheControlGate::open(
+        volucer_http::CacheSettings {
+            grant: volucer_http::CacheGrant::ALL,
+            soft_purge: true,
+        },
+    ));
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            cache_control: Some(Arc::clone(&control) as Arc<dyn volucer_http::CacheControl>),
+            cache_gate: Some(Arc::clone(&gate)),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    for (body, want_soft) in [
+        (r#"{"url": "https://example.test/a"}"#, true),
+        (
+            r#"{"url": "https://example.test/b", "mode": "hard"}"#,
+            false,
+        ),
+        (r#"{"url": "https://example.test/c", "mode": "soft"}"#, true),
+    ] {
+        let (head, _) = post_json(running.local_addr(), "/cache/purge", body);
+        assert!(head.starts_with("HTTP/1.1 200"), "{body}: {head}");
+        let seen = control
+            .purges
+            .lock()
+            .expect("not poisoned")
+            .last()
+            .expect("the handler ran")
+            .1;
+        assert_eq!(
+            seen,
+            want_soft,
+            "with soft_purge = true, {body} must ask for {} mode",
+            if want_soft { "a soft" } else { "a hard" }
+        );
+    }
+    running.stop();
+}
+
+/// `GET /cache` answers the numbers an operator diagnoses a pool with, and **no inventory**.
+///
+/// The report is the only view of a running cache, so what it omits matters as much as what it has: a URL, a key or
+/// a tag in this body would make an unauthenticated-by-default listener a list of everything the deployment serves.
+/// What it must have is the pair that answers "is the pool the problem" — the bytes against their bound — plus the
+/// eviction and refusal counters that say whether a full pool is *why* a page keeps missing.
+///
+/// Asserted against the real [`volucer_http::PoolCacheControl`] over a real store rather than a fake, because a fake
+/// would only prove that the route re-serializes what a test told it: the fields have to come from the store.
+#[test]
+fn the_cache_report_answers_occupancy_and_why_a_pool_is_short_of_room() {
+    // A real configuration through the real resolver, which is what `serve` does: a pool named `tenant`, one site on
+    // it, and an object bound small enough that one insert is refused — the numbers have to come from a store the
+    // production path built, or the test would only prove that the route re-serializes its own fixture.
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "."
+
+[server.cache]
+enabled = true
+max_bytes = "4MiB"
+max_object_bytes = "64KiB"
+
+[server.cache.pools.tenant]
+max_bytes = "1MiB"
+max_object_bytes = "8KiB"
+
+[sites.shop]
+hosts = ["shop.test"]
+document_root = "."
+default_backend = "app"
+
+[sites.shop.cache]
+pool = "tenant"
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+"#;
+    let config = volucer_core::config::Config::from_toml(text).expect("parses");
+    config.validate().expect("validates");
+    let (_, pools) = volucer_cache::Pools::from_config(&config).expect("resolves");
+    let store = pools.store("tenant").expect("the pool a site names");
+
+    // **A refused insert, so the `refused` half of the answer is a number rather than a field no test reached.**
+    // This is the reading that turns "this page keeps missing" into "this response was bigger than the pool stores".
+    let oversized = volucer_cache::Entry {
+        response: volucer_cache::StoredResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: bytes::Bytes::from(vec![b'x'; 8193]),
+        },
+        timing: volucer_cache::EntryTiming {
+            stored_at: std::time::Instant::now(),
+            stored_wall: std::time::SystemTime::now(),
+            date: std::time::SystemTime::now(),
+        },
+        metadata: volucer_cache::CachingMetadata::default(),
+        lifetime: Duration::from_secs(60),
+        tags: Vec::new(),
+    };
+    let primary = volucer_cache::PrimaryKey::build(
+        &volucer_cache::KeyRequest {
+            site: "shop",
+            scheme: "https",
+            host: Some("shop.test"),
+            path: "/products/7",
+            query: "",
+            method: volucer_cache::MethodClass::Get,
+            generation: 1,
+            rule: None,
+        },
+        &Default::default(),
+    );
+    let variant = volucer_cache::VariantKey::build(&primary, &[], &NoHeaders);
+    assert!(
+        store
+            .insert(&variant, oversized, std::time::Instant::now())
+            .is_err(),
+        "the entry has to be refused for this test to have a refusal to report"
+    );
+
+    let control = volucer_http::PoolCacheControl::new(&pools).expect("a pool is a surface");
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            cache_control: Some(Arc::new(control) as Arc<dyn volucer_http::CacheControl>),
+            cache_gate: Some(Arc::new(volucer_http::CacheControlGate::open(
+                volucer_http::CacheGrant::ALL,
+            ))),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    let (head, body) = get(running.local_addr(), "/cache");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    for required in [
+        "\"name\":\"tenant\"",
+        "\"max_bytes\":1048576",
+        "\"max_object_bytes\":8192",
+        "\"filling\":0",
+        "\"full\":false",
+        "\"too_large\":1",
+    ] {
+        assert!(
+            body.contains(required),
+            "the report must answer {required}, or the number it stands for reads as zero: {body}"
+        );
+    }
+    // The inventory rule: nothing that names a page may appear, in any spelling.
+    for forbidden in ["products", "shop.test", "https"] {
+        assert!(
+            !body.contains(forbidden),
+            "the report must not be a URL inventory: {forbidden:?} appears in {body}"
+        );
+    }
+    running.stop();
+}
+
+/// A header lookup that has none, for a variant key that varies by nothing.
+struct NoHeaders;
+
+impl volucer_core::HeaderLookup for NoHeaders {
+    fn header(&self, _name: &str) -> Option<&str> {
+        None
+    }
+}
+
 /// The reloadable half of `[status] allow`. Both directions are asserted, and the
 /// *ungranted* answer is a 404/405 rather than a 403 — the property that stops an attacker
 /// enumerating the surface — so a test that only checked "not 200" would pass against a 403.

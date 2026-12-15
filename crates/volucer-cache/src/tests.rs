@@ -543,6 +543,152 @@ fn a_sharded_pool_never_exceeds_its_total_bound() {
     );
 }
 
+/// **The invariants that only concurrency can break**, asserted under real threads.
+///
+/// Every other test in this file is single-threaded, which means none of them can see the failure this one is for:
+/// the accounting (`used_bytes`, `entries`) is maintained *under a shard's lock* but read without one, so an insert
+/// and an eviction racing on two shards could leave the totals describing bytes that are not there. That is a pool
+/// that reports itself full while holding nothing, or an `insert` that never refuses because the bound it consults
+/// has drifted.
+///
+/// Three writers and two readers, all on the same store, plus a purger — because a purge takes write guards in a
+/// different order from an insert and is the operation most likely to double-count a removal. The assertions are
+/// deliberately the invariants rather than the exact numbers: what a concurrent run produces is not deterministic,
+/// and a test that pinned a count would be asserting on the scheduler.
+#[test]
+fn a_pool_under_concurrent_insert_lookup_and_purge_keeps_its_bound_and_its_accounting() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const MAX_BYTES: usize = 64 * 1024;
+    const ENTRY_BYTES: usize = 512;
+
+    let mut saturated = plan(MAX_BYTES, 4096, CacheEviction::Lru);
+    saturated.shards = 4;
+    let store = Store::new(&saturated);
+
+    let start = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let inserts = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+
+    let mut threads = Vec::new();
+    // Three writers, each on its own key range so they contend for shards rather than for keys.
+    for writer in 0..3 {
+        let store = Arc::clone(&store);
+        let (start, stop) = (Arc::clone(&start), Arc::clone(&stop));
+        let (inserts, refused) = (Arc::clone(&inserts), Arc::clone(&refused));
+        threads.push(std::thread::spawn(move || {
+            while !start.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let mut round = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let path = format!("/w{writer}/page{}", round % 64);
+                match store.insert(
+                    &key(&path),
+                    entry(ENTRY_BYTES - 100, Duration::from_secs(60)),
+                    Instant::now(),
+                ) {
+                    Ok(_) => {
+                        inserts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                round += 1;
+            }
+        }));
+    }
+    // Two readers, which are also what evicts an entry found past its deadline.
+    for _ in 0..2 {
+        let store = Arc::clone(&store);
+        let (start, stop) = (Arc::clone(&start), Arc::clone(&stop));
+        threads.push(std::thread::spawn(move || {
+            while !start.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let mut round = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let path = format!("/w{}/page{}", round % 3, round % 64);
+                let _ = store.lookup(&key(&path), Instant::now());
+                round += 1;
+            }
+        }));
+    }
+    // And a purger, because a purge removes in the same window an insert is evicting for room.
+    {
+        let store = Arc::clone(&store);
+        let (start, stop) = (Arc::clone(&start), Arc::clone(&stop));
+        // **A prefix ban, not a URL selector**: a selector names one path exactly, so it would match nothing here and
+        // the whole purge thread would be a thread that spins and proves no removal path is safe concurrent.
+        threads.push(std::thread::spawn(move || {
+            while !start.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            while !stop.load(Ordering::Relaxed) {
+                let _ = store.ban_prefixes(&["/w1/"]);
+            }
+        }));
+    }
+
+    start.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    for thread in threads {
+        thread.join().expect("no writer panicked");
+    }
+
+    // **The bound is the invariant that matters**: a pool that exceeded it is a process whose resident size an
+    // operator cannot predict from the file.
+    assert!(
+        store.used_bytes() <= MAX_BYTES,
+        "a pool must never exceed its bound, even under concurrent eviction: {} > {MAX_BYTES}",
+        store.used_bytes()
+    );
+    assert!(
+        !store.is_empty(),
+        "and it must have stored something, or the run measured nothing: {inserts:?} inserts"
+    );
+    assert!(
+        inserts.load(Ordering::Relaxed) > 100,
+        "the run has to be long enough to contend: {} inserts, {} refused",
+        inserts.load(Ordering::Relaxed),
+        refused.load(Ordering::Relaxed)
+    );
+
+    // **And the accounting has to settle.** `clear` zeroes both totals unconditionally, so an assertion after it
+    // would pass against a bookkeeping bug — it is the recount that makes the claim checkable: the atomics a scrape
+    // and a bound consult are a *second copy* of a fact the shards hold, and a removal path that decremented once too
+    // often (or not at all) leaves them describing bytes that are not there. Without the recount that failure is
+    // invisible, because a pool that reports itself full while holding nothing behaves like a full one.
+    let recounted = store.recount();
+    assert_eq!(
+        recounted.entries,
+        store.len(),
+        "the entry counter and the shards must agree after concurrent insert, lookup and purge: the recount found \
+         {} entries and the counter says {}",
+        recounted.entries,
+        store.len()
+    );
+    assert_eq!(
+        recounted.bytes,
+        store.used_bytes(),
+        "and so must the byte total: the recount found {} and the counter says {}",
+        recounted.bytes,
+        store.used_bytes()
+    );
+
+    let cleared = store.clear();
+    assert_eq!(
+        store.used_bytes(),
+        0,
+        "an emptied pool must account for no bytes: clear removed {cleared} entries"
+    );
+    assert_eq!(store.len(), 0, "and hold no entries");
+}
+
 #[test]
 fn the_vary_index_holds_no_more_records_than_the_pool_holds_entries() {
     // **The leak this guards against.** Nothing in this release purges, so before the index counted its entries a
@@ -1065,6 +1211,60 @@ fn a_scrape_republishes_totals_rather_than_adding_them_again() {
     assert!(
         once.contains("volucer_cache_entries{pool=\"test\"} 1"),
         "the gauge is absolute and must be present: {once}"
+    );
+}
+
+#[test]
+fn a_pool_the_process_never_allocated_is_named_rather_than_silently_uncached() {
+    // **The one reload this feature cannot honour, made audible.** A process that started with caching off allocated
+    // no stores at all; a reload that turns `enabled` on — or that moves a site onto a named pool the plan did not
+    // contain at startup — resolves a policy whose store does not exist. Nothing fails: `for_site` answers `None`, so
+    // every request is served uncached and every counter stays at zero, which reads as a cache that is working and
+    // finding nothing. `unallocated` is what turns that into a line an operator can act on.
+    let off = r#"
+[server]
+http = "127.0.0.1:8080"
+"#;
+    let config = volucer_core::config::Config::from_toml(off).expect("parses");
+    let cache = volucer_core::cache::SiteCache::from_config(&config).expect("resolves");
+    let empty = crate::pools::Pools::default();
+    assert!(
+        empty.unallocated(&cache).is_empty(),
+        "a deployment that caches nothing names no pool, so there is nothing to warn about"
+    );
+
+    // The same process handed a policy that does name a pool: this is what a reload does.
+    let on = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+max_bytes = "8MiB"
+
+[server.cache.pools.tenant]
+max_bytes = "4MiB"
+
+[sites.shop]
+hosts = ["shop.test"]
+document_root = "."
+
+[sites.shop.cache]
+pool = "tenant"
+"#;
+    let config = volucer_core::config::Config::from_toml(on).expect("parses");
+    let cache = volucer_core::cache::SiteCache::from_config(&config).expect("resolves");
+    assert_eq!(
+        empty.unallocated(&cache),
+        vec!["default".to_string(), "tenant".to_string()],
+        "both pools have to be named: the default one a reload would enable, and the named one it would move to"
+    );
+
+    // And once they *are* allocated there is nothing to report, which is the ordinary startup.
+    let (_, allocated) = crate::pools::Pools::from_config(&config).expect("resolves");
+    assert!(
+        allocated.unallocated(&cache).is_empty(),
+        "a process that allocated the pools its policy names must not warn about them"
     );
 }
 

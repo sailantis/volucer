@@ -195,6 +195,72 @@ impl PoolStats {
     }
 }
 
+/// What a walk of a pool's shards found, as the independent check of its accounting.
+///
+/// See [`Store::recount`] for why this exists and why it is not on the request path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recount {
+    /// Entries physically present in the shards.
+    pub entries: usize,
+    /// Bytes those entries account for, summed from each entry.
+    pub bytes: usize,
+}
+
+/// One reading of one pool, for a control route and a log line.
+///
+/// **A snapshot with no live handles in it**, which is what makes it safe to hand to a caller that will serialize it
+/// outside a lock: every number here is a plain value read once, so a pool that changes while the answer is being
+/// written cannot produce a document whose parts disagree with each other.
+///
+/// See [`Store::report`] for why these fields and not others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolReport {
+    /// The pool's name, as configured.
+    pub name: String,
+    /// The storage driver, as configured. Only `"memory"` exists today.
+    pub driver: &'static str,
+    /// Bytes accounted for, body plus metadata estimate.
+    pub bytes: usize,
+    /// The bound those bytes count against.
+    pub max_bytes: usize,
+    /// The largest single object this pool will store.
+    pub max_object_bytes: usize,
+    /// Live entries, including any expired but not yet looked at.
+    pub entries: usize,
+    /// URLs the `Vary` index holds a field list for.
+    pub tracked_urls: usize,
+    /// How many shards the pool was divided into.
+    pub shards: usize,
+    /// Fills in flight — requests currently at a producer on this pool's behalf.
+    pub filling: usize,
+    /// The invalidation generation, which correlates a purge with a refused fill.
+    pub invalidation: u64,
+    /// Entries dropped because their last servable instant had passed.
+    pub evicted_expired: u64,
+    /// Entries dropped by the recency policy.
+    pub evicted_lru: u64,
+    /// Entries dropped by the expiry-ordered policy.
+    pub evicted_ttl_first: u64,
+    /// Inserts refused for being larger than [`PoolReport::max_object_bytes`].
+    pub refused_too_large: u64,
+    /// Inserts refused because evicting room would have cost more than the eviction budget.
+    pub refused_eviction_budget: u64,
+    /// Inserts refused because an invalidation arrived while the fill was at the origin.
+    pub refused_invalidated: u64,
+}
+
+impl PoolReport {
+    /// How many evictions of any kind this reading records.
+    pub fn evictions(&self) -> u64 {
+        self.evicted_expired + self.evicted_lru + self.evicted_ttl_first
+    }
+
+    /// Whether the pool is at its bound, which is the reading that decides whether eviction matters.
+    pub fn is_full(&self) -> bool {
+        self.max_bytes > 0 && self.bytes >= self.max_bytes
+    }
+}
+
 /// One shard: a map, its recency clock, and the bytes it holds.
 ///
 /// A `std::collections::HashMap` rather than an ordered map plus an LRU list. Recency is a `u64` stamp on
@@ -374,6 +440,36 @@ impl Store {
         &self.stats
     }
 
+    /// What the shards actually hold, counted by walking them.
+    ///
+    /// **The independent answer to what [`Store::len`] and [`Store::used_bytes`] claim.** Those two are atomics
+    /// maintained beside the maps, so they are fast and they are the numbers a scrape and a bound consult — but they
+    /// are a second copy of a fact the maps already hold, and a removal path that decremented once too often (or not
+    /// at all) leaves them describing bytes that are not there. That failure is invisible without a recount: a pool
+    /// that reports itself full while holding nothing behaves exactly like a pool that is full.
+    ///
+    /// `O(entries)` and it takes each shard's read guard, so it is a **diagnostic, not a request-path call**: nothing
+    /// here is cheap enough to run per lookup. It exists so a test can assert the two agree, which is the only way
+    /// the accounting is checkable at all.
+    pub fn recount(&self) -> Recount {
+        let mut entries = 0usize;
+        let mut bytes = 0usize;
+        for shard in self.shards.iter() {
+            let guard = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entries += guard.entries.len();
+            // Summed from the entries rather than reading `guard.bytes`, which is the *other* derivative of the same
+            // fact. A recount that used it would agree with a broken decrement and prove nothing.
+            bytes += guard
+                .entries
+                .values()
+                .map(|slot| slot.entry.counted_bytes())
+                .sum::<usize>();
+        }
+        Recount { entries, bytes }
+    }
+
     /// How many URLs the `Vary` index holds a field list for.
     ///
     /// Exposed because the index's size is a claim — "no more records than live entries" — and a claim nothing
@@ -384,6 +480,47 @@ impl Store {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
+    }
+
+    /// Everything one reading of this pool should answer, as the numbers a route or a log line reports.
+    ///
+    /// **One function rather than a field list at the call site**, because the numbers only mean anything read
+    /// together: an occupancy against its bound says whether the pool is full, and the eviction and refusal counters
+    /// beside it say whether "full" is the problem. A caller that assembled the reading itself would invite a route
+    /// that forgot one of them, and a report with missing numbers is worse than no report — it reads as zero.
+    ///
+    /// A plain struct rather than a JSON value, which is this crate's rule everywhere else: `volucer-cache` knows a
+    /// store and a plan, not an encoding, and the front-end that serves the answer already has a serializer.
+    ///
+    /// **No URL, no key and no tag is in it**, which is the plan's rule for this surface: an operator needs to know
+    /// that a pool is full rather than which page filled it, and a body of URLs on a listener that is
+    /// unauthenticated by default would be an inventory of everything the deployment serves.
+    pub fn report(&self) -> PoolReport {
+        let stats = &self.stats;
+        PoolReport {
+            name: self.plan.name.clone(),
+            driver: self.plan.driver.as_str(),
+            bytes: self.used_bytes(),
+            max_bytes: self.plan.max_bytes.as_usize(),
+            max_object_bytes: self.plan.max_object_bytes.as_usize(),
+            entries: self.len(),
+            tracked_urls: self.tracked_urls(),
+            shards: self.shards.len(),
+            // In flight, not cumulative: a build-up here is the one reading that explains a slow deployment no hit
+            // rate accounts for, because it is requests waiting on each other.
+            filling: self.filling(),
+            invalidation: self.invalidation(),
+            // **The eviction counters, because they answer the question an occupancy raises.** A pool at its bound
+            // that is also evicting is too small; one at its bound and not evicting is simply full and warm.
+            evicted_expired: stats.evicted_expired.load(Ordering::Relaxed),
+            evicted_lru: stats.evicted_lru.load(Ordering::Relaxed),
+            evicted_ttl_first: stats.evicted_ttl_first.load(Ordering::Relaxed),
+            // And the refusals, which are the responses this pool fetched and then *did not keep* — the difference
+            // between a cache that is small and one that is being handed more than it was sized for.
+            refused_too_large: stats.refused_too_large.load(Ordering::Relaxed),
+            refused_eviction_budget: stats.refused_eviction_budget.load(Ordering::Relaxed),
+            refused_invalidated: stats.refused_invalidated.load(Ordering::Relaxed),
+        }
     }
 
     /// The `Vary` field names this URL was last stored with, or `None` if it has never been stored.

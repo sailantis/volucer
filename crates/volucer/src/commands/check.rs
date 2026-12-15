@@ -1272,6 +1272,15 @@ pub(crate) fn check(
             "      stale:           {} while revalidating, {} if the origin fails",
             policy.stale_while_revalidate, policy.stale_if_error
         );
+        // The collapse bound, which is the one cache setting that can *delay* a request: a caller reads it here when
+        // the question is "why did a miss take as long as the slowest request to the same page".
+        println!(
+            "      collapse wait:   {} (a request waits this long for another's fill, then asks the origin itself)",
+            cache
+                .pools()
+                .get(&policy.pool)
+                .map_or_else(|| "(no pool)".to_string(), |pool| pool.lock_wait.to_string()),
+        );
         println!(
             "      origin headers:  {}",
             if policy.respect_origin_headers {
@@ -1315,6 +1324,18 @@ pub(crate) fn check(
                     "none (add cache.read / cache.purge / cache.ban to [status] allow)".to_string()
                 }
                 Some(routes) => routes,
+            }
+        );
+        // **What a purge does, printed because it is the setting an operator changes and then misreads.** A purge
+        // that removes an entry and one that marks it stale look identical from the answer (`matched: n`); the
+        // difference is whether the next request pays the origin. Reading the mode here is what makes the two
+        // distinguishable before a deploy needs to.
+        println!(
+            "      purge mode:      {} (what a purge does when the request states no mode)",
+            if config.server.cache.purge.soft_purge {
+                "soft — the entry is marked stale and the next request revalidates it"
+            } else {
+                "hard — the entry is removed, so the next request is a miss"
             }
         );
         let mut key = Vec::new();
@@ -1409,13 +1430,19 @@ pub(crate) fn check(
                             .join(", ")
                     )
                 };
+                // **The lifetime this rule actually gets, not only the one it states.** A rule that names no `ttl`
+                // inherits the site's `default_ttl` (or a status overlay's), and "inherited" alone leaves an operator
+                // to work out which number that is from a different line of the report — while the whole reason they
+                // are reading this is to know what a response will live for. Both are printed: the inherited value is
+                // the answer, and naming where it came from is what makes a surprise traceable to the right key.
+                let effective = rule.policy(policy).ttl;
+                let lifetime = match rule.ttl() {
+                    Some(ttl) => ttl.to_string(),
+                    None => format!("{effective} (inherited)"),
+                };
                 println!(
-                    "        {}: {selector}, ttl {}, {statuses}",
-                    rule.name,
-                    match rule.ttl() {
-                        Some(ttl) => ttl.to_string(),
-                        None => "(inherited)".to_string(),
-                    }
+                    "        {}: {selector}, ttl {lifetime}, {statuses}",
+                    rule.name
                 );
                 if let Some(description) = &rule.description {
                     println!("          {description}");

@@ -212,6 +212,7 @@ pub(crate) fn build_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
+    cache_gate: &Arc<volucer_http::CacheControlGate>,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
@@ -268,10 +269,8 @@ pub(crate) fn build_status(
         //
         // The gate is the second question, as it is for the workers: the handler says whether there is a cache to
         // reach, the gate says whether a caller may reach it now.
-        cache_control: cache_control(config, pools),
-        cache_gate: Some(Arc::new(volucer_http::CacheControlGate::open(cache_grant(
-            config,
-        )))),
+        cache_control: cache_control(pools),
+        cache_gate: Some(Arc::clone(cache_gate)),
     };
 
     RunningStatus::start(&status.listen, services)
@@ -313,29 +312,36 @@ pub(crate) fn worker_grant(
     grant
 }
 
-/// The cache-control methods a deployment's `[status] allow` grants.
+/// The cache-control methods a deployment's `[status] allow` grants, and its default purge mode.
 ///
-/// The same seam as [`worker_grant`], and the same reason: `volucer-core` cannot know about the listener's grant type.
-/// An unknown name is ignored rather than panicking, for the reason given there — validation refuses one before a
-/// running server exists, but a hand-built `Config` in a test can still reach this.
-pub(crate) fn cache_grant(config: &Config) -> volucer_http::CacheGrant {
-    let mut grant = volucer_http::CacheGrant::NONE;
+/// The same seam as [`worker_grant`], and the same reason: `volucer-core` cannot know about the listener's settings
+/// type. An unknown name is ignored rather than panicking, for the reason given there — validation refuses one before
+/// a running server exists, but a hand-built `Config` in a test can still reach this.
+///
+/// **One value rather than two functions**, because the grant and the mode are what a reload moves together: see
+/// [`volucer_http::CacheSettings`] for why a reload that moved one and not the other would be a route answering in a
+/// mode the file no longer asks for.
+pub(crate) fn cache_settings(config: &Config) -> volucer_http::CacheSettings {
+    let mut settings = volucer_http::CacheSettings {
+        grant: volucer_http::CacheGrant::NONE,
+        soft_purge: config.server.cache.purge.soft_purge,
+    };
     let Some(allow) = config
         .status
         .as_ref()
         .and_then(|status| status.allow.as_ref())
     else {
-        return grant;
+        return settings;
     };
     for method in allow {
         match method.as_str() {
-            "cache.read" => grant.read = true,
-            "cache.purge" => grant.purge = true,
-            "cache.ban" => grant.ban = true,
+            "cache.read" => settings.grant.read = true,
+            "cache.purge" => settings.grant.purge = true,
+            "cache.ban" => settings.grant.ban = true,
             _ => {}
         }
     }
-    grant
+    settings
 }
 
 /// The cache-control routes' implementation, when this deployment has a cache to invalidate.
@@ -344,19 +350,13 @@ pub(crate) fn cache_grant(config: &Config) -> volucer_http::CacheGrant {
 /// granted, because a reload must not have to rebuild a listener. Whether a caller may reach a route is
 /// [`CacheControlGate`](volucer_http::CacheControlGate)'s answer, asked per request.
 ///
-/// The key closure carries the whole difficulty of a purge. A URL an operator writes is absolute — scheme, host,
-/// path, query — while a key also names the site and the generation, so one URL may be several keys. Each candidate
-/// site's policy builds its own, which is the *same* call a fill makes; a purge that built keys its own way would be
-/// a second implementation of what "this URL" means, and the two would eventually disagree.
+/// **Nothing per-site is needed**, because the store compares a selector against the URL components every key
+/// already carries — see `volucer_cache::UrlSelector`. A purge therefore does not have to guess which site or rule a
+/// URL was stored under, which is the whole difficulty a key-reconstruction approach had.
 pub(crate) fn cache_control(
-    config: &Config,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Option<Arc<dyn volucer_http::CacheControl>> {
-    let soft = config.server.cache.purge.soft_purge;
-    // **Nothing per-site is needed**, because the store compares a selector against the URL components every key
-    // already carries — see `UrlSelector`. A purge therefore does not have to guess which site or rule a URL was
-    // stored under, which is the whole difficulty a key-reconstruction approach had.
-    volucer_http::PoolCacheControl::new(pools, soft)
+    volucer_http::PoolCacheControl::new(pools)
         .map(|control| Arc::new(control) as Arc<dyn volucer_http::CacheControl>)
 }
 
@@ -393,9 +393,10 @@ pub(crate) fn start_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
     reset_gate: &Arc<volucer_http::WorkerResetGate>,
+    cache_gate: &Arc<volucer_http::CacheControlGate>,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
-    let running = build_status(config, dispatcher, reset_gate, pools)?;
+    let running = build_status(config, dispatcher, reset_gate, cache_gate, pools)?;
     if let Some(listener) = &running {
         println!("  status:           {}", listener.local_addr());
     }

@@ -567,11 +567,20 @@ fastcgi = "127.0.0.1:9080"
 # listen = "127.0.0.1:2114"
 # allow = ["cache.read", "cache.purge", "cache.ban"]
 #
-#   GET  /cache         pool names, bounds, occupancy, invalidation generation
+#   GET  /cache         pool names, bounds, occupancy, evictions, invalidation generation
 #   POST /cache/purge   {"url": "https://example.test/page"} or {"mode": "soft"}
 #   POST /cache/ban     {"kind": "tag", "value": "product:7"}
 #                       {"kind": "url-prefix", "value": "/products/"}
 #   POST /cache/clear   {"confirm": true} — empties every pool
+#
+# **A reload moves the policy and the grants; it never moves the stores.** A `SIGHUP`
+# applies every rule, bypass table, key policy and scalar, and the new generation
+# number makes entries stored under the old one unreachable rather than wrong. It also
+# opens or closes the routes above and re-reads `soft_purge`, both on the next request.
+# What it cannot do is allocate a pool: `enabled`, `max_bytes`, `max_object_bytes`,
+# `shards` and `[server.cache.pools]` are fixed at startup, and a reload that enables
+# caching where the process allocated no store logs an error naming the pools rather
+# than serving a cache that silently hits nothing.
 #
 # Ordered rules. Specific first: `static-assets` claims `/assets/*`, so a later rule
 # naming only an extension is partly unreachable — which `check` reports.
