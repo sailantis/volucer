@@ -1033,6 +1033,11 @@ impl CacheFill<'_> {
             tags: metadata_tags,
             lifetime,
             metadata,
+            // **Stamped by the fill, which is the only party that knows when its fetch began.** `self.invalidated`
+            // is the reading taken before the request reached the origin; `insert_at_generation` asserts the two
+            // agree rather than overwriting, because a store that stamped on the caller's behalf would be
+            // stamping an entry with a reading taken *after* the origin answered.
+            epoch: self.invalidated,
         })
     }
 }

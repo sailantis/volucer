@@ -199,6 +199,16 @@ pub struct Entry {
     /// Held so a later purge can find it by tag. Unused by the read path, which is why it costs one
     /// empty `Vec` and no branch.
     pub tags: Vec<String>,
+    /// The epoch this entry was stored under, compared at **lookup** rather than only at insert.
+    ///
+    /// **This is what makes invalidation correct without an atomic compare-and-write.** An entry's own epoch
+    /// tells a reader how old its provenance is; [`Store::purged_since`] tells it whether a purge naming this
+    /// URL has happened since. A `memory` deployment compares against its own counter and a shared one against
+    /// a counter another process owns, and neither needs the write to be conditional — the read declines.
+    ///
+    /// Zero for an entry stored before this field existed, which is correct: every purge is at least epoch 1,
+    /// so an unstamped entry reads as "older than every purge" rather than as fresh.
+    pub epoch: u64,
 }
 
 impl Entry {

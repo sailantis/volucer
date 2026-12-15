@@ -1112,6 +1112,9 @@ command = "php worker.php"
         metadata: volucer_cache::CachingMetadata::default(),
         lifetime: Duration::from_secs(60),
         tags: Vec::new(),
+        // A locally produced entry: `insert` fills this in, and the test is about the object bound rather
+        // than about invalidation.
+        epoch: volucer_cache::UNSTAMPED,
     };
     let primary = volucer_cache::PrimaryKey::build(
         &volucer_cache::KeyRequest {

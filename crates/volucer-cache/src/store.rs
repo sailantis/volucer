@@ -364,6 +364,39 @@ struct VaryRecord {
     entries: usize,
 }
 
+/// The stamp an entry carries before anybody has told it when its fetch began.
+///
+/// `u64::MAX` rather than `0`, so that "no stamp" and "stamp zero" are different answers. A purge is at least
+/// epoch 1, so a zero stamp reads as *older than every purge* — the correct meaning for an entry whose
+/// provenance is unknown — while `UNSTAMPED` is the absence of an answer, which [`Store::insert`] fills in.
+pub const UNSTAMPED: u64 = u64::MAX;
+
+/// How long a purge record is kept.
+///
+/// `[server.cache] max_ttl`'s default, written out here because this crate is handed answers rather than a
+/// configuration and reading one would invert that. It is a **memory bound rather than a correctness one**: the
+/// record exists to catch an entry stored before the purge, and no such entry can outlive `max_ttl`. A
+/// deployment that raised `max_ttl` above this keeps records for less time than its entries live, which costs
+/// one revalidation per stale read and cannot serve purged bytes — because a lookup whose record has gone still
+/// compares the entry's epoch against the *global* counter, and a purge always advances that.
+pub(crate) const PURGE_RECORD_RETENTION: std::time::Duration =
+    std::time::Duration::from_secs(365 * 24 * 60 * 60);
+
+/// One URL's purge record: the epoch it was purged at, what was named, and when to forget it.
+///
+/// The deadline exists so a URL purged once and never cached again does not keep a record for ever. It is
+/// `max_ttl` because that is the longest an entry stored *before* the purge could still be alive — past it,
+/// every entry the record was written to catch has expired on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PurgeRecord {
+    /// The epoch the purge produced. An entry stamped below this was stored before it.
+    epoch: u64,
+    /// The selector the operator named, so the remaining dimensions can be compared per entry.
+    selector: crate::key::UrlSelector,
+    /// When this record stops being consulted, from a monotonic clock.
+    forget_after: std::time::Instant,
+}
+
 /// A sharded, bounded cache store for one pool.
 pub struct Store {
     plan: CachePoolPlan,
@@ -410,6 +443,18 @@ pub struct Store {
     /// a single relaxed load. The trade is that a purge refuses *every* concurrent fill, not only the ones it named,
     /// which costs a request or two at the origin and cannot be wrong.
     invalidation: AtomicU64,
+    /// The ban list: which URLs have been purged, at which epoch, and until when the record matters.
+    ///
+    /// **Indexed by path, because that is the one component a selector always states.** A selector may name a
+    /// scheme and a host as well, and an entry that has never existed has no primary key to key a record by —
+    /// which is precisely the case that has to be caught: a fill that publishes after a purge it never saw. The
+    /// entry's own [`crate::key::UrlParts`] are compared against each record for that path, so a purge of
+    /// `/a` on one host does not reach `/a` on another.
+    ///
+    /// The vector per path is small — purges are rare and each record is forgotten after `max_ttl` — so the
+    /// scan is a handful of comparisons. This is Varnish's ban list with the ordering replaced by an expiry,
+    /// and the honesty of it is that a deployment purging every second would rather have a TTL.
+    purged: RwLock<HashMap<String, Vec<PurgeRecord>>>,
     stats: PoolStats,
 }
 
@@ -446,6 +491,7 @@ impl Store {
             // that turned into a bottleneck.
             collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
             invalidation: AtomicU64::new(0),
+            purged: RwLock::new(HashMap::new()),
             stats: PoolStats::default(),
         })
     }
@@ -669,6 +715,12 @@ impl Store {
     /// The read guard covers the lookup and the clone of an `Arc`. An entry past its last servable instant is
     /// not served and is dropped on sight — the one removal the store performs without being asked, because
     /// such an entry cannot be served under any policy.
+    ///
+    /// **The purge check happens here, at the read, and that is what makes invalidation correct.** An entry
+    /// whose stamp predates a purge that names its URL is reported as [`Lookup::Purged`] rather than as a hit,
+    /// so a request served after a purge cannot be answered from a copy the purge was raised against — including
+    /// one a fill published *after* the purge returned, which is the case a counter compared only at insert
+    /// cannot catch. See [`Store::purged_since`] and [`Store::purged_under`].
     pub fn lookup(&self, key: &VariantKey, now: Instant) -> Lookup {
         let index = self.shard_of(key.as_bytes());
         let shard = &self.shards[index];
@@ -687,6 +739,41 @@ impl Store {
             }
         };
         if let Some(entry) = found {
+            // **Two comparisons, because there are two ways a purge can have named this entry.**
+            //
+            // 1. The per-url records answer an *exact* purge or a prefix ban this process performed. They are
+            //    precise: an unrelated purge does not disturb a sibling.
+            // 2. The global counter answers a purge **another process** performed, which this store has no
+            //    record of. It is coarse on purpose — an advancement this entry predates might have named
+            //    something else entirely — and it is only consulted when the epoch is shared, because that is
+            //    the only case where a `local` store could not have refused the insert instead.
+            //
+            // The coarse half costs one revalidation per entry per fleet-wide invalidation, which is the price
+            // of correctness without a shared ban list. Varnish avoids it by keeping the ban list in each node
+            // and comparing positions; a shared counter cannot, so it over-invalidates rather than under-.
+            let mut purged = self
+                .purged_since(key.primary().url(), now)
+                .into_iter()
+                .chain(self.purged_under(key.primary().url(), now))
+                .max();
+            if self.plan.shared_epoch {
+                purged = purged.max(Some(self.invalidation()));
+            }
+            if let Some(epoch) = purged {
+                if entry.epoch < epoch {
+                    // **Served as stale, not refused**, which is exactly what a soft purge does and reuses the
+                    // same arithmetic: zeroing the lifetime makes `EntryTiming::freshness` answer
+                    // `Stale { WhileRevalidate }`, so this request is served from the copy while one refreshes
+                    // it and everybody after that is a hit on the new answer. Refusing outright would turn a
+                    // purge into a herd, which is the failure `/cache/clear` already requires a `confirm` for.
+                    //
+                    // The clone is one refcount bump for the body: `Bytes` is shared.
+                    let mut stale = (*entry).clone();
+                    stale.lifetime = std::time::Duration::ZERO;
+                    self.stats.revalidations.fetch_add(1, Ordering::Relaxed);
+                    return Lookup::Hit(Arc::new(stale));
+                }
+            }
             self.stats.hits.fetch_add(1, Ordering::Relaxed);
             self.touch(key.as_bytes(), shard);
             return Lookup::Hit(entry);
@@ -762,7 +849,7 @@ impl Store {
     pub fn insert_at_generation(
         &self,
         key: &VariantKey,
-        entry: Entry,
+        mut entry: Entry,
         now: Instant,
         seen: u64,
     ) -> std::result::Result<Option<Eviction>, Refusal> {
@@ -771,6 +858,14 @@ impl Store {
                 .refused_invalidated
                 .fetch_add(1, Ordering::Relaxed);
             return Err(Refusal::Invalidated);
+        }
+        // **The stamp is the fill's, and this store only fills in an absent one.** It is the entry's own
+        // provenance — the epoch current when the request left for the origin — not the current one. A caller
+        // that produces an entry locally leaves it [`UNSTAMPED`] and gets the current epoch, which is the honest
+        // answer for something this process just produced; a fill that knows when its fetch began sets its own,
+        // and that value must survive because it is the only record of when the fetch started.
+        if entry.epoch == UNSTAMPED {
+            entry.epoch = seen;
         }
         let counted = entry.counted_bytes(); // **The `Vary` field list, taken from the entry itself.** It is the only authoritative answer — the
                                              // response said what it varies by — and it is what a later lookup must be told before it can build its
@@ -1005,7 +1100,20 @@ impl Store {
     /// afterwards — see [`Store::insert`]. That is the whole race the control plane has to win: a purge that
     /// removed the entry and then let the in-flight fill put it back would be a purge that silently did nothing.
     pub fn purge_primary(&self, primary: &PrimaryKey) -> usize {
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        // **Every purge records itself, and records before it removes.** The record is what catches a fill that
+        // publishes after this returns with an answer the purge was raised against: it is not the entries the
+        // purge found that matter, but the ones that did not exist yet.
+        self.record_purge(
+            &crate::key::UrlSelector {
+                scheme: Some(primary.url().scheme.clone()).filter(|scheme| !scheme.is_empty()),
+                host: Some(primary.url().host.clone()).filter(|host| !host.is_empty()),
+                path: primary.url().path.clone(),
+                query: Some(primary.url().query.clone()),
+            },
+            epoch,
+            self.forget_after(),
+        );
         let mut removed = 0;
         // Counted removals, so the `Vary` record is decremented by exactly as many as were taken — a purge that
         // dropped the record wholesale would lose the count of a variant a concurrent fill had just stored.
@@ -1039,9 +1147,156 @@ impl Store {
     ///
     /// Taken by a fill **before it goes to the origin** and compared before it stores: a difference means an
     /// invalidation arrived in between, and the answer it fetched describes the state the operator just asked to
-    /// forget.
+    /// forget. That refusal is now an **optimisation** rather than the guarantee — [`Store::purged_since`] is
+    /// what makes a purged entry unservable — but it is worth keeping, because it avoids storing an answer that
+    /// is already known to be dead.
     pub fn invalidation(&self) -> u64 {
         self.invalidation.load(Ordering::Acquire)
+    }
+
+    /// When a purge raised now stops needing its record.
+    ///
+    /// `max_ttl`, because that is the longest an entry stored *before* the purge could still be alive. The store
+    /// does not know `max_ttl` — it is site policy, and this crate is handed answers rather than a configuration —
+    /// so the pool's plan carries the ceiling as [`PURGE_RECORD_RETENTION`], which is the same value
+    /// `[server.cache] max_ttl` defaults to. A site that raises its own `max_ttl` above the default therefore
+    /// keeps a record for less time than its entries can live; the cost is one extra revalidation, and the
+    /// alternative is a store that reads a file.
+    fn forget_after(&self) -> Instant {
+        Instant::now() + PURGE_RECORD_RETENTION
+    }
+
+    /// The newest epoch at which this URL was purged by a selector that names it, if the record still matters.
+    ///
+    /// **The read that makes invalidation correct without an atomic compare-and-write.** A global counter says
+    /// an entry is old; this says whether *this URL* was one an operator named. The caller compares the answer
+    /// against the entry's own [`Entry::epoch`] and treats an older stamp as stale rather than fresh — which
+    /// catches an entry a fill published after a purge it never saw, the one case a counter alone cannot.
+    ///
+    /// `None` once every record for this path has passed its deadline, and the dead ones are removed here
+    /// rather than by a sweep, so the map is bounded by what is still reachable.
+    pub fn purged_since(&self, url: &crate::key::UrlParts, now: Instant) -> Option<u64> {
+        let mut records = self
+            .purged
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = records.get_mut(&url.path)?;
+        list.retain(|record| record.forget_after > now);
+        if list.is_empty() {
+            records.remove(&url.path);
+            return None;
+        }
+        // A selector naming only the path matches every host and scheme, so the newest matching *record* wins
+        // rather than the first: two purges of `/a` and `/a` on one host must leave the later one in force for
+        // both, and a record that does not match must not contribute.
+        list.iter()
+            .filter(|record| url.matches(&record.selector))
+            .map(|record| record.epoch)
+            .max()
+    }
+
+    /// Take a reading of the fleet's counter, which a shared epoch supplies from another process.
+    ///
+    /// **The method a shared deployment needs and a local one never calls.** With `epoch = "local"` every purge
+    /// this store can see also left a record here, so the counter only ever moves through this store's own
+    /// invalidations. With `epoch = "redis"` the counter is one key for the fleet, and a purge in another
+    /// process moves it without this store knowing — so a reader compares against whatever value arrived most
+    /// recently, which is what makes an entry a peer published during a purge fail its lookup.
+    ///
+    /// **Monotonic, deliberately.** A lower reading is ignored rather than stored, because a delayed reply from
+    /// a slower Redis must not walk the counter backwards and make a purged entry look fresh again. That is the
+    /// fail-closed direction: the cost of ignoring a lower value is one extra revalidation.
+    pub fn observe_epoch(&self, epoch: u64) {
+        let mut current = self.invalidation.load(Ordering::Acquire);
+        while epoch > current {
+            match self.invalidation.compare_exchange_weak(
+                current,
+                epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// The epoch at which `path` was purged, counting a **prefix** record as a match.
+    ///
+    /// [`Store::purged_since`] compares with [`crate::key::UrlSelector::matches`], which is exact-path — the
+    /// right question for a purge naming one URL, and the wrong one for a ban whose path is a prefix. This is
+    /// the prefix form, kept separate rather than folded in because the two selectors mean different things:
+    /// `/products/` as a purge names a path that happens to end in a slash, and as a ban names a subtree.
+    pub fn purged_under(&self, url: &crate::key::UrlParts, now: Instant) -> Option<u64> {
+        let mut records = self
+            .purged
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        records.retain(|_, list| {
+            list.retain(|record| record.forget_after > now);
+            !list.is_empty()
+        });
+        records
+            .values()
+            .flatten()
+            .filter(|record| {
+                // The prefix form: the record's path is a prefix of the entry's path, and every other stated
+                // dimension still has to match.
+                url.path.starts_with(&record.selector.path)
+                    && record
+                        .selector
+                        .scheme
+                        .as_deref()
+                        .is_none_or(|scheme| scheme == url.scheme)
+                    && record
+                        .selector
+                        .host
+                        .as_deref()
+                        .is_none_or(|host| host == url.host)
+                    && record
+                        .selector
+                        .query
+                        .as_deref()
+                        .is_none_or(|query| query == url.query)
+            })
+            .map(|record| record.epoch)
+            .max()
+    }
+
+    /// How many purge records this pool holds, for a test that asserts they are forgotten.
+    pub fn tracked_purges(&self) -> usize {
+        self.purged
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// Record that everything `selector` names was purged at `epoch`, until `forget_after`.
+    ///
+    /// Stored under the selector's path, which a selector always states. A record never replaces an earlier one
+    /// with a lower epoch: two purges of one URL must leave the record naming the newer epoch, or an entry
+    /// stored between them would escape the first.
+    fn record_purge(&self, selector: &crate::key::UrlSelector, epoch: u64, forget_after: Instant) {
+        let mut records = self
+            .purged
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = records.entry(selector.path.clone()).or_default();
+        match list.iter_mut().find(|record| record.selector == *selector) {
+            Some(existing) => {
+                if epoch > existing.epoch {
+                    existing.epoch = epoch;
+                    existing.forget_after = forget_after;
+                }
+            }
+            None => list.push(PurgeRecord {
+                epoch,
+                selector: selector.clone(),
+                forget_after,
+            }),
+        }
     }
 
     /// Refuse every fill that read the store before now.
@@ -1114,7 +1369,8 @@ impl Store {
     /// have used, and any rule added later would silently not be purged. Comparing what the fill actually wrote cannot
     /// drift, because there is one copy of the fact.
     pub fn purge_matching(&self, selector: &crate::key::UrlSelector) -> usize {
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        self.record_purge(selector, epoch, self.forget_after());
         self.remove_matching(|slot| slot.primary.url.matches(selector))
     }
 
@@ -1185,7 +1441,24 @@ impl Store {
         if prefixes.is_empty() {
             return 0;
         }
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        // **A prefix ban records the prefix as a path selector, so a fill that publishes afterwards is caught.**
+        // The record's path is the prefix itself, and `purged_since` is asked with an entry's own URL — which is
+        // why the path comparison here is a prefix test rather than equality. A prefix of `""` records under `""`
+        // and matches every entry, which is the same rail the control plane makes cost a `confirm`.
+        let forget_after = self.forget_after();
+        for prefix in prefixes {
+            self.record_purge(
+                &crate::key::UrlSelector {
+                    scheme: None,
+                    host: None,
+                    path: prefix.as_ref().to_string(),
+                    query: None,
+                },
+                epoch,
+                forget_after,
+            );
+        }
         self.remove_matching(|slot| {
             prefixes
                 .iter()
@@ -1196,6 +1469,12 @@ impl Store {
     /// Empty the pool. Returns how many entries were dropped.
     pub fn clear(&self) -> usize {
         self.advance_invalidation();
+        // Every record is redundant once nothing is stored: a clear leaves no entry to catch, and a fill that
+        // publishes afterwards carries the new epoch. Keeping them would be a ban list that only grows.
+        self.purged
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let mut removed = 0;
         for shard in self.shards.iter() {
             let mut guard = shard

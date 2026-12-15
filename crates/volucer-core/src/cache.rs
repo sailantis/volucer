@@ -1108,6 +1108,14 @@ pub struct CachePoolPlan {
     /// all: two resolutions of "which server, which prefix" would be two answers, and the one a
     /// `clear` used would eventually be the wrong one.
     pub shared: Option<SharedCacheSettings>,
+    /// Whether this pool's invalidation epoch is shared with other processes.
+    ///
+    /// **What decides how coarse the lookup's purge check has to be.** A `local` epoch means every purge this
+    /// store can see also left a per-URL record here, so the check stays exact and an unrelated purge does not
+    /// disturb an entry. A shared epoch means a purge may have happened in another process with no record
+    /// here, so a lookup must also compare the entry's stamp against the global counter — over-invalidating
+    /// rather than risking serving a copy somebody asked to forget.
+    pub shared_epoch: bool,
 }
 
 /// Where a shared pool's entries live, and how long its commands may take.
@@ -1248,6 +1256,9 @@ impl CachePools {
                 shards: shards[index],
                 sites: assigned,
                 shared,
+                // **A cache with no shared epoch answers exactly**, because every purge it can see left a
+                // record here. This is the default and the only behaviour before phase 6.
+                shared_epoch: false,
             });
         }
         CachePools { pools }

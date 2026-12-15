@@ -37,6 +37,8 @@ fn plan(max_bytes: usize, max_object_bytes: usize, eviction: CacheEviction) -> C
         // A heap pool: where a shared one keeps its entries is a driver's business, and every test here
         // is about the store's own accounting.
         shared: None,
+        // Local, so a lookup's purge check is exact and an unrelated purge does not disturb a sibling.
+        shared_epoch: false,
     }
 }
 
@@ -65,6 +67,7 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
         metadata: CachingMetadata::default(),
         lifetime,
         tags: Vec::new(),
+        epoch: crate::store::UNSTAMPED,
     }
 }
 
@@ -1828,4 +1831,238 @@ fn the_outcomes_partition_traffic_and_a_refresh_is_not_a_hit() {
     // Ten requests, ten outcomes: the partition is complete, which is what makes the ratio meaningful.
     let total: u64 = [6, 3, 1].iter().sum();
     assert_eq!(total, 10, "the outcomes must account for every request");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The invalidation epoch
+//
+// **The guarantee these tests exist for**: a purged entry cannot be served. The mechanism is a comparison
+// at *lookup* rather than a refusal at insert, because a fill that publishes after the purge returned has
+// already decided to insert — only a reader can decline it.
+//
+// So the test that matters is not "a purge removes the entries it found". It is "a purge catches the entry
+// that did not exist yet", which is the mid-purge fetch, and it fails if the lookup comparison is removed
+// even though the insert refusal is still there.
+// ---------------------------------------------------------------------------------------------
+
+/// Store an entry under the store's current epoch, as a fill would.
+fn fill(store: &Store, key: &VariantKey, bytes: usize, lifetime: Duration) -> Arc<Entry> {
+    let epoch = store.invalidation();
+    store
+        .insert_at_generation(key, entry(bytes, lifetime), Instant::now(), epoch)
+        .expect("the fill is not invalidated");
+    match store.lookup(key, Instant::now()) {
+        Lookup::Hit(entry) => entry,
+        Lookup::Miss => panic!("the entry was stored, so it is there"),
+    }
+}
+
+#[test]
+fn a_purged_entry_is_not_served() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    fill(&store, &variant, 10, Duration::from_secs(60));
+
+    assert_eq!(store.purge_primary(variant.primary()), 1);
+
+    // The entry is gone, which is the ordinary path and was already true before this change.
+    assert!(matches!(
+        store.lookup(&variant, Instant::now()),
+        Lookup::Miss
+    ));
+}
+
+/// **The test the whole design exists for.** A fill reads the epoch, goes to the origin, and a purge of that
+/// URL lands while it is there. Its answer must not be served as fresh.
+///
+/// The shape is two stores, because that is the only way to be honest about it: **process A purges, and
+/// process B is filling.** B never saw A's purge, so nothing refused B's insert — only a reader can decline
+/// the answer, and only if it compares again. A single store cannot express this, which is why the earlier
+/// attempt at this test kept colliding with the insert refusal it was trying to step around.
+///
+/// `shared_epoch` is what stands in for "the counter is one number for the fleet": without it a lookup
+/// compares only its own records, and B has none.
+#[test]
+fn an_entry_published_after_a_purge_it_never_saw_is_still_not_served() {
+    // One pool, two stores: the same configuration and therefore the same epoch space.
+    let mut shared = plan(1 << 20, 1 << 20, CacheEviction::Lru);
+    shared.shared_epoch = true;
+    let filler = Store::new(&shared);
+    let purger = Store::new(&shared);
+    // The fleet's counter, which both stores read. In a real deployment it is one Redis key; here it is one
+    // value both are told, since the store's own `AtomicU64` is per instance by design.
+    filler.observe_epoch(1);
+    purger.observe_epoch(1);
+    let variant = key("/products/7");
+
+    // B reads the epoch it will stamp with, then goes to the origin.
+    let reading = filler.invalidation();
+    let mut fetched = entry(10, Duration::from_secs(60));
+    fetched.epoch = reading;
+
+    // A purges `/products/7` while B is at the origin, and the fleet's counter moves.
+    purger.purge_primary(variant.primary());
+    let after_purge = purger.invalidation();
+    assert!(after_purge > reading, "a purge advances the counter");
+
+    // B publishes. Its own store never saw the purge, so the insert is accepted.
+    filler
+        .insert_at_generation(&variant, fetched, Instant::now(), reading)
+        .expect("B's own counter has not moved, so nothing refuses it — exactly the problem");
+
+    // And now the fleet's counter reaches B, as a shared epoch would within `epoch_refresh`.
+    filler.observe_epoch(after_purge);
+
+    match filler.lookup(&variant, Instant::now()) {
+        Lookup::Hit(served) => assert_eq!(
+            served.lifetime,
+            Duration::ZERO,
+            "an entry stamped before a purge of its URL must be answered as stale, so one request refreshes \
+             it rather than every request serving a copy the operator asked to forget"
+        ),
+        Lookup::Miss => panic!("it is still stored, so it is served as stale rather than dropped"),
+    }
+}
+
+#[test]
+fn a_purge_of_one_url_does_not_disturb_a_sibling() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let seven = key("/products/7");
+    let eight = key("/products/8");
+    fill(&store, &seven, 10, Duration::from_secs(60));
+    let eight_entry = fill(&store, &eight, 10, Duration::from_secs(60));
+
+    store.purge_primary(seven.primary());
+
+    match store.lookup(&eight, Instant::now()) {
+        Lookup::Hit(served) => {
+            assert_eq!(
+                served.lifetime, eight_entry.lifetime,
+                "a sibling keeps its own lifetime: the record names one path"
+            );
+            assert!(served.lifetime > Duration::ZERO, "and is still fresh");
+        }
+        Lookup::Miss => panic!("a purge of another URL must not remove this one"),
+    }
+}
+
+/// A prefix ban records the prefix, so a fill that publishes under it afterwards is caught too.
+#[test]
+fn a_prefix_ban_catches_an_entry_stored_after_it() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let inside = key("/products/7");
+
+    let epoch_before = store.invalidation();
+    store.ban_prefixes(&["/products/"]);
+    assert!(
+        store.invalidation() > epoch_before,
+        "a ban advances the epoch"
+    );
+
+    // Stored after the ban, stamped as though it began before it — the mid-ban publish.
+    let mut late = entry(10, Duration::from_secs(60));
+    late.epoch = epoch_before;
+    store
+        .insert(&inside, late, Instant::now())
+        .expect("a fresh store accepts it, which is the point: nothing here knew about the ban");
+
+    match store.lookup(&inside, Instant::now()) {
+        Lookup::Hit(served) => assert_eq!(
+            served.lifetime,
+            Duration::ZERO,
+            "a prefix ban is a subtree, so an entry under it stored afterwards is caught"
+        ),
+        Lookup::Miss => panic!("the entry is stored"),
+    }
+}
+
+/// A ban of a path that is **not** a prefix of the entry's leaves it alone.
+///
+/// The counterpart of the test above, and the one that catches a `purged_under` written as equality over
+/// every record rather than as a prefix test per record.
+#[test]
+fn a_prefix_ban_does_not_reach_a_path_outside_it() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let outside = key("/checkout/7");
+    let epoch_before = store.invalidation();
+    let stored = fill(&store, &outside, 10, Duration::from_secs(60));
+
+    store.ban_prefixes(&["/products/"]);
+
+    match store.lookup(&outside, Instant::now()) {
+        Lookup::Hit(served) => {
+            assert_eq!(served.lifetime, stored.lifetime, "untouched");
+            assert_eq!(
+                served.epoch, epoch_before,
+                "and stamped with the epoch it was stored under, which is still current enough"
+            );
+        }
+        Lookup::Miss => panic!("a ban elsewhere must not remove it"),
+    }
+}
+
+/// A record outlives its usefulness by exactly `max_ttl`, and then is gone.
+///
+/// A purge raises a record so a later fill is caught; the record must not accumulate for ever for a URL
+/// that is purged once and never cached again.
+#[test]
+fn a_purge_record_is_forgotten_when_nothing_it_caught_could_still_be_alive() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    fill(&store, &variant, 10, Duration::from_secs(60));
+    store.purge_primary(variant.primary());
+    assert_eq!(store.tracked_purges(), 1, "the record is there");
+
+    // Read it far in the future, which is what the retention bound exists for.
+    let beyond = Instant::now() + crate::store::PURGE_RECORD_RETENTION + Duration::from_secs(1);
+    assert_eq!(
+        store.purged_since(variant.primary().url(), beyond),
+        None,
+        "past its retention the record is not consulted"
+    );
+    assert_eq!(
+        store.tracked_purges(),
+        0,
+        "and asking is what removes it, so the map is bounded by what is reachable"
+    );
+}
+
+/// A clear leaves no records, because nothing is left for them to catch.
+#[test]
+fn a_clear_drops_every_purge_record_as_well_as_every_entry() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    fill(&store, &variant, 10, Duration::from_secs(60));
+    store.purge_primary(variant.primary());
+    store.ban_prefixes(&["/products/"]);
+    assert!(store.tracked_purges() > 0);
+
+    store.clear();
+
+    assert_eq!(
+        store.tracked_purges(),
+        0,
+        "a clear advances the epoch, so a record would only be a ban list that grows for ever"
+    );
+}
+
+/// Two purges of one URL leave the newer epoch in force, so an entry stored between them is still caught.
+#[test]
+fn a_second_purge_of_one_url_takes_the_newer_epoch() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    store.purge_primary(variant.primary());
+    let first = store.tracked_purges();
+    store.purge_primary(variant.primary());
+
+    assert_eq!(
+        store.tracked_purges(),
+        first,
+        "one record per URL, not one per purge: the newer epoch replaces the older"
+    );
+    assert_eq!(
+        store.purged_since(variant.primary().url(), Instant::now()),
+        Some(store.invalidation()),
+        "and it names the newest epoch, so an entry stored after the first purge is caught by the second"
+    );
 }
