@@ -7,6 +7,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A cache purge can reach every instance, not only the one that answered.** `[server.cache.purge] epoch = "shared"`
+  makes the invalidation counter one key in the pool's Redis, so a purge in one process is seen by the others within
+  `epoch_refresh` (default `"1s"`). **Entries stay in memory** — this shares the counter, not the cache — so a hit
+  still never touches the network. Two consequences are deliberate rather than gaps: the window is not zero, and a
+  purge in another instance over-invalidates, because a process has no record of which URLs a peer purged. Needs the
+  `redis` cargo feature; a build without it refuses `epoch = "shared"` by name, and `"0s"` is refused because it
+  would put a round trip on every hit. `volucer check` prints which one is in force.
+
+- **A completed roll can invalidate the cache it made stale.** `[server.cache.purge] on_roll` is `none` (default),
+  `stale` (mark every entry for revalidation, so a warm cache stays warm at one origin request per URL) or `clear`
+  (empty every pool). Applies to `SIGUSR2`, `workers restart` and a `[reload]` watcher set to `roll`. **A partial
+  sweep never invalidates** — it has not deployed everything, and the sweep that finishes the roll would invalidate
+  again, so the cost would be paid twice. `volucer workers restart --purge-cache[=stale|clear]` does the same for one
+  deploy without editing the file, and can only strengthen the configured mode, never weaken it. Before this a
+  zero-loss roll left pre-deploy pages served until `max_ttl`, which with the default is a year.
+
 ### Fixed
 
 - **A shared cache epoch could be published *downwards*, so a fleet forgot a purge.** `EpochReader::publish`

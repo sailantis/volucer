@@ -100,6 +100,14 @@ kill -USR2 "$(pidof volucer)"
 Both are the same sweep. The command calls the route, and the route and the signal share one
 implementation, so they cannot disagree about what an idle slot is.
 
+**The cache is not invalidated by a roll unless you ask.** A completed roll can forget what the deploy
+made stale, through `[server.cache.purge] on_roll = "stale"` (or `"clear"`), or for one deploy with
+`volucer workers restart --purge-cache`. `stale` is usually what you want: it keeps the warm cache and
+asks the origin for one refresh per URL, where `clear` hands the origin a cold-cache spike right after
+the deploy. A roll that leaves a slot behind never invalidates — `202` and `"cache": {"policy": "none"}`
+in the report — so a script that sweeps again is not paying for the invalidation twice. See [The HTTP
+cache](15-HTTP-CACHE.md#a-deploy-invalidates-what-it-made-stale).
+
 ### 4. Sweep again if the roll did not complete
 
 **This is the part a deploy script has to handle, and it is the honest trade of "never drop a

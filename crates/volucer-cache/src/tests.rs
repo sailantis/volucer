@@ -2204,3 +2204,78 @@ fn marking_everything_stale_on_an_empty_store_is_zero_and_not_an_error() {
          empty when the roll happened"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// The refresh window
+//
+// `take_epoch_read` is the whole of "when does a shared epoch cost a round trip", and it has one
+// property worth pinning: **it never reads more often than `epoch_refresh`**, because a read on every
+// hit is the single cost this design exists to avoid. It takes `now` as an argument rather than
+// reading the clock, which is what lets these tests use a parked instant instead of a sleep — a sleep
+// would make the suite slower and flakier without testing anything a fixed instant does not.
+// ---------------------------------------------------------------------------------------------
+
+/// A shared plan, so `epoch_refresh_every` answers something at all.
+fn shared_plan(refresh: Duration) -> CachePoolPlan {
+    let mut plan = plan(1 << 20, 1 << 20, CacheEviction::Lru);
+    plan.shared_epoch = true;
+    plan.epoch_refresh = volucer_core::quantity::TimeSpan::from_millis(
+        u64::try_from(refresh.as_millis()).expect("a test refresh fits"),
+    );
+    plan
+}
+
+#[test]
+fn a_local_epoch_never_asks_for_a_read() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    assert_eq!(
+        store.epoch_refresh_every(),
+        None,
+        "a local epoch has nothing to read, so the hit path costs one `Option` check"
+    );
+    assert!(
+        !store.take_epoch_read(Instant::now()),
+        "and nothing is ever due: this is the deployment that pays nothing for the feature"
+    );
+}
+
+#[test]
+fn a_shared_epoch_reads_once_per_window_and_then_waits() {
+    let store = Store::new(&shared_plan(Duration::from_secs(1)));
+    let start = Instant::now();
+
+    assert!(
+        store.take_epoch_read(start),
+        "the first lookup after a start has no previous read, so it is due"
+    );
+    assert!(
+        !store.take_epoch_read(start + Duration::from_millis(999)),
+        "inside the window nothing is due, which is the whole point: one `GET` per thousand requests \
+         rather than one per request"
+    );
+    assert!(
+        !store.take_epoch_read(start + Duration::from_secs(1) - Duration::from_millis(1)),
+        "the boundary is exclusive: `duration_since(previous) < interval` is not yet due at 1ms short"
+    );
+    assert!(
+        store.take_epoch_read(start + Duration::from_secs(1)),
+        "exactly one window later it is due again"
+    );
+}
+
+#[test]
+fn a_read_marks_the_window_from_when_it_was_taken_rather_than_from_the_first_call() {
+    // The defect a naive implementation has: stamping once at startup and comparing every later call
+    // against that instant would make the second read fire only on the second window, so a busy pool
+    // would read at half the configured rate.
+    let store = Store::new(&shared_plan(Duration::from_secs(10)));
+    let start = Instant::now();
+    assert!(store.take_epoch_read(start));
+    assert!(store.take_epoch_read(start + Duration::from_secs(10)));
+    assert!(
+        !store.take_epoch_read(start + Duration::from_secs(15)),
+        "the second read moved the deadline to 20s, so 15s is inside the new window rather than \
+         outside the old one"
+    );
+    assert!(store.take_epoch_read(start + Duration::from_secs(20)));
+}
