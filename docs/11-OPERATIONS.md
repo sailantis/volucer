@@ -116,20 +116,23 @@ What each backend kind does:
 | `spawn_cgi`          | boots a **successor** on a new address, swaps the dial target, then stops the old master once its requests finish |
 | `attach` (supervised) | starts a successor master, re-dials each idle slot onto it, stops the predecessor |
 | `attach` (no `command`) | does nothing — the master is somebody else's; reported as *unmanaged*      |
-| `external` (php-fpm) | runs the backend's `reload` command if the file names one; otherwise nothing — reported as *unmanaged* |
+| `external` (`reload` named) | runs that command; php-fpm's own hand-over drains the children |
+| `external` (blue/green pair) | **cuts over and nothing else** — Volucer starts neither server, so the successor serves whatever systemd started. Logged as partial, not as a deploy |
+| `external` (no `reload`, no pair) | does nothing — the server is somebody else's; reported as *unmanaged* |
 | `upstream` (`reload` named) | runs that command; the origin hands over in place, in-flight requests are the origin's to drain |
 | `upstream` (blue/green pair) | restarts the inactive side, waits for it to answer, flips the dial target, then stops the old side |
 | `upstream` (one side, `command`) | restarts the origin; in-flight requests are lost |
 | `upstream` (no `command`) | does nothing — the process is somebody else's; reported as *unmanaged*  |
 
-An `upstream` backend takes the **cheapest** mechanism the file allows, in that order, and logs
-which one ran. An operator with both a `reload` command and a pair gets the reload; removing
-`reload` makes the next roll a cut-over.
+An `upstream` or `external` backend takes the **cheapest** mechanism the file allows, in that
+order, and logs which one ran. An operator with both a `reload` command and a pair gets the
+reload; removing `reload` makes the next roll a cut-over.
 
 **`reload` does not require a pair.** A single `origin` with a `command` names it on the backend,
 and a pair names it per side; either way it is preferred to a restart, so a deployment can get a
 zero-loss roll without a second address or a second process. See
-[Deploying an upstream with a reload](14-DEPLOYING.md#deploying-an-upstream-with-a-reload).
+[Deploying an upstream with a reload](14-DEPLOYING.md#deploying-an-upstream-with-a-reload). An
+`external` backend states a single `reload` the same way, and needs no pair for it either.
 
 **`spawn_cgi` keeps the slot address available during a roll.** Because `php-cgi` cannot share
 a socket, its successor gets a versioned address (for example, `cgi.0.g1.sock`). The old
@@ -137,12 +140,34 @@ master drains accepted requests until they finish or `drain_timeout` expires. At
 `overlap_slots` (default **1**) slots are replaced at once. If a successor fails to start, the
 current generation keeps serving and the slot is reported as `failed`.
 
-An unsupervised `attach` pool or an `external` backend without a `reload` command is reported
-as _unmanaged_. A supervised `attach` pool reports each re-dialed slot as `replaced` or
+An unsupervised `attach` pool or an `external` backend with neither a `reload` nor a pair is
+reported as _unmanaged_. A supervised `attach` pool reports each re-dialed slot as `replaced` or
 `stale`. See [Deploying an attached pool](14-DEPLOYING.md#deploying-an-attached-pool).
 A supervised `upstream` origin is restarted only when it has neither a `reload` command nor a
 pair; `volucer` announces which mechanism it chose and, for a restart, that in-flight requests
-will be lost.### Cutting an `upstream` pair over
+will be lost.
+
+### Why only two kinds have a pair, and only one has a reload worth writing
+
+The asymmetry is a decision, not a gap, and this table is the whole of it:
+
+| Kind | `reload` | blue/green pair | What does the job instead |
+|---|---|---|---|
+| `worker` | never | never | A roll already replaces **only idle slots**, so no request in flight is lost. And `Control::Reload` is honestly a no-op: the code *and* the heap are the thing being replaced, and the SDK says so — *"this worker has no separate bootstrap to re-run"*. A pair would be two pools of resident processes paying the interpreter twice. |
+| `attach` | never | never | `Supervisor::start_successor` plus a re-dial: a second master boots, publishes the relay, every slot migrates to it, and the predecessor retires. That **drains**, which a pair cannot, so it is strictly better. |
+| `spawn_cgi` | never | **already has one, per slot** | `graceful_swap` boots a successor on a *versioned* address, swaps the dial target and retires the old master once its requests finish or `drain_timeout` expires, bounded by `overlap_slots`. Same idea, done where Volucer owns the process — and it drains. |
+| `external` | **yes** | **yes** | `systemctl reload` cannot change the *binary*, so a PHP major-version upgrade needs two pools on two sockets. The pair is also the only rollback available for an fpm pool. |
+| `upstream` | **yes** | **yes** | The origin's own hand-over (`SIGHUP`, `USR2`) drains children Volucer cannot see; the pair adds reversibility when a successor boots but misbehaves. |
+
+Two differences worth knowing before choosing:
+
+- **A pair of `external` pools truncates nothing.** Volucer stops neither side, so an in-flight
+  request finishes in the pool that accepted it. A pair of `upstream` origins *does* truncate a
+  streaming body on the retired side, because that side is a process Volucer started and stopped.
+- **A pair of `external` pools cannot deploy.** Restarting a side is systemd's job; a roll that
+  cut over without one would report a deploy that did not happen. Give each side a `reload`, or
+  restart the side yourself before the cut-over.
+### Cutting an `upstream` pair over
 
 A blue/green pair moves traffic without restarting anything, and the lever is a route rather
 than a signal — `SIGHUP` cannot do it, because a side is a process and a client and both are
@@ -190,6 +215,44 @@ active = "${UPSTREAM_SIDE:-blue}"
 ```
 
 — set from the unit's `Environment=` or a drop-in, so the deployment keeps one source of truth.
+
+### Cutting an `external` pair over
+
+The same two verbs on the other kind, with `external.read` / `external.switch` as the grants and
+`/external` as the route:
+
+```bash
+curl -XPOST http://127.0.0.1:2114/external/switch          # every external pair
+volucer external list                                     # both sockets, which is active
+volucer external switch fpm                               # one backend, by name
+```
+
+`GET /external` reports each backend's two sockets, which is active, and whether each side names a
+`reload`. The status codes are the upstream ones — `200` cut over, `409` not, `400` when the target
+matched nothing, `404` when the route was never granted — because it is one implementation serving
+both paths.
+
+**Nothing is stopped by the flip, and that is the difference from `upstream`.** Both pools belong to
+systemd and keep running, so a request already in one finishes there and a streamed body is not
+truncated.
+
+**A switch does not deploy.** Volucer starts neither FastCGI server, so the successor serves
+whatever systemd started. For a deploy, restart the side first — or give each side a `reload` and let
+a roll run it:
+
+```bash
+systemctl restart php8.3-fpm@blue     # the new code, on the blue pool
+volucer external switch fpm           # then put traffic on it
+```
+
+**A `409` carries a reason, and there are two.** The socket you switched to has nothing listening —
+the one thing Volucer can check about a process it did not start — or **another cut-over of this
+backend is already in progress**. Both leave the active side serving, so the correct response is to
+read the reason rather than to retry: a retry while one is in progress is the same question with the
+same answer, and a retry against a dead socket boots nothing.
+
+A switch is undone by a restart, on the same rule as `upstream`: `active` says which side a
+`volucer serve` comes back on.
 
 ### Stopping
 
@@ -242,6 +305,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver`, `shards` | The stores are allocated once and own bytes, so replacing one would empty it. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
 | An `upstream` backend's `origin`, `active` and blue/green side tables | A side is a process and a client, both built once, and `active` states which side a *restart* starts on. Use `POST /upstream/switch` to move traffic in a running process |
+| An `external` backend's `socket`, `active` and blue/green side tables | The same rule: a side is a pool and a client, both built once. Use `POST /external/switch` to move traffic in a running process |
 
 ### A reload is whole-or-nothing
 

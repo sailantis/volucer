@@ -729,12 +729,24 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                 // it may be `php-fpm` or any other FastCGI server. The message says "FastCGI
                 // server" for that reason — an operator reading it has to be able to match it
                 // to what they are running.
-                if let Some(path) = external.socket.strip_prefix("unix:") {
+                //
+                // **Every side of a pair**, because a successor that is not listening is a
+                // cut-over that fails exactly when it is needed — the failure mode a pair exists to
+                // avoid, discovered on the deploy rather than here.
+                for side in external.sides() {
+                    let Some(path) = side.socket.strip_prefix("unix:") else {
+                        continue;
+                    };
                     if !Path::new(path).exists() {
                         warnings.push(Warning::with_hint(
                             format!(
-                                "backends.{name}: nothing is listening on {} yet",
-                                external.socket
+                                "backends.{name}{}: nothing is listening on {} yet",
+                                if external.is_pair() {
+                                    format!(".{}", side.side)
+                                } else {
+                                    String::new()
+                                },
+                                side.socket
                             ),
                             "start the FastCGI server before serving, or ignore this if it starts first",
                         ));

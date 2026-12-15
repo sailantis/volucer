@@ -1414,9 +1414,13 @@ Connect to an already-running FastCGI server, such as `php-fpm`.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `socket` | string | **required** | The FastCGI address, e.g. `unix:/run/php/php8.3-fpm.sock` or `127.0.0.1:9000`. |
-| `max_connections` | integer | absent | How many connections to keep open to the pool. |
+| `socket` | string | one of this or a pair | The FastCGI address, e.g. `unix:/run/php/php8.3-fpm.sock` or `127.0.0.1:9000`. Empty exactly when the backend declares a pair. |
+| `active` | `"blue"` \| `"green"` | `blue` | Which side of a pair a *restart* starts on. Refused without a pair. |
+| `blue` / `green` | table | absent | A side of a blue/green pair — see [a blue/green pair](#an-external-bluegreen-pair). |
+| `max_connections` | integer | absent | How many requests may be in flight at once. **One budget across both sides of a pair.** |
 | `request_timeout` | integer | `30000` | How long one request may take before Volucer abandons it. `0` is refused. |
+| `reload` | string | absent | A command that makes the server hand over in place, for a roll. Refused beside a pair; name it per side instead. |
+| `reload_timeout` | duration | `30s` | How long `reload` may take before it is killed and reported as failed. `0` is refused. |
 | `services` | array of strings | empty | What this backend's application may reach over `[rpc]`, by namespace or by method. See [Services](08-SERVICES.md#an-application-that-is-not-a-worker). |
 
 `request_timeout` is important because Volucer does not own an external backend's
@@ -1426,7 +1430,46 @@ entire streamed body; for streaming, it applies to each read.
 There is no `workers` setting for `external`; configure pool size in the backend, such as
 `pm.max_children` or `PHP_FCGI_CHILDREN`.
 
+**`reload` has no `{pid}` placeholder here**, and one is refused by name: Volucer never starts a
+FastCGI server, so it has no process id to substitute. Write the service-level command instead —
+`systemctl reload php8.3-fpm`, or `kill -USR2 /run/php/php8.3-fpm.pid`.
+
 This backend supports any FastCGI server, not only PHP.
+
+#### An `external` blue/green pair
+
+Two FastCGI addresses, so the code moves and the listener does not. Volucer starts neither server;
+the deployment runs both.
+
+```toml
+[backends.fpm]
+kind   = "external"
+active = "blue"
+
+[backends.fpm.blue]
+socket = "unix:/run/php/php8.3-fpm-blue.sock"
+reload = "systemctl reload php8.3-fpm@blue"
+
+[backends.fpm.green]
+socket = "unix:/run/php/php8.3-fpm-green.sock"
+```
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `socket` | string | **required** | This side's FastCGI address. The two sides must differ — a pair on one address is refused, because a switch would move traffic from an address to itself. |
+| `reload` | string | absent | A command that makes *this* server hand over in place. |
+
+Everything that describes the hop — `max_connections`, `request_timeout`, `services`,
+`strip_headers` — stays on the backend, because it is a statement about the application rather than
+about which of two sockets is answering.
+
+The case this exists for is a **PHP major-version upgrade**: `systemctl reload` hands over to a new
+master of the *same binary*, so the only way to run two interpreter versions at once is two pools on
+two sockets. A pair also adds the one thing a reload cannot — **rollback** — because both sides keep
+running and `volucer external switch` moves traffic back.
+
+`volucer check` prints both sockets, which is active, and each side's reload.
+
 
 ### `kind = "spawn_cgi"`
 
@@ -1608,6 +1651,11 @@ volucer upstream list; volucer upstream switch app
 Both need `[status] allow = ["upstream.read", "upstream.switch"]`. See
 [Operations](11-OPERATIONS.md#cutting-an-upstream-pair-over). `volucer check` prints both sides
 with their substituted commands, so a successor that will not start is visible before a deploy.
+
+An `external` backend declares a pair the same way — `[backends.<n>.blue]` and `.green`, each with a
+`socket` — and answers `/external` under `external.read` / `external.switch`. Its refusals are the
+same list with `socket` for `origin`, plus one it does not need: there is no `command`, no
+`{pid}` and no `ready_timeout`, because Volucer starts neither FastCGI server.
 
 ## `[status]`
 

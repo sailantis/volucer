@@ -469,6 +469,9 @@ pub(crate) fn unreachable_config() -> Config {
         backends: [(
             "fpm".to_string(),
             BackendConfig::External(volucer_core::config::ExternalConfig {
+                active: None,
+                blue: None,
+                green: None,
                 socket,
                 max_connections: None,
                 request_timeout: None,
@@ -1219,6 +1222,9 @@ pub(crate) fn streaming_server(
     config.backends.insert(
         "fpm".to_string(),
         BackendConfig::External(volucer_core::config::ExternalConfig {
+            active: None,
+            blue: None,
+            green: None,
             socket,
             max_connections: None,
             request_timeout: None,
@@ -1252,6 +1258,9 @@ pub(crate) fn sendfile_server(
     config.backends.insert(
         "fpm".to_string(),
         BackendConfig::External(volucer_core::config::ExternalConfig {
+            active: None,
+            blue: None,
+            green: None,
             socket,
             max_connections: None,
             request_timeout: None,

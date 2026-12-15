@@ -249,9 +249,11 @@ impl Config {
                 // the catalogue's `verbs_of("cache")` because that would accept a verb no route answers — the same
                 // drift the `workers` arm is written to avoid.
                 const CACHE_STATUS_VERBS: &[&str] = &["read", "purge", "ban"];
-                // And the `upstream` namespace's, for the same reason: a verb the catalogue lists and
-                // this listener has no route for would be a grant of an answer nobody wrote.
+                // And the pair namespaces', for the same reason: a verb the catalogue lists and this
+                // listener has no route for would be a grant of an answer nobody wrote. Both kinds get
+                // their own arm below, so a name is checked against the namespace it belongs to.
                 const UPSTREAM_STATUS_VERBS: &[&str] = &["read", "switch"];
+                const EXTERNAL_STATUS_VERBS: &[&str] = &["read", "switch"];
                 // An empty list is a line an operator wrote expecting an endpoint. Answering 404 to
                 // the route it configured would be the "looks supported and cannot work" failure,
                 // and the fix is either a name or no key at all.
@@ -281,7 +283,9 @@ impl Config {
                                 || (namespace == "cache"
                                     && CACHE_STATUS_VERBS.contains(&verb.as_str()))
                                 || (namespace == "upstream"
-                                    && UPSTREAM_STATUS_VERBS.contains(&verb.as_str())) =>
+                                    && UPSTREAM_STATUS_VERBS.contains(&verb.as_str()))
+                                || (namespace == "external"
+                                    && EXTERNAL_STATUS_VERBS.contains(&verb.as_str())) =>
                         {
                             // The name is kept, not just a flag, because the refusal below has to
                             // say *which* route it is about. It used to say `workers.reset`
@@ -299,8 +303,10 @@ impl Config {
                                  \"workers.restart\" (POST /workers/restart), \
                                  \"cache.read\" (GET /cache), \"cache.purge\" (POST /cache/purge), \
                                  \"cache.ban\" (POST /cache/ban, POST /cache/clear), \
-                                 \"upstream.read\" (GET /upstream) and \
-                                 \"upstream.switch\" (POST /upstream/switch)"
+                                 \"upstream.read\" (GET /upstream), \
+                                 \"upstream.switch\" (POST /upstream/switch), \
+                                 \"external.read\" (GET /external) and \
+                                 \"external.switch\" (POST /external/switch)"
                             )));
                         }
                     }

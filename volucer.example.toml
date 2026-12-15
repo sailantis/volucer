@@ -1177,6 +1177,41 @@ socket = "unix:/run/php/php-fpm.sock"
 # reload_timeout = "30s"
 
 # ---------------------------------------------------------------------------
+# A blue/green pair of fpm pools: two sockets, one backend. This is the shape
+# a PHP MAJOR-VERSION UPGRADE needs, because `systemctl reload` hands over to a
+# new master of the same binary -- two interpreter versions can only run as two
+# pools. It is also the only rollback available for an fpm pool: both sides keep
+# running, so `volucer external switch fpm` moves traffic back in one request.
+#
+# `socket` is empty here by design: a pair states its addresses per side, and a
+# `socket` beside a pair is refused. `max_connections` stays on the backend and
+# is ONE budget across both sides, because it says how many requests the
+# application may run at once.
+#
+# A switch stops nothing -- volucer starts neither server -- so an in-flight
+# request finishes in the pool that accepted it. But a switch also cannot
+# deploy: the successor serves whatever systemd started. Restart the idle side
+# first, or give each side a `reload` and let a roll run it.
+# ---------------------------------------------------------------------------
+# [backends.fpm-blue-green]
+# kind   = "external"
+# active = "blue"
+# max_connections = 64
+#
+# [backends.fpm-blue-green.blue]
+# socket = "unix:/run/php/php8.3-fpm-blue.sock"
+# reload = "systemctl reload php8.3-fpm@blue"
+#
+# [backends.fpm-blue-green.green]
+# socket = "unix:/run/php/php8.4-fpm-green.sock"
+# reload = "systemctl reload php8.4-fpm@green"
+#
+# There is no `{pid}` placeholder here, and one is refused by name: volucer never
+# starts a FastCGI server, so it has no process id to substitute.
+#
+# Both routes need a grant: [status] allow = ["external.read", "external.switch"].
+
+# ---------------------------------------------------------------------------
 # Self-contained php-fpm: volucer does not start php-fpm. There is no
 # `spawn_fpm` kind -- a file that carries one is rejected by name -- and that
 # is a decision rather than a gap. php-fpm already does pool management,

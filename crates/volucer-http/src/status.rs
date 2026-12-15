@@ -132,6 +132,12 @@ pub trait PairControl: Send + Sync {
 
     /// Switch the backends of this kind that a selector names to their other side.
     ///
+    /// **The implementation filters by `kind`**, and that is a contract rather than a suggestion: a
+    /// control that switched a backend of the other kind would move traffic the caller did not ask
+    /// about. The route cannot check it — `RespawnReport` names a backend, not a kind — so the
+    /// dispatcher's own filter is what keeps `/external/switch?target=node` a refusal instead of a
+    /// cut-over of somebody else's pair.
+    ///
     /// Blocking, and the reports are the sweep's own shape so a caller prints one line for either
     /// verb. The default returns nothing, which the route reads as "this listener cannot switch",
     /// and that is the safe direction: a fixture that has not been taught about switching does not

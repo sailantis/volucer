@@ -55,7 +55,42 @@ pub struct ExternalConfig {
     /// Also accepts a preforking `php-cgi -b`, which is the same FastCGI protocol and the same
     /// fork model as php-fpm. It is reachable this way with no extra mode; what it does not offer
     /// is the warm channel, so it measures like `spawn_cgi` rather than like `worker`.
+    ///
+    /// **Empty exactly when this backend names a [`blue`](Self::blue)/[`green`](Self::green) pair**,
+    /// the same rule [`UpstreamConfig::origin`] follows. A pair states two addresses, so one `socket`
+    /// beside it would be a second statement of a fact the pair already makes.
+    ///
+    /// [`UpstreamConfig::origin`]: crate::config::UpstreamConfig::origin
+    #[serde(default)]
     pub socket: String,
+
+    /// Which side of a pair starts active. Absent means [`PairSide::Blue`].
+    ///
+    /// **Read at startup only, and deliberately not reloadable**, exactly as
+    /// [`UpstreamConfig::active`] is and for the same reason: it states which side the *file* starts
+    /// on, while the live answer belongs to the running process and moves with `POST
+    /// /external/switch`. Making it reloadable would let an unrelated `SIGHUP` flip traffic back
+    /// mid-deploy, which is the failure a pair exists to avoid.
+    ///
+    /// [`UpstreamConfig::active`]: crate::config::UpstreamConfig::active
+    #[serde(default)]
+    pub active: Option<PairSide>,
+
+    /// The first side of a blue/green pair.
+    ///
+    /// **A pair is what makes a PHP major-version upgrade deployable.** `systemctl reload php8.3-fpm`
+    /// hands over to a new master of *the same binary*, so it cannot change the interpreter; the only
+    /// way to run two versions at once is two pools on two sockets, which is what this table is.
+    ///
+    /// A pair also adds the one thing a reload cannot: **rollback**. `systemctl reload` has already
+    /// replaced the generation that worked, whereas a pair keeps both sides running and
+    /// `volucer external switch` moves traffic back with a single request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blue: Option<ExternalSideConfig>,
+
+    /// The second side of a blue/green pair. See [`Self::blue`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green: Option<ExternalSideConfig>,
 
     /// How many requests may be in flight against this backend at once. **Unset means no cap.**
     ///
@@ -195,6 +230,179 @@ impl ExternalConfig {
             )),
             Some(timeout) => Ok(timeout.as_duration()),
         }
+    }
+
+    /// Whether this backend declares a blue/green pair.
+    pub fn is_pair(&self) -> bool {
+        self.blue.is_some() || self.green.is_some()
+    }
+
+    /// Which side starts active. [Blue](PairSide::Blue) when the file says nothing.
+    pub fn active(&self) -> PairSide {
+        self.active.unwrap_or(PairSide::Blue)
+    }
+
+    /// Every configured side with its defaults resolved, in declaration order.
+    ///
+    /// A single-address backend answers with exactly one side, so a caller never has to branch on
+    /// "is this a pair" to iterate — the same contract [`UpstreamConfig::sides`] gives, and the
+    /// reason a report about one side and a report about two are one loop.
+    ///
+    /// **Empty when there is no address at all**, which `Config::validate` refuses; answering an
+    /// empty list here rather than panicking keeps this a description of the file rather than a
+    /// second validator.
+    ///
+    /// [`UpstreamConfig::sides`]: crate::config::UpstreamConfig::sides
+    pub fn sides(&self) -> Vec<ResolvedExternalSide> {
+        let reload_timeout = ExternalConfig::default_reload_timeout();
+        let timeout = |written: Option<TimeSpan>| {
+            written
+                .filter(|span| !span.is_zero())
+                .map(TimeSpan::as_duration)
+                .unwrap_or(reload_timeout)
+        };
+
+        if !self.is_pair() {
+            return if self.socket.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![ResolvedExternalSide {
+                    side: PairSide::Blue,
+                    // **The backend-level keys, used as this one side's.** A single-address backend
+                    // has no side table to put them in, so the backend's own fields are the side's —
+                    // the same relationship `UpstreamConfig::sides` states, and what makes `reload`
+                    // work without a pair.
+                    socket: self.socket.clone(),
+                    reload: self.reload.clone(),
+                    reload_timeout: timeout(self.reload_timeout),
+                }]
+            };
+        }
+
+        let mut sides = Vec::with_capacity(2);
+        for (side, written) in [
+            (PairSide::Blue, self.blue.as_ref()),
+            (PairSide::Green, self.green.as_ref()),
+        ] {
+            let Some(written) = written else { continue };
+            sides.push(ResolvedExternalSide {
+                side,
+                socket: written.socket.clone(),
+                // **The side's own `reload` only.** Unlike an `upstream` there is nothing to merge:
+                // `external` has no `command`, no `working_dir` and no `env`, because volucer starts
+                // neither pool. A backend-level `reload` beside a pair is refused by validation,
+                // since it could not say *which* pool to reload.
+                reload: written.reload.clone(),
+                reload_timeout: timeout(written.reload_timeout),
+            });
+        }
+        sides
+    }
+
+    /// The configured side for one of the two halves, if the file names it.
+    pub fn side(&self, side: PairSide) -> Option<&ExternalSideConfig> {
+        match side {
+            PairSide::Blue => self.blue.as_ref(),
+            PairSide::Green => self.green.as_ref(),
+        }
+    }
+
+    /// The address of one side, as written — the pair's own, or the single `socket`.
+    pub fn socket_of(&self, side: PairSide) -> Option<&str> {
+        if self.is_pair() {
+            self.side(side).map(|side| side.socket.as_str())
+        } else if side == PairSide::Blue {
+            Some(self.socket.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// How long a `reload` command may take when the file names no bound.
+    ///
+    /// Thirty seconds, the same order as [`Self::reload_timeout`] and for the same reason: a hand-over
+    /// boots a master, and an application that takes longer to boot than a request may take to run is
+    /// still a legitimate application. Shared with `upstream` through
+    /// [`UpstreamSideConfig::default_reload_timeout`] so the two kinds cannot drift.
+    ///
+    /// [`UpstreamSideConfig::default_reload_timeout`]: crate::config::UpstreamSideConfig::default_reload_timeout
+    pub fn default_reload_timeout() -> std::time::Duration {
+        crate::config::UpstreamSideConfig::default_reload_timeout()
+    }
+}
+
+/// One side of an `external` blue/green pair, as **written**.
+///
+/// The keys here are the ones that can differ between two FastCGI pools: where each listens, and how
+/// each is told to hand over. Everything that describes the *hop* — `max_connections`,
+/// `request_timeout`, the grants, `strip_headers` — stays on [`ExternalConfig`], because those are a
+/// statement about this backend rather than about which of two sockets is answering it.
+///
+/// **No `command`, `working_dir` or `env`**, which is the whole difference from
+/// [`UpstreamSideConfig`](crate::config::UpstreamSideConfig): volucer never starts a FastCGI server, so
+/// a key that described starting one would describe a process nobody here spawns. `max_connections` is
+/// likewise backend-level, because it is one budget for the application rather than one per pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSideConfig {
+    /// Where this side's FastCGI server listens. Same grammar as [`ExternalConfig::socket`].
+    pub socket: String,
+
+    /// A command that makes this side hand over in place, for a roll.
+    ///
+    /// The same key [`ExternalConfig::reload`] is, per side, so a pair can reload both pools on a
+    /// deploy without a cut-over. **There is no `{pid}` placeholder here and there must not be**:
+    /// volucer did not start either server, so the pid is systemd's to know —
+    /// `reload = "systemctl reload php8.3-fpm@blue"` is the honest spelling, and one that named a pid
+    /// would be substituting a value from nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<String>,
+
+    /// How long this side's `reload` command may take before it is killed and reported as failed.
+    #[serde(default)]
+    pub reload_timeout: Option<TimeSpan>,
+}
+
+impl ExternalSideConfig {
+    /// A side that points at an address somebody else serves.
+    pub fn new(socket: impl Into<String>) -> Self {
+        ExternalSideConfig {
+            socket: socket.into(),
+            reload: None,
+            reload_timeout: None,
+        }
+    }
+}
+
+/// A side with every default resolved, so the server, `check` and the docs read one answer.
+///
+/// Built by [`ExternalConfig::sides`] rather than stored, for the reason every other resolved value in
+/// this crate is: the configuration model deserialises straight from TOML and a derived field would
+/// have to be filled in after every load, including on a reload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedExternalSide {
+    /// Which side this is. `Blue` for a single-address backend, which has no pair to be a half of.
+    pub side: PairSide,
+    /// The address, exactly as written.
+    pub socket: String,
+    /// How it is told to hand over in place.
+    pub reload: Option<String>,
+    /// How long that may take.
+    pub reload_timeout: std::time::Duration,
+}
+
+impl ResolvedExternalSide {
+    /// Whether volucer starts and supervises this side's process. **Always `false`**, and stated as a
+    /// method rather than a field so a reader of the status route and a reader of this type agree.
+    pub fn is_supervised(&self) -> bool {
+        false
+    }
+
+    /// Whether this side names a `reload` command, so a roll runs it instead of cutting over.
+    pub fn reloads(&self) -> bool {
+        self.reload
+            .as_deref()
+            .is_some_and(|reload| !reload.trim().is_empty())
     }
 }
 

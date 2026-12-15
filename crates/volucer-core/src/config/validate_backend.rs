@@ -200,29 +200,24 @@ impl Config {
                 }
             }
             BackendConfig::External(e) => {
-                parse_listener(&e.socket)
-                    .map_err(|err| Error::Config(format!("backends.{name}.socket: {err}")))?;
-                // **A `reload` command and its deadline**, checked here for the reason every other
-                // number in this file is: a `0` milliseconds deadline is "wait for ever" spelled as a
-                // number, and a command that is only whitespace is a roll that would silently do
-                // nothing while reporting success.
-                if let Some(command) = &e.reload {
-                    if command.trim().is_empty() {
-                        return bad(
-                            "reload is empty; write the command that makes the server hand over \
-                             (for example `systemctl reload php8.3-fpm`), or remove the key to keep \
-                             this backend unmanaged"
-                                .to_string(),
-                        );
-                    }
-                    if command.split_whitespace().next().is_none() {
-                        return bad("reload has no program to run".to_string());
-                    }
-                }
-                // Checked through the same resolver `Backend::from_config_with` uses, so a `0` is
-                // refused here by name rather than becoming a thirty-second error line at startup.
-                if let Err(reason) = e.reload_timeout(name) {
-                    return bad(reason);
+                // **The pair rules first**, because they decide whether `socket` is even the field to
+                // parse: a pair states its two addresses in side tables, and a lone `socket` beside one
+                // would be a second statement of the same fact.
+                self.validate_external_sides(name, e)?;
+                // Every address, whichever shape this backend is. `sides()` answers one entry for a
+                // single socket and two for a pair, so a bad address is refused on either path and the
+                // message names which side it is.
+                for side in e.sides() {
+                    parse_listener(&side.socket).map_err(|err| {
+                        Error::Config(format!(
+                            "backends.{name}{}: {err}",
+                            if e.is_pair() {
+                                format!(".{}", side.side)
+                            } else {
+                                String::new()
+                            }
+                        ))
+                    })?;
                 }
                 // The same allow-list a worker's channel is checked against, because `[rpc]` is the
                 // same call plane reached a different way: an `external` backend's application
@@ -438,6 +433,165 @@ impl Config {
                 // backend does not have.
                 e.validate(name).map_err(Error::Config)?;
             }
+        }
+        Ok(())
+    }
+
+    /// The blue/green rules for one `external` backend: which address shape it declares, and whether
+    /// the pair is a pair.
+    ///
+    /// The same list of silent failures [`Self::validate_upstream_sides`] documents, with `socket`
+    /// where that one says `origin` — and one rule this kind does not need: there is no
+    /// `ready_timeout`, `command` or `{pid}` here, because volucer starts neither FastCGI server.
+    fn validate_external_sides(&self, name: &str, e: &ExternalConfig) -> Result<()> {
+        let bad = |msg: String| Err(Error::Config(format!("backends.{name}: {msg}")));
+
+        let single = !e.socket.trim().is_empty();
+        let pair = e.is_pair();
+
+        // Both halves, or a switch has nothing to switch to.
+        if pair {
+            if e.blue.is_none() || e.green.is_none() {
+                let missing = if e.blue.is_none() { "blue" } else { "green" };
+                return bad(format!(
+                    "names one side of a blue/green pair and not the other, so there is nothing to \
+                     switch to; add [backends.{name}.{missing}], or remove both side tables and keep \
+                     a single `socket`"
+                ));
+            }
+            if single {
+                return bad(
+                    "sets `socket` beside a `[backends.<n>.blue]`/`[backends.<n>.green]` pair, which \
+                     states two different addresses; keep `socket` for a single address, or move it \
+                     into the two side tables"
+                        .to_string(),
+                );
+            }
+            // **Two sides on one address is a cut-over between an address and itself.** It would
+            // report success and move nothing, and two php-fpm pools sharing a socket cannot both
+            // bind it — so the failure would be a pool that never started, discovered on a deploy.
+            if let (Some(blue), Some(green)) = (&e.blue, &e.green) {
+                if blue.socket.trim() == green.socket.trim() {
+                    return bad(format!(
+                        "declares both sides on {:?}, so a switch would move traffic from an address \
+                         to itself and report success; give each side its own socket, as in \
+                         `unix:/run/php/php8.3-fpm-blue.sock` and `unix:/run/php/php8.3-fpm-green.sock`",
+                        blue.socket.trim()
+                    ));
+                }
+            }
+        } else if !single {
+            return bad(
+                "has no `socket` and no blue/green pair; write `socket = \"unix:/run/php/php8.3-fpm.sock\"`, \
+                 or name both sides with `[backends.<n>.blue]` and [backends.<n>.green]"
+                    .to_string(),
+            );
+        }
+
+        // `active` names one side of a pair, and only a pair has sides.
+        if e.active.is_some() && !pair {
+            return bad(
+                "sets `active` but declares no blue/green pair; `active` chooses which side of a pair \
+                 starts, so add the two side tables or remove the key"
+                    .to_string(),
+            );
+        }
+
+        // **A backend-level `reload` beside a pair cannot say which pool it reloads.** Refused with the
+        // spelling that works, rather than run against both or silently against one.
+        if pair && (e.reload.is_some() || e.reload_timeout.is_some()) {
+            let key = if e.reload.is_some() {
+                "reload"
+            } else {
+                "reload_timeout"
+            };
+            return bad(format!(
+                "sets `{key}` on the backend beside a blue/green pair, where it could not say \
+                 which of the two servers to reload; move it into the side's own table, as in \
+                 [backends.{name}.blue] `reload = \"systemctl reload php8.3-fpm@blue\"`"
+            ));
+        }
+
+        // Every side's reload command and deadline. `sides()` resolves one entry for a single socket
+        // and two for a pair, so this loop covers both shapes — the same arrangement the address
+        // check above uses, and what keeps the two shapes from needing two blocks of rules.
+        for side in e.sides() {
+            let where_ = if e.is_pair() {
+                format!("backends.{name}.{}", side.side)
+            } else {
+                format!("backends.{name}")
+            };
+            if let Some(command) = &side.reload {
+                if command.trim().is_empty() {
+                    return Err(Error::Config(format!(
+                        "{where_}.reload is empty; write the command that makes the server hand over \
+                         (for example `systemctl reload php8.3-fpm`), or remove the key to keep this \
+                         {} cutting over",
+                        if e.is_pair() { "side" } else { "backend" }
+                    )));
+                }
+                // **`{pid}` is refused by name here**, and it is the one placeholder rule that differs
+                // from an `upstream` side: volucer did not start this server, so it has no pid to
+                // substitute and would run the command with a literal `{pid}` in it.
+                if command.contains(UPSTREAM_PID_PLACEHOLDER) {
+                    return Err(Error::Config(format!(
+                        "{where_}.reload names {UPSTREAM_PID_PLACEHOLDER}, but volucer does not start \
+                         this FastCGI server and so does not know its pid; write the command that \
+                         reloads the service instead, as in \
+                         `systemctl reload php8.3-fpm` (or `kill -USR2 /run/php/php8.3-fpm.pid`)"
+                    )));
+                }
+            }
+        }
+
+        // **A deadline with no command bounds nothing**, and it is nearly always a typo for a `reload`
+        // that did not get written. Checked against the *written* shape rather than the resolved one,
+        // because resolving fills the deadline in from its default and so cannot tell "absent" from
+        // "written as thirty seconds".
+        let mut unreloadable: Vec<String> = Vec::new();
+        // **A written `0` is refused**, on the same rule as every other zero in this file, and it has
+        // to be checked on the *written* span: `sides()` filters a zero out and substitutes the
+        // thirty-second default, so a configuration saying `reload_timeout = "0s"` would otherwise run
+        // with 30 s and never mention it.
+        let mut zero_deadline: Option<String> = None;
+        if e.is_pair() {
+            for (side, written) in [
+                (PairSide::Blue, e.blue.as_ref()),
+                (PairSide::Green, e.green.as_ref()),
+            ] {
+                if let Some(written) = written {
+                    let key = format!("backends.{name}.{side}.reload_timeout");
+                    if written.reload_timeout.is_some_and(TimeSpan::is_zero) {
+                        zero_deadline.get_or_insert(key.clone());
+                    }
+                    if written.reload_timeout.is_some()
+                        && written.reload.as_deref().unwrap_or("").trim().is_empty()
+                    {
+                        unreloadable.push(key);
+                    }
+                }
+            }
+        } else {
+            let key = format!("backends.{name}.reload_timeout");
+            if e.reload_timeout.is_some_and(TimeSpan::is_zero) {
+                zero_deadline.get_or_insert(key.clone());
+            }
+            if e.reload_timeout.is_some() && e.reload.as_deref().unwrap_or("").trim().is_empty() {
+                unreloadable.push(key);
+            }
+        }
+        if let Some(key) = zero_deadline {
+            return Err(Error::Config(format!(
+                "{key} = 0 would kill the reload command the instant it started, so a real hand-over \
+                 could never finish; write a span such as \"30s\" instead, or remove the key for the \
+                 default"
+            )));
+        }
+        if let Some(key) = unreloadable.first() {
+            return Err(Error::Config(format!(
+                "{key} bounds nothing, because no `reload` command accompanies it; add the command, \
+                 or remove the deadline"
+            )));
         }
         Ok(())
     }

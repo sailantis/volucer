@@ -1937,3 +1937,248 @@ fn a_granted_upstream_route_with_no_upstream_backend_answers_honestly() {
     assert!(body.contains("no `upstream` backend"), "{body}");
     running.stop();
 }
+
+/// A fake control that answers for **both** kinds, so the two routes can be shown not to answer for
+/// each other — which is the property a shared route handler is most likely to break.
+struct FakeBoth {
+    switched: Mutex<Vec<(PairKind, String)>>,
+}
+
+impl FakeBoth {
+    fn new() -> Self {
+        FakeBoth {
+            switched: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl volucer_http::PairControl for FakeBoth {
+    fn pairs(&self, kind: PairKind) -> Vec<volucer_server::PairState> {
+        let address = match kind {
+            PairKind::Upstream => "http://127.0.0.1:3000",
+            PairKind::External => "unix:/run/php/php8.3-fpm.sock",
+        };
+        vec![volucer_server::PairState {
+            backend: match kind {
+                PairKind::Upstream => "node",
+                PairKind::External => "fpm",
+            }
+            .to_string(),
+            kind,
+            pair: true,
+            active: volucer_core::config::PairSide::Blue,
+            sides: vec![volucer_server::PairSideState {
+                side: volucer_core::config::PairSide::Blue,
+                address: address.to_string(),
+                active: true,
+                supervised: false,
+                pid: None,
+                reloads: false,
+                port: None,
+            }],
+        }]
+    }
+
+    fn switch_pair(
+        &self,
+        kind: PairKind,
+        selector: &volucer_server::RespawnSelector,
+    ) -> Vec<volucer_server::RespawnReport> {
+        // **Filtered by kind, as the trait requires.** A fixture that switched regardless would make
+        // `/external/switch?target=node` succeed — the bug this fake exists to be able to show.
+        let name = match kind {
+            PairKind::Upstream => "node",
+            PairKind::External => "fpm",
+        };
+        if !selector.selects(name, None) {
+            return Vec::new();
+        }
+        self.switched
+            .lock()
+            .expect("not poisoned")
+            .push((kind, name.to_string()));
+        let mut report = volucer_server::RespawnReport::new(name.to_string());
+        report.replaced.push(0);
+        vec![report]
+    }
+
+    fn backend_names(&self) -> Vec<String> {
+        vec!["node".to_string(), "fpm".to_string()]
+    }
+}
+
+fn pairs_for_both(
+    control: Arc<dyn volucer_http::PairControl>,
+    upstream: Arc<volucer_http::PairSwitchGate>,
+    external: Arc<volucer_http::PairSwitchGate>,
+) -> Vec<volucer_http::PairRoutes> {
+    vec![
+        volucer_http::PairRoutes {
+            kind: PairKind::Upstream,
+            control: Some(Arc::clone(&control)),
+            gate: Some(upstream),
+        },
+        volucer_http::PairRoutes {
+            kind: PairKind::External,
+            control: Some(control),
+            gate: Some(external),
+        },
+    ]
+}
+
+/// **`/upstream` and `/external` answer for their own kind and never for each other's**, which is the
+/// property a shared route handler is most likely to break.
+///
+/// A deployment with both kinds is the only shape that can show it: with one kind, answering for the
+/// wrong one looks like answering for the right one.
+#[test]
+fn each_pair_route_answers_only_for_its_own_kind() {
+    let control = Arc::new(FakeBoth::new());
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            pairs: pairs_for_both(
+                Arc::clone(&control) as Arc<dyn volucer_http::PairControl>,
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::Upstream,
+                    volucer_http::PairGrant::ALL,
+                )),
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::External,
+                    volucer_http::PairGrant::ALL,
+                )),
+            ),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    let (head, body) = get(running.local_addr(), "/upstream");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("\"node\""), "the upstream is listed: {body}");
+    assert!(
+        !body.contains("\"fpm\""),
+        "an external must not appear under /upstream: {body}"
+    );
+
+    let (head, body) = get(running.local_addr(), "/external");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(body.contains("\"fpm\""), "the external is listed: {body}");
+    assert!(
+        !body.contains("\"node\""),
+        "an upstream must not appear under /external: {body}"
+    );
+
+    // And the switches go to their own kind.
+    let (head, _body) = request(running.local_addr(), "POST", "/external/switch?target=fpm");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let switched = control.switched.lock().expect("not poisoned").clone();
+    assert_eq!(switched, vec![(PairKind::External, "fpm".to_string())]);
+    running.stop();
+}
+
+/// **`external.switch` opens `/external/switch` and says nothing about `/upstream`**, which is the
+/// point of separate grants: arming a cut-over of your origins is not arming your php-fpm pools.
+#[test]
+fn the_two_kinds_are_granted_separately() {
+    let control = Arc::new(FakeBoth::new());
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            pairs: pairs_for_both(
+                Arc::clone(&control) as Arc<dyn volucer_http::PairControl>,
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::Upstream,
+                    volucer_http::PairGrant::NONE,
+                )),
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::External,
+                    volucer_http::PairGrant::ALL,
+                )),
+            ),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    let (head, _) = get(running.local_addr(), "/upstream");
+    assert!(
+        head.starts_with("HTTP/1.1 404"),
+        "an ungranted route does not exist, even when the backend does: {head}"
+    );
+    let (head, _) = request(running.local_addr(), "POST", "/upstream/switch");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+
+    let (head, _) = get(running.local_addr(), "/external");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (head, _) = request(running.local_addr(), "POST", "/external/switch?target=fpm");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    let switched = control.switched.lock().expect("not poisoned").clone();
+    assert_eq!(
+        switched,
+        vec![(PairKind::External, "fpm".to_string())],
+        "no upstream switch may be attempted while its route is ungranted"
+    );
+    running.stop();
+}
+
+/// A `GET` on the external switch path is a 405, for the reason the upstream one is: the path *is*
+/// routed, and the difference tells a caller who typed `curl` what they did wrong.
+#[test]
+fn a_get_on_the_external_switch_path_is_a_405() {
+    let control = Arc::new(FakeBoth::new());
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            pairs: pairs_for_both(
+                Arc::clone(&control) as Arc<dyn volucer_http::PairControl>,
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::Upstream,
+                    volucer_http::PairGrant::ALL,
+                )),
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::External,
+                    volucer_http::PairGrant::ALL,
+                )),
+            ),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+    let (head, _) = get(running.local_addr(), "/external/switch");
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    running.stop();
+}
+
+/// A switch that names the wrong kind's backend is a 400 and not a silent success — the answer a
+/// deploy pipeline must never get for a cut-over that touched nothing.
+#[test]
+fn switching_a_backend_of_the_other_kind_is_a_400() {
+    let control = Arc::new(FakeBoth::new());
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            pairs: pairs_for_both(
+                Arc::clone(&control) as Arc<dyn volucer_http::PairControl>,
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::Upstream,
+                    volucer_http::PairGrant::ALL,
+                )),
+                Arc::new(volucer_http::PairSwitchGate::open(
+                    PairKind::External,
+                    volucer_http::PairGrant::ALL,
+                )),
+            ),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+
+    // `node` is an upstream, asked for by the external route. The route's own control filters by kind
+    // and answers an empty report, which the route reads as a 400 rather than a success.
+    let (head, body) = request(running.local_addr(), "POST", "/external/switch?target=node");
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert!(body.contains("nothing was switched"), "{body}");
+    running.stop();
+}

@@ -13,6 +13,7 @@ use volucer_fcgi::{Endpoint, Request, Response};
 use crate::calls::MethodRegistry;
 use crate::embedded::EmbeddedPool;
 use crate::error::{Result, ServerError};
+use crate::external_pool::ExternalSlots;
 use crate::pair_state::{PairSideState, PairState};
 use crate::pool::CgiPool;
 use crate::upstream_pool::UpstreamSlots;
@@ -96,7 +97,12 @@ pub struct ClientPool {
     /// deadlocking against a release that already holds the other. Updated under the list's own lock
     /// and read without one, which is enough: the value only decides whether one more connection may
     /// be kept, and being off by one against a concurrent release is the same answer either way.
-    retained: AtomicUsize,
+    ///
+    /// **An `Arc`, so a blue/green pair shares one counter.** A pair is one backend, and two pools each
+    /// parking a connection is two children of somebody else's `php-fpm` — exactly the doubling
+    /// [`MAX_IDLE_CONNECTIONS`] was derived to prevent. Shared rather than per pool, because "one in
+    /// total" has to stay true across a cut-over, when both sides have been active at least once.
+    retained: Arc<AtomicUsize>,
     /// Requests in flight, when the operator asked for a ceiling.
     ///
     /// One counter for both paths, with a condvar for the blocking one and a `Notify` for the awaited
@@ -105,15 +111,46 @@ pub struct ClientPool {
 }
 
 impl ClientPool {
-    fn new(endpoint: Endpoint, max_connections: Option<usize>, request_timeout: Duration) -> Self {
+    /// A pool that shares its admission budget with another pool.
+    ///
+    /// **One budget for a pair, not one per side.** `max_connections` is a statement about the
+    /// application — "no more than N requests inside php-fpm at once" — and two pools each holding N
+    /// would double the number an operator wrote. The permit is taken from the shared `Limit` before a
+    /// connection is chosen, so a request waiting for a slot on one side is counted against the other.
+    pub(crate) fn with_shared_limit(
+        endpoint: Endpoint,
+        limit: Option<Arc<Limit>>,
+        retained: Arc<AtomicUsize>,
+        request_timeout: Duration,
+    ) -> Self {
         ClientPool {
             endpoint,
             request_timeout,
             idle: Mutex::new(Vec::new()),
             async_idle: Mutex::new(Vec::new()),
-            retained: AtomicUsize::new(0),
-            limit: max_connections.map(Limit::new),
+            retained,
+            limit,
         }
+    }
+
+    /// A pool with its own retention budget, for a caller that wants one pool and not a pair.
+    ///
+    /// **`ExternalSlots` is the only caller today**, and it uses `with_shared_limit` so both sides
+    /// share one budget; this exists for a test that wants one side, and for the shape a future
+    /// single-socket kind would use. Kept rather than inlined because the two `Arc`s it builds are
+    /// exactly the pair of decisions a new call site must not get wrong silently.
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        max_connections: Option<usize>,
+        request_timeout: Duration,
+    ) -> Self {
+        Self::with_shared_limit(
+            endpoint,
+            max_connections.map(Limit::new),
+            Arc::new(AtomicUsize::new(0)),
+            request_timeout,
+        )
     }
 
     fn endpoint(&self) -> &Endpoint {
@@ -137,6 +174,27 @@ impl ClientPool {
     /// a total rather than a count per list.
     fn may_retain(&self) -> bool {
         self.retained.load(Ordering::Relaxed) < MAX_IDLE_CONNECTIONS
+    }
+
+    /// The admission budget this pool holds, or `None` when it is uncapped.
+    ///
+    /// **Exists for one property**: that the two sides of a pair share one `Limit` rather than one
+    /// each, which doubles the cap an operator wrote. That cannot be asserted from a duration — with
+    /// two budgets the second request simply opens a second connection, so wall time is unchanged and
+    /// the bug is invisible — which is the same reason `Backend::in_flight` is exposed.
+    #[cfg(test)]
+    pub(crate) fn limit_for_test(&self) -> Option<&Arc<Limit>> {
+        self.limit.as_ref()
+    }
+
+    /// The retention budget this pool counts against, so a test can prove a pair shares one.
+    ///
+    /// The same argument as [`Self::limit_for_test`], for the *other* thing a pair must not double:
+    /// two pools each parking a connection is two children of somebody else's `php-fpm`, and a report
+    /// that read only the active side would hide it.
+    #[cfg(test)]
+    pub(crate) fn retained_for_test(&self) -> &Arc<AtomicUsize> {
+        &self.retained
     }
 
     /// The deadline one request has, for a message that names the key rather than the socket.
@@ -166,7 +224,10 @@ impl ClientPool {
     /// [`BackendPermit`] gives it back. The permit is held for the whole request, including
     /// the reconnect a stale connection may need, because the cap is about how many requests
     /// the backend is asked to do at once — not about how many sockets happen to exist.
-    fn acquire(&self, backend: &str) -> Result<(volucer_fcgi::Client, Option<BackendPermit>)> {
+    pub(crate) fn acquire(
+        &self,
+        backend: &str,
+    ) -> Result<(volucer_fcgi::Client, Option<BackendPermit>)> {
         let permit = match &self.limit {
             None => None,
             Some(limit) => Some(
@@ -200,7 +261,7 @@ impl ClientPool {
     }
 
     /// Give a connection back, or drop it when it cannot serve another request.
-    fn release(&self, client: volucer_fcgi::Client) {
+    pub(crate) fn release(&self, client: volucer_fcgi::Client) {
         if !client.is_reusable() {
             // Dropping closes the socket, which is the correct end for a
             // connection the backend refused to keep. Checked before taking the
@@ -291,19 +352,22 @@ impl ClientPool {
     }
 
     /// Close every idle connection.
-    fn clear(&mut self) {
-        let idle = self
-            .idle
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        idle.clear();
+    ///
+    /// **`&self`, not `&mut self`**, and that is what makes it reachable at all from a pair: the pool
+    /// is inside an `Arc` held by both `ExternalSlots::pools` and the live `Swappable` target, so
+    /// `Arc::get_mut` can never succeed and a `&mut` version would silently do nothing. Emptying the
+    /// two idle lists needs the two mutexes and nothing else — no field of the pool moves.
+    pub fn clear(&self) {
+        self.idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         // The awaited pool too. A connection driven by a runtime holds the same backend's child, so
         // closing only the blocking half would leave a request's worth of children parked.
-        let async_idle = self
-            .async_idle
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        async_idle.clear();
+        self.async_idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         // Both emptied together, so the total is the truth rather than the sum of two histories.
         self.retained.store(0, Ordering::Relaxed);
     }
@@ -314,7 +378,7 @@ impl ClientPool {
 /// Held for the life of the request and dropped at the end of it, which is what returns the
 /// permit — there is no `release` to forget to call.
 #[derive(Debug)]
-struct BackendPermit {
+pub(crate) struct BackendPermit {
     _permit: LimitPermit,
 }
 
@@ -324,6 +388,33 @@ struct BackendPermit {
 /// count and they wait differently**. The blocking path has to *block* — that is its whole nature —
 /// and the awaited path must not: parking a runtime thread is the defect this whole change exists to
 /// remove, and the `spawn_cgi` pool's slot permits have the same two-way shape for the same reason.
+/// [`Limit`], wrapped so a blue/green pair can build **one** budget and share it between two pools.
+///
+/// A newtype rather than exposing `Limit` itself, because the fields and the two wait mechanisms are
+/// this module's business; what a pair needs is the ability to construct one budget and hand out clones
+/// of it. The inner `Arc` stays private, and [`Self::shared`] is how a second pool gets the same budget.
+#[derive(Debug)]
+pub struct ConnectionLimit {
+    inner: Arc<Limit>,
+}
+
+impl ConnectionLimit {
+    /// One budget of `max` concurrent requests.
+    ///
+    /// `max` is `[backends.<n>].max_connections`, which validation refuses as `0` — so this is never
+    /// built from a value that would admit nothing.
+    pub fn new(max: usize) -> Self {
+        ConnectionLimit {
+            inner: Limit::new(max),
+        }
+    }
+
+    /// A clone of the budget, for another pool or for a side that is being replaced.
+    pub(crate) fn shared(&self) -> Arc<Limit> {
+        Arc::clone(&self.inner)
+    }
+}
+
 /// One counter, two ways to wait on it, and which one a caller uses is a property of the path it
 /// took — never of the limit.
 ///
@@ -333,7 +424,7 @@ struct BackendPermit {
 /// [`Backend::in_flight`] reads, so a test can prove the two paths contend rather than assert it from
 /// a duration.
 #[derive(Debug)]
-struct Limit {
+pub(crate) struct Limit {
     state: Mutex<LimitState>,
     /// Blocking waiters. Signalled on every release, whether or not one is waiting.
     changed: Condvar,
@@ -502,19 +593,19 @@ pub enum Backend {
     /// only the two doc comments below name `php-fpm` because it is the common case.
     External {
         name: String,
-        /// Shared behind its own lock: one backend serves both front-ends, so a
-        /// `&mut` here would make the whole dispatcher exclusive again.
+        /// One pool per side, which side is answering, and the lever that moves it.
         ///
-        /// An `Arc` because a relayed response outlives the request that opened it: the task
-        /// pumping its body returns the connection to the pool after the last byte, so it needs a
-        /// handle rather than a borrow.
-        pool: Arc<ClientPool>,
-        /// The command that makes `php-fpm` hand over to a new master, when the file names one.
+        /// **Boxed, and that is a size decision rather than a stylistic one**: a blue/green pair gave
+        /// this variant two pools plus a `Swappable` target, which took it past `SpawnCgi`'s width and
+        /// made `clippy::large_enum_variant` fire on the enum every other kind lives in — the same
+        /// thing that boxed `BackendConfig::Upstream`. A box is one indirection on a value reached once
+        /// per request, where every field of it is already behind an `Arc`.
         ///
-        /// `None` keeps today's answer — the pool is somebody else's, so a roll reports it as
-        /// unmanaged. `Some` is the operator having written the instruction into the file once, and
-        /// it turns a roll of this backend from a no-op into a real one.
-        reload: Option<ExternalReload>,
+        /// **An `Arc` inside**, because a relayed response outlives the request that opened it: the task
+        /// pumping its body returns the connection to the pool after the last byte, so it needs a handle
+        /// rather than a borrow. `ExternalSlots::active_pool` is that handle, and it is taken once per
+        /// request so a concurrent cut-over cannot move it mid-exchange.
+        slots: Box<ExternalSlots>,
     },
     /// A pool of FastCGI processes that volucer starts and supervises: `php-cgi`, or any
     /// command that serves FastCGI on the address it is given.
@@ -685,40 +776,15 @@ impl Backend {
         config_dir: &std::path::Path,
     ) -> Result<Self> {
         match config {
-            BackendConfig::External(external) => {
-                let endpoint = Endpoint::parse(&external.socket).map_err(|source| {
-                    ServerError::Misconfigured {
-                        backend: name.to_string(),
-                        reason: format!("{} is not a usable socket: {source}", external.socket),
-                    }
-                })?;
-                // Resolved here rather than defaulted at each connect, so a `request_timeout_ms = 0`
-                // is a startup failure naming the key — the same rule `CgiPool::start` follows, and
-                // the only place this backend can report it: it has no supervisor to discover it.
-                let request_timeout = external.request_timeout(name).map_err(|reason| {
-                    ServerError::Misconfigured {
-                        backend: name.to_string(),
-                        reason,
-                    }
-                })?;
-                Ok(Backend::External {
-                    name: name.to_string(),
-                    pool: Arc::new(ClientPool::new(
-                        endpoint,
-                        external.max_connections,
-                        request_timeout,
-                    )),
-                    reload: external.reload.as_deref().map(|command| ExternalReload {
-                        command: command.to_string(),
-                        timeout: external.reload_timeout(name).unwrap_or_else(|reason| {
-                            // `Config::validate` refuses a `0` here, so this is the built-by-hand
-                            // path; a deadline is still better than none.
-                            tracing::error!(backend = %name, %reason);
-                            std::time::Duration::from_secs(30)
-                        }),
-                    }),
-                })
-            }
+            BackendConfig::External(external) => Ok(Backend::External {
+                name: name.to_string(),
+                // **Every side's pool is built here**, and a socket that cannot parse is a startup
+                // failure rather than a 502 on the first request — the rule `ClientPool::new` followed
+                // for the single-socket shape, now inside `ExternalSlots::start`. `Config::validate`
+                // refuses one too, but a `Backend` can be built from a configuration that never went
+                // through it.
+                slots: Box::new(ExternalSlots::start(name, external)?),
+            }),
             BackendConfig::SpawnCgi(cgi) => {
                 let pool = Arc::new(CgiPool::start(name, cgi)?);
                 // The janitor reaps a drained generation on a quiet host, where no request arrives to
@@ -927,8 +993,9 @@ impl Backend {
             // per in-flight request: measured at 185 threads against nginx's 5 at concurrency 100,
             // and 78.9 us of front-end CPU per request against 46.3 for the awaited worker path.
             // `volucer_fcgi::AsyncClient` is that `async fn`.
-            Backend::External { name, pool, .. } => {
-                Self::external_async(name, pool, &request).await
+            Backend::External { name, slots } => {
+                let pool = slots.active_pool();
+                Self::external_async(name, &pool, &request).await
             }
             // **`spawn_cgi` is awaited too, and it took a change to the slot lifecycle rather than to
             // a socket.** Its permit used to be taken with a `Condvar`, which parks whichever thread
@@ -1030,8 +1097,9 @@ impl Backend {
     ) -> Result<crate::pool::Delivery> {
         match self {
             Backend::Worker { pool, .. } => pool.request_relayed_async(&request, relay).await,
-            Backend::External { name, pool, .. } => {
-                Self::external_relayed_async(name, pool, &request, buffer, relay).await
+            Backend::External { name, slots } => {
+                let pool = slots.active_pool();
+                Self::external_relayed_async(name, &pool, &request, buffer, relay).await
             }
             // **A `spawn_cgi` slot is awaited too, when its own address is one a runtime can drive.**
             // It is a change to the slot lifecycle rather than to a socket — the permit used to be
@@ -1133,8 +1201,9 @@ impl Backend {
     ) -> Result<crate::pool::Delivery> {
         match self {
             Backend::SpawnCgi { pool, .. } => pool.request_relayed(request, buffer, relay),
-            Backend::External { name, pool, .. } => {
-                Self::external_relayed(name, pool, request, buffer, relay)
+            Backend::External { name, slots } => {
+                let pool = slots.active_pool();
+                Self::external_relayed(name, &pool, request, buffer, relay)
             }
             Backend::Worker { pool, .. } => pool.request_relayed(request, relay),
             Backend::Upstream { .. } => self
@@ -1310,35 +1379,135 @@ impl Backend {
                  up by the next request that reads the script"
                     .to_string(),
             ),
-            Backend::External { name, pool, reload } => {
+            Backend::External { name, slots } => {
                 if !selector.is_all() && !selector.selects(name, Some(0)) {
                     return crate::respawn::RespawnReport::new(name.clone());
                 }
-                let Some(reload) = reload else {
-                    return crate::respawn::RespawnReport::unmanaged_by(
-                        name.clone(),
-                        0,
-                        format!(
-                            "this backend points at an already-running FastCGI server ({}), which \
-                             volucer does not start, so it has no process to replace; reload it with \
-                             php-fpm's own `kill -USR2`, restart its service, or name a `reload` \
-                             command on this backend to have a roll run it",
-                            pool.endpoint()
-                        ),
-                    );
-                };
-                // A reload command replaces the whole server, so it has no slots: the report says one
-                // process was replaced rather than inventing a slot index, exactly as the supervised
-                // `upstream` arm below does.
                 let mut report = crate::respawn::RespawnReport::new(name.clone());
-                match reload.run() {
-                    Ok(()) => report.replaced.push(0),
-                    Err(err) => {
-                        tracing::error!(backend = %name, %err, "the reload command failed");
-                        report.failed.push(0);
+
+                // **The ladder, and the first rung is the only one that can deploy.**
+                //
+                // 1. A `reload` command, which is the operator having told volucer how to make this
+                //    server hand over. `php-fpm`'s own `SIGUSR2` is exactly that, and it drains its
+                //    children — so this is the only mechanism here that both ships new code *and*
+                //    loses nothing.
+                // 2. A pair, which **cannot deploy** and must not pretend to: volucer starts neither
+                //    server, so cutting over puts traffic on whatever the other pool is already
+                //    running. Documented, and logged below in the operator's own terms, because a roll
+                //    that reported success without moving new code is the worst answer available.
+                // 3. Neither, which is today's answer: unmanaged, with the sentence saying why.
+                //
+                // **The reload rung only applies when the *active* side names one.** `reloads()` is
+                // the backend-wide question ("would any side reload"), and gating the rung on it alone
+                // made a mixed pair unreachable: a pair where only the inactive side has a `reload`
+                // would take the rung, find nothing to run for the active side, and then return — so
+                // the cut-over rung below could never be reached, and a roll of that pair did nothing
+                // at all. A `reload` is the *active* generation handing over; when it does not exist,
+                // the next rung is what the deployment has instead.
+                if slots.reloads() {
+                    match slots.reload_active() {
+                        Ok(true) => {
+                            tracing::info!(
+                                backend = %name,
+                                side = %slots.active(),
+                                "rolling restart: ran this side's `reload` command; php-fpm's own \
+                                 hand-over is what drains the children, which is why this is \
+                                 preferred to a cut-over"
+                            );
+                            report.replaced.push(0);
+                            return report;
+                        }
+                        Ok(false) if !slots.is_pair() => {
+                            // A single-address backend whose `reload` is blank: `reloads()` answered
+                            // true on the same field, so this is a hand-built configuration rather
+                            // than a refusal `validate` would have allowed. Named rather than silent.
+                            tracing::warn!(
+                                backend = %name,
+                                side = %slots.active(),
+                                "the reload command is blank, so there was nothing to run and no other \
+                                 side to cut over to"
+                            );
+                            report.failed.push(0);
+                            return report;
+                        }
+                        Ok(false) => {
+                            // A pair with a reload on the *other* side: fall through to the cut-over
+                            // rather than stopping here, which is what makes a mixed pair rollable.
+                            tracing::info!(
+                                backend = %name,
+                                side = %slots.active(),
+                                "the active side names no `reload` command, so this roll falls through \
+                                 to a cut-over; the reload on the other side applies when it is the \
+                                 active one"
+                            );
+                        }
+                        Err(err) => {
+                            // **A reload that failed does not fall through.** Falling through would cut
+                            // over to a side the command had just declined to hand over, and report
+                            // success for the operation that failed.
+                            tracing::error!(backend = %name, %err, "the reload command failed");
+                            report.failed.push(0);
+                            return report;
+                        }
                     }
                 }
-                report
+
+                if slots.is_pair() {
+                    match slots.switch() {
+                        Ok(next) => {
+                            // **`stale`, not `replaced`.** A cut-over of an `external` pair genuinely
+                            // does something — the next request reaches the other pool — and can still
+                            // have deployed nothing at all, because Volucer starts neither server and
+                            // the successor serves whatever systemd already had running. That is
+                            // precisely the case `RespawnReport::stale` exists for: reporting it as
+                            // `replaced` would be the lie `is_complete` refuses, because a pipeline
+                            // would read "1 replaced" and exit 0 for a release that never landed.
+                            //
+                            // Concretely: `is_complete()` stays false, so `POST /workers/restart`
+                            // answers `202` and `volucer workers restart` exits non-zero with the
+                            // reason below. `POST /external/switch` is unaffected — an operator asking
+                            // for a cut-over explicitly gets a `200`, because that is what they asked
+                            // for and it did happen.
+                            tracing::warn!(
+                                backend = %name,
+                                side = %next,
+                                "rolling restart: cut a blue/green `external` pair over, and that is \
+                                 all this backend can do — volucer starts neither FastCGI server, so \
+                                 the successor serves whatever systemd started. Restart the side \
+                                 yourself, or name a `reload` command, for a roll that deploys code"
+                            );
+                            report.stale.push(0);
+                            report.reason = Some(format!(
+                                "traffic was cut over to the {next} side, but no code was deployed: \
+                                 volucer does not start either FastCGI server, so the successor serves \
+                                 whatever systemd already has running. Restart that side's unit and \
+                                 switch again, or give the side a `reload` command"
+                            ));
+                        }
+                        Err(err) => {
+                            tracing::error!(backend = %name, %err, "the cut-over could not be made");
+                            report.failed.push(0);
+                        }
+                    }
+                    return report;
+                }
+
+                // One side, no reload, nobody to cut over to: today's answer, unchanged.
+                let address = slots
+                    .sides()
+                    .first()
+                    .map(|side| side.socket.as_str())
+                    .unwrap_or("<no socket>");
+                crate::respawn::RespawnReport::unmanaged_by(
+                    name.clone(),
+                    0,
+                    format!(
+                        "this backend points at an already-running FastCGI server ({address}), which \
+                         volucer does not start, so it has no process to replace; reload it with \
+                         php-fpm's own `kill -USR2`, restart its service, name a `reload` command on \
+                         this backend to have a roll run it, or declare a blue/green pair to cut over"
+                    ),
+                )
             }
             Backend::Upstream { name, slots, .. } => {
                 // An origin has no slots, so its only index is 0 — which is the number the report
@@ -1475,8 +1644,10 @@ impl Backend {
     pub fn switch_pair(&self) -> std::result::Result<PairSide, String> {
         match self {
             Backend::Upstream { slots, .. } => slots.switch(),
+            Backend::External { slots, .. } => slots.switch(),
             other => Err(format!(
-                "backend {:?} is a `{}` and not an `upstream`, so it has no side to switch to",
+                "backend {:?} is a `{}`, which declares no second address to switch to; a pair is \
+                 declared with two sides on an `upstream` or an `external` backend",
                 other.name(),
                 other.kind()
             )),
@@ -1492,6 +1663,7 @@ impl Backend {
     pub fn pair_kind(&self) -> Option<volucer_core::config::PairKind> {
         match self {
             Backend::Upstream { .. } => Some(volucer_core::config::PairKind::Upstream),
+            Backend::External { .. } => Some(volucer_core::config::PairKind::External),
             _ => None,
         }
     }
@@ -1541,6 +1713,7 @@ impl Backend {
                     })
                     .collect(),
             }),
+            Backend::External { slots, .. } => Some(slots.state()),
             _ => None,
         }
     }
@@ -1559,9 +1732,10 @@ impl Backend {
     /// once, which is indistinguishable from the client's point of view and
     /// immune to the backend's choice.
     fn request_external(&self, request: &Request) -> Result<Response> {
-        let Backend::External { name, pool, .. } = self else {
+        let Backend::External { name, slots } = self else {
             unreachable!("only called for the external backend")
         };
+        let pool = slots.active_pool();
 
         let (mut client, _permit) = pool.acquire(name)?;
         let reused = client.is_reusable();
@@ -1865,7 +2039,7 @@ impl Backend {
     /// publishes [`CgiPool::in_flight`](crate::CgiPool::in_flight) per slot.
     pub fn in_flight(&self) -> Option<usize> {
         match self {
-            Backend::External { pool, .. } => pool.in_flight(),
+            Backend::External { slots, .. } => slots.active_pool().in_flight(),
             _ => None,
         }
     }
@@ -1878,7 +2052,11 @@ impl Backend {
     /// is twice the cost the constant was derived to avoid.
     pub fn retained(&self) -> Option<usize> {
         match self {
-            Backend::External { pool, .. } => Some(pool.retained()),
+            // **The pair's total, not the active side's.** The two sides share one counter (see
+            // `ClientPool::retained`), so reading the active pool answers for both — which is what
+            // makes the number `MAX_IDLE_CONNECTIONS` is about observable rather than flipping sides
+            // at every cut-over.
+            Backend::External { slots, .. } => Some(slots.active_pool().retained()),
             _ => None,
         }
     }
@@ -1926,17 +2104,11 @@ impl Backend {
                 // started on demand has a process of its own.
                 slots.shutdown();
             }
-            Backend::External { pool, .. } => {
+            Backend::External { slots, .. } => {
                 // Nothing was started, so there is nothing to stop; closing the connections is the
-                // whole cleanup. `get_mut` because the pool is behind an `Arc` now — same rule as
-                // the worker pool above, and the same warning if something outlived the dispatcher.
-                match Arc::get_mut(pool) {
-                    Some(pool) => pool.clear(),
-                    None => tracing::warn!(
-                        "an external pool could not be drained because a connection is still \
-                         shared; its sockets will be closed when the last request finishes"
-                    ),
-                }
+                // whole cleanup, **for every side** — a pair whose inactive side was parked a warm
+                // connection would otherwise leave a child of somebody else's fpm holding it.
+                slots.shutdown();
             }
             Backend::Embedded { pool, .. } => {
                 // Lanes first, then the engine, on the thread that started it — `EmbeddedPool::shutdown`
@@ -2055,6 +2227,9 @@ mod tests {
         let backend = Backend::from_config(
             "fpm",
             &BackendConfig::External(ExternalConfig {
+                active: None,
+                blue: None,
+                green: None,
                 socket: "127.0.0.1:9000".to_string(),
                 max_connections: None,
                 request_timeout: None,
@@ -2080,6 +2255,9 @@ mod tests {
         let err = Backend::from_config(
             "fpm",
             &BackendConfig::External(ExternalConfig {
+                active: None,
+                blue: None,
+                green: None,
                 socket: socket.to_string(),
                 max_connections: None,
                 request_timeout: None,

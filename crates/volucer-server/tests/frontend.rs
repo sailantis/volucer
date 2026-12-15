@@ -269,6 +269,9 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
     // route table has to be consulted here: it decides which pool serves a request, and the two
     // front-ends must not decide differently.
     let socket_of = |port: u16| volucer_core::config::ExternalConfig {
+        active: None,
+        blue: None,
+        green: None,
         socket: format!("127.0.0.1:{port}"),
         max_connections: None,
         request_timeout: None,
@@ -564,6 +567,9 @@ fn a_backend_failure_becomes_a_502_rather_than_a_broken_connection() {
         backends: [(
             "dead".to_string(),
             BackendConfig::External(volucer_core::config::ExternalConfig {
+                active: None,
+                blue: None,
+                green: None,
                 socket: "127.0.0.1:1".to_string(),
                 max_connections: None,
                 request_timeout: None,
@@ -775,6 +781,9 @@ fn a_body_over_server_max_body_bytes_is_a_413_over_a_real_connection() {
         backends: [(
             "dead".to_string(),
             BackendConfig::External(volucer_core::config::ExternalConfig {
+                active: None,
+                blue: None,
+                green: None,
                 socket: "127.0.0.1:1".to_string(),
                 max_connections: None,
                 request_timeout: None,

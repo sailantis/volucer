@@ -694,6 +694,70 @@ place for the life of the server. `0` is refused rather than read as "no limit".
 `php-fpm` manages worker recycling itself. Its `pm.max_requests` setting serves the same
 purpose as `max_requests` on other backends.
 
+### Rolling one: reload, cut over, or unmanaged
+
+The same ladder an `upstream` takes, one rung shorter — because Volucer starts neither server:
+
+| The file says | A roll… |
+|---|---|
+| `reload` is named | runs it. `php-fpm`'s own hand-over (`SIGUSR2`, or `systemctl reload`) keeps the old master until its children finish, so this is the only rung that both ships new code and loses nothing |
+| two sides, no `reload` | **cuts over** — and that is *all* it can do. The successor serves whatever systemd started, so the log says so rather than claiming a deploy |
+| one side, no `reload` | reports *unmanaged*, with the sentence saying why |
+
+```toml
+# One pool that hands over in place. No pair, one socket, nothing extra running.
+[backends.fpm]
+kind   = "external"
+socket = "unix:/run/php/php8.3-fpm.sock"
+reload = "systemctl reload php8.3-fpm"
+```
+
+**There is no `{pid}` here.** An `upstream` side can name the process id because Volucer started it;
+a FastCGI server is somebody else's, so `{pid}` is refused by name rather than run with a literal
+brace. Write the service-level command instead — `systemctl reload php8.3-fpm`, or
+`kill -USR2 /run/php/php8.3-fpm.pid`.
+
+### A blue/green pair
+
+Two pools on two sockets, for the one deploy a reload cannot do: **a PHP major-version upgrade**,
+because reloading a unit hands over to a new master of the *same binary*.
+
+```toml
+[backends.fpm]
+kind   = "external"
+active = "blue"
+
+[backends.fpm.blue]
+socket = "unix:/run/php/php8.3-fpm-blue.sock"
+reload = "systemctl reload php8.3-fpm@blue"
+
+[backends.fpm.green]
+socket = "unix:/run/php/php8.3-fpm-green.sock"
+```
+
+**A pair also buys rollback**, which a reload cannot: once `systemctl reload` has replaced the
+generation that worked, there is nothing to go back to. Both sides of a pair keep running, so
+`volucer external switch` is one request away from the previous one.
+
+**The flip stops nothing.** Unlike an `upstream` pair, whose retired side is a process Volucer kills,
+both fpm pools here belong to systemd. A request already in one finishes there, and a streamed body
+is not truncated — so this pair is lossless by construction rather than by a drain that happens to
+be fast.
+
+**A pair cannot deploy.** Volucer starts neither server, so a roll's cut-over moves traffic onto
+whatever the other pool is already running. Give each side a `reload`, or restart the side with
+systemd before the cut-over — see
+[Deploying](14-DEPLOYING.md#deploying-an-external-pair).
+
+| Key, per side | Type | Default | What it does |
+|---|---|---|---|
+| `socket` | string | **required** | This side's address. The two must differ: a pair on one socket is a cut-over from an address to itself, and is refused. |
+| `reload` | string | absent | A command that makes *this* pool hand over in place. |
+
+`max_connections` stays on the backend and is **one budget across both sides**, because it states
+how many requests the application may be running at once — two pools each holding the number an
+operator wrote would double it.
+
 ## `spawn_cgi`
 
 `spawn_cgi` starts and supervises FastCGI processes.

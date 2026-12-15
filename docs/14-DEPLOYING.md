@@ -478,6 +478,11 @@ For an `upstream` backend the same step takes the cheapest mechanism the file al
 `reload` command, a blue/green cut-over, or a restart. See
 [Rolling one](02-BACKENDS.md#rolling-one-reload-cut-over-or-restart).
 
+For an `external` backend step 3 is *not* the whole deploy, and the difference is worth reading
+before choosing a pair: Volucer starts neither `php-fpm`, so a roll can run a side's `reload` or cut
+over, but it cannot restart a pool. See
+[Deploying an external pair](#deploying-an-external-pair).
+
 ## Deploying an `upstream` with a reload
 
 **Start here.** If the origin can hand over in place, one `reload` command gives you a roll
@@ -623,6 +628,95 @@ side you switched to. If a restart comes back on the previous release and that i
 the environment shape above is the fix rather than a state file: one instance's state file
 cannot answer for a second instance, while a unit definition answers for every process it
 starts.
+
+## Deploying an `external` pair
+
+Two `php-fpm` pools on two sockets. Volucer starts neither, so the deployment runs both and the
+split is what makes two things possible that a single socket cannot do: **a PHP major-version
+upgrade**, and **a rollback**.
+
+```toml
+[backends.fpm]
+kind   = "external"
+active = "blue"
+max_connections = 64            # one budget for both sides
+
+[backends.fpm.blue]
+socket = "unix:/run/php/php8.3-fpm-blue.sock"
+reload = "systemctl reload php8.3-fpm@blue"
+
+[backends.fpm.green]
+socket = "unix:/run/php/php8.3-fpm-green.sock"
+reload = "systemctl reload php8.3-fpm@green"
+```
+
+Under systemd that is two units on two sockets, which is a drop-in each rather than one file:
+
+```ini
+# /etc/systemd/system/php8.3-fpm@blue.service.d/pool.conf
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/php-fpm8.3 --nodaemonize --fpm-config /etc/php/8.3/fpm/blue.conf
+```
+
+The pools must not share a socket, and Volucer refuses a pair that does: a switch between one address
+and itself reports success and moves nothing.
+
+### Upgrading the interpreter
+
+A `systemctl reload` hands over to a new master of the **same binary**, so it cannot change a PHP
+major version. Two pools can, because they are two binaries:
+
+```bash
+# 1. Install php8.4 and give it its own socket, on the side that is NOT serving.
+systemctl enable --now php8.4-fpm@green
+
+# 2. Point the green side at it in volucer.toml, then cut over.
+volucer external switch fpm
+
+# 3. If the new version misbehaves, switch back. Both pools are still running.
+volucer external switch fpm
+
+# 4. Once it has held, move blue to php8.4 too and delete the old pool.
+```
+
+Step 3 is the whole point of the pair: `systemctl reload` has already replaced the generation that
+worked, while a cut-over has not touched either pool.
+
+### Deploying code, rather than an interpreter
+
+**A switch does not deploy.** Volucer starts neither server, so a roll's cut-over puts traffic on
+whatever the other pool is already running. In order:
+
+```bash
+systemctl restart php8.3-fpm@green   # 1. the new code, on the idle pool
+volucer external switch fpm          # 2. put traffic on it
+```
+
+**Use `switch` here, not `workers restart`.** A roll runs the *active* side's `reload` and does not
+cut over — which is the right thing for a reload (the active generation hands over in place) and the
+wrong thing for this sequence, because the pool you just restarted is the *inactive* one. With a
+`reload` on the active side too, a roll reloads that side and moves nothing.
+
+`volucer workers restart` is still the right verb when you want a reload without a switch, and it
+reports honestly in the case that matters: on a pair with no `reload` at all, a roll can only cut
+over, so it marks the backend `stale` rather than `replaced` — `POST /workers/restart` answers `202`
+and `volucer workers restart` exits non-zero with the reason, rather than reporting a deploy it
+could not make.
+
+The failure mode to know: a rollout that switches without restarting anything. The switch succeeds,
+the site serves, and it serves the previous release — which is why the log line says so in those
+words.
+
+### What is safe under traffic
+
+The successor is **probed** before the flip — a TCP or unix connect, which is the one thing Volucer
+can check about a process it did not start. A pool that is not listening is a `409` and the active
+side keeps serving, so a deploy that lost a step fails without an outage.
+
+The flip itself stops nothing. Unlike an `upstream` pair, whose retired side is a process Volucer
+kills, both pools here keep running: a request already in one finishes there and a streamed body is
+not truncated.
 
 ## What to watch
 

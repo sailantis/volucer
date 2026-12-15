@@ -318,13 +318,20 @@ pub(crate) fn why_incomplete(body: &str) -> String {
             "{busy} slot(s) were serving a request and still run the previous code"
         ),
         // Before `unmanaged`, because the two are different answers to the same operator question and
-        // this is the one that names an action. An attached backend whose master volucer started *was*
-        // swept — every slot was re-dialled — and the re-dials all reached the master that was already
-        // there, which means the code did not change. Sweeping again cannot help; restarting the master
-        // can.
+        // this is the one that names an action. A backend that **was** swept can still have deployed
+        // nothing: an attached pool re-dials every slot onto the master that was already there, and an
+        // `external` pair cuts over onto whatever systemd already had running. Sweeping again cannot
+        // help, so the remedy is a restart — and the wording names the *backend's own* process rather
+        // than an `attach` supervisor, because both kinds reach this arm.
+        //
+        // **Deliberately not `stated`.** A stale report carries a `reason` that *explains* the stale
+        // list rather than replacing the instruction, and the sentence above is the one that says what
+        // to do about it. The reason itself is not lost: the CLI prints it on the line before this.
         (_, _, stale, _) if stale > 0 => format!(
-            "{stale} slot(s) were re-dialled onto the master they were already on, so the code did not \
-             change — restart the supervisor to start a new master, then sweep again"
+            "{stale} slot(s) were re-pointed at a generation that did not change, so the code did not \
+             change — restart the supervisor to start a new master, then sweep again (an `attach` pool \
+             has a supervisor master; an `external` pair's pools are restarted through their systemd \
+             units)"
         ),
         (_, _, _, unmanaged) if unmanaged > 0 => format!(
             "{unmanaged} backend(s) are not volucer's to roll; their own supervisor deploys them"

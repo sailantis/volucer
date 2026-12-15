@@ -13,7 +13,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use volucer_core::config::{BackendConfig, Config, ExternalConfig, ServerConfig};
+use volucer_core::config::{
+    BackendConfig, Config, ExternalConfig, ExternalSideConfig, PairSide, ServerConfig,
+};
 use volucer_fcgi::{
     build_params, read_record, write_records, EndRequest, RecordType, Request, RequestInfo,
     Routing, Stream, REQUEST_ID,
@@ -235,6 +237,9 @@ fn dispatcher_tuned(
         backends: [(
             "fpm".to_string(),
             BackendConfig::External(ExternalConfig {
+                active: None,
+                blue: None,
+                green: None,
                 socket: socket.to_string(),
                 max_connections,
                 request_timeout,
@@ -944,4 +949,243 @@ fn a_backend_that_never_answers_fails_on_the_request_deadline() {
     );
 
     drop(server.held.lock().map(|held| held.len()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The blue/green pair. Two real `php-cgi -b` servers on two sockets, which is the deployment a PHP
+// major-version upgrade needs: `systemctl reload` keeps the same binary, so the new interpreter has to
+// be a second pool.
+// ---------------------------------------------------------------------------------------------
+
+fn dispatcher_for_pair(blue: &str, green: &str, active: PairSide, root: &Path) -> Dispatcher {
+    let config = Config {
+        server: ServerConfig {
+            http: Some("127.0.0.1:8080".to_string()),
+            default_backend: Some("fpm".to_string()),
+            routes: Vec::new(),
+            ..Default::default()
+        },
+        backends: [(
+            "fpm".to_string(),
+            BackendConfig::External(ExternalConfig {
+                socket: String::new(),
+                active: Some(active),
+                blue: Some(ExternalSideConfig::new(blue)),
+                green: Some(ExternalSideConfig::new(green)),
+                max_connections: None,
+                request_timeout: None,
+                reload: None,
+                reload_timeout: None,
+                services: Vec::new(),
+                strip_headers: Vec::new(),
+            }),
+        )]
+        .into_iter()
+        .collect(),
+        sites: BTreeMap::new(),
+        ..volucer_core::config::Config::default()
+    };
+    config.validate().expect("the config is valid");
+
+    let routing = Routing {
+        document_root: root.to_path_buf(),
+        front_controller: Some("index.php".to_string()),
+        ..Routing::default()
+    };
+    Dispatcher::from_config(&config, routing).expect("the dispatcher starts")
+}
+
+/// **A pair serves from one side, cuts over, and serves from the other — with two real FastCGI servers
+/// on two sockets.**
+///
+/// The measurement is the body: `blue` and `green` are separate `php-cgi -b` processes with separate
+/// document roots, so a switch that only reported success would leave the answer unchanged.
+#[test]
+fn a_blue_green_pair_cuts_over_between_two_real_fastcgi_servers() {
+    let _serial = serial();
+    let Some(binary) = find_php_cgi() else {
+        volucer_testkit::skip("no php-cgi on PATH");
+        return;
+    };
+
+    let blue_server = ExternalServer::start(&binary);
+    let green_server = ExternalServer::start(&binary);
+    let root = std::env::temp_dir().join(format!("volucer-external-pair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the document root");
+    // Both processes get the *same* script, and the script reports which process answered by its own
+    // pid — so the two sides are distinguishable without a second document root.
+    write_script(&root, "index.php", r#"<?php echo "PID="; echo getmypid();"#);
+
+    let dispatcher = dispatcher_for_pair(
+        &blue_server.socket(),
+        &green_server.socket(),
+        PairSide::Blue,
+        &root,
+    );
+    let state = dispatcher.pair_states(volucer_core::config::PairKind::External);
+    assert_eq!(state.len(), 1);
+    assert_eq!(state[0].backend, "fpm");
+    assert!(state[0].pair, "both sides are declared");
+    assert_eq!(state[0].active, PairSide::Blue);
+
+    // Blue answers. The pid is the evidence: it is one of the two children, and it must not change
+    // while blue is active.
+    let first = dispatcher
+        .dispatch_to("fpm", request_for(&root, "one"))
+        .expect("the active side answered");
+    first.check_protocol().expect("completed");
+    let blue_pid = String::from_utf8_lossy(&first.stdout).to_string();
+    assert!(blue_pid.contains("PID="), "{blue_pid:?}");
+
+    // The cut-over, through the same method the route calls.
+    let next = dispatcher.switch_pair(
+        volucer_core::config::PairKind::External,
+        &volucer_server::RespawnSelector::all(),
+    );
+    assert_eq!(next.len(), 1, "one backend was asked for");
+    assert!(
+        next[0].is_complete(),
+        "the cut-over completed: {:?}",
+        next[0].reason
+    );
+    assert_eq!(
+        dispatcher.pair_states(volucer_core::config::PairKind::External)[0].active,
+        PairSide::Green
+    );
+
+    // **The measurement: the same request now reaches the other process.** A switch that only
+    // reported success would leave this assertion answering blue.
+    let second = dispatcher
+        .dispatch_to("fpm", request_for(&root, "two"))
+        .expect("the successor answered");
+    second.check_protocol().expect("completed");
+    let green_pid = String::from_utf8_lossy(&second.stdout).to_string();
+    assert!(green_pid.contains("PID="), "{green_pid:?}");
+    assert_ne!(
+        blue_pid, green_pid,
+        "a request after the switch must reach the other FastCGI process, not the same one"
+    );
+
+    // And back, which is the rollback a pair exists for.
+    let back = dispatcher.switch_pair(
+        volucer_core::config::PairKind::External,
+        &volucer_server::RespawnSelector::all(),
+    );
+    assert!(back[0].is_complete(), "{:?}", back[0].reason);
+    assert_eq!(
+        dispatcher.pair_states(volucer_core::config::PairKind::External)[0].active,
+        PairSide::Blue
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// **A roll of a pair with no `reload` reports `stale`, not `replaced`.**
+///
+/// The lie `RespawnReport::is_complete` exists to refuse: a cut-over does something (the next request
+/// reaches the other pool) and can have deployed nothing, because Volucer starts neither server. A
+/// pipeline that read `replaced` would exit 0 for a release that never landed — the same failure the
+/// `attach` arm already answers with `stale`.
+#[test]
+fn a_roll_of_a_pair_with_no_reload_is_reported_as_stale() {
+    let _serial = serial();
+    let Some(binary) = find_php_cgi() else {
+        volucer_testkit::skip("no php-cgi on PATH");
+        return;
+    };
+
+    let blue_server = ExternalServer::start(&binary);
+    let green_server = ExternalServer::start(&binary);
+    let root = std::env::temp_dir().join(format!("volucer-external-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the document root");
+    write_script(&root, "index.php", r#"<?php echo "ok";"#);
+
+    let dispatcher = dispatcher_for_pair(
+        &blue_server.socket(),
+        &green_server.socket(),
+        PairSide::Blue,
+        &root,
+    );
+
+    let reports = dispatcher.respawn_idle_selected(&volucer_server::RespawnSelector::all());
+    let report = reports
+        .iter()
+        .find(|report| report.backend == "fpm")
+        .expect("the backend is in the sweep");
+
+    assert!(
+        report.replaced.is_empty(),
+        "no process was replaced: {:?}",
+        report.replaced
+    );
+    assert_eq!(
+        report.stale,
+        vec![0],
+        "the cut-over that did happen is `stale` — it moved traffic and deployed nothing"
+    );
+    assert!(
+        !report.is_complete(),
+        "an incomplete report is what makes the route answer 202 and the CLI exit non-zero"
+    );
+    let reason = report.reason.clone().unwrap_or_default();
+    assert!(
+        reason.contains("no code was deployed"),
+        "the reason says what did not happen: {reason}"
+    );
+    assert!(reason.contains("reload"), "and names the fix: {reason}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+///
+/// The property that makes a pair safe during a deploy: a successor that failed to start costs the
+/// attempt and nothing else. Run against a real FastCGI server for the active side, so "keeps serving"
+/// is a served request rather than an unchanged field.
+#[test]
+fn a_cut_over_to_a_dead_socket_leaves_the_active_side_serving() {
+    let _serial = serial();
+    let Some(binary) = find_php_cgi() else {
+        volucer_testkit::skip("no php-cgi on PATH");
+        return;
+    };
+
+    let blue_server = ExternalServer::start(&binary);
+    // A port nothing listens on: bound, read, released.
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").to_string()
+    };
+    let root = std::env::temp_dir().join(format!("volucer-external-dead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the document root");
+    write_script(&root, "index.php", r#"<?php echo "alive";"#);
+
+    let dispatcher = dispatcher_for_pair(&blue_server.socket(), &dead, PairSide::Blue, &root);
+
+    let refused = dispatcher.switch_pair(
+        volucer_core::config::PairKind::External,
+        &volucer_server::RespawnSelector::all(),
+    );
+    assert_eq!(refused.len(), 1);
+    assert!(
+        !refused[0].is_complete(),
+        "a switch to a socket nothing listens on must not report success"
+    );
+    let reason = refused[0].reason.clone().unwrap_or_default();
+    assert!(reason.contains("is not answering"), "{reason}");
+
+    // The active side did not move, and it still answers.
+    assert_eq!(
+        dispatcher.pair_states(volucer_core::config::PairKind::External)[0].active,
+        PairSide::Blue,
+        "a refused cut-over leaves the active side where it was"
+    );
+    let response = dispatcher
+        .dispatch_to("fpm", request_for(&root, "still"))
+        .expect("the active side still serves");
+    response.check_protocol().expect("completed");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

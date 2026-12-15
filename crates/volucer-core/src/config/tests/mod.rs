@@ -6,6 +6,7 @@ mod access_log;
 mod acme;
 mod cache;
 mod endpoints;
+mod external;
 mod grpc;
 mod grpc_proto;
 mod http3;

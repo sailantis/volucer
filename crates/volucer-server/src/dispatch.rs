@@ -1625,23 +1625,12 @@ impl Dispatcher {
         })
     }
 
-    /// Whether this deployment configures an upstream backend at all.
-    ///
-    /// The capability check the CLI makes before refusing a whole configuration: without it,
-    /// `serve` would have to reject every deployment, including the ones that never mention an
-    /// upstream. It answers for the *deployment*, not for a route, because the thing that is
-    /// missing is a request path rather than a routing decision.
-    pub fn has_pairs(&self) -> bool {
-        self.backends
-            .values()
-            .any(|backend| matches!(backend, Backend::Upstream { .. }))
-    }
-
     /// Whether this deployment has any backend of this kind, whether or not it is a pair.
     ///
-    /// The question a route's *existence* turns on: an ordinary single-origin upstream still answers
-    /// `GET /upstream`, with one side and `pair = false`, so the route must exist for it. Whether the
-    /// backend can be *switched* is [`Self::has_pair`], which is a different and stricter question.
+    /// The capability check the CLI makes before refusing a whole configuration, and the question a
+    /// route's *existence* turns on: an ordinary single-origin upstream still answers `GET /upstream`,
+    /// with one side and `pair = false`, so the route must exist for it. Whether the backend can be
+    /// *switched* is [`Self::has_pair`], which is a different and stricter question.
     pub fn has_kind(&self, kind: volucer_core::config::PairKind) -> bool {
         self.backends
             .values()
@@ -1661,10 +1650,9 @@ impl Dispatcher {
                 backend,
                 Backend::Upstream { slots, .. } if slots.is_pair()
             ),
-            // No `external` backend can be a pair yet, so this answer is honest rather than a
-            // placeholder: the arm exists so the match is exhaustive over the kinds, and it becomes a
-            // real check when that kind gains one.
-            PairKind::External => false,
+            PairKind::External => {
+                matches!(backend, Backend::External { slots, .. } if slots.is_pair())
+            }
         })
     }
 
@@ -2162,6 +2150,9 @@ mod tests {
         let socket = listener.local_addr().expect("address").to_string();
         drop(listener);
         BackendConfig::External(ExternalConfig {
+            active: None,
+            blue: None,
+            green: None,
             socket,
             max_connections: None,
             request_timeout: None,
@@ -2873,6 +2864,9 @@ url = "redis://127.0.0.1:6379"
             &[(
                 "fpm",
                 BackendConfig::External(volucer_core::config::ExternalConfig {
+                    active: None,
+                    blue: None,
+                    green: None,
                     socket: socket.to_string(),
                     max_connections: None,
                     request_timeout: None,
@@ -3160,12 +3154,25 @@ url = "redis://127.0.0.1:6379"
     }
 
     #[test]
-    fn has_upstream_answers_for_the_deployment_rather_than_a_route() {
+    fn has_kind_answers_for_the_deployment_rather_than_a_route() {
         // The capability check `serve` makes. A deployment with no upstream must not be refused,
         // which is why this is not "does any route name one".
+        use volucer_core::config::PairKind;
+
+        // **`unreachable_backend()` is itself an `external`**, so this fixture has one — which is the
+        // distinction the two methods exist for: `has_kind` answers "does a route for this kind
+        // exist", `has_pair` answers "can it be switched".
         let plain = config_with(&[("app", unreachable_backend())], "app");
         let dispatcher = Dispatcher::from_config(&plain, cgi::Routing::default()).unwrap();
-        assert!(!dispatcher.has_pairs());
+        assert!(dispatcher.has_kind(PairKind::External));
+        assert!(
+            !dispatcher.has_kind(PairKind::Upstream),
+            "an external is not an upstream"
+        );
+        assert!(
+            !dispatcher.has_pair(PairKind::External),
+            "one `socket` is not a pair, so a switch has nothing to move"
+        );
 
         let with_upstream = config_with(
             &[
@@ -3175,6 +3182,15 @@ url = "redis://127.0.0.1:6379"
             "app",
         );
         let dispatcher = Dispatcher::from_config(&with_upstream, cgi::Routing::default()).unwrap();
-        assert!(dispatcher.has_pairs());
+        assert!(dispatcher.has_kind(PairKind::Upstream));
+        assert!(
+            dispatcher.has_kind(PairKind::External),
+            "the fixture still has its external, and a route's existence does not turn on the \
+             other kind"
+        );
+        assert!(
+            !dispatcher.has_pair(PairKind::Upstream),
+            "a single-origin upstream is a valid deployment a switch cannot touch"
+        );
     }
 }

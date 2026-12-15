@@ -75,6 +75,9 @@ fn a_backend_that_grants_nothing_is_told_nothing() {
         "public".to_string(),
         BackendConfig::External(ExternalConfig {
             socket: "127.0.0.1:9001".to_string(),
+            active: None,
+            blue: None,
+            green: None,
             max_connections: None,
             request_timeout: None,
             services: Vec::new(),

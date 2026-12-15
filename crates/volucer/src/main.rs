@@ -1247,7 +1247,7 @@ enum HealthError {
     },
 
     #[error(
-        "the upstream side was not switched: {reason}\n  \
+        "the pair side was not switched: {reason}\n  \
          the active side is still serving, so the deployment is intact — but it is the side that \
          was serving before, and the new one is not carrying traffic"
     )]

@@ -10,6 +10,7 @@ pub mod calls;
 pub mod dispatch;
 pub mod embedded;
 pub mod error;
+pub mod external_pool;
 pub mod frontend;
 pub mod jobs;
 pub mod lifecycle;
@@ -37,6 +38,7 @@ pub use dispatch::PoolDirectory;
 // listener exists, and for the pool tests to call the same function rather than copy it.
 pub use dispatch::describe_collected;
 pub use error::{Result, ServerError};
+pub use external_pool::{DialPool, ExternalSlots};
 pub use frontend::fastcgi::{self, IncomingRequest};
 pub use jobs::Consumers;
 pub use lifecycle::LifecycleGuard;

@@ -46,6 +46,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Blue/green for an `external` backend, and a `reload` per side.** Two `php-fpm` pools on two
+  sockets — `[backends.<n>.blue]` and `[backends.<n>.green]`, each with a `socket` and an optional
+  `reload` — for the one deploy a reload cannot do: **a PHP major-version upgrade**, because
+  `systemctl reload` hands over to a new master of the same binary. A pair also adds the rollback a
+  reload cannot, since both pools keep running. Gated by the new `external.read` and `external.switch`
+  methods in `[status] allow`, with `GET /external`, `POST /external/switch?target=fpm`,
+  `volucer external list` and `volucer external switch` beside the `upstream` ones.
+
+  Two properties are deliberately different from an `upstream` pair, and both follow from volucer
+  starting neither server: **a flip truncates nothing** (the retired pool is not stopped, so a request
+  already in it finishes there), and **a flip cannot deploy** — a roll's cut-over puts traffic on
+  whatever systemd started. A roll of such a pair is therefore reported as **`stale` rather than
+  `replaced`**: `POST /workers/restart` answers `202` and `volucer workers restart` exits non-zero
+  with the reason, because the alternative is a pipeline reading "1 replaced" and exiting `0` for a
+  release that never landed — the same lie `RespawnReport::stale` already refuses for `attach`.
+  `max_connections` and the parked-connection budget are each **one across both sides**, and a pair
+  whose two sides name the same socket is refused: a switch between an address and itself reports
+  success and moves nothing.
+
+- **One pair surface for two kinds, rather than two copies.** `PairSide`, `PairKind` and `PairState`
+  live in `volucer-core`/`volucer-server` instead of being `Upstream*`, and one `pair_route` serves
+  both paths — so `/upstream` and `/external` cannot answer two subtly different documents, and
+  `/upstream` cannot answer for an `external` backend. **No wire change for `upstream`**: it still
+  publishes under the `upstreams` key.
+
 - **`reload` on a plain `upstream`, with no blue/green pair.** The key was per-side, so an origin
   could only hand over in place if you paid for a second address and a second process — which
   conflated two things: blue/green is what makes a deploy *reversible*, and a reload is what makes it

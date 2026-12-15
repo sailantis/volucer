@@ -812,11 +812,56 @@ pub(crate) fn check(
         // which php-fpm this backend is actually pointed at — plus the two things that decide
         // whether the far side will keep up.
         if let volucer_core::config::BackendConfig::External(external) = backend {
-            println!("      socket:            {}", external.socket.trim());
+            // **A pair prints both sides rather than one `socket`**, because that is the whole
+            // configuration and the two addresses are what an operator has to check against `php-fpm`
+            // and against their own systemd units. Printed before the two shared numbers, so the
+            // reader meets "where" before "how much".
+            if external.is_pair() {
+                println!(
+                    "      blue/green:        pair, {} active at startup (a switch moves traffic; \
+                     `active` is startup-only)",
+                    external.active()
+                );
+                let any_side_reloads = external.sides().iter().any(|side| side.reloads());
+                for side in external.sides() {
+                    let marker = if side.side == external.active() {
+                        ": (active)"
+                    } else {
+                        ":"
+                    };
+                    println!("        {}{marker}", side.side);
+                    println!("          socket:      {}", side.socket.trim());
+                    // **The pair's answer, not this side's.** A roll gates on "does *any* side
+                    // reload" and runs the *active* side's command, so telling a reader "none, a
+                    // roll cuts over" for a reload-less side of a mixed pair would be wrong twice
+                    // over — the roll runs the other side's command and never cuts over.
+                    print_external_reload(
+                        side.reload.as_deref(),
+                        side.reload_timeout,
+                        if any_side_reloads {
+                            "a roll of this pair runs the active side's `reload`"
+                        } else {
+                            "a roll cuts over to the other side"
+                        },
+                    );
+                }
+            } else {
+                println!("      socket:            {}", external.socket.trim());
+                print_external_reload(
+                    external.reload.as_deref(),
+                    external
+                        .sides()
+                        .first()
+                        .map_or(std::time::Duration::from_secs(30), |side| {
+                            side.reload_timeout
+                        }),
+                    "a roll reports this backend as unmanaged",
+                );
+            }
             println!(
                 "      max connections:   {}",
                 match external.max_connections {
-                    Some(max) => format!("{max} (requests beyond it wait)"),
+                    Some(max) => format!("{max} (requests beyond it wait, across both sides)"),
                     None => "none (one connection per request in flight)".to_string(),
                 }
             );
@@ -840,6 +885,9 @@ pub(crate) fn check(
             // just named is what they asked for, and the answer is printed rather than acted
             // on. `serve` never queries it — see `ExternalConfig` for why a gauge that
             // php-fpm answers with an empty result is not something to trust on the accept path.
+            //
+            // **The active side only**, because that is the pool a request reaches; asking both would
+            // be a second round trip for a number the operator can get by switching.
             print_advertised_capacity(external);
         }
         // A socket-transport worker backend prints *where*, because the transport is invisible on
@@ -2135,6 +2183,21 @@ fn backend_env_names(
     server.env_for(own).into_keys().collect()
 }
 
+/// The `reload` line for an `external` backend or one of its sides.
+///
+/// **No `{pid}` suffix here, deliberately**: unlike an `upstream` side, volucer did not start this
+/// server and has no pid to substitute. A command that named one was already refused by validation, so
+/// the sentence says what a roll does instead rather than warning about a key that cannot be written.
+fn print_external_reload(reload: Option<&str>, timeout: std::time::Duration, otherwise: &str) {
+    match reload.filter(|command| !command.trim().is_empty()) {
+        Some(command) => println!(
+            "          reload:      {command} (bounded by {} ms; a roll runs this)",
+            timeout.as_millis()
+        ),
+        None => println!("          reload:      none ({otherwise})"),
+    }
+}
+
 /// Ask an already-running FastCGI server what it says about its own capacity.
 ///
 /// `FCGI_GET_VALUES` is the protocol's own channel for this, and the two PHP servers behave
@@ -2147,10 +2210,16 @@ fn backend_env_names(
 /// after a child has been forked to serve the connection (1.5 s after start on the bench host),
 /// so on the accept path this would trade a reliable queue for an unreliable gauge. The two
 /// numbers are reported, never acted on.
+///
+/// **The active side of a pair**, because that is the pool a request reaches. Asking both would be a
+/// second round trip for a number an operator can get by switching.
 fn print_advertised_capacity(external: &volucer_core::config::ExternalConfig) {
     use std::time::Duration;
 
-    let Ok(endpoint) = volucer_fcgi::Endpoint::parse(&external.socket) else {
+    let socket = external
+        .socket_of(external.active())
+        .unwrap_or(external.socket.as_str());
+    let Ok(endpoint) = volucer_fcgi::Endpoint::parse(socket) else {
         return;
     };
     let mut client = match volucer_fcgi::Client::connect(&endpoint, Some(Duration::from_secs(2))) {
