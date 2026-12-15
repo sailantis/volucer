@@ -1440,8 +1440,18 @@ pub(crate) fn check(
                     Some(ttl) => ttl.to_string(),
                     None => format!("{effective} (inherited)"),
                 };
+                // **A rule that overrides `respect_origin_headers` is worth a word, because the pool line above
+                // states the pool's answer and a reader would take it for this rule's.** The two differ on purpose:
+                // the pool's default is to obey an origin's `Cache-Control`, and a rule that says otherwise is
+                // usually a benchmark or a static asset whose lifetime the file's owner is asserting. Saying so is
+                // the difference between a surprising `ttl` and a stated one.
+                let origin = match rule.respect_origin_headers() {
+                    Some(false) => ", origin headers ignored",
+                    Some(true) => ", origin headers respected",
+                    None => "",
+                };
                 println!(
-                    "        {}: {selector}, ttl {lifetime}, {statuses}",
+                    "        {}: {selector}, ttl {lifetime}, {statuses}{origin}",
                     rule.name
                 );
                 if let Some(description) = &rule.description {

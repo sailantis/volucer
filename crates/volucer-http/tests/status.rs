@@ -699,6 +699,58 @@ fn a_ban_names_a_tag_or_a_prefix_and_refuses_a_kind_it_does_not_know() {
     running.stop();
 }
 
+/// A prefix that matches every path is `clear`, and it must cost what `clear` costs.
+///
+/// `"".starts_with("")` is true and so is `"/text".starts_with("/")`, so either spelling empties every pool through
+/// a route that asks for no confirmation. That is not a privilege escalation — `/cache/clear` needs `cache.ban` and
+/// so does this — but it is the one guardrail on this surface reachable by a request that looks harmless, and the
+/// rail exists precisely so an accidental clear is not a typo away.
+#[test]
+fn a_ban_that_matches_every_path_must_be_confirmed_like_a_clear() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    for body in [
+        r#"{"kind": "url-prefix", "value": ""}"#,
+        r#"{"kind": "url-prefix", "value": "/"}"#,
+        // The same thing through the list spelling, which is the form a deploy script that builds its
+        // selectors programmatically naturally produces.
+        r#"{"kind": "url-prefix", "values": ["/products/", ""]}"#,
+    ] {
+        let (head, answer) = post_json(running.local_addr(), "/cache/ban", body);
+        assert!(
+            head.starts_with("HTTP/1.1 400"),
+            "{body} must be refused without a confirmation: {head}"
+        );
+        assert!(answer.contains("confirm"), "{answer}");
+    }
+    assert!(
+        control.prefixes.lock().expect("not poisoned").is_empty(),
+        "and no handler was reached, so no pool was emptied"
+    );
+
+    // Stated, it runs — the capability is real and is only made deliberate.
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/ban",
+        r#"{"kind": "url-prefix", "value": "/", "confirm": true}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.prefixes.lock().expect("not poisoned").as_slice(),
+        &[vec!["/".to_string()]]
+    );
+
+    // A prefix that names a subtree is untouched by any of this, which is the case the route exists for.
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/ban",
+        r#"{"kind": "url-prefix", "value": "/products/"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    running.stop();
+}
+
 #[test]
 fn a_clear_must_be_confirmed_and_an_ungranted_route_does_not_exist() {
     let control = Arc::new(FakeCache::new());

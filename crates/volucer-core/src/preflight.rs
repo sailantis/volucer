@@ -855,7 +855,9 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                 // command was resolved and started, and what `restart` will do about it.
                 if let Some(command) = &upstream.command {
                     warnings.push(Warning::plain(format!(
-                        "backends.{name}: volucer starts {:?}, waits up to {} ms for it to answer, \
+                        // **No ` ms` after the number**: `ready_timeout` became a `TimeSpan`, whose `Display`
+                        // already states its unit, so the old suffix printed "waits up to 30s ms".
+                        "backends.{name}: volucer starts {:?}, waits up to {} for it to answer, \
                          and restarts it {}",
                         command,
                         upstream.ready_timeout,

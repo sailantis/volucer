@@ -928,6 +928,15 @@ impl CompiledCacheRule {
         &self.statuses
     }
 
+    /// This rule's own `respect_origin_headers`, when it states one, for `check`.
+    ///
+    /// `None` means the rule inherits the pool's answer, which is the common case and is why this returns an
+    /// `Option` rather than a resolved `bool`: a report that printed "respected" for every rule would be repeating
+    /// the pool line on each of them and hiding the one rule that disagrees with it.
+    pub fn respect_origin_headers(&self) -> Option<bool> {
+        self.respect_origin_headers
+    }
+
     /// Whether every selector that could be decided from a request is unstated, leaving only the
     /// status list and the lifetime.
     ///

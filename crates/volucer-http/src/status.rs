@@ -803,7 +803,22 @@ async fn cache_route(
                 // **Literal prefixes, not patterns**, which is the plan's decision and the right one: an operator
                 // writes what they see in an access log, and no selector can be written that makes a ban cost more
                 // than the string comparison it is.
-                Some("url-prefix") => control.ban_prefixes(&selectors),
+                Some("url-prefix") => {
+                    // **A prefix that matches every path is `clear` spelled differently**, and it must not be a way
+                    // around the confirmation that route requires. `""` is a prefix of every string and `"/"` is a
+                    // prefix of every path this server can serve, so either one empties every pool — the same effect
+                    // reached through a route that used to ask nothing. The capability is kept rather than refused,
+                    // because it is a real one; it just costs the operator the same word.
+                    if selectors.iter().any(|prefix| prefix.is_empty() || prefix == "/")
+                        && request_body.get("confirm").and_then(|value| value.as_bool()) != Some(true)
+                    {
+                        return Some(bad_request(
+                            "a url-prefix ban of \"\" or \"/\" is a prefix of every path, so it empties every pool: \
+                             state {\"confirm\": true}, or use /cache/clear",
+                        ));
+                    }
+                    control.ban_prefixes(&selectors)
+                }
                 Some(other) => {
                     return Some(bad_request(&format!(
                         "a ban kind is \"tag\" or \"url-prefix\", not {other:?}"

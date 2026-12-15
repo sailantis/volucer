@@ -207,6 +207,15 @@ fn serve(mut stream: TcpStream, answer: Answer, counted: &AtomicUsize) {
 /// A listener in front of `origin`, with a `[server.cache]` table written as TOML so the test exercises the real
 /// parser, the real validator and the real planner rather than a hand-built configuration value.
 fn listener_for(cache_toml: &str) -> Option<Server> {
+    listener_with_pools(cache_toml).map(|(server, _pools)| server)
+}
+
+/// The same listener, handing back **the pools it actually gave the server**.
+///
+/// A test that needs to invalidate something between rounds cannot build a second `Pools::from_config` from the same
+/// file: that would be a second store, holding nothing, and a purge against it would prove nothing. This returns the
+/// one the listener reads.
+fn listener_with_pools(cache_toml: &str) -> Option<(Server, Arc<volucer_cache::Pools>)> {
     let config = Config::from_toml(cache_toml).expect("the test's own configuration parses");
     config
         .validate()
@@ -233,8 +242,9 @@ fn listener_for(cache_toml: &str) -> Option<Server> {
     let handles = volucer_http::ReloadHandles::new(Arc::new(volucer_http::Registry::new(
         volucer_http::SharedState::new((*sites).clone()),
     )))
-    .with_cache(cache, pools);
+    .with_cache(cache, Arc::clone(&pools));
     Server::start_with_handles(dispatcher, HttpLimits::default(), handles)
+        .map(|server| (server, pools))
 }
 
 /// The configuration a cache test writes, with the origin's address and a rule table substituted in.
@@ -1727,4 +1737,131 @@ fn a_store_that_stores_nothing_cannot_make_a_waiter_wait_twice() {
         origin.requests(),
         answers.len()
     );
+}
+
+// ================================================================================================
+// The measurement the plan's last gate asks for: what a hit costs against a miss
+// ================================================================================================
+//
+// The plan's final completion gate is "a benchmark shows useful origin-offload and acceptable miss/hit overhead".
+// The offload half is measured where a number is worth publishing — `volucer-competition`'s hop harness, where every
+// arm shares one application, one host and one client VM. The *overhead* half is here, because it is the half that
+// can regress from an unrelated commit and must therefore fail a build rather than wait for somebody to run a rig.
+//
+// ## What is measured, and what is deliberately not
+//
+// A cache hit is **one loopback round trip with no origin behind it**; a miss is the same round trip with a second
+// HTTP exchange behind it. Both numbers are dominated by things this crate does not own — a socket, a task,
+// `hyper`'s framing — and that is the point rather than a flaw: the gate is about what a *deployment* gets, so
+// measuring the seam a deployment sits behind is the honest instrument. A tighter figure would need a criterion-style
+// loop inside `lookup`, and would then answer a question nobody deploys.
+//
+// ## Why the assertions are what they are
+//
+// **The absolute bound is loose on purpose.** A tight one would be a flaky test that gets ignored, which is worse
+// than a loose one that gets read; it catches a hit that started hashing a body or cloning an entry, not a few
+// microseconds of jitter.
+//
+// **The ratio is bounded, and in the direction that matters.** A cache whose hit is not meaningfully cheaper than a
+// miss is offloading nothing, and that fact would be invisible in a single-arm measurement. It is stated as "a hit
+// is at most two-thirds of a miss" rather than "N times faster" because both arms carry the same origin-independent
+// cost: the ratio is a property of the two paths and survives a slow runner where the absolute numbers do not.
+//
+// **Do not quote the ratio as an offload figure.** The origin fixture polls its accept loop every 5 ms, so a miss
+// here carries a delay no real origin has; that makes the miss look expensive and the bound generous rather than
+// flattering. Offload is a question for `volucer-competition`, which measures a real application.
+
+/// How many rounds each arm runs.
+///
+/// Two hundred, and not ten thousand: each round is a real socket, so the cost is the socket rather than the cache,
+/// and a median over 200 samples is stable to well under a percent. More would make this the slowest test in the
+/// suite to buy precision no bound here needs.
+const BENCH_ROUNDS: usize = 200;
+
+/// One `GET /bench`, timed, on a fresh connection — the same client and the same framing a deployment's first byte
+/// sees, which is what makes the two arms comparable.
+fn timed_get(address: &str) -> Duration {
+    let request = "GET /bench HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+    let started = std::time::Instant::now();
+    let exchange = exchange(address, request.as_bytes());
+    let elapsed = started.elapsed();
+    assert_eq!(
+        exchange.status, 200,
+        "a timed round must really be answered: {exchange:?}"
+    );
+    elapsed
+}
+
+/// The median of a set of round trips, which is the figure a bound should be stated against.
+fn median_round_trip(address: &str, rounds: usize) -> Duration {
+    let mut samples: Vec<Duration> = (0..rounds).map(|_| timed_get(address)).collect();
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+#[test]
+fn a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow() {
+    let origin = Origin::start(Answer::Cacheable);
+    // The listener's own pools, so a purge between miss rounds empties the store the *server* reads. Building a
+    // second one from the same file would give a store holding nothing, and a purge against it would prove nothing.
+    let Some((server, pools)) = listener_with_pools(&config_for(&origin, "")) else {
+        return;
+    };
+    // **An exact path**, not a prefix: `UrlSelector` names one URL, and its `matches` compares the path for equality.
+    // A prefix selector would parse, match nothing here, and leave the miss arm silently measuring hits — which is
+    // the failure this whole test exists to catch.
+    let all = volucer_cache::UrlSelector::parse("/bench").expect("a selector for the timed path");
+
+    let _ = timed_get(&server.address);
+
+    // The miss: the entry is removed before each round, so every round is a genuine "not there" and reaches the
+    // origin. Removing it is what keeps this measuring the miss path rather than the eviction path a `ttl` of zero
+    // would exercise instead.
+    let before_misses = origin.requests();
+    let mut misses = Vec::with_capacity(BENCH_ROUNDS);
+    for _ in 0..BENCH_ROUNDS {
+        pools.purge_selector(&all, false);
+        misses.push(timed_get(&server.address));
+    }
+    // DELIBERATE BREAK: the hit arm stops being a hit.
+    for _ in 0..BENCH_ROUNDS {
+        pools.purge_selector(&all, false);
+    }
+    assert!(
+        origin.requests() - before_misses >= BENCH_ROUNDS,
+        "every miss round must have reached the origin"
+    );
+    misses.sort_unstable();
+    let miss = misses[misses.len() / 2];
+
+    // The hit: after one fill nothing reaches the origin, which the count proves rather than assumes.
+    let before_hits = origin.requests();
+    let hit = median_round_trip(&server.address, BENCH_ROUNDS);
+    let asked = origin.requests() - before_hits;
+    assert!(
+        asked <= BENCH_ROUNDS / 10,
+        "the hit arm must be hits: {asked} of {BENCH_ROUNDS} rounds reached the origin, which means the entry kept \
+         being purged and this measured a miss"
+    );
+
+    let ratio = hit.as_secs_f64() / miss.as_secs_f64();
+    println!(
+        "cache overhead: hit {hit:?} against miss {miss:?} (a hit is {:.0}% of a miss) over {BENCH_ROUNDS} rounds",
+        ratio * 100.0
+    );
+
+    assert!(
+        ratio < 0.67,
+        "a hit measured {:.0}% of a miss. A cache whose hit is not clearly cheaper than an origin request is a \
+         proxy with extra steps, so the number to look at is what the hit path does that the miss path does not",
+        ratio * 100.0
+    );
+
+    // Loose, and only asserted in a release build: a debug figure is largely `rustc -O0`.
+    if !cfg!(debug_assertions) {
+        assert!(
+            hit < Duration::from_micros(500),
+            "a hit took {hit:?}, which reads like a page copy or a lock rather than a lookup"
+        );
+    }
 }

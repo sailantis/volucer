@@ -1275,6 +1275,7 @@ paths = ["/blog/*"]
 name = "never-reached"
 paths = ["/assets/*"]
 ttl = "1h"
+respect_origin_headers = false
 
 [[sites.shop.cache.rules]]
 name = "negative-caching"
@@ -1349,6 +1350,21 @@ default_backend = "app"
     assert!(
         text.contains("ttl 15s (inherited)"),
         "a rule that states no ttl must show the number it inherits: {text}"
+    );
+
+    // **A rule that overrides `respect_origin_headers` has to say so on its own line.** The pool line above states
+    // the pool's answer, and a reader would take it for every rule's: a rule whose `ttl` silently loses to an
+    // origin's `Cache-Control` is the kind of surprise an operator cannot diagnose from a lifetime that does not
+    // match what they wrote.
+    assert!(
+        text.contains("origin headers ignored"),
+        "a rule that overrides the pool's answer must say so: {text}"
+    );
+    // And a rule that inherits stays quiet, so the line above is the only one that disagrees with the pool.
+    assert_eq!(
+        text.matches("origin headers ignored").count(),
+        1,
+        "only the rule that states the override is annotated: {text}"
     );
 
     // The two settings that change what a purge or a collapse *does*, both of which read as configured and behave

@@ -489,6 +489,11 @@ an error page all pass through.
 A **URL prefix** is a literal prefix, not a pattern, and it is matched against the request path — what an operator reads
 in an access log. No selector can be written that makes a ban cost more than the string comparison it is.
 
+**A prefix that matches every path is `clear`, and it is confirmed like one.** `""` is a prefix of every string and
+`"/"` is a prefix of every path this server can serve, so either one empties every pool — through a route whose example
+bodies all look harmless. It is refused without `{"confirm": true}`, matching the rail below, because the capability is
+real and only the accident needed preventing.
+
 `POST /cache/clear` empties every pool and **must be confirmed** with `{"confirm": true}`. An accidental clear is the
 most expensive mistake on this surface, and a default that empties a warm cache on a typo would turn one request into a
 thundering herd.
@@ -538,6 +543,37 @@ nobody made, is a later phase.
 Three things an operator needs that the configuration file cannot state: what the control
 routes answer, what a reload does and does not change, and what a request on a deployment
 that never enabled the cache costs.
+
+### What it is worth, measured
+
+Two figures, and they answer different questions.
+
+**A request on a deployment that never enabled the cache costs nothing**, and that is asserted
+rather than claimed: `crates/volucer-http/tests/cache_disabled_cost.rs` fails the build if such a
+request allocates at all, and an unoptimised build measures the path at 42 ns. Every existing
+deployment gets this code on upgrade, so this is the figure that decides whether the feature is
+safe to ship at all.
+
+**A hit is cheaper than a miss**, asserted by `a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow`
+in `crates/volucer-http/tests/frontend/cache.rs`. It requires a hit to be at most two-thirds of a
+miss; on a loopback fixture a hit measures about 9% of one, so the bound has room to catch the
+regression it exists for — a hit that started copying a body or taking a write lock — without
+failing on a busy machine.
+
+**Origin offload is not measured here.** It depends on what an origin does per request, so it is a
+rig question, and it lives in `volucer-competition`'s hop harness as two arms: `attach-cache` and
+`upstream-cache`, each the arm it is a variant of with `[server.cache]` in front of it, so the
+comparison isolates one variable. Run them with `CACHE_ON=1`:
+
+```bash
+CACHE_ON=1 CLIENT_SSH=root@192.168.9.139 CLIENT_TARGET_HOST=192.168.9.138 \
+ROUNDS=3 CONC=384 DUR=10s WORKERS=48 \
+  bash benchmarks/languages/hop/run-hop.sh
+```
+
+Both arms point at `/text`, which re-renders a constant through the framework's router and
+dispatcher with no database and no I/O. That is the **cheapest** origin the harness has, so the
+saving these arms report is a floor: a real page that reads a database gains more.
 
 ### Reading the control surface
 

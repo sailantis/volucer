@@ -9,6 +9,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A `url-prefix` ban of `""` or `"/"` emptied every pool while skipping the confirmation
+  `/cache/clear` requires for the same effect.** Both are prefixes of every path, so the route whose
+  example bodies all look harmless was the cheapest way to trigger the thundering herd the clear rail
+  exists to prevent. It is not a privilege escalation — both routes need `cache.ban` — but it now costs
+  the same word.
+- **`Surrogate-Key` and `Cache-Tag` were stripped from the stored copy and the cache's own answers but
+  not from a bypassed response**, so a logged-in user's page still carried an origin's invalidation
+  handles. The strip moved to where every response is settled, which is the one point a bypass, a `304`
+  and an error page all pass through.
+- **`volucer check` printed `waits up to 30s ms`** for a supervised origin, because `ready_timeout`
+  became a duration carrying its own unit while the format string kept the old suffix.
 - **The hop's cost was misquoted in `02-BACKENDS.md`, and the corrected figure is roughly half the
   throughput rather than 2.4%.** The section compared 151,735 against 155,468 and labelled them
   "`worker` mode (the hop, over a pipe)" against "`embedded_language` (no hop)". Both are real, and
@@ -34,6 +45,50 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so the advice is "measure both at your own slot count" rather than a default in either direction.
 
 ### Added
+
+- **An HTTP cache, configured under `[server.cache]` and independent of the route table.** A bounded,
+  sharded, in-memory store answers `GET` and `HEAD` without reaching the origin, with cache keys built
+  from the URL and the response's own `Vary`, freshness from `s-maxage`/`max-age`/`Expires` or from an
+  ordered rule list, validators answered with `304`, and `stale-while-revalidate` and `stale-if-error`
+  windows. It is **off unless `enabled = true`**, and the disabled path is measured rather than
+  asserted: `crates/volucer-http/tests/cache_disabled_cost.rs` fails the build if a request on a
+  deployment that never wrote the table allocates anything at all, and an unoptimised build measures it
+  at 42 ns.
+
+  The surface is `[server.cache]` as the default pool, `.pools.<name>` for more, `.bypass` for the hard
+  denials, ordered `[[server.cache.rules]]`, `.key` and `.purge`; a site names a pool with
+  `[sites.<name>.cache]`. Cache policy does not live in the route table and may overlap it, so a route
+  and a rule can match the same path and answer different questions.
+
+- **Purge and ban, on a private listener that a grant has to open.** `POST /cache/purge` invalidates
+  one URL across every pool and variant, `POST /cache/ban` invalidates by cache tag (`Surrogate-Key` /
+  `Cache-Tag`, accepted only when `[server.cache.purge] enable_tags` is on) or by literal path prefix,
+  `POST /cache/clear` empties the namespace under a required confirmation, and `GET /cache` reports
+  occupancy, eviction and refusal detail. Each needs `cache.read`, `cache.purge` or `cache.ban` in
+  `[status] allow`; an ungranted route answers **404 rather than 403**, because a route the file never
+  opened does not exist. A mutating grant beside a wildcard `[status] listen` is refused at startup,
+  including the IPv4-mapped spelling `::ffff:0.0.0.0`, as that would be an unauthenticated purge
+  endpoint on every interface.
+
+  **A purge cannot be undone by a fill already in flight.** A fill re-checks the invalidation generation
+  *after* taking its shard lock, so it either sees the new generation and refuses or wrote before the
+  purge reached that shard. The window is exercised deterministically by a `cfg(test)` barrier rather
+  than by racing threads.
+
+- **`volucer cache` convenience commands**, following the HTTP contract above rather than inventing a
+  second one.
+
+- **The benchmark gate the plan asked for, measured in two places.** `volucer-competition`'s hop
+  harness gained `attach-cache` and `upstream-cache` — the arm each one is a variant of, with a cache in
+  front of it — so origin offload is measured against a real application on a real rig. In-repo,
+  `a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow` asserts a hit is at most two-thirds of
+  a miss and, in a release build, under 500 µs, which is what makes a regression fail a build instead
+  of waiting for someone to run the rig.
+
+- **`volucer check` reports the cache as resolved**, not as written: each pool's byte bound, shard
+  count and assigned sites, any pool no site selects, each rule's effective lifetime (naming the
+  parent when inherited), its `respect_origin_headers` override, the collapse wait and the purge mode,
+  and any rule an earlier one makes unreachable.
 
 - **The hop's cost is per *request*, not per *process* — a control measured on Swoole's server, and
   it refuted a claim this page was about to make.** Every other arm in `02-BACKENDS.md` is this
