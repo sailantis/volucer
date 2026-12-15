@@ -10,15 +10,22 @@
 //! That split is the whole design: the store compares numbers it already has, and the only I/O is one small
 //! read that happens at most once per `epoch_refresh`.
 //!
-//! # Why one `GET` and not a script
+//! # Why the read needs no script, and the write does
 //!
 //! The comparison that has to be atomic — "is this entry older than a purge?" — happens **at lookup**, on a
-//! value the reader has already fetched. Nothing here is conditional: a purge is an `INCR`, and this is a
-//! `GET`. Both are single Redis commands, atomic by construction.
+//! value the reader has already fetched. Nothing on the read path is conditional: a `GET` is one command,
+//! atomic by construction, and the store compares numbers it already has.
 //!
-//! The alternative, refusing a fill at insert, would need compare-and-write and therefore a script. Varnish
-//! does not do that either: it appends to a ban list and evaluates objects against it on serve. This is the
-//! same idea with the ban list replaced by a counter and per-URL records.
+//! The alternative, refusing a fill at insert, would need compare-and-write *there* and would therefore put a
+//! script on the request path. Varnish does not do that either: it appends to a ban list and evaluates objects
+//! against it on serve. This is the same idea with the ban list replaced by a counter and per-URL records.
+//!
+//! The **write** is a compare-and-set, and it does need a script: [`EpochReader::publish`] may only ever raise
+//! the fleet's counter, because epochs come from per-process counters that are unrelated to each other — two
+//! instances that have purged once both produce `1`, so a plain `SET` lets a slower one overwrite a higher
+//! value. `SET ... GT` is the one-command form and is unavailable on the Redis this project tests against
+//! (7.0.15 lists neither `GT` nor `LT` in `HELP SET`), which leaves [`PUBLISH_SCRIPT`]. It is the only Lua in
+//! the cache, and it is on the invalidate path — never the hit path.
 //!
 //! # Fail-open, and what "open" means here
 //!
@@ -41,6 +48,29 @@ use volucer_core::cache::SharedCacheSettings;
 /// the pool's name when it resolves the settings. Writing it twice would give two pools with one prefix
 /// different counters, which is the opposite of what the prefix is for.
 const EPOCH_SUFFIX: &str = "epoch";
+
+/// Write the epoch **only if it is greater** than what the server holds, atomically.
+///
+/// The whole reason this is a script rather than `SET ... GT`: `GT` is unavailable on the Redis this project
+/// tests against (7.0.15 answers a syntax error and `HELP SET` lists neither `GT` nor `LT`), and a
+/// read-then-`SET` from the client is two operations with a window between them — precisely the window that
+/// lets a slower instance overwrite a higher epoch.
+///
+/// `ARGV[1]` is the candidate epoch. A missing key compares as `0`, so the first publish always writes.
+/// Returns `1` when it wrote and `0` when the server already held an equal or greater value; neither is an
+/// error, because two processes publishing the same epoch agree.
+///
+/// **The comparison converts, not compares bytes**: `tonumber` on both sides, so `9` does not look greater
+/// than `10` the way the string `"9" > "10"` would.
+const PUBLISH_SCRIPT: &str = r#"
+local current = redis.call('GET', KEYS[1])
+local candidate = tonumber(ARGV[1])
+if current and tonumber(current) >= candidate then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[1])
+return 1
+"#;
 
 /// A shared epoch, and the connection that reads it.
 pub struct EpochReader {
@@ -155,10 +185,29 @@ impl EpochReader {
         let mut connection = self.connection.clone();
         let key = self.key.clone();
         self.last.fetch_max(epoch, Ordering::AcqRel);
-        // `SET` rather than `INCR`, because the value is the epoch this process already produced from its own
-        // counter — the local `INCR` is what makes it unique. `GREATER` semantics are enforced by the monotonic
-        // `fetch_max` above plus this being the epoch of a purge that has already happened.
-        let write = async move { connection.set::<_, _, ()>(&key, epoch).await };
+        // **A compare-and-set, because a plain `SET` is last-write-wins and this value must only ever rise.**
+        //
+        // Epochs come from each process's own `AtomicU64`, and those counters are per-process and unrelated:
+        // two instances that have each purged once both produce `1`, while a third that has been running
+        // produces `7`. A plain `SET` lets whichever publishes last decide, so a *slower* instance overwrites a
+        // *higher* value and the fleet's counter moves down — and a process that starts afterwards reads the
+        // lower number, stamps its entries with it, and a later purge cannot catch them.
+        //
+        // The `fetch_max` above does not help: it keeps a **reader** from walking back, which is a different
+        // direction from keeping a **writer** from publishing a smaller number.
+        //
+        // `SET ... GT` is the one-command form and is **not available here**: this Redis lists neither `GT` nor
+        // `LT` in `HELP SET` and answers `SET k v GT` with a syntax error. So it is a script, which is the same
+        // shape the lock and jobs drivers already use — a check and a write that must be one operation. This is
+        // the only Lua in the cache, and it is on the invalidate path rather than the hit path.
+        let write = async move {
+            redis::Script::new(PUBLISH_SCRIPT)
+                .key(&key)
+                .arg(epoch)
+                .invoke_async::<i64>(&mut connection)
+                .await?;
+            Ok::<(), redis::RedisError>(())
+        };
         match tokio::time::timeout(self.timeout, write).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(format!(

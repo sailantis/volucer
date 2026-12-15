@@ -9,6 +9,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A shared cache epoch could be published *downwards*, so a fleet forgot a purge.** `EpochReader::publish`
+  wrote with a plain `SET`, which is last-write-wins, while every epoch is produced from its own process's
+  `AtomicU64` — and those counters are per-process and unrelated. Two instances that have each purged once
+  both produce `1`, a third that has been running produces `7`, and whichever publishes last decides. So a
+  *slower* instance could overwrite a *higher* value: the shared counter moved from `7` to `1`, every entry
+  stamped `2..=6` compared as fresh against it, and a process that started afterwards read the lower number
+  and stamped its entries with it, so the next purge could not catch them. `observe_epoch` being monotonic
+  did not help — it stops a *reader* walking back, never a *writer* publishing a smaller number. Publishing
+  is now a compare-and-set, so the counter can only rise. `SET ... GT` is the one-command form and is
+  unavailable on Redis 7.0.15 (`HELP SET` lists neither `GT` nor `LT`; `SET k v GT` is a syntax error), so it
+  is a four-line script — the only Lua in the cache, and on the invalidate path rather than the hit path.
+  The regression test fails with the old `SET` and passes with the script.
+
 - **The `redis` cargo feature has not compiled since the unit-value migration.** `52f8d7b` turned
   every `read_timeout` from a millisecond integer into a `TimeSpan` and updated the default and the
   accessor, but left five `#[cfg(feature = "redis")]` sites comparing it to `0`

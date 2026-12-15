@@ -33,16 +33,24 @@ tracing.workspace = true
 # socket, a file or a task, so `rt` is deliberately absent — a store that could spawn would be a store that
 # could decide something on its own.
 tokio = { version = "1", features = ["sync", "time"] }
-# The shared epoch's client, and the driver that would need one. Behind the feature for the reason
-# `volucer-kv`, `volucer-lock` and `volucer-jobs` all give: a deployment with no shared epoch links no client,
-# and a build without the feature refuses `epoch = "shared"` by name rather than starting a reader it cannot
-# make.
+# The shared epoch's client. Behind the feature for the reason `volucer-kv`, `volucer-lock` and `volucer-jobs` all
+# give: a deployment with no shared epoch links no client, and a build without the feature refuses `epoch = "shared"`
+# by name rather than starting a reader it cannot make.
 #
-# **`tokio-comp` and not `script`.** The epoch is one `GET` and one `SET` — single commands, atomic by
-# construction — so nothing here needs Lua, and the five scripts in `volucer-lock` and `volucer-jobs` stay the
-# only ones in the tree. `connection-manager` reconnects a dropped socket, which is the difference between a
-# server restart being a blip and being a purge that never propagated.
-redis = { workspace = true, features = ["tokio-comp", "connection-manager"], optional = true }
+# **`script` is here for one command, the publish.** Reading the epoch is one `GET`, and every comparison that
+# makes invalidation correct happens at lookup on values already in hand — so the hit path stays script-free, which
+# was the point of putting correctness there. What is left is the write: it must only ever raise the fleet's
+# counter, and the one-command form of that (`SET ... GT`) is unavailable on the Redis this project tests against
+# (7.0.15 lists neither `GT` nor `LT` in `HELP SET`). `connection-manager` reconnects a dropped socket, which is
+# the difference between a server restart being a blip and being a purge that never propagated.
+redis = { workspace = true, features = ["tokio-comp", "connection-manager", "script"], optional = true }
+
+[dev-dependencies]
+# `tests/epoch.rs` awaits an `EpochReader`, which is asynchronous because it owns a `ConnectionManager`.
+# `rt` and `macros` are the two features `#[tokio::test]` needs; the library itself still takes only
+# `sync` and `time`, so a store that could spawn is still not buildable from this crate's own code.
+tokio = { version = "1", features = ["rt", "macros"] }
+hyper = { version = "1", default-features = false }
 
 [features]
 default = []
