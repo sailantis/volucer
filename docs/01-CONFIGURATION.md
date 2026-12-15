@@ -697,7 +697,8 @@ says.
 |---|---|---|---|
 | `enable_tags` | bool | `false` | Accept `Surrogate-Key`/`Cache-Tag` from a backend as a tag source; the header is stripped before a client sees it. |
 | `soft_purge` | bool | `false` | Mark an entry stale rather than removing it, so one request revalidates. |
-| `propagation` | string | `"immediate"` | The only value: one process has nobody to tell. |
+| `epoch` | string | `"local"` | Whether an invalidation reaches **only this process** (`local`) or **every instance** (`shared`). `shared` needs the `redis` cargo feature and a `driver = "redis"` pool to reach; a build without the feature refuses it by name rather than starting a reader it cannot make. |
+| `epoch_refresh` | duration | `"1s"` | **The visibility window**, and it is not zero: a purge in another instance is noticed when this process next reads the counter, so up to this much of a peer serving what was just invalidated. `"0s"` is refused — it would put a network round trip on every hit. |
 
 ### `[[server.cache.rules]]`
 

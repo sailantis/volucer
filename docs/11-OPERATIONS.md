@@ -1179,10 +1179,16 @@ Three operational facts matter more than the configuration:
   `"256MiB"` is a process that may hold substantially more heap. `volucer check` prints each pool's
   bound, its shard count and the sites assigned to it, and reports a pool no site names as memory
   nothing will fill.
-- **Invalidation is local to this process.** Two Volucer processes do not share a cache, and a purge
-  on one does not reach the other. Behind a load balancer the honest options are a short lifetime, or
-  a purge sent to every process by whatever knows the process list. Shared storage is a later phase,
-  and the documentation will say so when it exists.
+- **Invalidation is local to this process unless the epoch is shared.** By default two Volucer processes
+  do not share a cache, and a purge on one does not reach the other; behind a load balancer the options are
+  a short lifetime, or a purge sent to every process by whatever knows the process list.
+  `[server.cache.purge] epoch = "shared"` is the third option and the one to reach for: it makes the
+  invalidation counter one key in the pool's Redis, so a purge in one instance is seen by the others within
+  `epoch_refresh` (default `"1s"`, and `"0s"` is refused). **Entries still stay in memory** — this shares the
+  counter, not the cache — so a hit never touches the network. Two consequences worth stating: the window is
+  not zero, and a fleet-wide purge over-invalidates, because this process has no record of what a peer
+  purged. It needs the `redis` cargo feature and a `driver = "redis"` pool to reach, and a build without the
+  feature refuses `epoch = "shared"` by name rather than starting a reader it cannot make.
 - **A configuration change does not retroactively purge, but it does make old entries unreachable.**
   The reload counter and the matching rule's name are both part of every cache key, so a reload lands
   on a new generation and no request can be answered from an entry stored under the previous one. What

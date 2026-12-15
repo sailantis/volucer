@@ -573,7 +573,14 @@ fastcgi = "127.0.0.1:9080"
 # [server.cache.purge]
 # enable_tags = true
 # soft_purge = false             # mark stale and revalidate rather than remove at once
-# propagation = "immediate"      # the only value: one process has nobody to tell
+#
+# **Whether an invalidation reaches only this process or the whole fleet.**
+# `shared` makes the counter one key in the pool's Redis, so a purge in one
+# instance is seen by the others within `epoch_refresh` — **not instantly**.
+# Needs the `redis` feature and a `driver = "redis"` pool; entries stay in
+# memory either way, so the hit path still never touches the network.
+# epoch = "local"                # or "shared"
+# epoch_refresh = "1s"           # the window; "0s" is refused
 #
 # **Invalidation lives on the private status listener, and each route must be
 # granted by name.** A route the file does not open does not exist — it answers

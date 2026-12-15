@@ -218,8 +218,10 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   which purge cannot reach, so they are a separate decision.
 - It does not support regular-expression path rules. A path pattern is a literal prefix
   or an exact path, so what a rule can match is bounded by what a reader can see.
-- It does not share entries across processes. That needs atomic fill publication and
-  distributed invalidation, and it is a later phase.
+- It does not share **entries** across processes. `epoch = "shared"` shares the invalidation counter, so a
+  purge reaches every instance, but the bytes stay in each process's own memory. Putting the entries
+  themselves in another process needs atomic fill publication and a distributed store, and that is a later
+  phase.
 - **It does not serve a stale entry** outside the windows below: past `stale_if_error` an
   entry is dead, and the origin's failure is the client's.
 - **It does not cache an unknown-length response.** A relayed response and an origin's
@@ -525,12 +527,35 @@ That the check can be tested at all is a property of the code rather than of the
 statements, so `crates/volucer-cache` exposes a `cfg(test)` barrier that parks an insertion exactly there. Racing two
 threads would pass most of the time against code with the second check removed; the barrier fails every time.
 
-### This is one process
+### This is one process, unless the epoch is shared
 
-Two Volucer processes do not share invalidation. A purge reaches the pools of the process that answered `POST`, and
-nothing else — there is no gossip, no shared generation, no notification. A deployment running several instances behind
-a load balancer must purge each of them, or use short TTLs. `[server.cache.purge] propagation` accepts only
-`immediate`, which is the honest answer rather than a narrow one.
+By default two Volucer processes do not share invalidation. A purge reaches the pools of the process that
+answered `POST`, and nothing else — no gossip, no notification. A deployment running several instances behind a
+load balancer must purge each of them, or use short TTLs.
+
+**`[server.cache.purge] epoch = "shared"` changes that, for the counter only.** The invalidation epoch becomes
+one key in the pool's Redis, so a purge in one instance is seen by every other one. Entries themselves never
+leave the process — the hit path still reads memory and never touches the network — and the per-URL purge
+records stay local.
+
+| | `epoch = "local"` (default) | `epoch = "shared"` |
+|---|---|---|
+| Entries | this process | this process — **still local** |
+| A purge reaches | this process | every instance, within `epoch_refresh` |
+| A hit touches | memory | memory, plus one counter refresh per `epoch_refresh` |
+| Costs | nothing | a Redis, and the `redis` feature |
+
+Two things follow from the entry staying local, and both are deliberate:
+
+- **The window is `epoch_refresh`, not zero.** A purge in another instance is noticed when this process next
+  reads the counter, so a `"1s"` value means up to a second of a peer serving what was just invalidated.
+  `"0s"` is refused rather than accepted: it would put a round trip on every hit, which is the one cost the
+  design exists to avoid. A deployment that needs the window to be zero needs a fan-out to every instance, the
+  way Varnish's Broadcaster does it.
+- **A fleet-wide purge over-invalidates.** This process has no record of a peer's purge, so it cannot know
+  whether an epoch it has not seen named a particular entry — and it revalidates rather than risk serving what
+  was purged. The price is one revalidation per entry per purge. Varnish avoids it by keeping a ban list in
+  every node and comparing positions; one shared counter cannot.
 
 **What is still missing.** The refresh is not detached: the owner waits for the origin.
 A deployment where even one client must never wait needs a response the origin has already
