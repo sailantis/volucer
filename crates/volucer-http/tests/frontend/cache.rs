@@ -35,6 +35,8 @@ use crate::harness::{dechunk, exchange, get, Exchange, Server};
 enum Answer {
     /// A `200` with a stated length, an `ETag` and a `Cache-Control` the cache may honour.
     Cacheable,
+    /// The same, plus an origin's invalidation tag — control metadata this server must not relay.
+    Tagged,
     /// The same body with `Cache-Control: no-store`, which no rule may override.
     NoStore,
     /// The same body with `Cache-Control: private`, which a shared cache must not hold.
@@ -135,6 +137,15 @@ fn serve(mut stream: TcpStream, answer: Answer, counted: &AtomicUsize) {
         Answer::Cacheable => format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60, public\r\nETag: \
              \"v1\"\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            httpdate::fmt_http_date(std::time::SystemTime::now()),
+            body.len()
+        ),
+        // **The same page with a `Surrogate-Key`**, which `enable_tags` makes this server's control metadata — so it
+        // is read, stored and *removed*, and a client must never see it whoever answers the request.
+        Answer::Tagged => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60, public\r\nETag: \
+             \"v1\"\r\nSurrogate-Key: product:7 category:shoes\r\nCache-Tag: private-tag\r\nDate: {}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
             httpdate::fmt_http_date(std::time::SystemTime::now()),
             body.len()
         ),
@@ -515,6 +526,74 @@ fn a_not_found_is_cached_only_when_the_rule_names_it() {
         after_first + 1,
         "a rule listing only 200 must not store a 404"
     );
+}
+
+/// **An origin's invalidation tags never reach a client — on a hit, on a miss, or on a bypassed request.**
+///
+/// `enable_tags` makes `Surrogate-Key` / `Cache-Tag` this server's control metadata, so a deployment that turns it on
+/// is stating that the header is an internal handle rather than something the internet should read. Stripping the
+/// copy written into the store was not enough and looked like it was: the fill's own response, and every **bypassed**
+/// request, are never read from the store — and a bypassed request is any request carrying `Cookie` or
+/// `Authorization`, which is every logged-in user. The header therefore appeared on exactly the responses a private
+/// page is served by, and disappeared on the public cache hits.
+///
+/// So all three are asserted, and the bypassed one is the assertion that fails without the fix: it is the case a strip
+/// inside the fill cannot reach at all.
+#[test]
+fn an_origin_tag_is_stripped_from_every_response_and_not_only_from_the_stored_copy() {
+    let origin = Origin::start(Answer::Tagged);
+    let text = config_for(&origin, "");
+    // Appended after the rule list, which is where the last table in `config_for` ends — a table placed before it
+    // would become part of the `[[server.cache.rules]]` array and be refused as an unknown rule key.
+    let text = format!("{text}\n[server.cache.purge]\nenable_tags = true\n");
+    assert!(
+        text.contains("enable_tags = true"),
+        "the extra table has to be there, or this test asserts nothing"
+    );
+    let Some(server) = listener_for(&text) else {
+        return;
+    };
+
+    let assert_clean = |exchange: &Exchange, what: &str| {
+        let named = |name: &str| {
+            exchange
+                .headers
+                .iter()
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        assert!(
+            named("surrogate-key").is_none(),
+            "Surrogate-Key must not reach a client on a {what}: {:?}",
+            exchange.headers
+        );
+        assert!(
+            named("cache-tag").is_none(),
+            "and neither must Cache-Tag, which is the same kind of handle: {:?}",
+            exchange.headers
+        );
+    };
+
+    // The fill itself: this response *was* stored, and the header that was read to store it must not go out with it.
+    let miss = get(&server.address, "/tagged");
+    assert_eq!(miss.status, 200);
+    assert_clean(&miss, "miss that filled the entry");
+
+    // And the hit, which is rebuilt from the stored pairs and was always clean — asserted so a regression that stopped
+    // treating it as control metadata cannot pass on the miss alone.
+    let hit = get(&server.address, "/tagged");
+    assert_eq!(hit.status, 200);
+    assert_clean(&hit, "hit");
+
+    // **The one that fails without the fix.** A `Cookie` bypasses the cache entirely, so there is no fill and no stored
+    // copy — only a response the listener relays — and before the strip moved to `Report::finish` the origin's tags
+    // went straight through it.
+    let bypassed = exchange(
+        &server.address,
+        b"GET /tagged HTTP/1.1\r\nHost: localhost\r\nCookie: sessionid=abc\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(bypassed.status, 200);
+    assert_clean(&bypassed, "bypassed request carrying a Cookie");
 }
 
 #[test]

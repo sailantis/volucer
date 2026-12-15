@@ -860,25 +860,32 @@ impl CacheRoutes {
 
 /// Read a small JSON body, or say why it was refused.
 ///
-/// **Bounded**, because a purge body is a URL and a mode: anything approaching a megabyte is a mistake or an attack
-/// rather than an invalidation, and buffering it to find out would be the memory exhaustion the bound exists to
-/// prevent. The cap is generous enough for a list of a hundred tags.
+/// **Bounded while it is read, not after.** A purge body is a URL and a mode: anything approaching a megabyte is a
+/// mistake or an attack rather than an invalidation, and the whole point of the bound is that the bytes are never
+/// buffered — so the cap has to be enforced by the reader rather than compared against a `Vec` that already exists.
+/// It used to be checked after `collect().await`, which bounded nothing: a caller holding the grant could have the
+/// listener buffer until the connection or the process failed.
+///
+/// `Limited` is what makes the refusal happen before the allocation, and it also covers the chunked case a
+/// `Content-Length` check would miss: a body with no stated length is exactly the shape that can arrive forever.
 async fn read_json(
     request: Request<hyper::body::Incoming>,
 ) -> std::result::Result<serde_json::Value, String> {
     use http_body_util::BodyExt;
     const LIMIT: usize = 64 * 1024;
-    let collected = match request.into_body().collect().await {
+    let body = http_body_util::Limited::new(request.into_body(), LIMIT);
+    let collected = match body.collect().await {
         Ok(collected) => collected,
+        // **A body over the bound is its own refusal**, because the message an operator reads has to say which
+        // failure it was: a truncated or malformed request is a different mistake from one that is simply too big.
+        Err(err) if err.is::<http_body_util::LengthLimitError>() => {
+            return Err(format!(
+                "the request body is over the {LIMIT}-byte bound for a cache operation"
+            ))
+        }
         Err(err) => return Err(format!("the request body could not be read: {err}")),
     };
     let bytes = collected.to_bytes();
-    if bytes.len() > LIMIT {
-        return Err(format!(
-            "the request body is {} bytes, over the {LIMIT}-byte bound for a cache operation",
-            bytes.len()
-        ));
-    }
     // **An empty body is an empty object**, not a parse error: a caller sending no body should read the same refusal
     // as one sending `{}`.
     if bytes.is_empty() {

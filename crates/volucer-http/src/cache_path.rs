@@ -173,6 +173,17 @@ pub(crate) struct Report {
     word: AtomicU8,
     /// The counter this request's traffic belongs to, as a [`volucer_cache::Result::number`], or [`NOT_COUNTED`].
     counter: AtomicU8,
+    /// Whether this request's response must have `Surrogate-Key` / `Cache-Tag` removed before a client sees it.
+    ///
+    /// **The half of tag ingestion that a stored copy cannot cover.** `[server.cache.purge] enable_tags` makes those
+    /// headers this server's control metadata, so they must never reach a public client — but stripping them only
+    /// from the copy written into the store left them on every response a cache does not hold: the fill that stored
+    /// one, and every bypassed request, which is any request carrying `Cookie` or `Authorization` and therefore every
+    /// logged-in user. The header appeared on misses and vanished on hits.
+    ///
+    /// Deciding it here rather than in `offer` is what covers the bypassed request, because a bypassed request never
+    /// reaches `offer` at all. Applied by [`Report::finish`], which is the one point every response passes through.
+    hides_tags: AtomicBool,
     /// Set by [`Report::finish`]. A second settlement would count one request twice.
     settled: AtomicBool,
 }
@@ -188,6 +199,7 @@ impl Report {
             enabled: AtomicBool::new(false),
             word: AtomicU8::new(Outcome::Uncached.number()),
             counter: AtomicU8::new(NOT_COUNTED),
+            hides_tags: AtomicBool::new(false),
             settled: AtomicBool::new(false),
         }
     }
@@ -199,6 +211,18 @@ impl Report {
     /// word for, and they would be missed by enabling this at the lookup.
     pub(crate) fn enable(&self) {
         self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Strip an origin's invalidation tags from this request's response, whatever answered it.
+    ///
+    /// Set from the same policy that decides whether the origin's tags are **read**, because accepting a header as
+    /// control metadata and letting it reach a client are the same decision seen from two sides — and a deployment
+    /// that turned one on without the other would be publishing the invalidation handles it can be purged by.
+    ///
+    /// Applied in [`Report::finish`] rather than in the fill, because the responses that most need it are the ones a
+    /// fill never sees: any request carrying `Cookie` or `Authorization` is bypassed before a fill exists.
+    pub(crate) fn hide_tags(&self) {
+        self.hides_tags.store(true, Ordering::Relaxed);
     }
 
     /// Attach the pool this request's outcome belongs to.
@@ -224,9 +248,17 @@ impl Report {
     /// **The counter and the header are settled here together but independently**, which matters: a deployment that
     /// does not want a public header still wants its hit ratio, and settling them as one would make the metrics of
     /// such a deployment vanish.
+    ///
+    /// **The tag strip is the third thing settled here, and it is here for the same reason as the other two.** It has
+    /// to reach a response a fill never produced — a bypassed request, a `304`, an error page — so anywhere earlier is
+    /// a place some answer does not pass through.
     pub(crate) fn finish(&self, response: &mut Response<ResponseBody>) {
         if self.settled.swap(true, Ordering::Relaxed) {
             return;
+        }
+        if self.hides_tags.load(Ordering::Relaxed) {
+            response.headers_mut().remove("surrogate-key");
+            response.headers_mut().remove("cache-tag");
         }
         if let Some(store) = self.store.get().and_then(Option::as_ref) {
             if let Some(counter) =

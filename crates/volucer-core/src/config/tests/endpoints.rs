@@ -337,6 +337,52 @@ listen = "127.0.0.1:2114"
     );
 }
 
+/// The wildcard refusal applies to the **IPv4-mapped** spelling too, which is why it is not `is_unspecified`.
+///
+/// `[::ffff:0.0.0.0]:2114` parses to an `IpAddr::V6` whose `is_unspecified` is `false`, so a check that asked only
+/// that question let it through — and on Linux, with the default `bindv6only=0`, a bind to it accepts IPv4
+/// connections on **every** interface. That is exactly the exposure the refusal exists to prevent, reached by
+/// writing the address in a form the check did not recognise; and `[::]` is the same hole in the plain v6 spelling.
+///
+/// The mapped form is the one worth its own test because it is the one a reader would not think of: `::` looks like a
+/// wildcard and `::ffff:0.0.0.0` looks like a specific address.
+#[test]
+fn a_wildcard_status_address_is_recognised_in_its_ipv4_mapped_spelling() {
+    for address in ["[::]:2114", "[::ffff:0.0.0.0]:2114"] {
+        let text = format!(
+            r#"
+[server]
+http = "127.0.0.1:8080"
+[status]
+listen = "{address}"
+allow = ["cache.ban"]
+"#
+        );
+        let config = Config::from_toml(&text).expect("config parses");
+        let err = config
+            .validate()
+            .expect_err("a wildcard bind beside a mutation grant must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("cache.ban") && message.contains("every interface"),
+            "{address} binds every interface, so the refusal has to say so: {message}"
+        );
+    }
+
+    // And a genuinely specific address is still accepted, so the fix did not turn into "refuse every v6".
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+[status]
+listen = "[::1]:2114"
+allow = ["cache.ban"]
+"#;
+    let config = Config::from_toml(text).expect("config parses");
+    config
+        .validate()
+        .expect("loopback is exactly the address this surface is for");
+}
+
 /// A wildcard bind plus a mutation endpoint is refused, and the message names the fix.
 ///
 /// Not a warning: a `POST` with no authentication that recycles a worker, on an address that

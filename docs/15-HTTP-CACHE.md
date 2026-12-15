@@ -194,7 +194,9 @@ enable_tags = true
 ```
 
 With it on, a backend's `Surrogate-Key` / `Cache-Tag` is read, validated and stored, and then **stripped before the
-client sees it** — it is control metadata for this server, not something a public client should receive.
+client sees it** — it is control metadata for this server, not something a public client should receive. The strip
+covers **every** response, including the ones a cache never holds: a request carrying `Cookie` or `Authorization` is
+bypassed before any fill exists, and those were the responses the header used to reach.
 
 **The routes, the grants, the race with an in-flight fill and the CLI are below**, under [Purge and ban](#purge-and-ban-1);
 this section is the configuration side.
@@ -440,6 +442,13 @@ soft_purge = false      # what a purge does when the request states no mode
 caller one does. That is the same rule the worker routes follow, and the same reason: an endpoint an attacker can
 enumerate is an endpoint worth probing.
 
+**A mutating grant beside a wildcard `[status] listen` is refused, not warned about.** `listen = "0.0.0.0:2114"` with
+`cache.ban` granted is an unauthenticated purge endpoint on every interface, which is a remote "empty this cache"
+button; the refusal names the address so the fix is obvious. The wildcard check recognises **`::` and the IPv4-mapped
+form `::ffff:0.0.0.0`** as well as `0.0.0.0`, because the mapped spelling parses to an IPv6 address whose own
+"unspecified" test is false while Linux — with the default `bindv6only=0` — treats it as the IPv4 wildcard. A refusal
+that misses one spelling of the address it refuses is not a refusal.
+
 ### Purging one URL
 
 ```bash
@@ -471,6 +480,12 @@ A **tag** comes from the origin's `Surrogate-Key` or `Cache-Tag`, read only when
 this server's control metadata, so they are stripped before the response reaches a client — an invalidation handle in a
 public response is a handle anybody can use.
 
+**That strip applies to every response this server writes, not only to the stored copy**, and the distinction was a
+real bug: a request carrying `Cookie` or `Authorization` is bypassed before any fill exists, so a strip inside the fill
+covered the cache's own answers and left the header on every logged-in user's response. It is now applied where every
+response is settled — the same place the diagnostic word is — which is the only point a bypassed request, a `304` and
+an error page all pass through.
+
 A **URL prefix** is a literal prefix, not a pattern, and it is matched against the request path — what an operator reads
 in an access log. No selector can be written that makes a ban cost more than the string comparison it is.
 
@@ -491,6 +506,19 @@ to store an answer whose reading has moved:
   its TTLs suggest it needs to;
 - it costs a request or two at the origin and cannot be wrong, which is why a purge invalidates every concurrent fill
   rather than only the ones it named.
+
+**The comparison happens twice, and the second one is what makes the guarantee true.** An invalidation advances the
+generation and only *then* walks the shards, taking each shard's lock in turn — so a check made before taking any lock
+has a window in which a fill passes it, the purge advances the generation and finishes with that shard, and the fill
+then takes the lock and publishes the answer the purge was raised against. `POST /cache/clear` would answer
+`"synchronous"` over a cache holding one entry. The fill therefore re-checks under the shard's write guard. Because the
+advance strictly precedes every shard walk, either the fill sees the new generation and refuses, or it wrote first and
+the purge is still going to arrive and remove what it wrote — both directions correct, with no extra lock and one
+relaxed load.
+
+That the check can be tested at all is a property of the code rather than of the test: the window is two adjacent
+statements, so `crates/volucer-cache` exposes a `cfg(test)` barrier that parks an insertion exactly there. Racing two
+threads would pass most of the time against code with the second check removed; the barrier fails every time.
 
 ### This is one process
 

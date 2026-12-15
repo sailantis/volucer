@@ -731,6 +731,51 @@ fn a_clear_must_be_confirmed_and_an_ungranted_route_does_not_exist() {
     running.stop();
 }
 
+/// **An oversized body is refused by the reader, not after it has been buffered.**
+///
+/// The difference is the whole finding: a cap compared against a `Vec` that already exists bounds nothing, because the
+/// allocation the bound exists to prevent has already happened. So this sends a body far over the limit and asserts
+/// the answer names the bound — which is only reachable through `Limited`, since a post-hoc check would still have had
+/// to read the whole thing and a `Content-Length` check would miss a chunked body, which is the shape that can arrive
+/// forever.
+///
+/// The test is deliberately not about "does a large body fail" — a truncated JSON body fails too — but about the
+/// message, because that is what distinguishes the bound being enforced from the parse failing.
+#[test]
+fn an_oversized_cache_operation_body_is_refused_by_the_bound_and_not_by_the_parser() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    // Comfortably over 64 KiB, and valid JSON so that only the bound can refuse it.
+    let padding = "x".repeat(128 * 1024);
+    let body = format!(r#"{{"url": "/page", "pad": "{padding}"}}"#);
+    let (head, answer) = post_json(running.local_addr(), "/cache/purge", &body);
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert!(
+        answer.contains("65536") && answer.contains("bound"),
+        "the refusal has to name the bound, which is what says the body was never buffered: {answer}"
+    );
+    assert!(
+        !answer.contains("not JSON"),
+        "a valid body over the bound must be refused by the bound rather than reported as malformed: {answer}"
+    );
+    assert!(
+        control.purges.lock().expect("not poisoned").is_empty(),
+        "and no purge may have run"
+    );
+
+    // The same route with a body just inside the bound still works, so the check is a bound and not a wall.
+    let small = format!(r#"{{"url": "/page", "pad": "{}"}}"#, "x".repeat(1024));
+    let (head, _) = post_json(running.local_addr(), "/cache/purge", &small);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.purges.lock().expect("not poisoned").len(),
+        1,
+        "an ordinary body must still reach the handler"
+    );
+    running.stop();
+}
+
 #[test]
 fn a_clear_without_a_confirmation_is_refused() {
     let control = Arc::new(FakeCache::new());

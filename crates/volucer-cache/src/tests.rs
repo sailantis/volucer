@@ -1524,6 +1524,74 @@ fn a_purge_refuses_a_fill_that_was_at_the_origin_when_it_landed() {
     assert_eq!(store.len(), 0, "nothing was published");
 }
 
+/// **The same race, timed rather than hoped for** — the fill is parked in the window, not simply raced.
+///
+/// The test above gives the fill a generation it read *before* an invalidation and checks the store refuses. That
+/// proves the comparison works, but not that the comparison is in the right place: the store checked the generation
+/// once, *before* taking the shard lock, and an invalidation advances the generation and only then walks the shards
+/// one at a time. So there is a window in which a fill has already passed the check, the purge advances the
+/// generation and finishes walking that shard, and the fill then takes the lock and publishes the answer the purge
+/// was raised against. `POST /cache/clear` answers `"synchronous"` over a cache holding one entry, and
+/// `docs/15-HTTP-CACHE.md` says that cannot happen.
+///
+/// Racing two threads through that window would pass most of the time against the broken code, which is not a test.
+/// So the window is named: [`crate::store::park_next_insert`] stops the next insertion on this thread between its
+/// check and its lock, and this test invalidates the store exactly there.
+#[test]
+fn a_purge_that_lands_between_the_check_and_the_lock_still_wins() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let now = Instant::now();
+    let variant = key("/parked");
+
+    // What the fill does before it asks the origin.
+    let seen = store.invalidation();
+
+    // The fill runs on another thread, so this one can invalidate while it is parked.
+    let (release, parked) = crate::store::park_next_insert();
+    let filling = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            store.insert_at_generation(&variant, entry(100, Duration::from_secs(60)), now, seen)
+        })
+    };
+
+    // **Wait until the fill is inside the window**, not merely spawned. Invalidating earlier would make the fill fail
+    // its first check — which is the check the *other* test covers — and this test would then pass against code with
+    // the second one deleted.
+    parked
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the fill must reach the window between its check and its lock");
+
+    // **A clear, because it is the answer that most visibly must be true.** `POST /cache/clear` reports what it
+    // removed and `"completion": "synchronous"`; an entry published after that would be a cache that is not empty
+    // when it said it was.
+    let removed = store.clear();
+    assert_eq!(removed, 0, "the fill has not stored anything yet");
+
+    // Now the fill resumes, past its check and about to take the lock.
+    let _ = release.send(());
+
+    assert_eq!(
+        filling.join().expect("the fill thread did not panic"),
+        Err(Refusal::Invalidated),
+        "a fill parked inside the window must notice the invalidation it was overtaken by, or the purge it \
+         contradicts has already answered 'synchronous'"
+    );
+    assert_eq!(
+        store.len(),
+        0,
+        "and nothing may be published after a clear returned"
+    );
+    assert_eq!(
+        store.stats().refused_invalidated.load(Ordering::Relaxed),
+        1,
+        "the refusal is counted once, not twice — the second check must not double the first"
+    );
+}
+
 #[test]
 fn a_soft_purge_marks_the_entry_stale_rather_than_removing_it() {
     // What `soft_purge = true` or an explicit `"mode": "soft"` asks for: one client waits at the origin and everybody

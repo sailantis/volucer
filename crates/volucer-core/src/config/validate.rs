@@ -311,7 +311,19 @@ impl Config {
                     let broad = match parse_listener(&status.listen)
                         .map_err(|e| Error::Config(format!("status.listen: {e}")))?
                     {
-                        Listener::Tcp(address) => address.ip().is_unspecified(),
+                        // **`to_ipv4_mapped` first, because the mapped form is the IPv4 wildcard.**
+                        // `[::ffff:0.0.0.0]:2114` parses to an `IpAddr::V6` whose `is_unspecified` is
+                        // false, and on Linux — with the default `bindv6only=0` — a bind to it accepts
+                        // IPv4 connections on every interface. That is exactly the exposure this
+                        // refusal exists to prevent, reached by writing an address the check did not
+                        // recognise.
+                        Listener::Tcp(address) => match address.ip() {
+                            std::net::IpAddr::V4(v4) => v4.is_unspecified(),
+                            std::net::IpAddr::V6(v6) => {
+                                v6.is_unspecified()
+                                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+                            }
+                        },
                         Listener::Unix(_) => false,
                     };
                     if broad {

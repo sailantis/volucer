@@ -4097,11 +4097,17 @@ async fn prepare(
     // request answered by a route redirect or by a file the policy refuses is counted and stamped like any other —
     // and neither of those reaches the lookup at all, which is exactly why this cannot be decided there.
     report.attach(state.pools().for_site(&site.name).cloned());
-    if state
-        .site_cache(&site.name)
-        .is_some_and(|policy| policy.diagnostic)
-    {
-        report.enable();
+    if let Some(site_cache) = state.site_cache(&site.name) {
+        if site_cache.diagnostic {
+            report.enable();
+        }
+        // **The same switch that lets the origin's tags be read also stops them reaching a client**, and it is asked
+        // here — before the lookup — because the responses that most need the strip are the ones a fill never sees.
+        // A request carrying `Cookie` or `Authorization` is bypassed before any fill exists, so a strip in the fill
+        // covered the stored copy and left the header on every logged-in user's response.
+        if site_cache.enable_tags {
+            report.hide_tags();
+        }
     }
     let decision = cache_path::lookup(
         state.site_cache(&site.name),
