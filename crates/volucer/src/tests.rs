@@ -5,7 +5,7 @@
 //! lived inside `main.rs`; here the file *is* that scope, so the glob is `crate::*` and
 //! resolves to the same names.
 
-use crate::commands::workers::{advice_for, describe_sweep, why_incomplete};
+use crate::commands::workers::{advice_for, describe_sweep, restart_query, why_incomplete};
 use crate::config_path::{first_existing, key_segments, literal, named_by};
 use crate::resolution::{certificate_lifetime, contention_line};
 use crate::*;
@@ -1526,4 +1526,38 @@ mod list_tests {
         let narrow_cells: Vec<&str> = narrow[1].split_whitespace().collect();
         assert_eq!(&narrow_cells[..3], ["app", "1", "4242"], "{}", narrow[1]);
     }
+}
+
+/// **The separator, which is the bug this function exists to prevent.**
+///
+/// `encode_targets` answers `""` for "everything" and `"?target=app"` for a targeted roll, so a naive
+/// `query + "&purge="` produces `?target=app&purge=` for the one case and a leading `&` for the other. Neither
+/// fails to parse — the route refuses an unknown parameter, and a `&` before the first `?` is simply dropped as
+/// an empty pair — so the symptom would be a deploy that rolled its workers and silently left the cache warm.
+#[test]
+fn the_purge_parameter_is_appended_with_the_right_separator() {
+    use crate::PurgeCache;
+
+    // Everything, which is the common deploy: the selector contributes nothing at all.
+    assert_eq!(
+        restart_query(String::new(), Some(PurgeCache::Stale)),
+        "?purge=stale",
+        "a bare roll must lead with `?`, not `&`"
+    );
+    assert_eq!(
+        restart_query(String::new(), Some(PurgeCache::Clear)),
+        "?purge=clear"
+    );
+    // A targeted roll, which already has a `?`.
+    assert_eq!(
+        restart_query(String::from("?target=app"), Some(PurgeCache::Clear)),
+        "?target=app&purge=clear",
+        "the second parameter is joined with `&`"
+    );
+    // No flag: the selector's query is passed through untouched, so a roll that asked for nothing changes.
+    assert_eq!(restart_query(String::new(), None), "");
+    assert_eq!(
+        restart_query(String::from("?target=app"), None),
+        "?target=app"
+    );
 }

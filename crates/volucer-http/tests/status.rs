@@ -925,6 +925,7 @@ fn a_reload_opens_and_closes_the_cache_routes_without_a_restart() {
         volucer_http::CacheSettings {
             grant: volucer_http::CacheGrant::NONE,
             soft_purge: false,
+            on_roll: volucer_core::config::CacheOnRoll::None,
         },
     ));
     let running = RunningStatus::start(
@@ -949,6 +950,7 @@ fn a_reload_opens_and_closes_the_cache_routes_without_a_restart() {
 
     // A reload grants the purge alone, and `soft_purge` — the half that is not a route at all.
     let previous = gate.set(volucer_http::CacheSettings {
+        on_roll: volucer_core::config::CacheOnRoll::None,
         grant: volucer_http::CacheGrant {
             read: false,
             purge: true,
@@ -1012,6 +1014,7 @@ fn an_explicit_purge_mode_overrides_the_configured_default() {
         volucer_http::CacheSettings {
             grant: volucer_http::CacheGrant::ALL,
             soft_purge: true,
+            on_roll: volucer_core::config::CacheOnRoll::None,
         },
     ));
     let running = RunningStatus::start(
@@ -2184,4 +2187,185 @@ fn switching_a_backend_of_the_other_kind_is_a_400() {
     assert!(head.starts_with("HTTP/1.1 400"), "{head}");
     assert!(body.contains("nothing was switched"), "{body}");
     running.stop();
+}
+
+// ---------------------------------------------------------------------------------------------
+// A roll invalidating the cache
+//
+// The sweep is the deploy's own step, so `on_roll` and `--purge-cache` both reach the cache here. What
+// these pin is that the answer says which of the three happened, because "the cache was left alone" and
+// "the cache was forgotten" are indistinguishable to a client that only reads `complete`.
+// ---------------------------------------------------------------------------------------------
+
+/// A running status listener with a cache and the sweep granted.
+fn sweep_listener(on_roll: volucer_core::config::CacheOnRoll) -> RunningStatus {
+    let pools = volucer_cache::Pools::build(&cache_plan_with_pool(), std::iter::empty());
+    let control =
+        volucer_http::PoolCacheControl::new(&pools).expect("the pool exists, so the surface does");
+    RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            workers: None,
+            reset_gate: Some(Arc::new(volucer_http::WorkerResetGate::open(WorkerGrant {
+                list: false,
+                reset: false,
+                restart: true,
+            }))),
+            cache_control: Some(Arc::new(control)),
+            cache_gate: Some(Arc::new(volucer_http::CacheControlGate::open(
+                volucer_http::CacheSettings {
+                    grant: volucer_http::CacheGrant::ALL,
+                    soft_purge: false,
+                    on_roll,
+                },
+            ))),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start")
+}
+
+/// One memory pool, so a sweep has something to invalidate.
+fn cache_plan_with_pool() -> volucer_core::cache::CachePools {
+    // Built through the real planner rather than a literal, so this cannot disagree with what
+    // `SiteCache::from_config` produces for the same file.
+    let config = volucer_core::config::Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+"#,
+    )
+    .expect("the file parses");
+    volucer_core::cache::SiteCache::from_config(&config)
+        .expect("the cache resolves")
+        .pools()
+        .clone()
+}
+
+/// `on_roll = "none"` answers `"none"` and leaves the cache alone.
+#[test]
+fn a_sweep_with_on_roll_none_says_it_did_nothing() {
+    let running = sweep_listener(volucer_core::config::CacheOnRoll::None);
+    let (head, body) = request(running.local_addr(), "POST", "/workers/restart");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(
+        answer["cache"]["policy"], "none",
+        "an operator must be able to tell that the cache was left alone rather than forgotten: {body}"
+    );
+    assert!(
+        answer["cache"]["matched"].is_null(),
+        "and nothing was counted, because nothing was done: {body}"
+    );
+}
+
+/// `on_roll = "stale"` marks rather than drops, and reports how many it marked.
+#[test]
+fn a_sweep_with_on_roll_stale_marks_the_cache() {
+    let running = sweep_listener(volucer_core::config::CacheOnRoll::Stale);
+    let (head, body) = request(running.local_addr(), "POST", "/workers/restart");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(answer["cache"]["policy"], "stale", "{body}");
+    assert!(
+        answer["cache"]["generation"]
+            .as_u64()
+            .is_some_and(|g| g > 0),
+        "a soft purge advances the generation, which is what the fleet is told: {body}"
+    );
+    assert_eq!(
+        answer["cache"]["fleet_notified"], true,
+        "a local epoch has nobody to tell, so publishing succeeds trivially: {body}"
+    );
+}
+
+/// `?purge=stale` turns invalidation on for a deployment whose file says `none`.
+///
+/// The reason the flag exists: a site that never set `on_roll` still needs a one-off deploy that forgets what
+/// the deploy made stale, without editing the file and reloading.
+#[test]
+fn a_requested_purge_overrides_on_roll_none() {
+    let running = sweep_listener(volucer_core::config::CacheOnRoll::None);
+    let (head, body) = request(running.local_addr(), "POST", "/workers/restart?purge=stale");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(
+        answer["cache"]["policy"], "stale",
+        "the query asks and the file answers `none`, so the request has to win when it asks for more: {body}"
+    );
+}
+
+/// `?purge=clear` empties, and is not talked down to `stale` by a file that says `stale`.
+#[test]
+fn a_requested_clear_is_stronger_than_a_configured_stale() {
+    let running = sweep_listener(volucer_core::config::CacheOnRoll::Stale);
+    let (head, body) = request(running.local_addr(), "POST", "/workers/restart?purge=clear");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(
+        answer["cache"]["policy"], "clear",
+        "`clear` is the stronger of the two, so a request for it must not be weakened to what the file says: \
+         {body}"
+    );
+}
+
+/// `?purge=0` is "not asked", so a script can pass the parameter unconditionally.
+#[test]
+fn a_false_purge_parameter_does_not_invalidate() {
+    let running = sweep_listener(volucer_core::config::CacheOnRoll::None);
+    let (head, body) = request(running.local_addr(), "POST", "/workers/restart?purge=0");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let answer: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(
+        answer["cache"]["policy"], "none",
+        "a computed `purge=0` must mean the same thing as no parameter at all: {body}"
+    );
+}
+
+/// **The query the CLI builds reaches the route**, asserted end to end rather than by reading the code.
+///
+/// The flag and the route are two files apart and the parameter is assembled by string concatenation, which is
+/// exactly the shape where a separator bug survives unit tests: a bare selector encodes to `""` and a targeted
+/// one to `"?target=app"`, so appending `purge=` without checking for the first `?` produces a URL that looks
+/// fine and a route that never sees the parameter.
+#[test]
+fn the_purge_parameter_the_cli_builds_is_the_one_the_route_reads() {
+    // Every shape `workers_restart` can construct, including the targeted one that already has a `?`.
+    for (query, expected) in [
+        (None, volucer_core::config::CacheOnRoll::None),
+        (Some(""), volucer_core::config::CacheOnRoll::None),
+        (
+            Some("?purge=stale"),
+            volucer_core::config::CacheOnRoll::Stale,
+        ),
+        (
+            Some("?purge=clear"),
+            volucer_core::config::CacheOnRoll::Clear,
+        ),
+        // **No `target` case here.** A targeted sweep against this listener is refused with a `400`
+        // ("matches no backend, and this deployment has none configured"), which is the route working
+        // correctly — and it means the `&` separator a targeted sweep produces cannot be exercised from
+        // here. `workers::restart_query`'s own test covers it, where the string is built.
+        // The bare flag, which `default_missing_value` makes `stale`.
+        (Some("?purge"), volucer_core::config::CacheOnRoll::Stale),
+        (Some("?purge=1"), volucer_core::config::CacheOnRoll::Stale),
+    ] {
+        let running = sweep_listener(volucer_core::config::CacheOnRoll::None);
+        let path = match query {
+            Some(query) => format!("/workers/restart{query}"),
+            None => "/workers/restart".to_string(),
+        };
+        let (head, body) = request(running.local_addr(), "POST", &path);
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head} {body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+        assert_eq!(
+            answer["cache"]["policy"],
+            expected.as_str(),
+            "{path} must resolve to {} — the answer says which policy ran: {body}",
+            expected.as_str()
+        );
+    }
 }

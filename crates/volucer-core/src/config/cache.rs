@@ -666,6 +666,57 @@ pub struct CachePurgeConfig {
     /// hit — the one thing this design exists to avoid.
     #[serde(default = "default_cache_epoch_refresh")]
     pub epoch_refresh: TimeSpan,
+
+    /// What a **completed** roll does to the cache.
+    ///
+    /// A deploy replaces the code behind every URL, so whatever is in the cache describes a version of the
+    /// site that no longer exists. This is the one hook that lets a roll say so, and the default is `none`
+    /// because invalidating is a decision rather than a side effect of restarting a worker.
+    ///
+    /// - `none` — the cache is left alone. What every deployment gets unless it asks.
+    /// - `stale` — every entry is marked for revalidation. A warm cache stays warm: one request per URL goes
+    ///   to the origin and the rest are served from the entry in the meantime. This is what most sites want.
+    /// - `clear` — every pool is emptied. The most correct answer and the most expensive one: every hot URL
+    ///   becomes a miss at once, which the origin sees as a spike right after a deploy.
+    ///
+    /// **Only a completed roll acts.** A sweep that left a slot behind has not deployed everything, so
+    /// invalidating then would throw away entries for a deploy that has not finished — and the next sweep,
+    /// which does complete, would invalidate again.
+    #[serde(default)]
+    pub on_roll: CacheOnRoll,
+}
+
+/// What a completed roll does to the cache.
+///
+/// Separate from [`CachePurgeConfig::soft_purge`] because they answer different questions: that one is what
+/// an operator's *purge* does, and this one is what a *deploy* does. A site can want a hard purge and a soft
+/// roll, or the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheOnRoll {
+    /// Leave the cache alone.
+    #[default]
+    None,
+    /// Mark every entry for revalidation.
+    Stale,
+    /// Empty every pool.
+    Clear,
+}
+
+impl CacheOnRoll {
+    /// The value's name, as it is written in configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheOnRoll::None => "none",
+            CacheOnRoll::Stale => "stale",
+            CacheOnRoll::Clear => "clear",
+        }
+    }
+
+    /// Whether a roll invalidates at all.
+    pub fn invalidates(self) -> bool {
+        !matches!(self, CacheOnRoll::None)
+    }
 }
 
 impl Default for CachePurgeConfig {
@@ -675,6 +726,7 @@ impl Default for CachePurgeConfig {
             soft_purge: false,
             epoch: CacheEpoch::Local,
             epoch_refresh: default_cache_epoch_refresh(),
+            on_roll: CacheOnRoll::None,
         }
     }
 }

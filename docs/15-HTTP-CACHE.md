@@ -557,8 +557,30 @@ Two things follow from the entry staying local, and both are deliberate:
   was purged. The price is one revalidation per entry per purge. Varnish avoids it by keeping a ban list in
   every node and comparing positions; one shared counter cannot.
 
-**What is still missing.** The refresh is not detached: the owner waits for the origin.
-A deployment where even one client must never wait needs a response the origin has already
+### A deploy invalidates what it made stale
+
+A roll (`SIGUSR2`, `workers restart`, or a `[reload]` watcher set to `roll`) can invalidate the cache it just
+made stale, through `[server.cache.purge] on_roll`:
+
+| `on_roll` | What a completed roll does | What it costs |
+|---|---|---|
+| `none` (default) | nothing | a page stored before the deploy is served until `max_ttl` |
+| `stale` | marks every entry for revalidation | one origin request per URL, and the old copy is served meanwhile |
+| `clear` | empties every pool | a cold cache: every hot URL is a miss at the origin at once |
+
+**`stale` is what most sites want.** `clear` is the most correct answer — nothing stale can ever be served —
+but it hands the origin exactly the traffic spike a deploy is already a bad time for. `stale` keeps the bytes
+and asks for one refresh each, which is the same trade a soft purge makes.
+
+**A partial sweep never invalidates.** It has not deployed everything, and the sweep that finishes the roll
+would invalidate a second time — so the cost would be paid twice for one deploy. `workers restart` answers
+`202` in that case, and the `cache` field of its report says `{"policy": "none"}`.
+
+`volucer workers restart --purge-cache[=stale|clear]` asks for the same thing on one deploy without editing
+the file. It can only ever **strengthen** what the file says: `--purge-cache` beside `on_roll = "none"` turns
+revalidation on, `--purge-cache=clear` beside `"stale"` empties, but neither can talk a file's `"clear"` down.
+
+**What is still missing.** The refresh is not detached: the owner waits for the origin. A deployment where even one client must never wait needs a response the origin has already
 produced, which is a short `ttl` and a long `stale_while_revalidate` rather than a
 background task. A true detached refresh, with every rule below suppressed for a request
 nobody made, is a later phase.

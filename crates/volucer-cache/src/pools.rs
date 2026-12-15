@@ -240,6 +240,19 @@ impl Pools {
         Ok(())
     }
 
+    /// Publish one epoch to **every** pool, stopping at the first failure.
+    ///
+    /// **Every pool is told, because an invalidation names no pool.** A purge of a URL, a roll and a clear all
+    /// reach every store this deployment has, so a peer that hears about only some of them is the failure a
+    /// shared epoch exists to prevent. The first failure is reported rather than collected: one message naming
+    /// the server is what an operator can act on, and the pools left unpublishable after it are the same server.
+    pub async fn publish_all_epochs(&self, epoch: u64) -> Result<(), String> {
+        for (pool, _) in self.iter() {
+            self.publish_epoch(pool, epoch).await?;
+        }
+        Ok(())
+    }
+
     /// Every store, in name order, for a scrape and for `check`.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<Store>)> + '_ {
         self.stores.iter()
@@ -327,6 +340,24 @@ impl Pools {
         let mut generation = 0;
         for store in self.stores.values() {
             matched += store.clear();
+            generation = generation.max(store.invalidation());
+        }
+        (matched, generation)
+    }
+
+    /// Mark every entry in every pool stale, without dropping one.
+    ///
+    /// What a completed roll does when `[server.cache.purge] on_roll = "stale"`: the deploy changed the code
+    /// behind every URL, so nothing stored is known to describe it any more — but the bytes are still valid
+    /// answers to hand a client while one request revalidates them.
+    ///
+    /// Returns what [`Pools::clear`] returns and for the same reason: how many entries were marked, and the
+    /// generation the caller publishes so the rest of the fleet hears about it.
+    pub fn mark_all_stale(&self) -> (usize, u64) {
+        let mut matched = 0;
+        let mut generation = 0;
+        for store in self.stores.values() {
+            matched += store.mark_all_stale();
             generation = generation.max(store.invalidation());
         }
         (matched, generation)

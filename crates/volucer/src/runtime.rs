@@ -378,6 +378,7 @@ pub(crate) fn cache_settings(config: &Config) -> volucer_http::CacheSettings {
     let mut settings = volucer_http::CacheSettings {
         grant: volucer_http::CacheGrant::NONE,
         soft_purge: config.server.cache.purge.soft_purge,
+        on_roll: config.server.cache.purge.on_roll,
     };
     let Some(allow) = config
         .status
@@ -652,6 +653,9 @@ pub(crate) fn start_reloaders(
         // and re-parsing it on every tick would be string work on a path that must stay cheap.
         let roll: Roller = Roller {
             dispatcher: Arc::clone(&controls.roll.dispatcher),
+            // The same handle the signal handler holds, so a `[reload]` watcher that rolls invalidates the cache
+            // exactly as a `SIGUSR2` would — one policy, one implementation.
+            cache: controls.roll.cache.as_ref().map(Arc::clone),
         };
 
         let handle = std::thread::Builder::new()

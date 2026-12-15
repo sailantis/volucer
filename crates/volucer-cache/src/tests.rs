@@ -2067,3 +2067,140 @@ fn a_second_purge_of_one_url_takes_the_newer_epoch() {
         "and it names the newest epoch, so an entry stored after the first purge is caught by the second"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// A roll invalidating the cache
+//
+// `[server.cache.purge] on_roll` is what makes a deploy's own sweep the thing that retires what the
+// deploy made stale. The three tests below pin the three modes, and the fourth pins the property that
+// matters for a cheap deploy: `stale` keeps a warm cache warm, which `clear` does not.
+// ---------------------------------------------------------------------------------------------
+
+/// `on_roll = "stale"` marks every entry for revalidation and keeps every byte.
+#[test]
+fn marking_everything_stale_keeps_the_entries_and_zeroes_their_lifetime() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let seven = key("/products/7");
+    let eight = key("/products/8");
+    let now = Instant::now();
+    for path in [&seven, &eight] {
+        let mut entry = entry(10, Duration::from_secs(3600));
+        // A stale window, because the point of `stale` rather than `clear` is that the copy is still served
+        // while one request refreshes it.
+        entry.metadata.stale_while_revalidate = Some(Duration::from_secs(60));
+        store.insert(path, entry, now).expect("it fits");
+    }
+    let bytes = store.used_bytes();
+
+    assert_eq!(store.mark_all_stale(), 2, "both entries were marked");
+
+    for path in [&seven, &eight] {
+        match store.lookup(path, now) {
+            Lookup::Hit(served) => assert_eq!(
+                served.lifetime,
+                Duration::ZERO,
+                "a marked entry has no lifetime left, which the request path already treats as \
+                 \"serve once while one request refreshes\""
+            ),
+            Lookup::Miss => panic!("`stale` never drops an entry: that is what `clear` is for"),
+        }
+    }
+    assert_eq!(
+        store.used_bytes(),
+        bytes,
+        "and the bytes are all still there, so the deploy does not turn into a cold cache"
+    );
+}
+
+/// A marked entry with a stale window is still servable, which is what makes `stale` cheaper than `clear`.
+#[test]
+fn a_marked_entry_is_still_served_while_it_revalidates() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    let now = Instant::now();
+    let mut entry = entry(10, Duration::from_secs(3600));
+    entry.metadata.stale_while_revalidate = Some(Duration::from_secs(60));
+    store.insert(&variant, entry, now).expect("it fits");
+
+    store.mark_all_stale();
+
+    match store.lookup(&variant, now + Duration::from_secs(1)) {
+        Lookup::Hit(served) => {
+            assert_eq!(served.lifetime, Duration::ZERO);
+            assert_eq!(
+                served.response.status, 200,
+                "the answer is still there: a client gets the old page once and one request refreshes it, \
+                 which is the whole reason a deploy should prefer this over emptying the cache"
+            );
+        }
+        Lookup::Miss => panic!("a stale window means it is still within its last servable instant"),
+    }
+    // Past the window it is gone, so a URL nobody asked for costs nothing to keep around.
+    assert!(
+        matches!(
+            store.lookup(&variant, now + Duration::from_secs(120)),
+            Lookup::Miss
+        ),
+        "past `stale_while_revalidate` the entry is unservable and dropped on sight"
+    );
+}
+
+/// `mark_all_stale` advances the epoch and records the root path, so a fill in flight is caught.
+///
+/// The record is what makes this work on a **local** epoch: only a record makes a lookup decline an entry, so
+/// an epoch bump with no record would be a no-op. `/` is the prefix form and every path starts with it.
+#[test]
+fn marking_everything_stale_catches_a_fill_that_publishes_afterwards() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    let before = store.invalidation();
+
+    // The fill read the epoch before the roll, as a request in flight has.
+    store.mark_all_stale();
+
+    assert!(
+        store.invalidation() > before,
+        "an invalidation advances the generation, which is what the caller publishes to the fleet"
+    );
+    assert_eq!(
+        store.tracked_purges(),
+        1,
+        "one record for the root path, because a roll names no URL of its own"
+    );
+    // A fill that publishes with the stamp it read before the roll is refused at the insert, because this
+    // process's own counter moved underneath it. That is the cheap half: the answer is never stored, so there is
+    // nothing to serve. The record is the other half, and the live cross-process suite covers what the refusal
+    // cannot reach — a *peer's* roll, which this store hears about only through the shared counter.
+    let refused = store.insert_at_generation(
+        &variant,
+        entry(10, Duration::from_secs(3600)),
+        Instant::now(),
+        before,
+    );
+    assert!(
+        matches!(refused, Err(Refusal::Invalidated)),
+        "a fill that began before the roll must not publish after it: the answer is already known to be dead, \
+         so storing it would be pointless work and a serve we would have to undo"
+    );
+    assert!(
+        matches!(store.lookup(&variant, Instant::now()), Lookup::Miss),
+        "and nothing was stored, so there is nothing to serve"
+    );
+}
+
+/// An empty store is marked without complaint and reports zero, which is what a first deploy sees.
+#[test]
+fn marking_everything_stale_on_an_empty_store_is_zero_and_not_an_error() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    assert_eq!(
+        store.mark_all_stale(),
+        0,
+        "nothing to mark is zero; a deploy that happens before any traffic is the ordinary case"
+    );
+    assert_eq!(
+        store.tracked_purges(),
+        1,
+        "and the record is still written, so a fill racing the roll is caught even though the store was \
+         empty when the roll happened"
+    );
+}

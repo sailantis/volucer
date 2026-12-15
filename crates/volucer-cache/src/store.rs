@@ -1431,24 +1431,87 @@ impl Store {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for slot in guard.entries.values_mut() {
-                if !slot.primary.url.matches(selector) || slot.expires_at <= now {
+                if !slot.primary.url.matches(selector) || self.mark_stale(slot, now) {
                     continue;
                 }
-                let mut entry = (*slot.entry).clone();
-                entry.lifetime = std::time::Duration::ZERO;
-                slot.entry = Arc::new(entry);
-                slot.expires_at = now;
-                let stale = slot
-                    .entry
-                    .metadata
-                    .stale_while_revalidate
-                    .unwrap_or_default()
-                    .max(slot.entry.metadata.stale_if_error.unwrap_or_default());
-                slot.dead_at = now + stale;
                 marked += 1;
             }
         }
         marked
+    }
+
+    /// Mark **every** entry stale, without removing one.
+    ///
+    /// What `[server.cache.purge] on_roll = "stale"` asks for after a deploy: the cheapest way to say "code
+    /// changed, so nothing in here is known to describe it any more" without emptying a warm cache.
+    ///
+    /// **Not `clear`, and the difference is the point.** A clear drops the bytes, so the next request of every
+    /// hot URL is a miss and the origin sees the deploy as a traffic spike. This zeroes the lifetime instead,
+    /// which the request path already treats as "serve it once while one request refreshes" — so a deploy
+    /// costs one revalidation per URL rather than one cold fill each, and a URL nobody asks for keeps nothing
+    /// alive.
+    ///
+    /// The stale window still bounds it: an entry with no `stale_while_revalidate` and no `stale_if_error`
+    /// becomes unservable immediately and is dropped at the next lookup, which is the same behaviour a soft
+    /// purge of it would have had.
+    ///
+    /// **The epoch advances, and a record is written for the root path.** A roll is not a purge of a URL, so
+    /// there is no selector to record — but on a **local** epoch no record would mean the epoch moving had no
+    /// effect at all, since only a record makes a lookup decline an entry. The root-path record is the prefix
+    /// form, and every path starts with `/`, so it catches an entry a fill publishes after this returns. On a
+    /// shared epoch the counter alone would do, and the record costs one extra revalidation of the root.
+    pub fn mark_all_stale(&self) -> usize {
+        let epoch = self.advance_invalidation();
+        self.record_purge(
+            &crate::key::UrlSelector {
+                scheme: None,
+                host: None,
+                path: "/".to_string(),
+                query: None,
+            },
+            epoch,
+            self.forget_after(),
+        );
+        let now = Instant::now();
+        let mut marked = 0;
+        for shard in self.shards.iter() {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for slot in guard.entries.values_mut() {
+                // Already stale is skipped rather than rewritten: the second write would be for the same
+                // answer, and an entry past its last servable instant is the store's to drop.
+                if self.mark_stale(slot, now) {
+                    continue;
+                }
+                marked += 1;
+            }
+        }
+        marked
+    }
+
+    /// Zero one live entry's lifetime, keeping its stale window. `true` when there was nothing to do.
+    ///
+    /// Shared by [`Store::expire_matching`] and [`Store::mark_all_stale`] so the two cannot disagree about what
+    /// "stale" means — which is the whole of what `soft_purge` and `on_roll = "stale"` both ask for.
+    fn mark_stale(&self, slot: &mut Slot, now: Instant) -> bool {
+        if slot.expires_at <= now {
+            return true;
+        }
+        let mut entry = (*slot.entry).clone();
+        entry.lifetime = std::time::Duration::ZERO;
+        slot.entry = Arc::new(entry);
+        slot.expires_at = now;
+        // **The stale window is kept**, which is what leaves `stale-while-revalidate` and `stale-if-error`
+        // working: this asks for revalidation, not for the entry to become unservable.
+        let stale = slot
+            .entry
+            .metadata
+            .stale_while_revalidate
+            .unwrap_or_default()
+            .max(slot.entry.metadata.stale_if_error.unwrap_or_default());
+        slot.dead_at = now + stale;
+        false
     }
 
     /// Remove every entry carrying one of `tags`.

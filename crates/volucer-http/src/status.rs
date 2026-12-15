@@ -636,6 +636,12 @@ pub struct CacheSettings {
     pub grant: CacheGrant,
     /// What a purge does when the request states no mode: mark, or remove.
     pub soft_purge: bool,
+    /// What a **completed roll** does: nothing, mark everything stale, or empty every pool.
+    ///
+    /// Here rather than in the [`Roller`](crate::main) so a reload moves it with the rest of the cache policy:
+    /// a deploy that flips `on_roll` must apply to the next roll rather than to the next restart, which is the
+    /// same rule `soft_purge` already follows.
+    pub on_roll: volucer_core::config::CacheOnRoll,
 }
 
 impl From<CacheGrant> for CacheSettings {
@@ -647,6 +653,7 @@ impl From<CacheGrant> for CacheSettings {
         CacheSettings {
             grant,
             soft_purge: false,
+            on_roll: volucer_core::config::CacheOnRoll::None,
         }
     }
 }
@@ -724,6 +731,22 @@ pub trait CacheControl: Send + Sync {
     /// **Only this namespace**, never `volucer-kv`: the two are different stores with different lifetimes, and a
     /// `cache.ban` grant is not authority over an application's sessions.
     fn clear(&self) -> CacheOutcome;
+
+    /// Mark every entry in every pool for revalidation, without dropping one.
+    ///
+    /// What a completed roll asks for when `[server.cache.purge] on_roll = "stale"`, or when `--purge-cache`
+    /// reaches the sweep: the deplo changed the code behind every URL, so nothing stored is known to describe
+    /// it — but the bytes are still valid answers to hand a client while one request refreshes them. A warm
+    /// cache stays warm at one origin request per URL instead of a cold fill for each.
+    ///
+    /// The default is a no-op and returns zero, which is the honest answer for a double that has nothing to
+    /// mark; a deployment that never enabled the cache has no `CacheControl` at all.
+    fn soft_purge_all(&self) -> CacheOutcome {
+        CacheOutcome {
+            matched: 0,
+            generation: 0,
+        }
+    }
 
     /// Publish the epoch an operation produced, so a fleet sees it before the answer is sent.
     ///
@@ -876,6 +899,14 @@ impl CacheControl for PoolCacheControl {
         }
     }
 
+    fn soft_purge_all(&self) -> CacheOutcome {
+        let (matched, generation) = self.pools.mark_all_stale();
+        CacheOutcome {
+            matched,
+            generation,
+        }
+    }
+
     fn publish<'a>(
         &'a self,
         outcome: &'a CacheOutcome,
@@ -885,12 +916,9 @@ impl CacheControl for PoolCacheControl {
         Box::pin(async move {
             // **Every pool is told, and the first failure is the answer.** A purge names a URL rather than a pool,
             // so the operation reached all of them; a fleet whose peers only hear about some is the failure this
-            // exists to prevent. The first failure is reported rather than collected, because one message naming
-            // the server is what an operator can act on.
-            for (pool, _) in self.pools.iter() {
-                self.pools.publish_epoch(pool, outcome.generation).await?;
-            }
-            Ok(())
+            // exists to prevent. `Pools::publish_all_epochs` is the same loop, shared with the roll so the two
+            // cannot disagree about which pools an invalidation reaches.
+            self.pools.publish_all_epochs(outcome.generation).await
         })
     }
 }
@@ -1314,8 +1342,23 @@ async fn answer(
         .as_ref()
         .map_or(WorkerGrant::NONE, |gate| gate.routes());
     if grant.any() {
-        if let Some(response) =
-            worker_route(&method, path, query, services.workers.as_ref(), grant).await
+        // **The cache settings are read here rather than in the sweep**, because a roll's invalidation is
+        // configured on the cache table and the sweep is the worker table's route — one place has to know
+        // about both, and this is the router.
+        let rollout_cache = services
+            .cache_gate
+            .as_ref()
+            .map_or(CacheSettings::default(), |gate| gate.settings());
+        if let Some(response) = worker_route(
+            &method,
+            path,
+            query,
+            services.workers.as_ref(),
+            grant,
+            services.cache_control.as_ref(),
+            rollout_cache,
+        )
+        .await
         {
             return response;
         }
@@ -1474,6 +1517,8 @@ async fn worker_route(
     query: Option<&str>,
     workers: Option<&Arc<dyn WorkerControl>>,
     grant: WorkerGrant,
+    cache: Option<&Arc<dyn CacheControl>>,
+    cache_settings: CacheSettings,
 ) -> Option<Response<Full<Bytes>>> {
     let Some(workers) = workers else {
         // No pool: the sweep is still answered — it is a question about the *deployment* rather than
@@ -1485,7 +1530,17 @@ async fn worker_route(
             // No handle at all, so no names to resolve against: a `target` here is unparseable rather
             // than unknown, and the sweep answers an empty report.
             return Some(match selector_from(query, &[]) {
-                Ok(selector) => sweep_response(method, None, &selector).await,
+                Ok(selector) => {
+                    sweep_response(
+                        method,
+                        None,
+                        &selector,
+                        cache,
+                        cache_settings.on_roll,
+                        purge_cache_requested(query),
+                    )
+                    .await
+                }
                 Err(reason) => bad_request(&reason),
             });
         }
@@ -1532,7 +1587,17 @@ async fn worker_route(
         }
         let known = workers.backend_names();
         return Some(match selector_from(query, &known) {
-            Ok(selector) => sweep_response(method, Some(workers), &selector).await,
+            Ok(selector) => {
+                sweep_response(
+                    method,
+                    Some(workers),
+                    &selector,
+                    cache,
+                    cache_settings.on_roll,
+                    purge_cache_requested(query),
+                )
+                .await
+            }
             Err(reason) => bad_request(&reason),
         });
     }
@@ -1619,6 +1684,9 @@ async fn sweep_response(
     method: &hyper::Method,
     workers: Option<&Arc<dyn WorkerControl>>,
     selector: &volucer_server::RespawnSelector,
+    cache: Option<&Arc<dyn CacheControl>>,
+    policy: volucer_core::config::CacheOnRoll,
+    requested: Option<volucer_core::config::CacheOnRoll>,
 ) -> Response<Full<Bytes>> {
     if *method != hyper::Method::POST {
         return method_not_allowed();
@@ -1660,13 +1728,84 @@ async fn sweep_response(
     } else {
         StatusCode::ACCEPTED
     };
+    // **After the sweep, and only when every backend completed.** A sweep that left a slot behind has not
+    // deployed everything, so invalidating then would throw away entries for a deploy that is still in
+    // progress — and the sweep that finishes it would invalidate a second time, paying twice for nothing.
+    //
+    // **The request wins over the file, and only when it asks for more.** `--purge-cache` exists for the
+    // deployment whose `on_roll` is `none`, so it has to be able to turn invalidation on; but a file that says
+    // `"clear"` must not be talked down to `"stale"` by a flag that meant "please do something". `Clear` is the
+    // stronger of the two, so the merge is a maximum rather than a last-write.
+    let effective = match (policy, requested) {
+        (volucer_core::config::CacheOnRoll::Clear, _)
+        | (_, Some(volucer_core::config::CacheOnRoll::Clear)) => {
+            volucer_core::config::CacheOnRoll::Clear
+        }
+        (volucer_core::config::CacheOnRoll::Stale, _)
+        | (_, Some(volucer_core::config::CacheOnRoll::Stale)) => {
+            volucer_core::config::CacheOnRoll::Stale
+        }
+        _ => volucer_core::config::CacheOnRoll::None,
+    };
+    let invalidated = match (complete, cache) {
+        (true, Some(cache)) if effective.invalidates() => {
+            let outcome = match effective {
+                volucer_core::config::CacheOnRoll::Clear => cache.clear(),
+                volucer_core::config::CacheOnRoll::Stale
+                | volucer_core::config::CacheOnRoll::None => cache.soft_purge_all(),
+            };
+            // **A failed publish is reported in the body rather than made a `502`.** The roll has already
+            // happened and there is nobody to retry it; the caller needs to know that the news did not reach
+            // the fleet, and that is a fact about the answer rather than a reason to deny that the deploy ran.
+            let published = cache.publish(&outcome).await;
+            Some(serde_json::json!({
+                "policy": effective.as_str(),
+                "matched": outcome.matched,
+                "generation": outcome.generation,
+                "fleet_notified": published.is_ok(),
+                "fleet_error": published.err(),
+            }))
+        }
+        // Reported explicitly, because "the cache was left alone" and "the cache was forgotten" look the same
+        // from a client that only sees the sweep's answer.
+        _ => Some(serde_json::json!({ "policy": "none" })),
+    };
     json(
         status,
         &serde_json::json!({
             "complete": complete,
             "backends": reports,
+            "cache": invalidated,
         }),
     )
+}
+
+/// The cache invalidation the caller asked the sweep for, if any.
+///
+/// One query parameter, `purge`, because the route takes its other input as `target=` repeated and a `POST`
+/// with no body is what a `curl -XPOST` in a CI step already sends — so a JSON body here would be a second
+/// thing a deploy script had to get right.
+///
+/// **The value is the mode**, so `?purge=clear` empties and `?purge=stale` marks; a bare `?purge`, `1`, `yes`
+/// or anything unrecognised asks for `stale`, which is the cheap one and the useful default for a flag an
+/// operator typed on purpose. `0`/`false`/`no`/`off` mean "not asked", so a script that computes the parameter
+/// as a boolean can pass it unconditionally.
+fn purge_cache_requested(query: Option<&str>) -> Option<volucer_core::config::CacheOnRoll> {
+    let query = query?;
+    query.split('&').find_map(|pair| {
+        let (name, value) = match pair.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => (pair, ""),
+        };
+        if name != "purge" {
+            return None;
+        }
+        match value {
+            "0" | "false" | "no" | "off" => None,
+            "clear" => Some(volucer_core::config::CacheOnRoll::Clear),
+            _ => Some(volucer_core::config::CacheOnRoll::Stale),
+        }
+    })
 }
 
 /// The pair-control routes for one backend kind, for the methods the deployment granted.
@@ -1870,13 +2009,16 @@ fn selector_from(
         };
         match key {
             "target" => raw.push(percent_decode(value)),
+            // **Accepted here and resolved by `purge_cache_requested`**, which is the one reader of it. Refused
+            // would be wrong: the sweep genuinely takes it, and this function is only the selector's parser.
+            "purge" => {}
             // Refused rather than ignored, and this is the point rather than pedantry: a caller who
             // misspells the parameter would otherwise get a full roll of the deployment, which is the
             // opposite of what a targeted request asks for.
             other if !other.is_empty() => {
                 return Err(format!(
                     "{other:?} is not a parameter of this route; the sweep takes `target` \
-                     (repeatable), as in ?target=app&target=fpm"
+                     (repeatable), as in ?target=app&target=fpm, and `purge` to invalidate the cache"
                 ))
             }
             _ => {}

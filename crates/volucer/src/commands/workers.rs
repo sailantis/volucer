@@ -98,7 +98,7 @@ pub(crate) fn encode_targets(selector: &volucer_server::RespawnSelector) -> Stri
             volucer_server::RespawnTarget::Slot { backend, slot } => format!("{backend}.{slot}"),
         };
         if query.len() > 1 {
-            query.push('&');
+            query.push(if query.contains('?') { '&' } else { '?' });
         }
         query.push_str("target=");
         query.push_str(&percent_encode(&spelling));
@@ -158,6 +158,7 @@ pub(crate) fn workers_restart(
     config: Option<&Path>,
     json: bool,
     timeout: u64,
+    purge_cache: Option<PurgeCache>,
 ) -> Result<(), HealthError> {
     // **The targets are resolved here, against the file the operator pointed at**, for one reason: a
     // typo has to be an error before a request is sent. The server would answer `202` for a selector
@@ -193,7 +194,7 @@ pub(crate) fn workers_restart(
                     let mut query = String::from("?");
                     for (at, target) in targets.iter().enumerate() {
                         if at > 0 {
-                            query.push('&');
+                            query.push(if query.contains('?') { '&' } else { '?' });
                         }
                         query.push_str("target=");
                         query.push_str(&percent_encode(target));
@@ -203,8 +204,12 @@ pub(crate) fn workers_restart(
             }
         }
     };
+    // **`purge` is appended to whatever the selector built**, and the separator depends on whether one was:
+    // a bare selector encodes to `""` and a targeted one to `"?target=app"`, so this cannot assume a `?`.
+    // The value is the mode, so `--purge-cache=clear` reaches the route as `?purge=clear` and the flag
+    // actually means what it says rather than being ignored in favour of the file's `on_roll`.
+    let query = restart_query(query, purge_cache);
     let url = format!("{}/workers/restart{}", base.trim_end_matches('/'), query);
-
     let (authority, status, body) = round_trip(&url, "POST", None, timeout)?;
     // `200` and `202` are both answers; anything else is the route refusing. The message is this
     // command's own rather than the health probe's, because a deploy that gets a 404 here needs to
@@ -248,8 +253,27 @@ pub(crate) fn workers_restart(
     Ok(())
 }
 
-/// Why a sweep answered `202` rather than `200`, in the report's own terms.
+/// The query a sweep is asked for: the selector's own, plus `purge` when the flag was given.
 ///
+/// **A function of its own because the separator is the bug waiting to happen.** `encode_targets` answers `""`
+/// for "everything" and `"?target=app"` for a targeted roll, so appending `purge=` without checking for the
+/// first `?` produces a URL that looks plausible (`?target=apppurge=clear`) and a route that refuses it — and
+/// the only place that would show up is a deploy that rolled its workers and left the cache warm.
+pub(crate) fn restart_query(selector_query: String, purge: Option<PurgeCache>) -> String {
+    let Some(mode) = purge else {
+        return selector_query;
+    };
+    let mut query = selector_query;
+    query.push(if query.contains('?') { '&' } else { '?' });
+    query.push_str("purge=");
+    query.push_str(match mode.into_mode() {
+        volucer_core::config::CacheOnRoll::Clear => "clear",
+        _ => "stale",
+    });
+    query
+}
+
+/// Why a sweep answered `202` rather than `200`, in the report's own terms.///
 /// Four causes, and telling them apart is the difference between a deploy script that loops and
 /// one that pages somebody: a **busy** slot is an unfinished roll that the next sweep finishes, a
 /// **failed** replacement is an application that does not start and will not start on a retry, a

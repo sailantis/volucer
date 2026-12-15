@@ -940,6 +940,16 @@ pub(crate) fn serve(
     // The three verbs, built once and shared by whichever delivery mechanism this platform has: a
     // Unix signal, a Windows console control, or an SCM control code. The stop closure is built
     // inside, because it owns the FastCGI handle and the forced-exit rule.
+    //
+    // **The roll cache is built first**, because `Reloader` takes ownership of `cache_gate` and the roll needs
+    // a handle to the same gate — one gate, so `on_roll` and `soft_purge` cannot be read from two copies that
+    // a reload updates separately.
+    let roll_cache = (!cache_pools.is_empty()).then(|| {
+        Arc::new(RollCache {
+            pools: Arc::clone(&cache_pools),
+            gate: Arc::clone(&cache_gate),
+        })
+    });
     let controls = install_shutdown_handler(
         fastcgi.as_ref().map(|l| l.shutdown_handle()),
         Reloader {
@@ -959,6 +969,7 @@ pub(crate) fn serve(
         },
         Roller {
             dispatcher: Arc::clone(&dispatcher),
+            cache: roll_cache,
         },
     );
     // Only when this process is not being run by the SCM. A service has no console, so control

@@ -1209,6 +1209,15 @@ into a thundering herd at the origin, so it requires `{"confirm": true}` — and
 names. A purge is also *synchronous*: it has already walked the pools by the time it answers, and the
 `generation` in the reply is what correlates it with a later `refused_total{reason="invalidated"}`.
 
+**A deploy can invalidate its own cache, and that is what `on_roll` is for.** A completed roll — `SIGUSR2`, a
+`workers restart`, or a `[reload]` watcher set to `roll` — applies `[server.cache.purge] on_roll`: `stale` marks
+every entry for revalidation, so the warm cache stays warm at one origin request per URL, or `clear` empties every
+pool. Both publish the new generation, so a fleet with a shared epoch hears about it. **A partial sweep never
+invalidates**, which is the point rather than an omission: it has not deployed everything, and the sweep that
+finishes the roll would invalidate a second time — so the cost would be paid twice and the first payment would buy
+nothing. `volucer workers restart --purge-cache[=stale|clear]` asks for the same thing on one deploy without
+editing the file, and can only ever *strengthen* the configured mode, never weaken it.
+
 **A burst is collapsed, and the burst is bounded.** Ten simultaneous requests for an uncached page produce
 one backend request: the first becomes the fill owner and the other nine wait for it, for at most the
 pool's `lock_wait`, then re-check. A wait that expires asks the backend too, because a cache must not be

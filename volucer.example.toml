@@ -582,6 +582,16 @@ fastcgi = "127.0.0.1:9080"
 # epoch = "local"                # or "shared"
 # epoch_refresh = "1s"           # the window; "0s" is refused
 #
+# **What a completed roll does to the cache.** A deploy replaces the code
+# behind every URL, so what is stored describes a version that no longer
+# exists. `stale` marks every entry for revalidation (a warm cache stays
+# warm, one origin request per URL); `clear` empties every pool, which is
+# the most correct answer and the most expensive one. A roll that left a
+# slot behind does not invalidate — it has not deployed everything.
+# `volucer workers restart --purge-cache[=stale|clear]` asks for the same
+# thing on one deploy, without editing this file.
+# on_roll = "none"               # or "stale" or "clear"
+#
 # **Invalidation lives on the private status listener, and each route must be
 # granted by name.** A route the file does not open does not exist — it answers
 # 404, not 403 — so an ungranted surface cannot be enumerated.

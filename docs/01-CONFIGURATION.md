@@ -699,6 +699,7 @@ says.
 | `soft_purge` | bool | `false` | Mark an entry stale rather than removing it, so one request revalidates. |
 | `epoch` | string | `"local"` | Whether an invalidation reaches **only this process** (`local`) or **every instance** (`shared`). `shared` needs the `redis` cargo feature and a `driver = "redis"` pool to reach; a build without the feature refuses it by name rather than starting a reader it cannot make. |
 | `epoch_refresh` | duration | `"1s"` | **The visibility window**, and it is not zero: a purge in another instance is noticed when this process next reads the counter, so up to this much of a peer serving what was just invalidated. `"0s"` is refused — it would put a network round trip on every hit. |
+| `on_roll` | string | `"none"` | What a **completed** roll (`SIGUSR2`, `workers restart`, or a `[reload]` watcher set to `roll`) does to the cache. `stale` marks every entry for revalidation, so a warm cache stays warm at one origin request per URL; `clear` empties every pool, which is the most correct answer and the most expensive one. **A partial sweep never invalidates** — it has not deployed everything yet, and the sweep that finishes it would invalidate again. `volucer check` prints the setting when it is not `none`. |
 
 ### `[[server.cache.rules]]`
 

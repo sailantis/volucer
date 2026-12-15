@@ -1563,6 +1563,21 @@ pub(crate) fn check(
                     .to_string()
             }
         );
+        // **What a deploy does to the cache, printed beside the invalidation line** because it is the other
+        // setting an operator cannot infer from traffic: a site whose `on_roll` is `none` keeps serving pages
+        // from before a deploy until `max_ttl`, and nothing about that looks like a fault until something is
+        // wrong with it. Printed only when it is set, so the common deployment is not told about a no-op.
+        if config.server.cache.purge.on_roll.invalidates() {
+            println!(
+                "      on roll:         {} — a completed roll (`SIGUSR2` or `workers restart`) invalidates the cache{}",
+                config.server.cache.purge.on_roll.as_str(),
+                if config.server.cache.purge.on_roll == volucer_core::config::CacheOnRoll::Stale {
+                    ", marking every entry for revalidation"
+                } else {
+                    ", emptying every pool"
+                }
+            );
+        }
         let mut key = Vec::new();
         key.push(if policy.key.include_host {
             "host"

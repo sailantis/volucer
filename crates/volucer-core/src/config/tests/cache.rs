@@ -1428,3 +1428,111 @@ fn a_zero_epoch_refresh_is_refused_because_it_is_the_one_cost_the_design_avoids(
         "and offer the value that is the point of the key: {error}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// on_roll
+//
+// What a completed roll does to the cache. The default is `none` because invalidating is a decision
+// rather than a side effect of restarting a worker, and the two refusals are here because a key that
+// silently does nothing is the failure this table exists to prevent.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn on_roll_defaults_to_none() {
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+"#,
+    )
+    .expect("the file parses");
+
+    assert_eq!(
+        config.server.cache.purge.on_roll,
+        crate::config::CacheOnRoll::None,
+        "a deployment that never asked must not have its cache emptied by a deploy: the default is a no-op"
+    );
+    assert!(!config.server.cache.purge.on_roll.invalidates());
+}
+
+#[test]
+fn both_invalidating_values_are_accepted_and_distinguishable() {
+    for (text, expected) in [
+        ("stale", crate::config::CacheOnRoll::Stale),
+        ("clear", crate::config::CacheOnRoll::Clear),
+    ] {
+        let config = Config::from_toml(&format!(
+            r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[server.cache.purge]
+on_roll = "{text}"
+"#
+        ))
+        .expect("the file parses");
+        assert_eq!(config.server.cache.purge.on_roll, expected);
+        assert_eq!(config.server.cache.purge.on_roll.as_str(), text);
+        assert!(config.server.cache.purge.on_roll.invalidates());
+    }
+}
+
+/// `on_roll` beside a disabled cache is **accepted and does nothing**, deliberately.
+///
+/// Every check in `validate_cache` is skipped when `enabled = false`, and that is the documented rule: a
+/// table that is switched off must still be readable as the operator's intentions, or `enabled = false`
+/// becomes a thing nobody can write their next change behind. Refusing this one key would be an exception to
+/// that rule for a setting that cannot hurt anything — nothing is stored, so there is nothing to invalidate.
+#[test]
+fn on_roll_beside_a_disabled_cache_parses_and_does_nothing() {
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = false
+
+[server.cache.purge]
+on_roll = "stale"
+"#,
+    )
+    .expect("the file parses");
+    config
+        .validate()
+        .expect("a switched-off table is not refused, whatever it states");
+
+    let cache = crate::cache::SiteCache::from_config(&config).expect("the cache resolves");
+    assert!(
+        cache.pools().iter().all(|pool| !pool.is_used()),
+        "and no pool is allocated, so there is nothing for a roll to invalidate"
+    );
+}
+
+#[test]
+fn an_unknown_on_roll_is_refused_by_name() {
+    let error = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[server.cache.purge]
+on_roll = "purge"
+"#,
+    )
+    .expect_err("`purge` is not one of the three values");
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown variant") && message.contains("stale"),
+        "Serde's message lists the variants it does have, which is what an operator needs: {message}"
+    );
+}

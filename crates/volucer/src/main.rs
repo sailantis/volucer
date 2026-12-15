@@ -588,6 +588,30 @@ pub(crate) enum ServiceAction {
     },
 }
 
+/// The words an operator types for a cache invalidation attached to a roll.
+///
+/// A separate `ValueEnum` for the reason [`ServiceVerb`] is separate from `Verb`: the CLI vocabulary is
+/// written for a person, and it is **one word shorter** than the configuration's — `none` is not a value here,
+/// because passing the flag at all is a request to invalidate. The configuration's spelling is the same for the
+/// two that matter, so an operator who read `on_roll` in the file is not surprised by the flag.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PurgeCache {
+    /// Mark every entry for revalidation — a warm cache stays warm, at one origin request per URL.
+    Stale,
+    /// Empty every pool — the most correct answer and the most expensive one.
+    Clear,
+}
+
+impl PurgeCache {
+    /// The configuration value this flag means, so the CLI and the file cannot disagree about a mode.
+    pub(crate) fn into_mode(self) -> volucer_core::config::CacheOnRoll {
+        match self {
+            PurgeCache::Stale => volucer_core::config::CacheOnRoll::Stale,
+            PurgeCache::Clear => volucer_core::config::CacheOnRoll::Clear,
+        }
+    }
+}
+
 /// The words an operator types for the three verbs.
 ///
 /// A separate `ValueEnum` rather than reusing [`Verb`]: the CLI vocabulary is `roll` and `reload`
@@ -675,6 +699,19 @@ enum WorkersAction {
         /// and each boot waits for the application's own handshake.
         #[arg(long, default_value_t = 120_000)]
         timeout: u64,
+
+        /// Ask the roll to invalidate the cache it just made stale, once per backend it swept.
+        ///
+        /// **For the deployment that has no `on_roll` in its file**, and for the one-off deploy where a cache left
+        /// warm is the wrong answer. It is an instruction to the *server*, not a purge this command performs: the
+        /// pools live in the process that owns them, so this adds a query parameter and the server decides.
+        ///
+        /// `stale` is the default when the flag is given bare. It can only ever **strengthen** what
+        /// `[server.cache.purge] on_roll` already says, never weaken it: `--purge-cache` beside a file set to
+        /// `"none"` turns revalidation on, and `--purge-cache=clear` beside a file set to `"stale"` empties rather
+        /// than marks — but `--purge-cache` cannot talk a file's `"clear"` down to `"stale"`.
+        #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "stale")]
+        purge_cache: Option<PurgeCache>,
     },
 
     /// Show every worker in every pool: backend, pid, slot, address of the master, requests served.
@@ -921,12 +958,14 @@ fn main() -> ExitCode {
                 config,
                 json,
                 timeout,
+                purge_cache,
             } => commands::workers::workers_restart(
                 &targets,
                 url.as_deref(),
                 config.as_deref(),
                 json,
                 timeout,
+                purge_cache,
             )
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -2183,6 +2222,22 @@ struct Roller {
     /// lifetime the pools did not already have. It is still built and read on Windows, where a
     /// service control asks for the same roll.
     dispatcher: Arc<Dispatcher>,
+    /// The cache a completed roll invalidates, when `[server.cache.purge] on_roll` says it should.
+    ///
+    /// `None` for a deployment with no cache, which is every one that never enabled it — so the common case
+    /// pays nothing and cannot invalidate anything.
+    cache: Option<Arc<RollCache>>,
+}
+
+/// What a roll needs from the cache: the pools, and the gate that says what to do with them.
+///
+/// **The policy is read from the gate at roll time rather than captured at startup**, for the same reason
+/// the purge routes read `soft_purge` per request: a reload that flips `on_roll` must apply to the next roll
+/// rather than to the next restart. The pools themselves are still restart-only, because they own bytes — so
+/// this is the half of the arrangement a reload can move.
+pub(crate) struct RollCache {
+    pools: Arc<volucer_cache::Pools>,
+    gate: Arc<volucer_http::CacheControlGate>,
 }
 
 impl Roller {
@@ -2234,6 +2289,71 @@ impl Roller {
                     report.summary()
                 );
             }
+        }
+        // **After the reports, and only when every backend completed.** A sweep that left a slot behind has
+        // not deployed everything, so invalidating then would throw away entries for a deploy that is still
+        // in progress — and the sweep that finishes it would invalidate a second time, so the cost is paid
+        // twice and the first payment bought nothing.
+        let complete = reports
+            .iter()
+            .all(volucer_server::RespawnReport::is_complete);
+        if complete {
+            self.invalidate_after_roll();
+        } else {
+            tracing::info!(
+                "roll: the cache was left alone — a cache is invalidated only by a roll that completed, and \
+                 this one left slots behind"
+            );
+        }
+    }
+
+    /// Apply `[server.cache.purge] on_roll` to every pool, once a roll has finished.
+    ///
+    /// **Read from the gate, so a reload moves it.** The policy is a decision about what a deploy means for
+    /// what is stored, and the answer a site gave in its file is the one that should apply to the deploy that
+    /// is happening now — not the one that was in the file when the process started.
+    ///
+    /// **The publish is best-effort here, unlike a purge.** A `POST /cache/purge` that could not reach the
+    /// fleet's epoch answers `502`, because the caller is waiting and can retry. A roll has already succeeded
+    /// and there is nobody to answer, so a failed publish is a warning that names the consequence — the other
+    /// instances keep serving until `max_ttl` — rather than a failure that would claim the deploy did not land.
+    fn invalidate_after_roll(&self) {
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let policy = cache.gate.settings().on_roll;
+        if !policy.invalidates() {
+            return;
+        }
+        let (marked, generation) = match policy {
+            volucer_core::config::CacheOnRoll::Clear => cache.pools.clear(),
+            volucer_core::config::CacheOnRoll::Stale => cache.pools.mark_all_stale(),
+            // Reachable only if a new variant is added without a branch here, which `invalidates` would
+            // already have refused. Reported rather than ignored, because a silent no-op is how a policy key
+            // becomes a knob that does nothing.
+            volucer_core::config::CacheOnRoll::None => {
+                tracing::warn!("roll: on_roll is \"none\", so nothing was invalidated");
+                return;
+            }
+        };
+        // **`block_on`, following the ACME precedent at `serve.rs`** — this is a synchronous method reached
+        // from a signal handler, and the publish is one small command.
+        let published = futures::executor::block_on(cache.pools.publish_all_epochs(generation));
+        match published {
+            Ok(()) => tracing::info!(
+                on_roll = policy.as_str(),
+                marked,
+                generation,
+                "rolling restart: invalidated the cache, because the code behind every URL changed"
+            ),
+            Err(reason) => tracing::warn!(
+                on_roll = policy.as_str(),
+                marked,
+                generation,
+                %reason,
+                "rolling restart: the cache was invalidated here but the news did not reach the fleet, so \
+                 other instances may serve a stale page until max_ttl"
+            ),
         }
     }
 }
