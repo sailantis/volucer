@@ -201,13 +201,21 @@ impl PoolStats {
 // **A process-wide slot rather than a thread-local**, because the fill that has to be parked is the one running on a
 // *different* thread from the test that invalidates the store. A thread-local looked correct and was silently useless:
 // the test installed the receiver on its own thread and the fill — on its own — saw `None`, so the test passed against
-// code with the check removed. The slot is taken exactly once, so a second insertion on any thread is unaffected.
+// code with the check removed.
+//
+// **Scoped to the Store that installed it, not to the process.** A single process-wide slot was taken by whichever
+// insertion reached it first, and `cargo test` runs this module's tests in parallel: a different test's `insert` on a
+// different store could take the barrier, park *itself* on the release channel nobody would send to, and leave this
+// test's fill to run straight through its window. The symptom was `assert_eq!(removed, 0)` failing with 1 on macOS —
+// the fill had published before the clear because the barrier had been stolen. Keying the slot by the store's address
+// means an insertion only stops at the barrier its own store installed.
 //
 // The sender half of `parked` is how a test learns the fill has *arrived* rather than merely been spawned. Without it
 // the test's invalidation can run before the fill's first check, which makes the fill refuse at the wrong check and
 // the test pass for a reason it did not intend.
 #[cfg(test)]
-static INSERT_BARRIER: std::sync::Mutex<Option<InsertBarrier>> = std::sync::Mutex::new(None);
+static INSERT_BARRIERS: std::sync::Mutex<Vec<(usize, InsertBarrier)>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 struct InsertBarrier {
@@ -217,15 +225,18 @@ struct InsertBarrier {
     parked: std::sync::mpsc::Sender<()>,
 }
 
-/// Block at the insertion barrier, when a test installed one.
+/// Block at the insertion barrier, when a test installed one for this store.
 #[cfg(test)]
-pub(crate) fn barrier_inside_insert() {
-    // Taken out while it blocks, so only one insertion ever waits: a second one — a nested fill, or another test's
-    // traffic on a parallel thread — finds `None` and proceeds.
-    let waiting = INSERT_BARRIER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
+pub(crate) fn barrier_inside_insert(store: usize) {
+    // Taken out while it blocks, so only one insertion ever waits: a second one on this store — a nested fill — finds
+    // nothing and proceeds. An insertion on another store does not match and is untouched.
+    let waiting = {
+        let mut barriers = INSERT_BARRIERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let found = barriers.iter().position(|(id, _)| *id == store);
+        found.map(|index| barriers.remove(index).1)
+    };
     if let Some(barrier) = waiting {
         // Told before blocking, so a test that waits on this cannot deadlock against a fill that has not started.
         let _ = barrier.parked.send(());
@@ -233,21 +244,27 @@ pub(crate) fn barrier_inside_insert() {
     }
 }
 
-/// Install a barrier the next insertion in this process stops at.
+/// Install a barrier the next insertion into `store` stops at.
 ///
 /// Returns the sender that releases it and the receiver that reports it has arrived. **Both are needed**: the release
 /// alone lets a test invalidate before the fill has reached the window, which would exercise the wrong check and pass
 /// against code with the right one deleted.
 #[cfg(test)]
-pub(crate) fn park_next_insert() -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+pub(crate) fn park_next_insert(
+    store: usize,
+) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
     let (release, released) = std::sync::mpsc::channel();
     let (parked, arrived) = std::sync::mpsc::channel();
-    *INSERT_BARRIER
+    INSERT_BARRIERS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(InsertBarrier {
-        release: released,
-        parked,
-    });
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((
+            store,
+            InsertBarrier {
+                release: released,
+                parked,
+            },
+        ));
     (release, arrived)
 }
 
@@ -905,7 +922,7 @@ impl Store {
         // name that span: a test sets the barrier, this thread blocks in it, another thread invalidates, and then the
         // fill resumes and has to notice. Racing two threads and hoping is a test that passes for the wrong reason.
         #[cfg(test)]
-        crate::store::barrier_inside_insert();
+        crate::store::barrier_inside_insert(self as *const Store as usize);
         let mut guard = shard
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());

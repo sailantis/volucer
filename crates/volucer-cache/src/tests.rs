@@ -1557,7 +1557,7 @@ fn a_purge_that_lands_between_the_check_and_the_lock_still_wins() {
     let seen = store.invalidation();
 
     // The fill runs on another thread, so this one can invalidate while it is parked.
-    let (release, parked) = crate::store::park_next_insert();
+    let (release, parked) = crate::store::park_next_insert(Arc::as_ptr(&store) as usize);
     let filling = {
         let store = Arc::clone(&store);
         std::thread::spawn(move || {
