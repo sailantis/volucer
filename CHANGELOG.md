@@ -7,6 +7,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **An absent `[server] threads` is now half the cores for every deployment, not only one with
+  embedded interpreter lanes.** The half-cores rule was introduced for `embedded_language` lanes
+  (p99 2.06 ms at twelve threads against 1.44 ms at six). Re-measured on the sibling-VM rig with
+  12-core `attach`, the same rule wins there too, and for the same reason: a backend process is as
+  much an extra runnable thread as an interpreted lane is, and `tokio`'s one-per-core default
+  oversubscribes the box. With 12 attach workers and `/echo`, 6 threads answered 71–74k rps
+  against 58k at the default, and at 8, 16, 24, 32, 48 and 64 workers `cores / 2` was best or
+  within noise (w=64: 90.1k against 88.6k; w=48: 89.4k against 85.5k; w=32: 89.2k against 82.2k).
+  Two threads collapses `attach` (~45k), so the rule stays a midpoint on the plateau rather than
+  a fitted formula. A written `threads` is still used as written, `TOKIO_WORKER_THREADS` is still
+  honoured when the key is absent, and `volucer check` now prints the resolved number and where
+  it came from. `volucer-core`'s `ServerSettings::threads_for()` no longer takes a lane count;
+  `volucer-server`'s `Dispatcher::lane_threads()` remains for status readers and tests but no
+  longer sizes the runtime.
+
 ### Added
 
 - **A cache purge can reach every instance, not only the one that answered.** `[server.cache.purge] epoch = "shared"`
@@ -508,6 +525,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The queue is also **bounded** now (4 queued jobs per lane, at least 256), so memory is a function of
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
+
+## [0.10.0-rc.1] - 2026-12-16
+
+Release candidate for 0.10.0: the first tag that carries `[server.cache]` serving traffic, with
+the store, read-through path, purge/ban control plane, shared epoch and roll invalidation listed
+under `Unreleased`. It is a pre-release, so it does not move `latest` or the install one-liner.
+
+It also carries the `[server] threads` default change above — an absent value is now half the
+cores, rounded up, for every deployment rather than only one with embedded interpreter lanes.
 
 ## [0.9.0] - 2026-12-13
 
@@ -1103,7 +1129,9 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.1...HEAD
+[0.10.0-rc.1]: https://github.com/sailantis/volucer/compare/v0.9.0...v0.10.0-rc.1
+[0.9.0]: https://github.com/sailantis/volucer/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/sailantis/volucer/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sailantis/volucer/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sailantis/volucer/compare/v0.5.0...v0.6.0
