@@ -30,7 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use volucer_core::config::AttachConfig;
+use volucer_core::config::{AttachConfig, TimeSpan};
 use volucer_fcgi::{build_params, Request, RequestInfo, Routing};
 use volucer_server::WorkerPool;
 
@@ -128,7 +128,7 @@ fn serve_config(host: &Path, script: &Path, relay: &Path, workers: u32) -> Attac
         // a supervisor's deadline on that read cannot be told from a closed socket. The plugin's own
         // notes record the measured cost of getting this wrong: 96 children retired and 96
         // replacements in one idle minute.
-        idle_ping: Some(200),
+        idle_ping: Some(TimeSpan::from_millis(200)),
         services: Vec::new(),
         grpc_services: Vec::new(),
         grpc_serve_any: false,
@@ -142,7 +142,7 @@ fn serve_config(host: &Path, script: &Path, relay: &Path, workers: u32) -> Attac
         )),
         working_dir: None,
         env: Default::default(),
-        ready_timeout: Some(30_000),
+        ready_timeout: Some(TimeSpan::from_millis(30_000)),
         restart_limit: None,
         restart_backoff: None,
         strip_headers: Vec::new(),
