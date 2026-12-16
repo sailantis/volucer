@@ -162,6 +162,15 @@ jobs:
           repository: sailantis/volucer-php-sdk
           path: volucer-php-sdk
 
+      # The fixture module is a `cdylib`, and `cargo test --workspace` builds it into `deps` but
+      # does not place `libvolucer_module_fixture.*` beside the test binaries — the loader looks
+      # for it there. Building it by name is what puts it in the target dir the test binary runs
+      # from; without this step `embedded_crash` reports `the fixture module is not built`, which
+      # `VOLUCER_E2E=1` turns into a failure. It landed in `d95603b` without a CI step, so every
+      # job that sets `VOLUCER_E2E` broke at once and the message named the fixture, not the job.
+      - name: Build the module fixture
+        run: cargo build -p volucer-module-fixture
+
       # `VOLUCER_E2E` makes a skip a failure, which is the only way this job proves the suites
       # that need PHP actually ran. Without it the job reports the same green for a machine with
       # no interpreter at all.
@@ -267,6 +276,12 @@ jobs:
         with:
           repository: sailantis/volucer-php-sdk
           path: volucer-php-sdk
+
+      # Same fixture as the `test` job above: the loader looks for the `cdylib` beside the test
+      # binary, and `cargo test` does not put it there. `VOLUCER_E2E=1` turns the resulting skip
+      # into a failure in this job too.
+      - name: Build the module fixture
+        run: cargo build -p volucer-module-fixture
 
       # `VOLUCER_E2E=1` is what makes the suite's own skip a failure. Without it, a broker that
       # never came up produces ten green "skipping: no AMQP broker" lines — the same shape of
