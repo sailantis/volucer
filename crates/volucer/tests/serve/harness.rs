@@ -545,10 +545,26 @@ pub(crate) fn request(
         }
     }
 
+    // A server that dies before answering — the crashing lane this suite asserts — sends no record
+    // at all. `parse` would read that empty stream as a 200, so it is refused here: no response is
+    // not a response.
+    if stdout.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the server sent no response before closing the connection",
+        ));
+    }
+
     Ok(parse(&stdout))
 }
 
 /// Split a FastCGI response into status, headers and body.
+///
+/// **An empty stdout is not a 200.** `parse` defaults an absent `Status:` line to 200, which is the
+/// CGI default for a response that *exists* — but a request that crashes the lane sends no record
+/// at all, and defaulting that to `(200, [], "")` turned "no answer" into a success for the
+/// `embedded_crash` suite. `request` refuses an empty stream before reaching here, so a fabricated
+/// 200 never reaches a test whose assertion is about the absence of one.
 pub(crate) fn parse(stdout: &[u8]) -> Decoded {
     let text = String::from_utf8_lossy(stdout);
     let (head, body) = match text.split_once("\r\n\r\n") {
