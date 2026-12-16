@@ -515,6 +515,15 @@ struct FakeCache {
     tags: Mutex<Vec<Vec<String>>>,
     prefixes: Mutex<Vec<Vec<String>>>,
     clears: Mutex<usize>,
+    /// Every epoch the routes asked to publish, so a test can assert the fleet was told.
+    ///
+    /// **The reason this exists.** `publish` has a default that does nothing, which is right for a
+    /// deployment with a local epoch and wrong for a test: a route that forgot to call it at all would
+    /// leave the default in place and the fleet silently uninformed. It is recorded here rather than left
+    /// to the default so a missing call is a failed assertion instead of a passing no-op.
+    published: Mutex<Vec<u64>>,
+    /// Makes `publish` fail, for the routes that have to report a fleet they could not reach.
+    publish_fails: bool,
 }
 
 impl FakeCache {
@@ -524,7 +533,22 @@ impl FakeCache {
             tags: Mutex::new(Vec::new()),
             prefixes: Mutex::new(Vec::new()),
             clears: Mutex::new(0),
+            published: Mutex::new(Vec::new()),
+            publish_fails: false,
         }
+    }
+
+    /// A control whose epoch server refuses, so a route's failure path is reachable.
+    fn unreachable() -> Self {
+        FakeCache {
+            publish_fails: true,
+            ..FakeCache::new()
+        }
+    }
+
+    /// The epochs published so far.
+    fn published(&self) -> Vec<u64> {
+        self.published.lock().expect("not poisoned").clone()
     }
 }
 
@@ -569,6 +593,24 @@ impl volucer_http::CacheControl for FakeCache {
             matched: 4,
             generation: 10,
         }
+    }
+
+    fn publish<'a>(
+        &'a self,
+        outcome: &'a volucer_http::CacheOutcome,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if self.publish_fails {
+                return Err("the epoch's server did not answer".to_string());
+            }
+            self.published
+                .lock()
+                .expect("not poisoned")
+                .push(outcome.generation);
+            Ok(())
+        })
     }
 }
 
@@ -657,6 +699,88 @@ fn a_purge_names_a_url_and_reports_what_it_touched() {
         r#"{"url": "https://example.test/page", "mode": "sometimes"}"#,
     );
     assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    running.stop();
+}
+
+/// **A purge tells the fleet, and this is the test that did not exist.**
+///
+/// `epoch = "shared"` makes one Redis counter the fleet's invalidation watermark, and a peer only learns an
+/// entry it holds was named when a purge *publishes* the generation it produced. The route called
+/// `control.purge` and never `control.publish`, so the counter never moved: an operator purging one instance
+/// saw `matched: 1` and every other instance kept serving the page. `publish`'s default is a no-op, so nothing
+/// in this file could notice — a route that forgot the call and a deployment with a local epoch look the same.
+///
+/// Asserted on the recorded epochs rather than on a status code, because a route that returned `200` while
+/// publishing nothing is exactly the shape of the bug.
+#[test]
+fn a_purge_publishes_the_generation_it_produced() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.published(),
+        vec![7],
+        "the purge's own generation has to reach the epoch's server, or a shared epoch only reaches \
+         the instance that answered the request"
+    );
+
+    let (head, _) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page", "mode": "soft"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.published(),
+        vec![7, 7],
+        "a soft purge is a purge: the peer has to revalidate as well"
+    );
+    running.stop();
+}
+
+/// The same for a clear, which is the operation an operator is most likely to run from one node and
+/// expect everywhere.
+#[test]
+fn a_clear_publishes_the_generation_it_produced() {
+    let control = Arc::new(FakeCache::new());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    let (head, _) = post_json(running.local_addr(), "/cache/clear", r#"{"confirm": true}"#);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(
+        control.published(),
+        vec![10],
+        "a clear that stopped at this process would leave every peer serving what was just emptied"
+    );
+    running.stop();
+}
+
+/// A purge this instance applied but could not publish is reported, not presented as fleet-wide.
+///
+/// The distinction the answer has to carry: the entries *were* removed here, and the peers *were not* told. A
+/// `200` would let a deploy script believe the fleet is consistent when one node is serving a page that was
+/// named for removal.
+#[test]
+fn a_purge_that_cannot_reach_the_epoch_server_says_so() {
+    let control = Arc::new(FakeCache::unreachable());
+    let running = cache_listener(&control, volucer_http::CacheGrant::ALL);
+
+    let (head, body) = post_json(
+        running.local_addr(),
+        "/cache/purge",
+        r#"{"url": "https://example.test/page"}"#,
+    );
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    assert!(
+        body.contains("in this process only"),
+        "the answer has to say the invalidation did happen, just not everywhere: {body}"
+    );
     running.stop();
 }
 

@@ -1006,6 +1006,13 @@ async fn cache_route(
                 }
             };
             let outcome = control.purge(url, soft);
+            // **Published before the answer, like a ban.** `generation` is this process's new counter, and with a
+            // shared epoch that number is what tells every other instance an entry it holds was named — so a purge
+            // that returned here without publishing would be a purge that reached one node, which is the exact
+            // failure `epoch = "shared"` exists to prevent.
+            if let Err(reason) = control.publish(&outcome).await {
+                return Some(fleet_unreachable(&reason));
+            }
             Some(json(
                 StatusCode::OK,
                 &outcome.describe(
@@ -1095,9 +1102,16 @@ async fn cache_route(
                     "a clear empties every pool, so it must be confirmed: {\"confirm\": true}",
                 ));
             }
+            let outcome = control.clear();
+            // **Published, for the same reason a purge is.** A clear that stopped at this process would leave every
+            // peer serving the entries the operator just emptied — and it is the operation an operator is most likely
+            // to run from one node and expect everywhere.
+            if let Err(reason) = control.publish(&outcome).await {
+                return Some(fleet_unreachable(&reason));
+            }
             Some(json(
                 StatusCode::OK,
-                &control.clear().describe("clear", "synchronous"),
+                &outcome.describe("clear", "synchronous"),
             ))
         }
         _ => Some(not_found()),

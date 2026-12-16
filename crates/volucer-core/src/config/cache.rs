@@ -47,13 +47,19 @@ pub struct CacheConfig {
     /// A site may state its own `enabled`, which is what lets one host cache and another not.
     pub enabled: bool,
 
-    /// Which storage driver holds the entries.
+    /// Which driver holds the pool's **invalidation epoch**.
     ///
     /// **One driver per process**, so this key is server-only; a site states `pool` instead. `memory`
-    /// is this process's heap; `redis` is a server another process owns, shared between Volucer
-    /// instances and surviving a restart of one. `redis` exists only behind the `redis` cargo feature,
-    /// so a build without it refuses the table at *parse* time rather than starting a server whose
-    /// every lookup fails.
+    /// is this process's own counter; `redis` is a counter in a server another process owns, shared
+    /// between Volucer instances and surviving a restart of one. `redis` exists only behind the `redis`
+    /// cargo feature, so a build without it refuses the table at *parse* time rather than starting a
+    /// server whose every lookup fails.
+    ///
+    /// **The entries stay in this process's heap either way.** `redis` moves the counter, never the
+    /// bytes: the hit path reads memory and never touches the network, which is the whole reason the
+    /// lookup can stay a comparison of numbers it already holds. What a shared counter buys is that a
+    /// purge in one instance is seen by the others within `[server.cache.purge] epoch_refresh` — so a
+    /// `redis` pool with `epoch = "local"` shares nothing at all.
     ///
     /// Its own settings — `url`, `pool_size`, `read_timeout`, `key_prefix` — are flat siblings of this
     /// key and are refused by name when `driver = "memory"`, where nothing would read them.
@@ -280,10 +286,13 @@ fn default_cache_key_prefix() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheDriver {
-    /// This process's heap: sharded, bounded by bytes, lost on restart.
+    /// This process's own counter, and its own heap.
     #[default]
     Memory,
-    /// A Redis server another process owns: shared between Volucer instances, surviving a restart.
+    /// A Redis server another process owns: the counter is shared between Volucer instances.
+    ///
+    /// **The counter, not the entries.** The heap is still this process's, which is why this is not
+    /// called a "store" driver: what crosses the process boundary is one number.
     ///
     /// Behind the `redis` cargo feature, so `driver = "redis"` is a parse error in a build without it
     /// rather than a table whose store cannot be built.

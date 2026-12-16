@@ -622,6 +622,23 @@ Both arms point at `/text`, which re-renders a constant through the framework's 
 dispatcher with no database and no I/O. That is the **cheapest** origin the harness has, so the
 saving these arms report is a floor: a real page that reads a database gains more.
 
+**A shared epoch is measured separately, because it is a correctness property rather than a
+cost.** `scripts/verify-shared-epoch.sh` starts two real `volucer serve` processes against one
+Redis, warms both independently, purges on one, and asserts that the other stops serving the
+entry — plus a control arm with `epoch = "local"` that must keep its copy, so a build that
+broadcast every purge regardless of the setting could not pass. It needs a binary built with
+`--features redis`:
+
+```bash
+VOLUCER=~/volucer/target/release/volucer bash scripts/verify-shared-epoch.sh
+```
+
+**That script is why this section is worth reading.** Building it found two bugs no unit test
+could: `serve` dialled the shared epoch under an executor with no Tokio reactor, which panics at
+startup on every `epoch = "shared"` deployment, and `POST /cache/purge` never published its
+generation at all — so a purge reached exactly the instance that answered it, and said so with a
+`200`.
+
 ### Reading the control surface
 
 `GET /cache`, granted by `cache.read`, answers one object per pool:

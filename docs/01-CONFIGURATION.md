@@ -750,10 +750,17 @@ pools do not multiply the lock count.
 #### `driver`, and the four keys that come with `redis`
 
 `driver = "memory"` (the default) keeps entries in this process's heap.
-`driver = "redis"` keeps them in a server another process owns, so **several Volucer
-instances share one cache and one invalidation**. It exists only in a build compiled with
-`--features redis`; without it, `driver = "redis"` is a parse error naming the driver it
-does not have.
+`driver = "redis"` states that this pool's invalidation epoch lives in a server another
+process owns, so **several Volucer instances share one invalidation**. It does **not**
+move the entries: they stay in each process's heap, and the hit path never touches the
+network. It exists only in a build compiled with `--features redis`; without it,
+`driver = "redis"` is a parse error naming the driver it does not have.
+
+**What is shared is the counter, not the bytes.** That is the whole design — see
+[`15-HTTP-CACHE.md`](15-HTTP-CACHE.md#this-is-one-process-unless-the-epoch-is-shared) for
+why, and for the two consequences (`epoch_refresh` is a real window, and a fleet-wide
+purge over-invalidates). A `driver = "redis"` pool with `epoch = "local"` shares nothing at
+all: it is a single-node cache that has been told where a counter *could* live.
 
 | Key | Applies to | What it does |
 |---|---|---|

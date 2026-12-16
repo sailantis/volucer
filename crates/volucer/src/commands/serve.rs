@@ -132,11 +132,13 @@ pub(crate) fn serve(
     // that asked for a fleet-wide epoch and cannot reach its server must learn that at startup rather than from a
     // purge that only reached one instance. `check` deliberately does not do this — it must not require a
     // reachable server — so this is the one place the two answer differently, and it is the place that serves.
+    //
+    // **A runtime of its own, and not `futures::executor::block_on`.** An `EpochReader` owns a
+    // `redis::aio::ConnectionManager`, which maintains its socket with `tokio::spawn` — and that panics with
+    // *"there is no reactor running"* under a bare `block_on`, taking the process down before the first listener
+    // binds. `dial_epochs` owns that runtime, and the thread it runs on, for the life of the process.
     #[cfg(feature = "redis")]
-    let cache_pools = match futures::executor::block_on(volucer_cache::Pools::dial_epochs(
-        cache_pools,
-        site_cache.pools(),
-    )) {
+    let cache_pools = match dial_epochs(cache_pools, site_cache.pools()) {
         Ok(pools) => pools,
         Err(reason) => {
             return Err(ServerError::Misconfigured {
@@ -1143,4 +1145,76 @@ pub(crate) fn serve(
 
     println!("stopped");
     Ok(())
+}
+
+/// Dial every shared epoch on a runtime of its own, and leave that runtime parked and driven.
+///
+/// **A runtime rather than `futures::executor::block_on`, because the reader spawns.** An
+/// [`volucer_cache::EpochReader`] owns a `redis::aio::ConnectionManager`, and that client keeps its
+/// connection alive with `tokio::spawn` — so driving its `connect` under a future executor that has no
+/// reactor panics with *"there is no reactor running, must be called from the context of a Tokio 1.x
+/// runtime"* (`redis` 1.7.1, `aio/tokio.rs:173`). The panic happens before any listener binds, so the
+/// symptom was a `serve` that died at startup on every deployment with `epoch = "shared"`.
+///
+/// **The thread is not a convenience, it is what makes reconnection work.** `ConnectionManager` spawns
+/// a listener for the server's disconnection `PUSH`es on whichever runtime was current when it
+/// connected, and a task only advances while its runtime is being driven — so a runtime that were merely
+/// kept alive and never polled would leave the connection with lazy reconnection only. The thread
+/// therefore parks on [`std::future::pending`] for the life of the process, which is what keeps that
+/// listener polling. It holds no worker thread of its own: a current-thread runtime is idle until the
+/// single parked future wakes, and the work it does is one small `GET` per `epoch_refresh`.
+///
+/// **The dial still blocks startup**, which is the design: a deployment that asked for a fleet-wide
+/// epoch and cannot reach its server must fail here rather than serve with purges that reach one node.
+/// The result travels back over a channel so the caller sees that failure as its own.
+#[cfg(feature = "redis")]
+fn dial_epochs(
+    pools: std::sync::Arc<volucer_cache::Pools>,
+    plan: &volucer_core::cache::CachePools,
+) -> Result<std::sync::Arc<volucer_cache::Pools>, String> {
+    // A plan with no shared epoch never reaches the client, so no runtime and no thread are built for
+    // the ordinary deployment — the same "costs nothing when unused" rule the stores follow.
+    if !plan.iter().any(|pool| pool.shared_epoch) {
+        return Ok(pools);
+    }
+    let plan = plan.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("cache-epoch".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    let _ = sender.send(Err(format!(
+                        "no runtime to dial the shared cache epoch: {err}"
+                    )));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                match volucer_cache::Pools::dial_epochs(pools, &plan).await {
+                    Ok(dialled) => {
+                        // Sent before the park, so the caller proceeds as soon as the epochs are
+                        // reachable rather than at the end of the process's life.
+                        let _ = sender.send(Ok(dialled));
+                        std::future::pending::<()>().await;
+                    }
+                    Err(reason) => {
+                        let _ = sender.send(Err(reason));
+                    }
+                }
+            });
+        })
+        .map_err(|err| format!("the shared cache epoch thread could not be started: {err}"))?;
+    match receiver.recv() {
+        Ok(result) => result,
+        // The thread exited without answering, which can only be the `Err` arm above followed by
+        // `return` — so this is the same startup failure, stated as its own case rather than panicking.
+        Err(_) => {
+            Err("the shared cache epoch stopped before it answered whether it connected".into())
+        }
+    }
 }

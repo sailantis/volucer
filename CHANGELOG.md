@@ -27,6 +27,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`epoch = "shared"` could not start a server at all.** `serve` dialled the shared epoch with
+  `futures::executor::block_on`, and an `EpochReader` owns a `redis::aio::ConnectionManager` whose connect calls
+  `tokio::spawn` — which panics with *"there is no reactor running, must be called from the context of a Tokio 1.x
+  runtime"* under a future executor with no reactor. The panic happened before any listener bound, so every
+  deployment that asked for a shared epoch died at startup. It is now dialled on a current-thread runtime of its
+  own, on a thread that stays parked for the life of the process: the reader spawns its disconnection listener on
+  whichever runtime was current when it connected, and a task only advances while its runtime is driven, so a
+  runtime that were merely kept alive would have left reconnection lazy. **No unit test could have caught this** —
+  the store suite drives a store, and `tests/epoch.rs` builds its readers inside `#[tokio::test]`, which supplies
+  the reactor the real server did not. It was found by running two real `volucer serve` processes.
+
+- **A purge and a clear never told the fleet, so a shared epoch only ever propagated bans.**
+  `POST /cache/purge` returned `200 {"matched":1,"generation":1}` and `POST /cache/clear` returned its count, but
+  neither called `CacheControl::publish` — only the ban route did. So with `epoch = "shared"` the counter never
+  moved on a purge: the instance that answered removed the entry, every other instance kept serving it, and the
+  answer was indistinguishable from success. `publish`'s default is a *no-op*, which is right for a local epoch and
+  is why nothing noticed: a route that forgets the call and a deployment with nothing to publish look identical.
+  Both routes now publish before answering, and a publish that fails is a `502` saying the invalidation reached
+  *this process only* rather than a `200` implying the fleet is consistent.
+
 - **A shared cache epoch could be published *downwards*, so a fleet forgot a purge.** `EpochReader::publish`
   wrote with a plain `SET`, which is last-write-wins, while every epoch is produced from its own process's
   `AtomicU64` — and those counters are per-process and unrelated. Two instances that have each purged once

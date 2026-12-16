@@ -528,10 +528,16 @@ fastcgi = "127.0.0.1:9080"
 # allow_static = false           # static files use the filesystem path unless this is on
 # diagnostic = false             # write X-Volucer-Cache (HIT/MISS/STALE/REFRESH/ERROR/UNCACHED)
 #
-# A shared cache, so several Volucer instances hold one working set and one
-# invalidation. Only in a build with `--features redis`; without it the line is a
-# parse error naming the driver it does not have. The four keys below are refused
-# by name beside `driver = "memory"`, where nothing would read them.
+# A **shared epoch**, so an invalidation in one Volucer instance reaches the others.
+# Only in a build with `--features redis`; without it the line is a parse error naming
+# the driver it does not have. The four keys below are refused by name beside
+# `driver = "memory"`, where nothing would read them.
+#
+# **The entries stay in this process's heap — only the counter is shared.** That is
+# deliberate: the hit path reads memory and never touches the network, and what a
+# shared counter buys is that a purge in one instance is seen by the rest within
+# `[server.cache.purge] epoch_refresh` (below). Entries therefore still cost each
+# instance its own `max_bytes`, and a cold second instance fills from the origin.
 #
 # `max_bytes` and `eviction` are **not** enforced for a redis pool: `maxmemory` and
 # `maxmemory-policy` belong to that server and cover every user of it, so `check`
