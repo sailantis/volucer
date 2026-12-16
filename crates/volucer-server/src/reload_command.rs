@@ -26,9 +26,9 @@
 /// would have to guess about.
 #[derive(Debug, Clone)]
 pub struct ExternalReload {
-    /// The command line, split on whitespace exactly as `spawn_cgi`'s `command` is — so a quoted path
-    /// with a space in it needs `command` rather than this, and the refusal for a command that cannot
-    /// be split says so.
+    /// The command line, split with [`volucer_core::split_command`] — the same quote-aware, no-shell
+    /// tokenizer `spawn_cgi`'s `command` uses. `reload = "sh -c \"kill -HUP {pid}\""` therefore
+    /// reaches sh as three arguments rather than as a mangled seven.
     ///
     /// Placeholders are the caller's business: an `upstream` side substitutes `{pid}` before building
     /// this, because the pid is only known to the supervisor that started the process.
@@ -55,13 +55,11 @@ impl ExternalReload {
     /// not reload is in one of those two pipes, and a full pipe would deadlock the very command that
     /// has the answer.
     pub fn run(&self) -> std::result::Result<(), String> {
-        let mut parts = self.command.split_whitespace();
-        let Some(program) = parts.next() else {
-            return Err("the reload command is empty".to_string());
-        };
-        let mut command = std::process::Command::new(program);
+        let (program, args) = volucer_core::program::split_command(&self.command)
+            .map_err(|reason| format!("the reload command {:?}: {reason}", self.command))?;
+        let mut command = std::process::Command::new(&program);
         command
-            .args(parts)
+            .args(args)
             // Nothing volucer starts reads a terminal, and a program that blocks waiting for one
             // would hold the sweep rather than fail it.
             .stdin(std::process::Stdio::null())
@@ -125,5 +123,49 @@ fn drain_reload<R: std::io::Read + Send + 'static>(pid: u32, mut pipe: R, what: 
     // failure explanation is lost.
     if let Err(err) = spawned {
         tracing::warn!(pid, pipe = what, %err, "could not read a reload command's output");
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command that succeeds on this platform, quoted the way the `upstream_pool` reload tests
+    /// quote it.
+    fn echo_success() -> &'static str {
+        if cfg!(windows) {
+            "cmd /C \"exit 0\""
+        } else {
+            "sh -c \"exit 0\""
+        }
+    }
+
+    /// A reload command that needs quoting reaches its program as the arguments written, not as a
+    /// whitespace-split mangling of them.
+    ///
+    /// `split_whitespace` was the first implementation and made `sh -c "exit 0"` exit 2 — the two
+    /// `upstream_pool` reload tests failed on every platform because their success fixture is
+    /// exactly that command.
+    #[test]
+    fn a_quoted_reload_command_is_split_like_every_other_command() {
+        let reload = ExternalReload::new(echo_success(), std::time::Duration::from_secs(5));
+        reload.run().expect("a quoted exit 0 must succeed");
+    }
+
+    /// An unbalanced quote is a refusal that names the command rather than a spawn failure.
+    #[test]
+    fn an_unbalanced_quote_is_refused_with_the_command_in_the_message() {
+        let command = if cfg!(windows) {
+            "cmd /C \"exit 0"
+        } else {
+            "sh -c \"exit 0"
+        };
+        let reload = ExternalReload::new(command, std::time::Duration::from_secs(5));
+        let err = reload
+            .run()
+            .expect_err("an unbalanced quote cannot be split");
+        assert!(
+            err.contains("exit 0"),
+            "the message names the command: {err}"
+        );
     }
 }
