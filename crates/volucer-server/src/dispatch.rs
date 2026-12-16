@@ -7,12 +7,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
-// Only the AMQP pipeline takes a `Duration` now: the Redis tables' deadlines became `TimeSpan` with
-// the unit migration, and are passed as `as_duration()`. Gated on `amqp` alone rather than either, so a
-// `redis`-only build does not carry an import it cannot use.
-#[cfg(feature = "amqp")]
-use std::time::Duration;
-
+// Every pipeline deadline is a `TimeSpan` since the unit migration and is passed as
+// `as_duration()`, so no bare `Duration` is built here and this module no longer imports it.
 use volucer_core::config::{
     BackendConfig, Config, KvStorageConfig, LockConfig, PipelineConfig, RouteConfig,
 };
@@ -532,7 +528,7 @@ fn build_queues(config: &Config) -> Result<Option<Arc<JobsPlane>>> {
                 };
                 let driver = volucer_jobs::AmqpDriver::connect(
                     &amqp.url,
-                    Duration::from_millis(amqp.read_timeout),
+                    amqp.read_timeout.as_duration(),
                     [(name.clone(), queue)],
                 )
                 .map_err(|err| ServerError::Misconfigured {

@@ -764,7 +764,9 @@ fn a_supervised_master_hands_over_and_the_sweep_reports_new_code() {
     // the path rather than two that can drift.
     let mut config = attach_config(relay, 2, None);
     config.command = Some(format!("{} {}", php.display(), script.display()));
-    config.ready_timeout_ms = Some(20_000);
+    // **The unit lives in the value since 0.8**: the field is `ready_timeout: Option<TimeSpan>`,
+    // and a bare `20_000` names no duration at all.
+    config.ready_timeout = Some(volucer_core::config::TimeSpan::from_millis(20_000));
     config.env.insert(
         "VOLUCER_SDK_DIR".to_string(),
         sdk_dir().display().to_string(),
@@ -881,7 +883,7 @@ fn each_sweep_deploys_and_the_pool_survives_a_second_one() {
 
     let mut config = attach_config(relay, 2, None);
     config.command = Some(format!("{} {}", php.display(), script.display()));
-    config.ready_timeout_ms = Some(20_000);
+    config.ready_timeout = Some(volucer_core::config::TimeSpan::from_millis(20_000));
     config.env.insert(
         "VOLUCER_SDK_DIR".to_string(),
         sdk_dir().display().to_string(),

@@ -395,7 +395,7 @@ fn lru_evicts_the_entry_served_longest_ago_and_ttl_first_evicts_the_soonest_to_e
         let _ = store.insert(&key(path), entry(600, Duration::from_secs(60)), now);
     }
     // Serving `/first` moves it ahead of `/second`. Its stamp is behind the shard's tick, so this is the write the
-    // lazy-stamp rule permits â€” which is why the hit has to be followed by a fill for the order to be observable,
+    // lazy-stamp rule permits — which is why the hit has to be followed by a fill for the order to be observable,
     // and it is: the fill below is that fill.
     assert!(store.lookup(&key("/first"), now).is_hit());
     let _ = store.insert(&key("/fourth"), entry(600, Duration::from_secs(60)), now);

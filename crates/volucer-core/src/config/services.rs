@@ -584,7 +584,7 @@ pub enum PipelineConfig {
     /// Jobs in Redis, shared between processes and surviving a restart of this one.
     ///
     /// The honest multi-node default, and the same client the KV store and the lock backend use. Its
-    /// `pool_size` and `read_timeout_ms` are the lock backend's settings under the same names, because
+    /// `pool_size` and `read_timeout` are the lock backend's settings under the same names, because
     /// the constraint is the same one: a command that blocks a poller.
     #[cfg(feature = "redis")]
     Redis(RedisPipelineConfig),
@@ -686,9 +686,10 @@ pub struct AmqpPipelineConfig {
     #[serde(default)]
     pub arguments: BTreeMap<String, AmqpArgument>,
 
-    /// How long one broker round trip may take before it is treated as failed, in milliseconds.
+    /// How long one broker round trip may take before it is treated as failed.
     ///
-    /// The same five-second default the Redis pipeline has, and for the same reason: this is a poll-path
+    /// A `TimeSpan`, like every other deadline here, so it is written `"5s"` rather than `5000`. The same
+    /// five-second default the Redis pipeline has, and for the same reason: this is a poll-path
     /// deadline, not a request timeout.
     #[serde(default = "default_lock_read_timeout")]
     pub read_timeout: TimeSpan,
@@ -906,7 +907,7 @@ pub(super) fn validate_redis(
 /// - **A credential over plaintext `amqp://` is refused.** The Redis rule exists because a password in a
 ///   configuration file is the one place nobody is watching a log when the decision is made; the same is
 ///   true here, and `amqps://` is the fix.
-/// - **`read_timeout = 0` is refused**, for the reason the Redis pipeline refuses it: a broker command
+/// - **`read_timeout = "0s"` is refused**, for the reason the Redis pipeline refuses it: a broker command
 ///   with no deadline is a poller that hangs on a broker that went away, which is the failure the key
 ///   exists to bound.
 ///
@@ -935,10 +936,14 @@ pub(super) fn validate_amqp(
              making the connection local"
         )));
     }
-    if pipeline.read_timeout == 0 {
+    // **`0` is not a duration any more.** `read_timeout` became a `TimeSpan` when every unit moved
+    // out of its key, so the comparison has to be against a value that states its unit rather than
+    // against an integer — the same correction the `redis` feature needed in `dispatch.rs` and the
+    // `validate` tests, applied here where only a non-default feature reaches it.
+    if pipeline.read_timeout.is_zero() {
         return Err(Error::Config(format!(
-            "{what} sets read_timeout = 0, which would make every broker command time out the instant \
-             it was sent; leave it out for the five-second default"
+            "{what} sets read_timeout = \"0s\", which would make every broker command time out the \
+             instant it was sent; leave it out for the five-second default"
         )));
     }
     // An empty queue name would declare a **server-named** queue: RabbitMQ would accept it, hand back a

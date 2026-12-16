@@ -552,7 +552,7 @@ impl Config {
                     )?;
                     if redis.read_timeout.is_zero() {
                         return Err(Error::Config(format!(
-                            "[jobs.pipelines.{name}] sets read_timeout = 0, which would make every \
+                            "[jobs.pipelines.{name}] sets read_timeout = \"0s\", which would make every \
                              command time out the instant it was sent; leave it out for the default"
                         )));
                     }

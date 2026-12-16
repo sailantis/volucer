@@ -19,13 +19,13 @@
 //! A thread inside an interpreter cannot be cancelled: `pthread_cancel` against one is a crash, and
 //! abandoning it would leave the interpreter's per-thread state allocated with no thread to own it. The
 //! deadline therefore travels *into* the interpreter as its own execution limit, where it unwinds the
-//! request through machinery that already exists â€” and a lane outlives any single request by design.
+//! request through machinery that already exists — and a lane outlives any single request by design.
 //!
 //! # Why the handle and the lanes are two objects
 //!
 //! [`EmbeddedPool`] is what the dispatcher holds; [`Shared`] is what the lanes hold. They are separate
 //! because a pool holding its own lanes' references would be a cycle: lanes would keep the pool alive
-//! after `shutdown`, so the pool's `Drop` â€” the last place the engine is stopped â€” would never run.
+//! after `shutdown`, so the pool's `Drop` — the last place the engine is stopped — would never run.
 //! Nothing in `Shared` can reach the pool.
 
 pub mod params;
@@ -49,7 +49,7 @@ use crate::error::{Result, ServerError};
 /// The queue is a bound on admission rather than a buffer for a backlog: a pool whose ring is full has
 /// more requests waiting than it was sized for, and [`submit`] applies backpressure at that point. Four
 /// per lane gives ordinary burstiness somewhere to go without letting an overloaded pool hold an
-/// unbounded number of request bodies â€” each of which may be an upload â€” in memory.
+/// unbounded number of request bodies — each of which may be an upload — in memory.
 const QUEUE_PER_LANE: usize = 4;
 
 /// The interpreter's log sink, installed before the engine starts.
@@ -90,14 +90,14 @@ pub(crate) struct Job {
 /// It was not merely wasteful but measurably wrong: the HTTP front-end reaches this backend through
 /// `request_relayed_async`, which for a long time fell through to the blocking `request_relayed`, so a
 /// runtime worker parked for the whole duration of every embedded request. With `lanes = 6` and a
-/// request cost of ~35 Âµs, throughput tracked the *runtime's* thread count exactly â€” 9.3k rps at
-/// `[server] threads = 2`, 16.0k at 4, 24.7k at 8, 27.5k at 12 â€” a shape nothing but a blocked
+/// request cost of ~35 µs, throughput tracked the *runtime's* thread count exactly — 9.3k rps at
+/// `[server] threads = 2`, 16.0k at 4, 24.7k at 8, 27.5k at 12 — a shape nothing but a blocked
 /// runtime thread produces.
 ///
 /// So the answer travels through a primitive with both wait forms: [`Completion::wait`] parks a thread
 /// for the synchronous callers, and [`Waiter`] is a `Future` the async callers `.await`. The lane
 /// fills it from a plain OS thread with no runtime in sight, which is why this cannot simply be a
-/// `tokio::sync::oneshot` â€” that would put a runtime requirement on the lane side of the boundary.
+/// `tokio::sync::oneshot` — that would put a runtime requirement on the lane side of the boundary.
 pub(crate) struct Completion {
     inner: Arc<CompletionInner>,
 }
@@ -116,7 +116,7 @@ struct CompletionInner {
 struct CompletionState {
     /// The answer, once a lane has produced it. Taken by whichever waiter reads it.
     value: Option<Result<Response>>,
-    /// Set when the [`Completion`] was dropped without answering â€” the pool closed, or the job was
+    /// Set when the [`Completion`] was dropped without answering — the pool closed, or the job was
     /// discarded at shutdown. A waiter that observes it reports a stopped backend rather than waiting
     /// for ever.
     abandoned: bool,
@@ -164,7 +164,7 @@ impl Completion {
 impl Drop for Completion {
     fn drop(&mut self) {
         // No answer was sent. That is the closed-pool case, and a waiter must not be left waiting for
-        // a lane that will never take the job â€” the same guarantee a dropped `mpsc::Sender` gave.
+        // a lane that will never take the job — the same guarantee a dropped `mpsc::Sender` gave.
         let waker = {
             let mut state = lock(&self.inner.state);
             if state.value.is_some() {
@@ -238,14 +238,14 @@ pub(crate) struct Shared {
     /// The queued jobs, in a queue that needs no lock to use.
     ///
     /// **Why this is not a mutex and a condvar.** It was, and the mutex was measured holding up
-    /// requests for a whole scheduler slice: acquired in 0 Âµs at p90 and 534 Âµs at p99. See
+    /// requests for a whole scheduler slice: acquired in 0 µs at p90 and 534 µs at p99. See
     /// [`ring`](self::ring) for the measurement, the mechanism and the replacement.
     queue: ring::Ring<Job>,
     /// Wakes one parked lane per submission.
     ///
     /// Not a condvar, because a condvar needs a mutex to wait on and the point of the ring is that
     /// there is none to wait on. `Notify` stores at most one permit, which is weaker than "one wakeup
-    /// per job" â€” a submission that finds a permit already waiting does not add another â€” so a single
+    /// per job" — a submission that finds a permit already waiting does not add another — so a single
     /// wakeup is not enough to guarantee a lane is looking. [`wake`] pairs each submission with a
     /// `Notify` and with the lanes' own look-again request, which is what closes that gap.
     ready: tokio::sync::Notify,
@@ -257,7 +257,7 @@ pub(crate) struct Shared {
     waiter: AtomicBool,
     /// Requests queued or being executed.
     in_flight: AtomicUsize,
-    /// Requests the module refused outright â€” a server fault rather than the application's.
+    /// Requests the module refused outright — a server fault rather than the application's.
     refused: AtomicUsize,
     /// Lanes whose loop ended and were not replaced.
     ///
@@ -296,7 +296,7 @@ pub struct EmbeddedPool {
     mode: volucer_core::config::EmbeddedMode,
     /// The stop channel for the owner thread, taken by the first `shutdown`.
     stop: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
-    /// Set once, so `shutdown` is idempotent â€” the dispatcher may call it twice.
+    /// Set once, so `shutdown` is idempotent — the dispatcher may call it twice.
     stopped: AtomicBool,
     /// The interpreter's own budget, passed to the module per request.
     timeout: Duration,
@@ -372,7 +372,7 @@ fn spawn_lane(
 /// A resident application that has drained, called `exit()`, or bailed out is not a lane this pool can
 /// repair: its interpreter thread state is gone. But the configuration promised `lanes` of them, and a
 /// pool that quietly runs one fewer converts an application bug into a permanent capacity loss that
-/// nothing reports. So the lane is replaced â€” and `lanes_lost` is still incremented, because a
+/// nothing reports. So the lane is replaced — and `lanes_lost` is still incremented, because a
 /// restart that is invisible is its own problem.
 ///
 /// # Why this cannot start a lane after shutdown
@@ -517,8 +517,8 @@ impl EmbeddedPool {
             // Sized to hold an in-flight request per connection the pool can be handed at once, with
             // room to spare, and always at least a few pages: a ring smaller than the lane count would
             // make lanes contend with producers for positions, which is precisely the coupling the
-            // lock-free queue removes. Bounded on purpose â€” memory becomes a function of configuration
-            // rather than of load â€” and a full ring is backpressure at `submit`, not a dropped request.
+            // lock-free queue removes. Bounded on purpose — memory becomes a function of configuration
+            // rather than of load — and a full ring is backpressure at `submit`, not a dropped request.
             queue: ring::Ring::with_capacity((lanes * QUEUE_PER_LANE).next_power_of_two().max(256)),
             ready: tokio::sync::Notify::new(),
             waiter: AtomicBool::new(false),
@@ -546,7 +546,7 @@ impl EmbeddedPool {
         let mode = config.mode;
 
         // **Lanes last, and every one reports before a request can be admitted.** A lane that cannot
-        // register is a deployment whose first request would fail, so it fails here â€” carrying the
+        // register is a deployment whose first request would fail, so it fails here — carrying the
         // module's own explanation of which registration was refused.
         let mut spawned = 0;
         for index in 0..lanes {
@@ -620,7 +620,7 @@ impl EmbeddedPool {
     /// Whether this pool keeps an application alive across requests.
     ///
     /// Stated by the pool rather than by the backend because the pool is what runs the lanes, and the
-    /// two callers that need it â€” `Backend::is_worker` and `Backend::resets_per_request` â€” must not be
+    /// two callers that need it — `Backend::is_worker` and `Backend::resets_per_request` — must not be
     /// able to disagree with each other about it.
     #[must_use]
     pub fn is_application_scoped(&self) -> bool {
@@ -666,7 +666,7 @@ impl EmbeddedPool {
 
     /// Requests queued or being executed.
     ///
-    /// `None` when the pool is stopped, because a stopped pool has no requests rather than zero of them â€”
+    /// `None` when the pool is stopped, because a stopped pool has no requests rather than zero of them —
     /// the distinction every other pool here makes, so a caller printing "0 in flight" for a backend that
     /// is gone does not have to special-case it.
     #[must_use]
@@ -710,7 +710,7 @@ impl EmbeddedPool {
     ///
     /// The reply is a [`Waiter`], which is a `Future` the runtime can park a task on rather than a
     /// thread. Nothing is handed to the blocking pool, so a request in flight costs a task and no
-    /// thread â€” see [`Completion`] for the measurement that exposed what the old shape cost, and
+    /// thread — see [`Completion`] for the measurement that exposed what the old shape cost, and
     /// [`EmbeddedPool::request`] for the synchronous caller that still needs a parked thread because it
     /// has no runtime to yield to.
     /// [`EmbeddedPool::request`], awaited rather than parked.
@@ -727,7 +727,7 @@ impl EmbeddedPool {
     /// `&self` rather than `&mut self`, and that is the difference from every other arm in [`Self::shutdown`]:
     /// the pool is behind an `Arc` because the request path shares it, so exclusive access is not available
     /// here and must not be needed. The one-shot arbitration lives in the pool, where it can be an atomic
-    /// that makes a second call a no-op â€” which is required anyway, because `Drop` reaches the same method.
+    /// that makes a second call a no-op — which is required anyway, because `Drop` reaches the same method.
     pub fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -776,7 +776,7 @@ fn close(shared: &Shared) {
 ///
 /// `Notify` stores at most one permit: if a permit is already outstanding, a second `notify_one` does
 /// nothing. With several producers submitting at once that is harmless only if some lane is guaranteed
-/// to look again afterwards â€” and a lane that has already drained the ring and is about to park has no
+/// to look again afterwards — and a lane that has already drained the ring and is about to park has no
 /// reason to. So the flag below closes the window: a lane publishes "I am about to sleep" *before* it
 /// parks, and a producer that sees it re-notifies. The cost is one atomic read on the fast path, which
 /// is what the whole change is for.
@@ -793,7 +793,7 @@ fn wake(shared: &Shared) {
 ///
 /// A per-request lane blocks here between requests; a worker lane blocks in the module's
 /// `take_request` callback, which calls this. Both are "wait until there is work", seen from opposite
-/// sides of the interpreter, so both must observe the close the same way â€” otherwise a drain would wait
+/// sides of the interpreter, so both must observe the close the same way — otherwise a drain would wait
 /// for one kind of lane and not the other.
 ///
 /// # Why this parks at all
@@ -801,7 +801,7 @@ fn wake(shared: &Shared) {
 /// Because a lane's thread has nothing else to do and a parked thread costs no CPU. The ring is what
 /// makes the *hand-over* cheap; parking is what makes an idle pool free, and the two are different
 /// questions that the previous mutex-plus-condvar design answered with one primitive. A lane that finds
-/// nothing is registered as waiting before it sleeps, so the wakeup cannot be lost â€” see [`wake`].
+/// nothing is registered as waiting before it sleeps, so the wakeup cannot be lost — see [`wake`].
 pub(crate) fn pop(shared: &Shared) -> Option<Job> {
     loop {
         if let Some(job) = shared.queue.pop() {
@@ -866,8 +866,8 @@ pub(crate) unsafe fn bytes<'a>(ptr: *const std::ffi::c_char, len: usize) -> &'a 
 /// The ring is bounded, which is what makes memory a function of configuration instead of load. When
 /// it is full the honest answer is to wait, not to fail the request: a full queue means every lane is
 /// busy and the ring already holds more work than the pool was sized for, and the caller is a `tokio`
-/// task whose whole job is to wait for this backend. So this yields â€” `yield_now` on a runtime thread,
-/// a bounded park on a blocking one â€” and retries. A shutdown is still reported immediately, because
+/// task whose whole job is to wait for this backend. So this yields — `yield_now` on a runtime thread,
+/// a bounded park on a blocking one — and retries. A shutdown is still reported immediately, because
 /// that is a caller error rather than load.
 fn submit(shared: &Shared, _timeout: Duration, request: volucer_fcgi::Request) -> Result<Waiter> {
     let (completion, waiter) = Completion::new();
@@ -1039,7 +1039,7 @@ mod tests {
     /// be exercised on a machine with no PHP, no fixture and no engine.
     ///
     /// This exists because **nothing else tests these paths.** The suites that build a real backend share
-    /// one engine for the process's life â€” one engine per process is the module's own rule â€” so they never
+    /// one engine for the process's life — one engine per process is the module's own rule — so they never
     /// call `shutdown`, and a pool that hung in `close` or lost a wakeup would pass every one of them.
     fn shared(capacity: usize) -> Arc<Shared> {
         Arc::new(Shared {
@@ -1143,7 +1143,7 @@ mod tests {
     }
 
     /// A full ring is backpressure, not an error: `submit` waits and the job still crosses. Before this
-    /// change the queue was unbounded, so this is the behaviour the bound introduced â€” an overloaded
+    /// change the queue was unbounded, so this is the behaviour the bound introduced — an overloaded
     /// pool must slow its callers down rather than refuse or drop their requests.
     #[test]
     fn a_full_ring_slows_the_submitter_instead_of_failing_it() {
