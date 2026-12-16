@@ -142,10 +142,21 @@ pub(crate) fn check(
         "    http threads:     {}",
         match config.server.threads() {
             Some(threads) => threads.to_string(),
-            // Said explicitly rather than as a number: the whole point of the key is that "the
-            // machine's count" and "this process's share of it" are not the same thing, so printing
-            // a resolved number would hide the distinction the report exists to surface.
-            None => "auto (available_parallelism)".to_string(),
+            // The default is resolved here the same way `serve` resolves it, so the report says
+            // what will run rather than leaving the operator to apply the rule themselves.
+            // `TOKIO_WORKER_THREADS` is named when it is what is in force, because tokio reads the
+            // variable directly and its value is not this function's to parse.
+            None => match std::env::var_os("TOKIO_WORKER_THREADS") {
+                Some(value) => format!(
+                    "TOKIO_WORKER_THREADS={} (environment; no [server] threads)",
+                    value.to_string_lossy()
+                ),
+                None => format!(
+                    "{} (default: half of {} available cores)",
+                    config.server.threads_for().unwrap_or(1),
+                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+                ),
+            },
         }
     );
 

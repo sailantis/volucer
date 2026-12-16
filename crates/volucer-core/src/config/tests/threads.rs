@@ -6,14 +6,39 @@
 //! oversubscription. Measured on a 12-core host pinned to 9 cores, the same proxy work cost
 //! **44.2 µs/request at 9 workers and 45.7 µs/request at 12** — small, but it is a cost an operator
 //! can neither see nor remove without this key.
+//!
+//! An absent key now resolves to **half the cores, rounded up**, for every process rather than
+//! only one with embedded interpreter lanes: a Volucer process is never only a runtime (backend
+//! processes run on the same cores), and half the cores sat inside the measured plateau at every
+//! worker count from 8 to 64. See `ServerSettings::threads_for` for the measurements.
 
 use super::*;
 
+/// The environment lock every test here that touches `TOKIO_WORKER_THREADS` holds, because the
+/// variable is process-wide and `cargo test` runs these in parallel within one binary.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Run `body` with `TOKIO_WORKER_THREADS` removed, restoring the previous value afterwards.
+fn without_tokio_env(body: impl FnOnce()) {
+    let _serial = env_lock();
+    let previous = std::env::var_os("TOKIO_WORKER_THREADS");
+    std::env::remove_var("TOKIO_WORKER_THREADS");
+    body();
+    match previous {
+        Some(value) => std::env::set_var("TOKIO_WORKER_THREADS", value),
+        None => std::env::remove_var("TOKIO_WORKER_THREADS"),
+    }
+}
+
 #[test]
-fn absence_means_let_tokio_size_the_runtime_from_the_machine() {
-    // The upgrade promise: every existing configuration keeps the behaviour it had before the key
-    // existed. `None` is not "zero threads" — it is "no opinion", which is what `worker_threads` is
-    // only called with a value for.
+fn absence_is_still_no_key_in_the_file() {
+    // `threads()` reports what the deployment wrote, not the resolved default: `volucer check`
+    // uses it to tell "written" from "defaulted". The resolved answer is `threads_for()`.
     let text = "[server]\nhttp = \"127.0.0.1:8080\"\n";
     let config = Config::from_toml(text).expect("parses");
     config.validate().expect("valid");
@@ -26,6 +51,7 @@ fn a_written_number_is_what_the_runtime_gets() {
     let config = Config::from_toml(text).expect("parses");
     config.validate().expect("valid");
     assert_eq!(config.server.threads(), Some(9));
+    assert_eq!(config.server.threads_for(), Some(9));
 }
 
 #[test]
@@ -53,51 +79,58 @@ fn zero_is_refused_rather_than_read_as_no_threads() {
 }
 
 #[test]
-fn lanes_halve_the_runtime_thread_count_rather_than_subtracting_from_it() {
-    // A lane is a CPU-bound thread the runtime's default does not count, so a process running lanes
-    // must not also start one runtime thread per core. Measured on a 12-core host with eight lanes: the
-    // old default (12 runtime threads) gave p99 2.07 ms and 154k rps, six gave p99 1.44 ms and 165k.
-    //
-    // The rule is half the cores rather than cores-minus-lanes, because a runtime thread blocks on I/O
-    // and on wake-ups that a lane hands it: replacing it one-for-one with a CPU-bound lane starves the
-    // front-end instead of relieving it. Four threads cost 25% of throughput at the lowest total thread
-    // count measured, which is what refuted the subtraction.
-    let text = "[server]\nhttp = \"127.0.0.1:8080\"\n";
-    let config = Config::from_toml(text).expect("parses");
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-
-    // With no lanes the answer is still `None`, because "no opinion" must stay distinguishable from a
-    // number this code invented: a deployment with no embedded backend keeps `tokio`'s own sizing.
-    assert_eq!(config.server.threads_for(0), None);
-
-    // With lanes it is a number, and it is half the cores rounded up.
-    assert_eq!(config.server.threads_for(8), Some(cores.div_ceil(2).max(1)));
-
-    // The lane count itself no longer changes the answer, which is the whole difference from the
-    // subtraction that was measured and refuted.
-    assert_eq!(
-        config.server.threads_for(2),
-        config.server.threads_for(usize::MAX / 2)
-    );
+fn an_absent_key_defaults_to_half_the_cores_rounded_up() {
+    // Measured on the 12-core attach rig: with 12 attach workers, 6 threads answered 71-74k rps
+    // against the one-per-core default's 58k, and was best or within noise at 8, 12, 16, 24, 32,
+    // 48 and 64 workers. Embedded lanes measured the same rule first (p99 2.06 ms at twelve
+    // threads against 1.44 ms at six, on two different machines). It applies now whether or not
+    // the process runs lanes, because a backend process is as much an extra runnable thread as an
+    // embedded lane is.
+    without_tokio_env(|| {
+        let text = "[server]\nhttp = \"127.0.0.1:8080\"\n";
+        let config = Config::from_toml(text).expect("parses");
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert_eq!(
+            config.server.threads_for(),
+            Some(cores.div_ceil(2).max(1)),
+            "the default is half the available cores, rounded up"
+        );
+    });
 }
 
 #[test]
 fn a_runtime_always_keeps_at_least_one_thread() {
     // A runtime with no worker threads cannot make progress at all, so the floor is one even on a
     // one-core host.
-    let text = "[server]\nhttp = \"127.0.0.1:8080\"\n";
-    let config = Config::from_toml(text).expect("parses");
-    let sized = config.server.threads_for(64).expect("lanes present");
-    assert!(sized >= 1, "a runtime must always keep a worker thread");
+    without_tokio_env(|| {
+        let text = "[server]\nhttp = \"127.0.0.1:8080\"\n";
+        let config = Config::from_toml(text).expect("parses");
+        let sized = config.server.threads_for().expect("a default");
+        assert!(sized >= 1, "a runtime must always keep a worker thread");
+    });
 }
 
 #[test]
-fn a_written_number_is_never_adjusted_by_the_lane_count() {
-    // The rule corrects a *default*, not a decision. An operator who sized the runtime from their own
-    // measurement knows more about their deployment than this does, and a default that overrode them
-    // would be help that is hard to undo.
-    let text = "[server]\nhttp = \"127.0.0.1:8080\"\nthreads = 3\n";
-    let config = Config::from_toml(text).expect("parses");
-    assert_eq!(config.server.threads_for(8), Some(3));
-    assert_eq!(config.server.threads_for(0), Some(3));
+fn a_written_number_is_never_adjusted() {
+    // The rule fills a *default*, not a decision. An operator who sized the runtime from their own
+    // measurement knows more about their deployment than this does, and a default that overrode
+    // them would be help that is hard to undo.
+    without_tokio_env(|| {
+        let text = "[server]\nhttp = \"127.0.0.1:8080\"\nthreads = 3\n";
+        let config = Config::from_toml(text).expect("parses");
+        assert_eq!(config.server.threads_for(), Some(3));
+    });
+}
+
+#[test]
+fn tokio_worker_threads_still_wins_when_the_key_is_absent() {
+    // The environment variable is tokio's own and was the only way to size the runtime before the
+    // key existed; leaving the answer as `None` lets tokio read, parse and validate it, rather
+    // than this code second-guessing a value it does not own.
+    without_tokio_env(|| {
+        std::env::set_var("TOKIO_WORKER_THREADS", "5");
+        let text = "[server]\nhttp = \"127.0.0.1:8080\"\n";
+        let config = Config::from_toml(text).expect("parses");
+        assert_eq!(config.server.threads_for(), None);
+    });
 }

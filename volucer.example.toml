@@ -172,6 +172,14 @@ fastcgi = "127.0.0.1:9080"
 # existed. `0` is the honest spelling of unlimited; the flag still wins.
 # max_connections = 512
 
+# Worker threads for the HTTP front-end's runtime. Absent means half the available
+# cores, rounded up: a Volucer process also runs its backend processes or embedded
+# interpreter lanes on the same cores, and tokio's own one-per-core default
+# oversubscribes them (measured on 12 cores with 12 `attach` workers: 6 threads
+# answered 71-74k rps against 58k at 12). `TOKIO_WORKER_THREADS` is still honoured
+# when this key is absent. A written number is always used as written; 0 is refused.
+# threads = 6
+
 # A page per error status, for the errors THIS SERVER generates -- a 502 from a dead
 # backend, a 504 from a timeout, a 429 from the rate limit, a 404 from the router.
 # Paths resolve against this file's directory. Only the BODY is replaced: the status

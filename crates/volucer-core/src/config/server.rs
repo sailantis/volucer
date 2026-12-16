@@ -148,21 +148,20 @@ pub struct ServerConfig {
 
     /// Worker threads for the HTTP front-end's runtime, or `None` to size it from the machine.
     ///
-    /// **The one thing that discovers "this process may use fewer cores than exist".** `tokio`
-    /// defaults its multi-threaded runtime to `std::thread::available_parallelism()`, which reports
-    /// the *machine's* CPU count — not this process's share of it. A deployment pinned with
-    /// `taskset`, confined by a cgroup CPU quota, or sharing a 48-core box with four other services
-    /// therefore runs more runtime threads than it has cores, and pays for it: measured on a 12-core
-    /// host pinned to 9 cores, `worker_processes 9` cost 44.2 µs/request and `worker_processes 12`
-    /// 45.7 µs/request — **+3.4% for twelve workers on nine cores**, which is exactly the shape of
-    /// mistake this key prevents here.
+    /// **The default is half the cores, rounded up** — see [`Self::threads_for`]. `tokio`'s own
+    /// default is one thread per core, which oversubscribes a process that also runs backend
+    /// processes or interpreter lanes on the same cores and pays for it in scheduler delay rather
+    /// than work. A written value is always used as written, and `TOKIO_WORKER_THREADS` is still
+    /// honoured when this key is absent.
     ///
-    /// **Absent is not one-per-core when the process also runs interpreter lanes.** An
-    /// `embedded_language` backend runs lanes that are as CPU-hungry as a runtime thread and that
-    /// `tokio` cannot see, so an absent value becomes **half the cores** in that case — see
-    /// [`Self::threads_for`] for the measurement (p99 2.06 → 1.44 ms and 154k → 165k rps at eight
-    /// lanes on twelve cores). A deployment with no lanes keeps `tokio`'s own sizing; a written
-    /// number is always used as written.
+    /// **The one thing that discovers "this process may use fewer cores than exist".** `tokio`'s
+    /// default for `std::thread::available_parallelism()` is the *machine's* CPU count, not this
+    /// process's share of it. A deployment pinned with `taskset`, confined by a cgroup CPU quota, or
+    /// sharing a 48-core box with four other services therefore runs more runtime threads than it
+    /// has cores, and pays for it: measured on a 12-core host pinned to 9 cores,
+    /// `worker_processes 9` cost 44.2 µs/request and `worker_processes 12` 45.7 µs/request —
+    /// **+3.4% for twelve workers on nine cores**, which is exactly the shape of mistake this key
+    /// prevents here.
     ///
     /// The value is a *ceiling on parallelism*, not a promise that many threads: `tokio` still
     /// starts its blocking pool and the runtime still uses them for `spawn_blocking` work. `0` is
@@ -1253,95 +1252,72 @@ impl ServerConfig {
         self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS)
     }
 
-    /// Worker threads for the HTTP runtime.
+    /// Worker threads for the HTTP runtime, as the deployment wrote it.
     ///
-    /// `None` when the deployment said nothing, which means "let `tokio` size it from
-    /// `available_parallelism()`" — the behaviour every existing configuration has. `Some(0)` is
-    /// unrepresentable on purpose: [`Config::validate`] refuses it, so a caller that gets a
-    /// `Some(n)` can assume `n >= 1` and hand it to `worker_threads` without a second check.
+    /// `None` when absent. [`Self::threads_for`] is the resolved answer; this accessor is what
+    /// `volucer check` uses to say whether the number was written or defaulted.
+    ///
+    /// `Some(0)` is unrepresentable on purpose: [`Config::validate`] refuses it, so a caller that
+    /// gets a `Some(n)` can assume `n >= 1` and hand it to `worker_threads` without a second check.
     pub fn threads(&self) -> Option<usize> {
         self.threads
     }
 
-    /// Worker threads for the HTTP runtime, sized to leave the interpreter lanes room.
+    /// Worker threads for the HTTP runtime, with the default resolved.
     ///
-    /// [`Self::threads`] answers what the deployment asked for, which is the right answer for a
-    /// front-end on its own. It is the wrong answer for a process that also runs embedded interpreter
-    /// lanes: those are runnable threads too, and `tokio`'s default counts only the machine's cores.
-    /// Measured on a 12-core host with p99 as the metric, leaving the default alone cost **2.07 ms
-    /// against 1.44 ms** and 154,401 rps against 164,976.
+    /// **An absent `[server] threads` becomes half the cores, rounded up.** Tokio's own default is
+    /// one thread per core, and a Volucer process is never only a runtime: it also runs backend
+    /// processes (`worker`, `attach`, `spawn_cgi`, `external`, `upstream`) or embedded interpreter
+    /// lanes on the same cores. Oversubscribing them costs scheduler delay, not work: per-request
+    /// CPU is constant at every thread count measured while the time each request spends *waiting
+    /// for a CPU* doubles, so throughput tracks how many cores the process keeps busy.
     ///
-    /// **What the setting actually buys is scheduler delay, not work.** CPU per request is constant at
-    /// every thread count measured (57.6 µs), while the time a request spends *waiting for a CPU* goes
-    /// from 14.4 µs at seven threads to 30.7 µs at twelve. Throughput therefore tracks how many cores
-    /// the process keeps busy — 10.1 of 12 at seven threads, 8.1 of 12 at twelve — and not how much work
-    /// it does. The mechanism is that a request needs a runtime thread *and* a lane resident at the same
-    /// time, so a woken thread queued behind an unrelated runnable thread lengthens the request's
-    /// critical path without occupying a core itself.
+    /// **The rule is half the cores, and it is a plateau rather than a point.** Measured on a
+    /// 12-core host with an `attach` backend at 12 workers on the sibling-VM rig (remote `wrk`,
+    /// rotated rounds, `/echo`):
     ///
-    /// **The rule is half the cores, and it is a plateau rather than a point.** Every value from six to
-    /// eight runtime threads beats the default at four, eight and twelve lanes alike:
-    ///
-    /// | threads | 4 lanes | 8 lanes | 12 lanes |
-    /// |---|---:|---:|---:|
-    /// | `cores - lanes` = 4 at 8 lanes | 141,205 | 116,156 | 121,543 |
-    /// | 6 (`cores / 2`) | **172,817** | 164,489 | 167,334 |
-    /// | 7 | 173,669 (8 lanes) | | |
-    /// | 8 | 170,864 | **169,574** | **170,677** |
-    /// | 12 (the old default) | 141,566 | 157,520 | 162,097 |
-    ///
-    /// **Why not subtract the lanes one for one.** A runtime thread is not always running: it blocks on
-    /// socket I/O and on wake-ups that a lane hands it. Replacing it with a CPU-bound lane starves the
-    /// front-end instead of relieving it — `cores - lanes` at eight lanes means four threads, the worst
-    /// configuration measured even though it makes the runnable-thread count match the core count.
-    ///
-    /// **An explicit `threads` still wins unchanged**: a deployment that sized its runtime from a
-    /// measurement knows more than this rule does, and a default that overrode it would be help that is
-    /// hard to undo. With no lanes the answer stays `None`, so a front-end-only deployment keeps
-    /// `tokio`'s own sizing exactly.
-    ///
-    /// # Confirmed on a second machine
-    ///
-    /// Every figure above is from a **12-core** host, so a natural objection is that six threads won
-    /// because twelve cores happen to suit six. It was tested on a genuine **6-core** laptop exposed
-    /// without SMT, where an absolute optimum would predict 6 and `cores / 2` predicts 3. After a 300 s
-    /// warm-up to reach its throttled steady state (sampled clocks: 3.97 GHz and 123,977 rps during the
-    /// warm-up, 3.0–3.1 GHz for every measurement below):
-    ///
-    /// | threads | rps (mean of 3) | spread | p99 |
+    /// | threads | w=12 | w=16 | w=24 |
     /// |---:|---:|---:|---:|
-    /// | 2 | 100,372 | 4.2% | 1.21 ms |
-    /// | **3 (`cores / 2`)** | **118,467** | 1.7% | **1.15 ms** |
-    /// | 4 | 116,784 | 1.0% | 1.36 ms |
-    /// | 6 (one per core) | 112,070 | 0.5% | 1.48 ms |
+    /// | 4 | **73.7k** | 78.0k | 75.4k |
+    /// | 6 (`cores / 2`) | 71.2k | **84.7k** | **91.6k** |
+    /// | 8 | 65.8k | 77.1k | 86.1k |
+    /// | 12 (tokio default) | 58.0k | 67.8k | 78.0k |
     ///
-    /// Half the cores won again, on a different core count and a different CPU, and p99 climbed
-    /// monotonically with the thread count exactly as it did at 6, 7 and 8 threads on the rig.
+    /// and at 32/48/64 workers, `threads = 6` was best or within noise of it at both c=128 and
+    /// c=256 (w=64: 90.1k against the default's 88.6k; w=48: 89.4k against 85.5k; w=32: 89.2k
+    /// against 82.2k). At 2 threads this backend collapses (~45k), so the floor matters: the rule is
+    /// a midpoint on a plateau from about 4 to 8 on 12 cores, not a fitted formula.
     ///
-    /// This is also why the default is the midpoint rather than the measured peak: on the rig, seven
-    /// threads bought +2.5–2.9% rps for +7–9% p99 and the throughput winner changed between rounds,
-    /// and on the laptop four threads cost +18% p99 for −1.4% rps. The tail ordering is stable across
-    /// rounds; the throughput ordering is not.
+    /// For `embedded_language` the same rule was measured first, with lanes on the same host:
+    /// p99 2.06 ms at twelve threads against 1.44 ms at six, and 154k rps against 165k. A second,
+    /// 6-core machine confirmed it: 118k rps at 3 threads against 112k at 6, with p99 rising
+    /// monotonically with thread count on both. Subtracting lanes or processes one for one was
+    /// measured and is wrong at both ends — it starves the front-end.
+    ///
+    /// **Precedence.** A written `threads` is used as written and is never adjusted. With no
+    /// key, `TOKIO_WORKER_THREADS` is still honoured: returning `None` hands the decision back to
+    /// tokio, which reads that variable (and panics on an unusable value, as it always has). Only
+    /// when neither is set does this return the half-cores default.
     ///
     /// # What is still extrapolated
     ///
-    /// Two machines establish 6 and 12 cores, and nothing above 16 or below 4. On a very large host the
-    /// rule predicts a number — 32 on 64 cores — that no measurement covers. Treat it as validated at
-    /// the sizes measured and as a reasoned default elsewhere; a larger deployment should set `threads`
-    /// explicitly, which is what the key is for.
+    /// Two machines establish 6 and 12 cores and nothing above 16. On a very large host the rule
+    /// predicts a number — 32 on 64 cores — that no measurement covers; a deployment that large
+    /// should set `threads` explicitly, which is what the key is for.
     #[must_use]
-    pub fn threads_for(&self, lane_threads: usize) -> Option<usize> {
-        match self.threads {
-            Some(explicit) => Some(explicit),
-            None if lane_threads == 0 => None,
-            None => {
-                let cores =
-                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-                // Ceiling, so an odd core count leaves the front-end the larger half rather than
-                // rounding a one-thread runtime into existence on a two-core host.
-                Some(cores.div_ceil(2).max(1))
-            }
+    pub fn threads_for(&self) -> Option<usize> {
+        if let Some(explicit) = self.threads {
+            return Some(explicit);
         }
+        if std::env::var_os("TOKIO_WORKER_THREADS").is_some() {
+            // Let tokio read the variable itself: it parses and validates it, and this keeps the
+            // established way of sizing the runtime working when the key is absent.
+            return None;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        // Ceiling, so an odd core count leaves the front-end the larger half rather than
+        // rounding a one-thread runtime into existence on a two-core host.
+        Some(cores.div_ceil(2).max(1))
     }
 
     /// Whether a plaintext listener exists to redirect *from*.

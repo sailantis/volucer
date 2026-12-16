@@ -1386,6 +1386,11 @@ impl Dispatcher {
     /// count that should match the core count: at four threads the process has exactly one thread per
     /// core and is the worst configuration measured.
     ///
+    /// **This is no longer what sizes the HTTP runtime.** `[server] threads` now defaults to half
+    /// the cores for every deployment (`ServerSettings::threads_for`), because a backend process is
+    /// as much an extra runnable thread as an embedded lane is; the count remains here for
+    /// status readers and tests that ask how many interpreter threads a process is carrying.
+    ///
     /// This is also why the tail improved only marginally when the queue's shared mutex was replaced
     /// with a lock-free ring: the lock was real but it was not the tail.
     ///

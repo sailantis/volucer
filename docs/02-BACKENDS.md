@@ -2491,11 +2491,12 @@ I/O and on wake-ups a lane hands it, so replacing it with a CPU-bound lane starv
 of relieving it. Both wrong rules are arithmetic; the measured answer is a plateau, which is why the
 default is a position inside one rather than a formula.
 
-**So the default changed, in `ServerSettings::threads_for`.** An unset `[server] threads` in a process
-that has embedded lanes is now half the cores instead of `tokio`'s one-per-core; a front-end with no lanes
-keeps `tokio`'s own sizing exactly, and an explicit `threads` is never adjusted. The dispatcher reports
-`lane_threads()` so the startup path knows the number before it builds any runtime. Measured with the new
-default, rotated, three rounds, against ePHPm in the same run:
+**So the default changed, in `ServerSettings::threads_for`.** An unset `[server] threads` is now
+half the cores instead of `tokio`'s one-per-core. It was introduced for embedded lanes and later extended
+to every process — see [the `attach` measurements](11-OPERATIONS.md#half-the-cores-by-default) — because a
+backend process is as much an extra runnable thread as a lane is. `TOKIO_WORKER_THREADS` is still honoured,
+and an explicit `threads` is never adjusted. Measured with the new default, rotated, three rounds, against
+ePHPm in the same run:
 
 | | rps | p50 | p90 | p99 |
 |---|---:|---:|---:|---:|

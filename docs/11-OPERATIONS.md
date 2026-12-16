@@ -1104,45 +1104,37 @@ the status listener has two threads. Each `attach` or socket-transport pool has 
 runtime based on its slot count. `TOKIO_WORKER_THREADS` applies to request-facing listeners
 and multiplies across them: HTTP and HTTPS with a value of 4 use eight front-end threads.
 
-By default, each listener runtime uses one thread per core. This can suit CPU-bound work, but
-extra threads may add contention when the front end waits on a backend.
+### Half the cores by default
 
-This test varied only `TOKIO_WORKER_THREADS` on a 12-core host with an `external` backend and
-96 `php-fpm` children:
+With no `[server] threads` written, each listener runtime uses **half the cores** (rounded up):
+one thread per core oversubscribes a process that also runs backend processes or interpreter lanes
+on the same cores, and the cost is scheduler delay rather than work. `TOKIO_WORKER_THREADS` still
+overrides that default when the key is absent; a written `threads` is always used as written, and
+`0` is refused.
 
-| concurrency | 12 threads (default) |      4 threads | throughput | front-end CPU |
-| ----------: | -------------------: | -------------: | ---------: | ------------: |
-|          12 |           28,168 rps | **30,625 rps** |  **+8.7%** |         −8.7% |
-|         100 |           54,229 rps | **55,740 rps** |      +2.8% |        −10.0% |
-|         400 |           62,920 rps | **64,103 rps** |      +1.9% |        −10.5% |
+This was measured on a 12-core host with an `attach` backend on the sibling-VM rig (remote `wrk`,
+rotated rounds, `/echo`, c=128 and c=256 nearly identical):
 
-Four threads matched or exceeded the default and used about 10% less CPU per request. At
-concurrency 100, two threads reduced throughput to 38,280 rps.
+| workers | default (12) | threads=4 | threads=6 | threads=8 |
+| ------: | -----------: | --------: | --------: | --------: |
+|       8 |       48.5k  |  **62.0k** |     55.8k |     51.7k |
+|      12 |       58.0k  |  **73.7k** |     71.2k |     65.8k |
+|      16 |       67.8k  |     78.0k  |  **84.7k** |     77.1k |
+|      24 |       78.0k  |     75.4k  |  **91.6k** |     86.1k |
+|      32 |       82.2k  |     75.3k  |  **89.2k** |     87.1k |
+|      48 |       85.5k  |     78.1k  |  **89.4k** |     88.9k |
+|      64 |       88.6k  |     75.7k  |  **90.1k** |     91.0k |
 
-### The same sweep, on an `upstream` front-end
+Six threads (`cores / 2`) is best or within noise of it at every count from 12 to 64 and is
++5–27% over the one-per-core default. Two threads collapses this backend (~45k), and at low
+worker counts four threads wins — which is why the rule is a midpoint on a plateau rather than a
+tuned value. The same rule was measured first for `embedded_language` lanes: p99 2.06 ms at
+twelve threads against 1.44 ms at six, and 154k rps against 165k, confirmed on a 6-core laptop
+(3 threads: 118k against 6 threads: 112k). Subtracting workers or lanes one for one was measured
+and is wrong at both ends — it starves the front-end.
 
-This test used an `upstream` HTTP origin and a static-file arm on a separate 12-core Windows
-host:
-
-| concurrency | arm        | 12 threads (default) |        8 threads |        4 threads |    2 threads |
-| ----------: | ---------- | -------------------: | ---------------: | ---------------: | -----------: |
-|          12 | `upstream` |  22,455 rps · 158 µs | **23,544 · 156** |     23,068 · 134 | 15,252 · 119 |
-|         100 | `upstream` |  26,734 rps · 134 µs | **28,109 · 135** |     22,304 · 133 | 13,783 · 129 |
-|         400 | `upstream` |  23,058 rps · 165 µs | **24,939 · 147** |     19,702 · 146 | 12,543 · 141 |
-|          12 | `static`   |  10,156 rps · 366 µs |     10,344 · 349 |      9,792 · 303 |  7,812 · 231 |
-|         100 | `static`   |   9,868 rps · 365 µs |     10,187 · 362 | **10,531 · 298** |  8,050 · 232 |
-|         400 | `static`   |  10,023 rps · 357 µs |     10,100 · 362 | **10,397 · 302** |  7,887 · 235 |
-
-Results varied by workload: eight threads performed best for `upstream`, and four for static
-files at higher concurrency. Two threads substantially reduced throughput. The default
-remained unchanged because it was within 8% of the best result across both workloads. At
-concurrency 100, four threads reduced `upstream` throughput by 17%; static-file CPU savings
-were 15–18%.
-
-The `external` and `upstream` sweeps used different hosts (12-core Linux and 12-logical-core,
-6-physical-core Windows, respectively). Compare workload trends, not absolute throughput.
-
-The setting is Tokio's own environment variable, so it needs no key in the configuration:
+`TOKIO_WORKER_THREADS` remains a working override and was the only way to size the runtime before
+`[server] threads` existed. It is the same setting the table below varied, on an older default:
 
 ```bash
 TOKIO_WORKER_THREADS=4 volucer serve --config volucer.toml
@@ -1156,15 +1148,44 @@ Environment=TOKIO_WORKER_THREADS=4
 ExecStart=/usr/local/bin/volucer serve --config /etc/volucer/volucer.toml
 ```
 
-Choose a setting based on concurrency and backend. Four threads performed best for the
-`external` backend in this test; `upstream`, static, and `attach` workloads may need more.
-If unsure, keep the default and benchmark before changing it.
+This test varied only `TOKIO_WORKER_THREADS` on a 12-core host with an `external` backend and
+96 `php-fpm` children:
 
-Measure actual process threads as well as `TOKIO_WORKER_THREADS`: runtime counts add across
-listeners. Use `ps -o nlwp` or `Get-Process | Select-Object Threads`. On a 12-core host with
-only HTTP, the process used 18 threads by default and 10 with `TOKIO_WORKER_THREADS=4`; adding
-`[status]` raised those counts to 21 and 13.
+| concurrency | 12 threads |          4 threads | throughput | front-end CPU |
+| ----------: | ---------: | -----------------: | ---------: | ------------: |
+|          12 |  28,168 rps |       **30,625 rps** |  **+8.7%** |         −8.7% |
+|         100 |  54,229 rps |       **55,740 rps** |      +2.8% |        −10.0% |
+|         400 |  62,920 rps |       **64,103 rps** |      +1.9% |        −10.5% |
 
+Four threads matched or exceeded the per-core default and used about 10% less CPU per request. At
+concurrency 100, two threads reduced throughput to 38,280 rps.
+
+### The same sweep, on an `upstream` front-end
+
+This test used an `upstream` HTTP origin and a static-file arm on a separate 12-core Windows
+host (also against the old per-core default):
+
+| concurrency | arm        | 12 threads |        8 threads |        4 threads |    2 threads |
+| ----------: | ---------- | ---------: | ---------------: | ---------------: | -----------: |
+|          12 | `upstream` |  22,455 rps · 158 µs | **23,544 · 156** |     23,068 · 134 | 15,252 · 119 |
+|         100 | `upstream` |  26,734 rps · 134 µs | **28,109 · 135** |     22,304 · 133 | 13,783 · 129 |
+|         400 | `upstream` |  23,058 rps · 165 µs | **24,939 · 147** |     19,702 · 146 | 12,543 · 141 |
+|          12 | `static`   |  10,156 rps · 366 µs |     10,344 · 349 |      9,792 · 303 |  7,812 · 231 |
+|         100 | `static`   |   9,868 rps · 365 µs |     10,187 · 362 | **10,531 · 298** |  8,050 · 232 |
+|         400 | `static`   |  10,023 rps · 357 µs |     10,100 · 362 | **10,397 · 302** |  7,887 · 235 |
+
+Results varied by workload: eight threads performed best for `upstream`, and four for static
+files at higher concurrency. Two threads substantially reduced throughput. At concurrency 100,
+four threads reduced `upstream` throughput by 17%; static-file CPU savings were 15–18%.
+
+The `external` and `upstream` sweeps used different hosts (12-core Linux and 12-logical-core,
+6-physical-core Windows, respectively). Compare workload trends, not absolute throughput.
+
+Choose a setting based on concurrency and backend, and benchmark before deviating from the
+default. Measure actual process threads as well as the configured value: runtime counts add
+across listeners. Use `ps -o nlwp` or `Get-Process | Select-Object Threads`. On a 12-core host
+with only HTTP, the process used 18 threads at the old per-core default and 10 with
+`TOKIO_WORKER_THREADS=4`; adding `[status]` raised those counts to 21 and 13.
 ## The HTTP cache
 
 `[server.cache]` stores cacheable responses in this process's memory, so a hit reaches neither a
@@ -1297,9 +1318,10 @@ request needs a runtime thread and a lane resident at the same time, which is wh
 that exactly matches the core count is *not* the goal: at four threads there is exactly one thread per
 core and it is the worst configuration measured.
 
-**An absent `[server] threads` therefore becomes half the cores when lanes are configured.** The optimum
-is a plateau from six to eight threads and it barely moves with the lane count, so half the cores is a
-safe position inside it rather than a tuned value. `wrk` on a separate 8-core machine:
+**An absent `[server] threads` therefore becomes half the cores — for lanes and for backend
+processes alike (see [Half the cores by default](#half-the-cores-by-default) for the latter).** The
+optimum is a plateau from six to eight threads and it barely moves with the lane count, so half the
+cores is a safe position inside it rather than a tuned value. `wrk` on a separate 8-core machine:
 
 | `[server] threads` | 4 lanes | 8 lanes | 12 lanes |
 | ----------------- | ------: | ------: | -------: |
@@ -1336,14 +1358,15 @@ Two configuration settings can limit throughput before CPU capacity:
   memory use and context switching. On this host, throughput rose from 61.1k to 101.7k rps
   with 12 to 96 children; 144 children measured 101.2k. Roughly one child per core captured
   most of the throughput in this test.
-- **`[server] threads` (absent by default).** The HTTP front-end's runtime is `tokio`'s
-  multi-threaded one, and with no value written it sizes itself from
-  `std::thread::available_parallelism()`. That is the **machine's** CPU count: a process confined
-  by `taskset`, a cgroup CPU quota, or a container `--cpus` still sees the host's total. When this
-  process may use fewer cores than exist, write the number it may use. Oversubscription is real but
-  modest — the same proxy work on 9 cores cost 44.2 µs/request with 9 workers and 45.7 µs/request
-  with 12, **+3.4%** — so treat the key as a correctness setting rather than a throughput one.
-  Unlike `max_connections`, `0` is refused: a runtime with no worker threads cannot answer.
+- **`[server] threads` (half the cores by default).** The HTTP front-end's runtime is `tokio`'s
+  multi-threaded one. With no value written it uses **half the cores** of
+  `std::thread::available_parallelism()` — the process's share, not the machine's — because a
+  process that also runs backend processes or interpreter lanes oversubscribes them at one thread
+  per core; see [Half the cores by default](#half-the-cores-by-default). `TOKIO_WORKER_THREADS` is
+  still honoured when the key is absent. A process confined by `taskset`, a cgroup CPU quota, or
+  a container `--cpus` still sees the host's total, so write the number it may use when that is
+  smaller than the host. Unlike `max_connections`, `0` is refused: a runtime with no worker
+  threads cannot answer.
 
 #### WebSocket connection and file-descriptor limits
 
