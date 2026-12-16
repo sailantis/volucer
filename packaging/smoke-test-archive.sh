@@ -35,7 +35,28 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 case "$extension" in
-    zip) unzip -q "$archive" -d "$work" ;;
+    zip)
+        # `unzip` is not on every host that has to run this: `v0.9.0` and `v0.10.0-rc.1` both died
+        # on `windows-latest` with `unzip: command not found` before the release was published.
+        # 7-Zip is the extractor `stage-archive.sh` already uses to build the zip, and the
+        # Windows-bundled bsdtar reads zip too; both live outside Git Bash's PATH.
+        if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$archive" -d "$work"
+        elif command -v 7z >/dev/null 2>&1; then
+            work_win="$work"
+            command -v cygpath >/dev/null 2>&1 && work_win="$(cygpath -w "$work")"
+            7z x -y "-o${work_win}" "$archive" >/dev/null
+        elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+            work_win="$work"
+            command -v cygpath >/dev/null 2>&1 && work_win="$(cygpath -w "$work")"
+            "/c/Program Files/7-Zip/7z.exe" x -y "-o${work_win}" "$archive" >/dev/null
+        elif [ -x /c/Windows/System32/tar.exe ]; then
+            /c/Windows/System32/tar.exe -xf "$archive" -C "$work"
+        else
+            echo "::error::no zip extractor on this host (tried unzip, 7z, Windows bsdtar)" >&2
+            exit 1
+        fi
+        ;;
     *) tar -xzf "$archive" -C "$work" ;;
 esac
 
