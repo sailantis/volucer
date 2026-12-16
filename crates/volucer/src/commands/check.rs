@@ -406,7 +406,7 @@ pub(crate) fn check(
             );
             println!(
                 "    alt-svc:          h3=\":<bound port>\"; ma={} (sent over TLS only)",
-                http3.alt_svc_max_age
+                http3.alt_svc_max_age.as_secs()
             );
         }
         None => println!("  http3:            (disabled)"),

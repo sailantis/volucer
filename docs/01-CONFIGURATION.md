@@ -922,8 +922,8 @@ no cleartext mode, so there is no equivalent of `plain`.
 |---|---|---|---|
 | `listen` | `host:port` | required | The UDP address to bind. |
 | `max_connections` | integer | `512` | Concurrent QUIC connections. |
-| `idle_timeout` | integer | `30000` | Idle timeout (RFC 9308). |
-| `alt_svc_max_age` | integer | `86400` | The `ma=` in `Alt-Svc`. |
+| `idle_timeout` | duration | `"30s"` | Idle timeout (RFC 9308). |
+| `alt_svc_max_age` | duration | `"1d"` | The `ma=` in `Alt-Svc`. |
 | `max_field_section_size` | integer | `16384` | Largest request header section, in bytes. A security setting. |
 
 `h3` must **not** appear in `[server.tls].alpn`: that list describes the TCP socket, which

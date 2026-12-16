@@ -2361,7 +2361,7 @@ impl HttpListener {
         // The `Alt-Svc` value, rendered once here rather than per response. `None` when this
         // process serves no HTTP/3, or when this *is* the HTTP/3 listener.
         //
-        // The `ma=` lifetime comes from `[server.http3].alt_svc_ma_seconds`; the port from the
+        // The `ma=` lifetime comes from `[server.http3].alt_svc_max_age`; the port from the
         // caller, because only a bound socket knows which port it got.
         let alt_svc = settings.alt_svc_port.and_then(|port| {
             let http3 = settings.tls?.config.server.http3.as_ref()?;

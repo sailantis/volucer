@@ -301,7 +301,7 @@ fn sigusr2_rolls_a_spawn_cgi_pool_without_failing_a_request() {
          \n[status]\nlisten = \"127.0.0.1:0\"\nallow = [\"workers.list\", \"workers.restart\"]\n\
          \n[backends.cgi]\nkind = \"spawn_cgi\"\nbinary = {binary:?}\nworkers = 2\n\
          \nbind_host = \"127.0.0.1\"\nbase_port = {base_port}\n\
-         \ndrain_timeout_ms = 2000\n",
+         \ndrain_timeout = \"2000ms\"\n",
         binary = php_cgi.display().to_string(),
     );
     let config_path = root.join("volucer.toml");

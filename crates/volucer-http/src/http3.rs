@@ -126,8 +126,8 @@ fn transport_config(http3: &Http3Config) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     let idle = quinn::IdleTimeout::try_from(http3.idle_timeout()).map_err(|_| HttpError::Tls {
         reason: format!(
-            "server.http3.idle_timeout_ms is {}ms, which is beyond what a QUIC varint can express",
-            http3.idle_timeout_ms
+            "server.http3.idle_timeout is {}, which is beyond what a QUIC varint can express",
+            http3.idle_timeout
         ),
     })?;
     transport.max_idle_timeout(Some(idle));

@@ -2672,7 +2672,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: an attach backend's `command` (it started a master, and that master is still the one serving; a sweep is what starts a successor)",
         "a reload does not change: [server.env] and a backend's env (the processes are already running with the old values, so a reload would leave a replacement worker on the new ones and its siblings on the old)",
         "a reload does not change: [server.tls] min_version and alpn (the rustls ServerConfig is built once)",
-        "a reload does not change: [server.http3] listen, idle_timeout_ms and max_field_section_size (the QUIC endpoint and the h3 settings are built once, so a new address, timeout or header cap is a new socket)",
+        "a reload does not change: [server.http3] listen, idle_timeout and max_field_section_size (the QUIC endpoint and the h3 settings are built once, so a new address, timeout or header cap is a new socket)",
         "a reload does not change: [server.proxy] (whose forwarded headers are believed is a statement about this deployment's topology, not about a request)",
         "a reload does not change: [server.access_log] path, format and request_id_header (SIGHUP closes and reopens the log a rotation moved, but the destination is chosen at startup)",
         "a reload does not change: [server.cache.pools], max_bytes, driver and shards (the stores are allocated once and own bytes, so replacing one would empty it — the cache *rules* and bypass tables are reloadable, and `volucer check` reports which pool each site uses)",

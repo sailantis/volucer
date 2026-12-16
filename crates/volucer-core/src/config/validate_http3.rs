@@ -110,9 +110,9 @@ impl Config {
 
         // `quinn` reads a zero idle timeout as **no timeout**, which is a connection that holds a
         // slot for ever — the opposite of what the key looks like it says.
-        if http3.idle_timeout == 0 {
+        if http3.idle_timeout.is_zero() {
             return Err(Error::Config(
-                "server.http3.idle_timeout is 0, which `quinn` reads as no idle timeout at all, \
+                "server.http3.idle_timeout is \"0s\", which `quinn` reads as no idle timeout at all, \
                  so a silent connection would hold its slot for ever; remove the key for the \
                  thirty-second default"
                     .to_string(),
@@ -121,9 +121,9 @@ impl Config {
 
         // `ma=` is a delta-seconds value in the header, so it is bounded by what a browser will
         // parse rather than by anything QUIC cares about.
-        if http3.alt_svc_max_age == 0 {
+        if http3.alt_svc_max_age.is_zero() {
             return Err(Error::Config(
-                "server.http3.alt_svc_max_age is 0, so every `Alt-Svc` would expire the moment \
+                "server.http3.alt_svc_max_age is \"0s\", so every `Alt-Svc` would expire the moment \
                  it was sent and no browser would cache the endpoint; remove the key for the \
                  one-day default"
                     .to_string(),

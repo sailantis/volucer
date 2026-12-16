@@ -249,8 +249,8 @@ listen = "0.0.0.0:443"         # UDP; the same port number as `http` is fine
 |---|---|---|---|
 | `listen` | `host:port` | required | UDP address to bind. `unix:` forms are refused. |
 | `max_connections` | integer | `512` | Concurrent QUIC connections. |
-| `idle_timeout` | integer | `30000` | Idle timeout, per RFC 9308. |
-| `alt_svc_max_age` | integer | `86400` | The `ma=` in the `Alt-Svc` header. |
+| `idle_timeout` | duration | `"30s"` | Idle timeout, per RFC 9308. |
+| `alt_svc_max_age` | duration | `"1d"` | The `ma=` in the `Alt-Svc` header. |
 | `max_field_section_size` | integer | `16384` | Largest request header section, in bytes. |
 
 **It requires a build with the `http3` feature.** Published releases and the Docker images

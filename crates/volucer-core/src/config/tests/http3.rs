@@ -87,9 +87,17 @@ mod with_listener {
             16 * 1024,
             "the header-section cap is a security setting, so its default is asserted"
         );
-        assert_eq!(http3.idle_timeout, 30_000, "RFC 9308's recommendation");
+        assert_eq!(
+            http3.idle_timeout,
+            TimeSpan::from_secs(30),
+            "RFC 9308's recommendation"
+        );
         assert_eq!(http3.max_connections, 512, "the TCP listener's own default");
-        assert_eq!(http3.alt_svc_max_age, 86_400, "one day");
+        assert_eq!(
+            http3.alt_svc_max_age,
+            TimeSpan::from_secs(86_400),
+            "one day"
+        );
     }
 
     #[test]
@@ -176,14 +184,21 @@ listen = "0.0.0.0:443"
         // One assertion per key, because each zero means something different: a limit that refuses
         // everything, a timeout that never expires, an advertisement that expires instantly, and a
         // header section that admits no header.
-        for key in [
-            "max_connections",
-            "idle_timeout_ms",
-            "alt_svc_ma_seconds",
-            "max_field_section_size",
+        //
+        // **A duration spells its zero with its unit.** Since the migration the two timeout keys are
+        // `TimeSpan`s, so `= 0` is a parse refusal about the missing unit rather than the validation
+        // this test is about — the assertion would pass for the wrong reason.
+        for (key, zero) in [
+            ("max_connections", "0"),
+            ("idle_timeout", "\"0s\""),
+            ("alt_svc_max_age", "\"0s\""),
+            ("max_field_section_size", "0"),
         ] {
-            let config = http3_config(&format!("{key} = 0\n"));
-            let message = expect_refusal(config.validate(), &format!("{key} = 0 must be refused"));
+            let config = http3_config(&format!("{key} = {zero}\n"));
+            let message = expect_refusal(
+                config.validate(),
+                &format!("{key} = {zero} must be refused"),
+            );
             assert!(
                 message.contains(&format!("server.http3.{key}")),
                 "{key}: the error must name the key: {message}"
@@ -251,8 +266,8 @@ listen = "0.0.0.0:443"
     #[test]
     fn the_alt_svc_value_names_the_bound_port_and_the_configured_lifetime() {
         let http3 = Http3Config {
-            idle_timeout: 1000,
-            alt_svc_max_age: 3600,
+            idle_timeout: TimeSpan::from_millis(1000),
+            alt_svc_max_age: TimeSpan::from_secs(3600),
             ..http3_config("").server.http3.expect("present")
         };
         assert_eq!(http3.alt_svc_value(443), "h3=\":443\"; ma=3600");

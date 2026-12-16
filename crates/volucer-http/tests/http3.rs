@@ -226,7 +226,7 @@ fn start(config: &Config, cert: &Cert) -> RunningHttp3 {
         ReloadHandles::new(registry).with_tls(resolver),
         HttpLimits {
             max_connections: 8,
-            max_body: 1024,
+            max_body_bytes: 1024,
             max_stream_bytes: 1024,
         },
         ListenerSettings {
@@ -275,7 +275,7 @@ fn start_ignoring_validation(config: &Config, cert: &Cert) -> RunningHttp3 {
         ReloadHandles::new(registry).with_tls(resolver),
         HttpLimits {
             max_connections: 8,
-            max_body: 1024,
+            max_body_bytes: 1024,
             max_stream_bytes: 1024,
         },
         ListenerSettings {
@@ -774,7 +774,7 @@ fn a_body_over_the_limit_is_refused_with_413() {
     with_runtime(async {
         let cert = Cert::new("toolarge", "a.test");
         write_file(&cert, "index.html", "x");
-        // `start` sets `max_body: 1024`.
+        // `start` sets `max_body_bytes: 1024`.
         let config = write_config(&cert, "");
         let running = start(&config, &cert);
 
@@ -872,7 +872,7 @@ plain = true
 
 [server.http3]
 listen = "127.0.0.1:8443"
-alt_svc_ma_seconds = 3600
+alt_svc_max_age = "3600s"
 "#,
             cert.dir().display()
         );
