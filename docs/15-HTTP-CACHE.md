@@ -607,10 +607,10 @@ miss; on a loopback fixture a hit measures about 9% of one, so the bound has roo
 regression it exists for — a hit that started copying a body or taking a write lock — without
 failing on a busy machine.
 
-**Origin offload is not measured here.** It depends on what an origin does per request, so it is a
-rig question, and it lives in `volucer-competition`'s hop harness as two arms: `attach-cache` and
-`upstream-cache`, each the arm it is a variant of with `[server.cache]` in front of it, so the
-comparison isolates one variable. Run them with `CACHE_ON=1`:
+**Origin offload is measured, and it is large.** It depends on what an origin does per request, so
+it is a rig question rather than a unit one, and it lives in `volucer-competition`'s hop harness as
+two arms: `attach-cache` and `upstream-cache`, each the arm it is a variant of with `[server.cache]`
+in front of it, so the comparison isolates one variable. Run them with `CACHE_ON=1`:
 
 ```bash
 CACHE_ON=1 CLIENT_SSH=root@192.168.9.139 CLIENT_TARGET_HOST=192.168.9.138 \
@@ -622,8 +622,34 @@ Both arms point at `/text`, which re-renders a constant through the framework's 
 dispatcher with no database and no I/O. That is the **cheapest** origin the harness has, so the
 saving these arms report is a floor: a real page that reads a database gains more.
 
-**A shared epoch is measured separately, because it is a correctness property rather than a
-cost.** `scripts/verify-shared-epoch.sh` starts two real `volucer serve` processes against one
+**Measured**, one 12-core host, `wrk` on the same host (so the client's own contention is charged
+to the server), 12 forked workers, three rounds with the arm order rotated:
+
+| c | `attach` | `attach-cache` | ratio | CPU/req | total cores |
+|---|---:|---:|---:|---:|---:|
+| 96 | 23,008 | 73,394 | **3.19×** | 254 µs → 47 µs | 5.84 → 3.42 |
+| 192 | 23,607 | 79,940 | **3.39×** | 253 µs → 51 µs | 5.97 → 4.09 |
+| 384 | 23,741 | 79,525 | **3.35×** | 253 µs → 58 µs | 6.01 → 4.62 |
+
+Three things that table says, and the third is the one worth acting on:
+
+- **Throughput rises about a third even though the page is the cheapest the harness has.** A
+  constant re-rendered through a router and a dispatcher per request costs 254 µs of CPU; answered
+  from memory it costs 47 µs.
+- **The cache costs less CPU per request, not more**, which is the opposite of the usual worry
+  about adding a layer. The saving is the origin it does not call: `attach-cache` reports
+  **`interp` 0.00 cores every round**, because nothing forked.
+- **The saving narrows as concurrency rises** — 5.45× less CPU at `c=96` against 4.36× at `c=384` —
+  because what is left is the front-end's own per-connection work, and the cache does not remove
+  that.
+
+`WORKERS` must suit the host. These numbers are at **12**, one per core; the same grid at
+`WORKERS=48` on the same 12 cores falls to 12,972 rps for `attach` at `c=192`, because 48 forked
+children on 12 cores is oversubscription competing with itself. The published hop table's `50` is
+for its own host, and copying it here would have measured the scheduler.
+
+**A shared epoch is measured separately**, because it is a correctness property rather than a
+cost. `scripts/verify-shared-epoch.sh` starts two real `volucer serve` processes against one
 Redis, warms both independently, purges on one, and asserts that the other stops serving the
 entry — plus a control arm with `epoch = "local"` that must keep its copy, so a build that
 broadcast every purge regardless of the setting could not pass. It needs a binary built with
@@ -638,6 +664,12 @@ could: `serve` dialled the shared epoch under an executor with no Tokio reactor,
 startup on every `epoch = "shared"` deployment, and `POST /cache/purge` never published its
 generation at all — so a purge reached exactly the instance that answered it, and said so with a
 `200`.
+
+**Running the two cache arms found a third.** `attach-cache` stamped its config and started
+volucer but never started the PHP supervisor, so the relay it named did not exist and the arm
+reported "never answered 200" instead of a number — for as long as nobody ran it. The two arms
+now share one `start_attach_supervisor`, which is the structural fix: two copies of a start-up
+sequence is how the omission happened.
 
 ### Reading the control surface
 
