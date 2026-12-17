@@ -498,16 +498,20 @@ impl Observability {
     /// the placeholder for the case [`Observability::needs_request_identity`] has already ruled out,
     /// and it is here rather than at each call site so both front-ends hand back the same shape.
     ///
-    /// Costs one `Instant::now()` and one `SystemTime::now()`, which the elapsed-time accounting
-    /// needs regardless of whether anything is recorded.
+    /// **No clock and no random is read here.** It used to call `Instant::now()`,
+    /// `SystemTime::now()` and `TraceContext::new(false)` — two clock reads and 24 random bytes per
+    /// request for a value no consumer in this configuration ever reads. The placeholder is what
+    /// costs nothing to produce, so producing it costs nothing.
     #[must_use]
     pub fn anonymous_context(&self) -> RequestContext {
+        const ZERO_TRACE_ID: [u8; 16] = [0u8; 16];
+        const ZERO_SPAN_ID: [u8; 8] = [0u8; 8];
         RequestContext {
             id: RequestId::from_bytes([0u8; 16]),
-            trace: TraceContext::new(false),
+            trace: TraceContext::from_parts(ZERO_TRACE_ID, ZERO_SPAN_ID, false),
             parent_span_id: None,
-            started_at: SystemTime::now(),
-            started: Instant::now(),
+            started_at: SystemTime::UNIX_EPOCH,
+            started: None,
         }
     }
 
@@ -576,7 +580,7 @@ impl Observability {
             trace,
             parent_span_id,
             started_at: SystemTime::now(),
-            started: Instant::now(),
+            started: Some(Instant::now()),
         }
     }
 
@@ -711,7 +715,9 @@ pub struct RequestContext {
     /// a monotonic clock, because wall-clock time jumps when NTP corrects it. Taking both here, in
     /// the one call that says "this request has begun", is what keeps them from disagreeing.
     pub started_at: SystemTime,
-    started: Instant,
+    /// `None` when an anonymous placeholder was minted: the clock is read on demand instead, so a
+    /// deployment that consumes no identity pays no `clock_gettime`.
+    started: Option<Instant>,
 }
 
 impl RequestContext {
@@ -722,7 +728,8 @@ impl RequestContext {
     /// about rounding.
     #[must_use]
     pub fn elapsed_seconds(&self) -> f64 {
-        self.started.elapsed().as_secs_f64()
+        self.started
+            .map_or(0.0, |started| started.elapsed().as_secs_f64())
     }
 }
 
@@ -889,9 +896,14 @@ impl TraceContext {
     /// the same span, which is what breaks a waterfall diagram.
     #[must_use]
     pub fn continuing(trace_id: [u8; 16], sampled: bool) -> Self {
+        Self::from_parts(trace_id, random_span_id(), sampled)
+    }
+
+    /// Assemble a trace from ids already in hand, without drawing anything.
+    pub(crate) fn from_parts(trace_id: [u8; 16], span_id: [u8; 8], sampled: bool) -> Self {
         Self {
             trace_id,
-            span_id: random_span_id(),
+            span_id,
             sampled,
         }
     }

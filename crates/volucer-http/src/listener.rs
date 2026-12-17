@@ -45,7 +45,7 @@ use hyper::header::{
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 
 use volucer_core::sites::Sites;
 use volucer_core::SiteProtocol;
@@ -1514,6 +1514,8 @@ pub(crate) struct FrontEnd {
     /// Here rather than read from the configuration at stop time, because the configuration a
     /// listener was built with is the one its drain budget was chosen from — and a reload cannot
     /// change a shutdown decision, which is the same rule the restart-only list states.
+    /// Set by whichever runtime thread logs the shutdown summary, so N threads print one line.
+    stop_reported: AtomicBool,
     shutdown_timeout: Duration,
 }
 
@@ -1557,6 +1559,7 @@ impl FrontEnd {
             alt_svc,
             connections: ConnectionRegistry::new(),
             stop: tokio_util::sync::CancellationToken::new(),
+            stop_reported: AtomicBool::new(false),
             shutdown_timeout,
         }
     }
@@ -2122,10 +2125,13 @@ pub(crate) struct LocalAddress {
 ///
 /// The runtime is deliberately *not* stored: it is moved onto the listener's
 /// thread and dropped there, which is what the runtime requires. The handle kept
-/// here is the shutdown flag and the thread, which is all a caller needs.
+/// here is the shutdown flag and the threads, which is all a caller needs.
 pub struct RunningHttp {
     shutdown: HttpShutdown,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// One join handle per runtime thread. `serve` runs one per `threads` when the listener can
+    /// give each its own `SO_REUSEPORT` socket (see [`RunningHttp::start_with_tls`]), and one
+    /// multi-threaded runtime otherwise.
+    threads: Vec<std::thread::JoinHandle<()>>,
     /// The bound TCP address, or `None` for a unix socket.
     address: Option<SocketAddr>,
     /// The endpoint as configured, which is what a unix socket has in place of an address.
@@ -2174,6 +2180,40 @@ impl RunningHttp {
         limits: HttpLimits,
         settings: ListenerSettings<'_>,
     ) -> Result<Self> {
+        // **On unix, with a thread count `tokio` would have run as a multi-threaded pool, the
+        // front-end runs one single-threaded runtime per thread, each with its own `SO_REUSEPORT`
+        // socket bound to the same address.**
+        //
+        // This is the architecture fix for the two measured costs of the multi-threaded runtime:
+        // every request's client task and its pooled upstream connection task could be scheduled
+        // on different worker threads, and the wake between them is a futex each way (four per
+        // request at c=128); and the timers both tasks use share one driver whose handle lock
+        // contended. On a current-thread runtime every task and its I/O live on the same thread,
+        // so neither wake crosses a thread, and `threads` threads still write to `threads` sockets
+        // in parallel — the same shape nginx's worker processes have.
+        //
+        // `threads` is read from the settings; `None` (the default, and `TOKIO_WORKER_THREADS`'s
+        // path) keeps the single multi-threaded runtime `tokio` sizes itself, and a unix-socket
+        // listener cannot share one path across sockets, so it keeps that shape too.
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "solaris",
+                target_os = "illumos",
+                target_os = "cygwin",
+                target_os = "nuttx"
+            ))
+        ))]
+        if let Some(threads) = settings.threads.filter(|threads| *threads > 1) {
+            if let Ok(volucer_core::config::Listener::Tcp(bound)) =
+                volucer_core::config::parse_listener(address)
+            {
+                return Self::start_one_runtime_per_thread(
+                    address, bound, dispatcher, handles, limits, settings, threads,
+                );
+            }
+        }
+
         // **`worker_threads` is set only when the deployment asked.** Passing it unconditionally
         // would replace `tokio`'s own `available_parallelism()` default with a number this crate
         // chose, and the two agree only on a machine with no cgroup quota and no affinity mask —
@@ -2208,8 +2248,86 @@ impl RunningHttp {
 
         Ok(RunningHttp {
             shutdown,
-            thread: Some(thread),
+            threads: vec![thread],
             address: bound,
+            configured,
+            stats,
+            reload,
+        })
+    }
+
+    /// One single-threaded runtime per thread, each accepting on its own `SO_REUSEPORT` socket.
+    ///
+    /// The front-end — stats, connection registry, shutdown flag, reloadable state — is built
+    /// **once**, by the first listener, and every other socket shares it through an `Arc`, so
+    /// `max_connections`, the drain and the statistics are process-wide exactly as they were on
+    /// one runtime.
+    ///
+    /// Every socket is bound inside the runtime that will poll it: a `tokio` listener's
+    /// registration belongs to the runtime that created it.
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx"
+        ))
+    ))]
+    fn start_one_runtime_per_thread(
+        address: &str,
+        bound: SocketAddr,
+        dispatcher: Arc<Dispatcher>,
+        handles: ReloadHandles,
+        limits: HttpLimits,
+        settings: ListenerSettings<'_>,
+        threads: usize,
+    ) -> Result<Self> {
+        let build = || -> Result<tokio::runtime::Runtime> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(HttpError::Runtime)
+        };
+
+        let first_runtime = build()?;
+        // The first socket is bound with `SO_REUSEPORT` too, so the later sockets can join it on
+        // the same address. With port 0 the kernel picks the port here and the others join that
+        // one.
+        let first = first_runtime.block_on(HttpListener::bind_with_resolver_reuse(
+            address, dispatcher, handles, limits, settings, true,
+        ))?;
+        let configured = first.configured_address().to_string();
+        let bound = first.local_addr().unwrap_or(bound);
+        let shutdown = first.shutdown_handle();
+        let stats = first.stats();
+        let reload = first.reload_handle();
+
+        let mut runtimes: Vec<(tokio::runtime::Runtime, HttpListener)> =
+            Vec::with_capacity(threads);
+        runtimes.push((first_runtime, first));
+        for _ in 1..threads {
+            let runtime = build()?;
+            // Shares the first listener's `FrontEnd`; only the socket is new.
+            let listener = runtime.block_on(runtimes[0].1.additional_reuse_socket(bound))?;
+            runtimes.push((runtime, listener));
+        }
+
+        let mut spawned = Vec::with_capacity(threads);
+        for (runtime, listener) in runtimes {
+            spawned.push(std::thread::spawn(move || {
+                // A current-thread runtime is entered by `block_on` for its whole life; every task
+                // spawned by the listener runs on this thread.
+                if let Err(err) = runtime.block_on(listener.run()) {
+                    tracing::warn!(%err, "http listener stopped with an error");
+                }
+            }));
+        }
+
+        Ok(RunningHttp {
+            shutdown,
+            threads: spawned,
+            address: Some(bound),
             configured,
             stats,
             reload,
@@ -2252,7 +2370,7 @@ impl RunningHttp {
 
     fn stop_inner(&mut self) {
         self.shutdown.shutdown();
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -2352,6 +2470,22 @@ impl HttpListener {
         limits: HttpLimits,
         settings: ListenerSettings<'_>,
     ) -> Result<Self> {
+        Self::bind_with_resolver_reuse(address, dispatcher, handles, limits, settings, false).await
+    }
+
+    /// [`HttpListener::bind_with_resolver`], optionally binding its socket with `SO_REUSEPORT` so
+    /// sibling listeners can share the address — one per single-threaded runtime.
+    ///
+    /// `reuse_port` is only meaningful on unix; on other platforms it is ignored, and the socket is
+    /// bound exactly as `bind_with_resolver` binds it.
+    pub(crate) async fn bind_with_resolver_reuse(
+        address: &str,
+        dispatcher: Arc<Dispatcher>,
+        handles: ReloadHandles,
+        limits: HttpLimits,
+        settings: ListenerSettings<'_>,
+        reuse_port: bool,
+    ) -> Result<Self> {
         // The redirect *target* comes from the listener's own settings, so a plaintext listener in
         // a split :80/:443 deployment can name the `https` port with no TLS of its own — which is
         // exactly why this is separate from `tls` rather than derived from it.
@@ -2434,7 +2568,7 @@ impl HttpListener {
             }
         };
 
-        let listener = bind_listener(address).await?;
+        let listener = bind_listener_with(address, reuse_port).await?;
         // The bound port, which matters when port 0 was requested. The port is needed here rather
         // than by the caller because only the listener knows what it got, and it is `None` for a
         // unix socket — which has no port to report and must not be given one to report.
@@ -2534,6 +2668,33 @@ impl HttpListener {
             )),
             tls: acceptor,
             accept_plain,
+        })
+    }
+
+    /// A second listener socket for the same front-end, for another single-threaded runtime.
+    ///
+    /// Binds `bound` with `SO_REUSEPORT` and shares everything else — the `FrontEnd` (stats,
+    /// connection registry, stop token, reloadable state), the TLS acceptor — so the two accept
+    /// loops are one server. The new listener is deliberately **not** registered with the reload
+    /// registry: the front-end is the same `Arc`, so a reload reaches both through the one
+    /// registration the first listener made.
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx"
+        ))
+    ))]
+    pub(crate) async fn additional_reuse_socket(&self, bound: SocketAddr) -> Result<Self> {
+        let listener = bind_reuse_socket(&self.address, bound).await?;
+        Ok(HttpListener {
+            address: self.address.clone(),
+            listener,
+            front_end: Arc::clone(&self.front_end),
+            tls: self.tls.clone(),
+            accept_plain: self.accept_plain,
         })
     }
 
@@ -2707,28 +2868,27 @@ impl HttpListener {
             }
         }
 
-        // **Accepting has stopped; the requests that were already running have not.**
-        //
-        // This is the half that was missing: leaving the loop above used to *return*, which dropped
-        // the runtime on the listener thread, which cancelled every spawned connection task — a
-        // stop truncated whatever was in flight, including a response half-written. The drain below
-        // asks each connection to finish its current request, then waits for them, then reports.
+        // **Every runtime thread drains its own tasks, and one of them reports.** A per-thread
+        // runtime must stay inside `block_on` until its own connections have finished, so each
+        // thread waits here; the counters and the stop token are shared, so the cancels are
+        // idempotent and the wait is on the same total. Only the `info!` line is elected, so N
+        // threads print one shutdown summary.
         drain_connections(&front_end).await;
-
-        // **The socket file goes last**, after the drain has finished. A path removed while the
-        // socket is still answering would leave it reachable by the descriptors already open to it
-        // and by nothing else, so a client that had not yet connected would find nothing there
-        // while this process was still serving. TCP listeners have nothing to remove.
         listener.unlink();
-
-        let (connections, requests, rejected, failed) = front_end.stats.snapshot();
-        tracing::info!(
-            connections,
-            requests,
-            rejected,
-            failed,
-            "http listener stopped"
-        );
+        if front_end
+            .stop_reported
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let (connections, requests, rejected, failed) = front_end.stats.snapshot();
+            tracing::info!(
+                connections,
+                requests,
+                rejected,
+                failed,
+                "http listener stopped"
+            );
+        }
         Ok(())
     }
 }
@@ -3034,13 +3194,17 @@ impl tokio::io::AsyncWrite for Accepted {
 /// TLS and HTTP/3 refuse `unix:` before this is reached, in `Config::validate`: neither has a
 /// meaningful unix-socket story here, and refusing in the configuration is what keeps `volucer check`
 /// honest.
-async fn bind_listener(address: &str) -> Result<BoundListener> {
+/// Bind the listener, with `SO_REUSEPORT` when asked and when the platform has it.
+async fn bind_listener_with(address: &str, reuse_port: bool) -> Result<BoundListener> {
     let parsed =
         volucer_core::config::parse_listener(address).map_err(|reason| HttpError::Bind {
             address: address.to_string(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
         })?;
     match parsed {
+        volucer_core::config::Listener::Tcp(socket) if reuse_port => {
+            bind_tcp_reuse(address, socket).await
+        }
         volucer_core::config::Listener::Tcp(socket) => tokio::net::TcpListener::bind(socket)
             .await
             .map(BoundListener::Tcp)
@@ -3052,6 +3216,51 @@ async fn bind_listener(address: &str) -> Result<BoundListener> {
     }
 }
 
+/// Bind one TCP socket with `SO_REUSEPORT` set before `bind`, so several listeners in one process
+/// can accept on the same address.
+///
+/// `set_reuseport` is only available on unix platforms that have the option; elsewhere this is
+/// the plain bind (and the caller's multi-runtime path is compiled out).
+async fn bind_tcp_reuse(address: &str, socket: SocketAddr) -> Result<BoundListener> {
+    let bind_err = |source: std::io::Error| HttpError::Bind {
+        address: address.to_string(),
+        source,
+    };
+    let tcp = if socket.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()
+    } else {
+        tokio::net::TcpSocket::new_v6()
+    }
+    .map_err(bind_err)?;
+    tcp.set_reuseaddr(true).map_err(bind_err)?;
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx"
+        ))
+    ))]
+    tcp.set_reuseport(true).map_err(bind_err)?;
+    tcp.bind(socket).map_err(bind_err)?;
+    tcp.listen(1024).map(BoundListener::Tcp).map_err(bind_err)
+}
+
+/// [`bind_tcp_reuse`] for an address already resolved to a socket — used by the additional
+/// listeners that join the first one on the same port.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "cygwin",
+        target_os = "nuttx"
+    ))
+))]
+async fn bind_reuse_socket(address: &str, socket: SocketAddr) -> Result<BoundListener> {
+    bind_tcp_reuse(address, socket).await
+}
 #[cfg(unix)]
 async fn bind_unix_listener(address: &str, path: &std::path::Path) -> Result<BoundListener> {
     match std::fs::remove_file(path) {
@@ -3192,6 +3401,14 @@ where
         }
     });
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    // **The date is written by volucer, not by hyper.** `hyper` calls `T::update_date()` on every
+    // poll of the connection future, and its implementation reads `SystemTime::now()` each time —
+    // six or so clock reads per request on a machine where a clock read lands in the kernel.
+    // `auto_date_header(false)` stops hyper *writing* the header but not that unconditional
+    // `update_date()` call (2% of this front-end's CPU in perf), so the header is written by
+    // `handle_over` from a value refreshed once a second.
+    builder.http1().auto_date_header(false);
+    builder.http2().auto_date_header(false);
     // A connection that sends a partial request and stops must not hold a slot
     // for ever. This is the timeout `hyper` offers for HTTP/1; a fully idle
     // keep-alive connection is bounded by `max_connections` instead, because
@@ -3203,7 +3420,7 @@ where
     // makes the timeout real.
     builder
         .http1()
-        .timer(TokioTimer::new())
+        .timer(volucer_upstream::fast_timer::timer())
         .keep_alive(true)
         .header_read_timeout(Some(KEEPALIVE_TIMEOUT));
 
@@ -3372,14 +3589,12 @@ async fn handle_over(
     // always resolves a caller's id and trace — so the decision to skip it lives here, where the
     // consumers are known.
     let identity = front_end.observe.needs_request_identity();
-    let context = if identity {
+    let context = identity.then(|| {
         front_end.observe.begin(
             || header_str(request.headers(), volucer_observe::REQUEST_ID_HEADER),
             || header_str(request.headers(), volucer_observe::TRACEPARENT_HEADER),
         )
-    } else {
-        front_end.observe.anonymous_context()
-    };
+    });
     // The request parts are needed for the record afterwards, so they are taken now rather than
     // inside `prepare`: consuming the request there would leave nothing to log.
     //
@@ -3428,10 +3643,10 @@ async fn handle_over(
         &mut hsts,
         &cache_report,
         &mut resolved_error_pages,
-        // The request's identity, taken in `handle` before anything could fail. Passed rather than
-        // recomputed: a second `begin` would mint a second span id, and the header a backend
-        // received would then name a span no exported span carries.
-        &context,
+        // The request's identity, taken in `handle` before anything could fail. `None` when
+        // observability consumes none, so the path costs no clock read, no random and no header
+        // scan; every reader below is already behind a guard that implies `Some`.
+        context.as_ref(),
         // **Cloned, because the tunnel test below needs the original.** `OnUpgrade` is a cheap
         // handle over a shared oneshot rather than the connection itself, so this is a refcount
         // bump: the first holder to await it consumes the resolution and any later poll sees the
@@ -3491,7 +3706,7 @@ async fn handle_over(
     // Gated on the same condition `begin` used to skip minting: a deployment with no id header gets
     // an all-zero placeholder id from `begin`, and rendering 32 hex characters per request to echo
     // a header nobody configured is the kind of cost that only shows up in a benchmark.
-    if let Some(name) = front_end.observe.id_header() {
+    if let (Some(name), Some(context)) = (front_end.observe.id_header(), context.as_ref()) {
         if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
             let rendered = context.id.as_str();
             if let Ok(value) = HeaderValue::from_str(rendered.as_ref()) {
@@ -3568,9 +3783,12 @@ async fn handle_over(
     // The path is logged, not the query: a query string is unbounded and often a secret, and this is
     // a *trace* attribute that a backend indexes.
     if front_end.observe.has_spans() {
-        if let Some(path) = target.as_deref().and_then(|t| t.split('?').next()) {
+        if let (Some(path), Some(context)) = (
+            target.as_deref().and_then(|t| t.split('?').next()),
+            context.as_ref(),
+        ) {
             front_end.observe.record_server_span(
-                &context,
+                context,
                 context.started_at,
                 std::time::SystemTime::now(),
                 volucer_observe::ServerSpanAttributes {
@@ -3604,6 +3822,7 @@ async fn handle_over(
         if front_end.observe.is_enabled() {
             // Rendered inside the guard: the hex form is an allocation, and a deployment with
             // tracing but no access log must not pay for one it discards.
+            let context = context.as_ref().expect("an access log implies an identity");
             let id = context.id.as_str();
             let trace_id = context.trace.trace_id_hex();
             front_end
@@ -3625,6 +3844,16 @@ async fn handle_over(
                     trace_id: Some(&trace_id),
                 });
         }
+    }
+    // **`Date`, when the answer does not already carry one.** `hyper` would have added it — it is
+    // required of an origin server by RFC 9110 §6.6.1 — but its implementation reads
+    // `SystemTime::now()` on *every poll* of the connection future, which on this host is a kernel
+    // clock read several times per request. `serve_connection` disables that and this writes the
+    // same header from a value refreshed once a second.
+    if !response.headers().contains_key(hyper::header::DATE) {
+        response
+            .headers_mut()
+            .insert(hyper::header::DATE, crate::date::current());
     }
     response
 }
@@ -3716,7 +3945,9 @@ pub(crate) fn request_host<'a>(
     headers: &'a hyper::HeaderMap,
     uri: &'a hyper::Uri,
 ) -> Option<&'a str> {
-    header_str(headers, "host")
+    headers
+        .get(hyper::header::HOST)
+        .and_then(|value| value.to_str().ok())
         .or_else(|| uri.authority().map(hyper::http::uri::Authority::as_str))
         // An empty `Host` means "no name", not a site called "". `resolve_request` treats the two
         // the same, but `split_host` would otherwise hand the backend an empty `SERVER_NAME`.
@@ -3842,18 +4073,24 @@ async fn prepare(
     // site configured — from the same snapshot the site came from. `None` because a failure before
     // resolution — a refused body, a bad request — belongs to no site and takes the default's pages.
     resolved_error_pages: &mut Option<(Arc<Reloaded>, String)>,
-    context: &volucer_observe::RequestContext,
+    // `None` when observability consumes no identity — see `handle_over`. Every reader is guarded
+    // by `needs_request_identity`, so the absent case is the one that reads nothing.
+    context: Option<&volucer_observe::RequestContext>,
     // The client's half of a protocol switch, when this connection offered one.
     upgrade: Option<OnUpgrade>,
     // Whether this request arrived on HTTP/3, where a switch has no client half to hand over.
     on_http3: bool,
 ) -> Result<Response<ResponseBody>> {
     let (parts, body) = request.into_parts();
-    // The peer address as the CGI environment and the origin header write it. `None` on a socket with
-    // no peer, and it stays absent all the way down rather than becoming an empty string: an
-    // application reading `REMOTE_ADDR` should see that there is no address, and `""` is a value it
-    // might parse into something.
-    let remote_addr = resolved_peer.map(|address| address.to_string());
+    // **The formatted address is deferred.** The origin path needs the `IpAddr` itself and formats
+    // it itself, so building a `String` here and parsing it back was two avoidable allocations per
+    // request; only the CGI and WebSocket paths read a string, and they take one from here.
+    let remote_addr = std::sync::OnceLock::new();
+    let remote_addr = || -> Option<&str> {
+        remote_addr
+            .get_or_init(|| resolved_peer.map(|address| address.to_string()))
+            .as_deref()
+    };
 
     // **The access list is the first thing consulted, above even the rate limit.** Both exist to
     // stop a request costing something, but they answer different questions and the difference
@@ -4210,7 +4447,7 @@ async fn prepare(
             websocket,
             &site.name,
             parts,
-            remote_addr.as_deref(),
+            remote_addr(),
             SwitchTransport {
                 upgrade,
                 extended_connect,
@@ -4240,12 +4477,17 @@ async fn prepare(
     // A gRPC call leaves this function twice as often as a plain request does, so the one answer is
     // decided here rather than at each of them.
     let is_grpc = volucer_upstream::is_grpc(&parts.headers);
+    // The request's `PathAndQuery` is cloned for the URI, so an unchanged client path never goes
+    // through a string parse; a rewritten target (`strip_prefix`) still does, because it was
+    // edited here and a malformed rewrite is a backend failure rather than a client's fault.
+    let original_path = parts.uri.path_and_query().cloned();
 
     // The header this server wants the backend to treat as its parent, or `None` when
     // `[server].trace_context` says not to write one. Computed here — before either request path
     // starts — and from the same `context` the span and the log use, so the exported span id and
     // the id a backend was told are necessarily the same string.
-    let outbound_traceparent = front_end.observe.outbound_traceparent(context);
+    let outbound_traceparent =
+        context.and_then(|context| front_end.observe.outbound_traceparent(context));
 
     // The one branch between the two request paths, and it is here rather than inside the
     // dispatcher on purpose: every other backend is a blocking process on a pipe, so making the
@@ -4260,16 +4502,19 @@ async fn prepare(
         // from the request, but storability depends on the status and the headers. An unknown-length answer was
         // never a candidate — `CacheFill::store` checks the size hint and returns a relayed body untouched.
         //
-        // The request headers are cloned before `parts` moves into `upstream`, which is one map clone on a path
-        // that already copies the body.
-        let cache_headers = parts.headers.clone();
+        // Cloned only when there is a fill to store into — the common deployment has no cache
+        // configured, and an unconditional clone was a map allocation and a refcount per header on
+        // every request for a value that was then dropped unused.
+        let cache_headers = cache_fill.is_some().then(|| parts.headers.clone());
         let response = upstream(
             front_end,
             &backend,
             parts,
             body,
-            remote_addr.as_deref(),
+            resolved_peer,
             cleartext,
+            is_grpc,
+            original_path,
             outbound_traceparent,
             strip_prefix,
             site_compression,
@@ -4279,7 +4524,8 @@ async fn prepare(
         return match (response, cache_fill) {
             (Ok(response), Some(fill)) => {
                 let status = status_u16(&response);
-                Ok(fill.store(response, status, &cache_headers).await)
+                let headers = cache_headers.as_ref().expect("a fill implies a clone");
+                Ok(fill.store(response, status, headers).await)
             }
             // **The origin could not be reached at all.** RFC 5861 §4's other half: `stale-if-error` covers a
             // connection failure as well as a `5xx`, and this is where that arrives — before any response exists,
@@ -4481,7 +4727,7 @@ async fn prepare(
                 &routing,
                 &routes,
                 front_end.server_port,
-                remote_addr.as_deref(),
+                remote_addr(),
                 outbound_traceparent.as_deref(),
                 &front_end,
                 skips_stat,
@@ -4499,7 +4745,7 @@ async fn prepare(
             // upload-sized allocation and copy on every POST that reaches the blocking preparation
             // path.
             let prepare_body = body;
-            let prepare_remote = remote_addr.clone();
+            let prepare_remote = remote_addr().map(str::to_owned);
             let prepare_traceparent = outbound_traceparent.clone();
             let prepare_strip = strip_prefix.clone();
             tokio::task::spawn_blocking(move || {
@@ -4584,6 +4830,9 @@ async fn prepare(
 
     let blocking =
         tokio::task::spawn_blocking(move || -> std::result::Result<_, BackendFailure> {
+            // Formatted here, inside the blocking path, for the same reason the awaited one is
+            // deferred: only the CGI environment reads a string.
+            let remote_addr = resolved_peer.map(|address| address.to_string());
             let mut cgi_request = if streaming_dispatch {
                 // The body is on the channel, so the frame carries only the client's own declared
                 //length. `None` for a chunked upload, which then has no `CONTENT_LENGTH` — the
@@ -4927,8 +5176,15 @@ async fn upstream(
     backend: &str,
     parts: hyper::http::request::Parts,
     body: Payload,
-    remote_addr: Option<&str>,
+    // The peer's address as an `IpAddr`, not the formatted string the CGI path wants: formatting
+    // it and parsing it back was an allocation plus a parse per request for a value that is only
+    // ever formatted into `X-Forwarded-For`.
+    peer: Option<std::net::IpAddr>,
     cleartext: bool,
+    is_grpc: bool,
+    // The client's path and query, already parsed; `None` only when the request's URI had none, in
+    // which case the origin-form target is `/`.
+    original_path: Option<hyper::http::uri::PathAndQuery>,
     outbound_traceparent: Option<String>,
     strip_prefix: Option<String>,
     compression: &volucer_core::config::CompressionSetting,
@@ -4940,22 +5196,24 @@ async fn upstream(
     // prefix — see `prepare` — so this is the client's path or the rewritten one, never both. The
     // parse is of the *rewritten* string, because an origin receiving a malformed target is a
     // backend failure rather than a client's fault once we have edited it.
-    let target = strip_prefix.as_deref().unwrap_or_else(|| {
-        parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/")
-    });
-    let uri = target
-        .parse::<hyper::Uri>()
-        .map_err(|err| HttpError::BadRequest(format!("the request path is not a URI: {err}")))?;
+    let uri = match strip_prefix.as_deref() {
+        // **A rewritten target is parsed**, because this server edited it: a malformed rewrite is a
+        // backend failure rather than a client's fault.
+        Some(target) => target.parse::<hyper::Uri>().map_err(|err| {
+            HttpError::BadRequest(format!("the request path is not a URI: {err}"))
+        })?,
+        // **The client's own path is not re-parsed.** It is already a validated `PathAndQuery`, and
+        // `Uri::from` moves it into an origin-form URI without the string scan `parse()` did on
+        // every request. `/` when the request carried no path at all.
+        None => hyper::Uri::from(
+            original_path.unwrap_or_else(|| hyper::http::uri::PathAndQuery::from_static("/")),
+        ),
+    };
 
     // The listener carries the peer's *address* — an IP with no port, and the port of an incoming
     // connection is not part of what this header carries anyway. `None` on a unix socket, where
     // there is no client address to forward: an origin told `X-Forwarded-For: ` with an empty value
     // would resolve the client as the empty string, which is worse than being told nothing.
-    let peer = remote_addr.and_then(|addr| addr.parse::<std::net::IpAddr>().ok());
     // **Taken before the header map moves into the request**, because the answer may be compressed
     // and the choice of encoding is the client's. A `HeaderValue` clone rather than a `&str`,
     // because the map it borrows from is handed to the origin below: `HeaderValue` is refcounted, so
@@ -4983,22 +5241,23 @@ async fn upstream(
     // can — `prepare_request` forwards a client's `X-Volucer-Rpc-Token` verbatim — so an origin that
     // trusted the header would trust whatever a public caller sent. Stripped before the injection,
     // so what arrives is either this server's value or nothing at all.
-    for name in ["x-volucer-rpc", "x-volucer-rpc-token"] {
-        request_headers.remove(name);
-    }
+    const RPC_ENDPOINT_HEADER: hyper::header::HeaderName =
+        hyper::header::HeaderName::from_static("x-volucer-rpc");
+    const RPC_TOKEN_HEADER: hyper::header::HeaderName =
+        hyper::header::HeaderName::from_static("x-volucer-rpc-token");
+    request_headers.remove(&RPC_ENDPOINT_HEADER);
+    request_headers.remove(&RPC_TOKEN_HEADER);
     // Set before `prepare_request` filters the map, for the reason the traceparent above is.
     for (name, value) in front_end.dispatcher.rpc_params(backend) {
         let name = match name {
-            volucer_core::config::RPC_ENDPOINT_PARAM => "x-volucer-rpc",
-            volucer_core::config::RPC_TOKEN_PARAM => "x-volucer-rpc-token",
+            volucer_core::config::RPC_ENDPOINT_PARAM => &RPC_ENDPOINT_HEADER,
+            volucer_core::config::RPC_TOKEN_PARAM => &RPC_TOKEN_HEADER,
             // Unreachable: `rpc_params` returns exactly those two. Skipped rather than panicked,
             // because a header name this match does not know is not a reason to fail a request.
             _ => continue,
         };
-        if let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
-            if let Ok(value) = hyper::header::HeaderValue::from_str(&value) {
-                request_headers.insert(name, value);
-            }
+        if let Ok(value) = hyper::header::HeaderValue::from_str(&value) {
+            request_headers.insert(name, value);
         }
     }
     let request = volucer_upstream::prepare_request(
@@ -5037,12 +5296,10 @@ async fn upstream(
     // in the trailers, never an HTTP error status. See `grpc_failure`.
     //
     // **The one `is_grpc` on this path, and its answer is reused for the response leg.** It is a
-    // `content-type` scan, and it was previously performed twice — once here and once after the
-    // origin answered — for the same request, which had not changed. A gRPC call's media type is a
-    // property of the message, not of the hop, and `translate_response` does not alter
-    // `content-type`, so the answer taken here holds below. The `Err` arm needs it *before* an
-    // origin exists, which is why it is taken here rather than from the answer.
-    let is_grpc = volucer_upstream::is_grpc(&request.headers);
+    // `content-type` scan, and it was previously performed twice on this path — once in `prepare`
+    // and once here — for the same request, which had not changed. `prepare_request` does not
+    // alter `content-type`, so the answer `prepare` took still holds here; it is passed in rather
+    // than recomputed.
 
     let answer = match front_end
         .dispatcher

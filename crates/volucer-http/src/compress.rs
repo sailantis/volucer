@@ -102,19 +102,27 @@ impl From<&volucer_core::config::CompressionSetting> for Settings {
     /// produce brotli.
     fn from(setting: &volucer_core::config::CompressionSetting) -> Self {
         let mut encodings = [None, None];
-        let mut slot = 0;
-        for name in &setting.encodings {
-            if slot == encodings.len() {
-                break;
-            }
-            let encoding = match name.to_ascii_lowercase().as_str() {
-                "gzip" => Some(Encoding::Gzip),
-                "zstd" => Some(Encoding::Zstd),
-                _ => None,
-            };
-            if let Some(encoding) = encoding {
-                encodings[slot] = Some(encoding);
-                slot += 1;
+        // **A disabled deployment allocates nothing here.** This runs on every upstream request,
+        // and `to_ascii_lowercase` was a `String` per configured encoding for a decision that
+        // `compress_upstream` then discarded on its first line. The comparison is the same byte-wise
+        // case-insensitive one, without the allocation.
+        if setting.enabled {
+            let mut slot = 0;
+            for name in &setting.encodings {
+                if slot == encodings.len() {
+                    break;
+                }
+                let encoding = if name.eq_ignore_ascii_case("gzip") {
+                    Some(Encoding::Gzip)
+                } else if name.eq_ignore_ascii_case("zstd") {
+                    Some(Encoding::Zstd)
+                } else {
+                    None
+                };
+                if let Some(encoding) = encoding {
+                    encodings[slot] = Some(encoding);
+                    slot += 1;
+                }
             }
         }
 

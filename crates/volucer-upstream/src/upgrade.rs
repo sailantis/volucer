@@ -41,10 +41,13 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, UPGRADE};
 /// header without naming it in `Connection` — RFC 9110 §7.8 makes the `Connection` token
 /// mandatory, so such a request is malformed rather than an upgrade.
 pub fn requested_upgrade(headers: &HeaderMap) -> Option<&str> {
+    // **`Upgrade` first.** Both headers are required, so the order is free — and a request with no
+    // `Upgrade` (every ordinary request, including all of wrk's) then pays one map lookup instead
+    // of a scan of every `Connection` value's comma-separated tokens.
+    let value = headers.get(UPGRADE)?.to_str().ok()?;
     if !connection_names_upgrade(headers) {
         return None;
     }
-    let value = headers.get(UPGRADE)?.to_str().ok()?;
     // A comma-separated preference list is legal. The first token is what a client will accept if
     // the origin agrees to any of them, which is the only one this hop can express: the switch is
     // to one protocol.

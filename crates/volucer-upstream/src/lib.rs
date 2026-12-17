@@ -29,6 +29,7 @@
 
 pub mod client;
 pub mod error;
+pub mod fast_timer;
 pub mod idle_body;
 pub mod origin;
 pub mod translate;

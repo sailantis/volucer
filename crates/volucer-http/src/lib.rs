@@ -51,6 +51,7 @@
 
 mod cache_path;
 pub mod compress;
+mod date;
 pub mod error;
 #[cfg(feature = "http3")]
 pub mod http3;

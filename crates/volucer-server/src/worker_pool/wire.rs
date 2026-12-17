@@ -1431,11 +1431,18 @@ impl AsyncExchange {
         F: std::future::Future,
     {
         match tokio::runtime::Handle::try_current() {
-            // Inside a runtime: yield this thread's slot to it while waiting, or its other tasks on
-            // this thread would be starved for the whole exchange.
-            Ok(_) => tokio::task::block_in_place(|| self.handle.block_on(work)),
-            // Outside: nothing to yield, and nothing to starve.
-            Err(_) => self.handle.block_on(work),
+            // Inside a **multi-threaded** runtime: yield this thread's slot to it while waiting,
+            // or its other tasks on this thread would be starved for the whole exchange.
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.handle.block_on(work))
+            }
+            // A **current-thread** runtime cannot `block_in_place` — it panics with "can call
+            // blocking only when running on the multi-threaded runtime". This path is reached from
+            // that runtime's blocking pool (the front-end's `spawn_blocking` preparation and
+            // dispatch), where a separate runtime context is not entered, so the pool's own
+            // `block_on` is legal; and because the pool thread is not the runtime's only thread,
+            // parking it starves nothing.
+            Ok(_) | Err(_) => self.handle.block_on(work),
         }
     }
 

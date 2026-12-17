@@ -19,7 +19,41 @@
 //! header. A test asserting the original case on the request leg would be a test that cannot pass,
 //! which is worse than not having one.
 
-use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, HOST};
+/// Format a peer address straight into a `HeaderValue`, without a heap `String` in between.
+///
+/// `peer.to_string()` followed by `HeaderValue::from_str` was, in perf, 0.8% of the front-end's
+/// CPU on this path — mostly `core::fmt::write` and the display formatting of an `Ipv4Addr`, plus
+/// an allocation and a copy. IPv6 needs at most 45 characters and IPv4 at most 15, so a fixed
+/// stack buffer covers every address.
+fn format_peer(peer: std::net::IpAddr) -> hyper::header::HeaderValue {
+    use std::fmt::Write as _;
+
+    struct StackString {
+        buf: [u8; 64],
+        len: usize,
+    }
+    impl std::fmt::Write for StackString {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() > self.buf.len() {
+                return Err(std::fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        }
+    }
+
+    let mut rendered = StackString {
+        buf: [0; 64],
+        len: 0,
+    };
+    // Writing to an in-memory string cannot fail.
+    let _ = write!(&mut rendered, "{peer}");
+    hyper::header::HeaderValue::from_bytes(&rendered.buf[..rendered.len])
+        .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("0.0.0.0"))
+}
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST};
 use hyper::{Method, Uri, Version};
 
 use crate::client::{connection_named, UpstreamRequest, UpstreamResponse};
@@ -38,21 +72,31 @@ use crate::client::{connection_named, UpstreamRequest, UpstreamResponse};
 /// can read the trailers a gRPC reply ends with. Every gRPC-aware proxy therefore guarantees it —
 /// see [`prepare_request`] for exactly what volucer does with it, which is to *construct* it rather
 /// than to forward whatever arrived.
-const NEVER_FORWARDED: [&str; 10] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "expect",
+/// The same list as `HeaderName`s, for maps that hold them.
+///
+/// **Parsed once, at compile time.** `remove("x-forwarded-for")` or `remove(name)` on a string
+/// parses the name on every lookup — a `StandardHeader::from_bytes` scan and a hash — and this
+/// list is removed from every request and every response. `HeaderName::from_static` is `const` in
+/// `http` 1.5, so the names cost nothing to build and a `remove(&name)` is a direct hash.
+static NEVER_FORWARDED: [HeaderName; 10] = [
+    HeaderName::from_static("connection"),
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    HeaderName::from_static("proxy-authenticate"),
+    HeaderName::from_static("proxy-authorization"),
+    HeaderName::from_static("te"),
+    HeaderName::from_static("trailer"),
+    HeaderName::from_static("transfer-encoding"),
+    HeaderName::from_static("upgrade"),
+    HeaderName::from_static("expect"),
 ];
 
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+
 fn never_forwarded(name: &HeaderName) -> bool {
-    is_never_forwarded(name.as_str())
+    NEVER_FORWARDED.iter().any(|candidate| candidate == name)
 }
 
 /// [`never_forwarded`] for a name that has not been parsed into a [`HeaderName`] yet.
@@ -63,7 +107,7 @@ fn never_forwarded(name: &HeaderName) -> bool {
 pub fn is_never_forwarded(name: &str) -> bool {
     NEVER_FORWARDED
         .iter()
-        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        .any(|candidate| name.eq_ignore_ascii_case(candidate.as_str()))
 }
 
 /// Whether this request is a gRPC call.///
@@ -225,19 +269,30 @@ pub fn prepare_request<B>(
     // carries exist nowhere but in this one message's `Connection` header. It is normally empty —
     // `Connection: keep-alive` names a directive, not a header, and is skipped by
     // [`connection_named`] — so the usual cost is one `Vec` that is never allocated into.
-    let named: Vec<HeaderName> = connection_named(&headers)
-        .into_iter()
-        .filter(|name| !never_forwarded(name))
-        .collect();
+    // **Fast-pathed when the message has no `Connection` header at all**, which is every ordinary
+    // request: `connection_named` then yields nothing without a `Vec`, and the scan of its values
+    // — a lookup and a `to_str` per value — is skipped rather than done to collect zero names.
+    let named: Vec<HeaderName> = if headers.contains_key(CONNECTION) {
+        connection_named(&headers)
+            .into_iter()
+            .filter(|name| !never_forwarded(name))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // An address, not a `SocketAddr`: the port of an *incoming* connection is not part of what
     // `X-Forwarded-For` carries, and a caller that has only the peer's address (which is what a
     // listener reports) must not have to invent one to satisfy this signature.
-    let forwarded_for_value = peer.map(|peer| peer.to_string());
+    let forwarded_for_value = peer.map(format_peer);
+    // **Cloned as the `HeaderValue` it already is**, not stringified and parsed back: the value
+    // came out of a validated `HeaderMap`, and `HeaderValue` is `Bytes`-backed, so the clone is one
+    // refcount rather than a copy plus a re-validation. `to_str` is still checked because an
+    // opaque (non-ASCII) host value must not be re-appended as `X-Forwarded-Host`.
     let forwarded_host = headers
         .get(HOST)
-        .and_then(|host| host.to_str().ok())
-        .map(str::to_string);
+        .filter(|host| host.to_str().is_ok())
+        .cloned();
 
     // **Filtered in place rather than copied into a second map.** This used to build a fresh
     // `HeaderMap::with_capacity(headers.len())` and `append` every surviving name and value into
@@ -255,7 +310,7 @@ pub fn prepare_request<B>(
     // `remove` is O(1) per name on a map with no duplicates, so step 1 is ten lookups and step 2 is
     // usually zero. The old loop was O(n) rehashes plus O(n) clones; this is O(1) per removed name
     // and nothing at all for the headers that survive.
-    for name in NEVER_FORWARDED {
+    for name in &NEVER_FORWARDED {
         headers.remove(name);
     }
     headers.remove(CONTENT_LENGTH);
@@ -300,33 +355,35 @@ pub fn prepare_request<B>(
         }
     }
 
-    if let Some(address) = forwarded_for_value {
+    // **Room for the four headers written below, before any of them is appended.** Without it the
+    // first append past the incoming map's capacity reallocates the bucket array — on every
+    // ordinary request, because the incoming map is sized exactly by its parser.
+    let added =
+        usize::from(forwarded_for_value.is_some()) + usize::from(forwarded_host.is_some()) + 2;
+    outgoing.reserve(added);
+
+    if let Some(value) = forwarded_for_value {
         // Appended under the default, so a client-supplied value survives *before* ours rather than
         // instead of it. Under `Replace` the loop above already discarded the client's, so this is
         // the only element.
-        if let Ok(value) = HeaderValue::from_str(&address) {
-            let name = "x-forwarded-for";
-            // A name the operator stripped is not resurrected by this server's own write: the list
-            // says the origin must not receive it at all, and a value this server assembled is still
-            // a value the origin would read as "a proxy spoke to me".
-            if !volucer_core::is_stripped(name, stripped) {
-                outgoing.append(name, value);
-            }
+        //
+        // A name the operator stripped is not resurrected by this server's own write: the list
+        // says the origin must not receive it at all, and a value this server assembled is still
+        // a value the origin would read as "a proxy spoke to me".
+        if !volucer_core::is_stripped(X_FORWARDED_FOR.as_str(), stripped) {
+            outgoing.append(&X_FORWARDED_FOR, value);
         }
     }
-    if let Some(host) = forwarded_host {
-        let name = "x-forwarded-host";
-        if !volucer_core::is_stripped(name, stripped) {
-            if let Ok(value) = HeaderValue::from_str(&host) {
-                outgoing.append(name, value);
-            }
+    if let Some(value) = forwarded_host {
+        if !volucer_core::is_stripped(X_FORWARDED_HOST.as_str(), stripped) {
+            outgoing.append(&X_FORWARDED_HOST, value);
         }
     }
     // From the socket, not from a header: `X-Forwarded-Proto` describes how *this* hop was
     // received, and a client cannot be allowed to claim it was TLS when it was not.
-    if !volucer_core::is_stripped("x-forwarded-proto", stripped) {
+    if !volucer_core::is_stripped(X_FORWARDED_PROTO.as_str(), stripped) {
         outgoing.append(
-            "x-forwarded-proto",
+            &X_FORWARDED_PROTO,
             HeaderValue::from_static(if cleartext { "http" } else { "https" }),
         );
     }
@@ -370,8 +427,12 @@ pub fn translate_response(mut response: UpstreamResponse) -> UpstreamResponse {
     let upgrade_pairs = crate::upgrade::upgrade_response_headers(&response.headers);
     let granted = crate::upgrade::is_granted(&response.headers);
 
-    let named = connection_named(&response.headers);
-    for name in NEVER_FORWARDED {
+    let named = if response.headers.contains_key(CONNECTION) {
+        connection_named(&response.headers)
+    } else {
+        Vec::new()
+    };
+    for name in &NEVER_FORWARDED {
         response.headers.remove(name);
     }
     for name in &named {

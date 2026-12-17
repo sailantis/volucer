@@ -131,36 +131,80 @@ pub type UpstreamBody = UnsyncBoxBody<Bytes, std::io::Error>;
 #[derive(Debug)]
 pub struct UpstreamClient<B> {
     origin: Arc<Origin>,
-    client: Client<connect::Connector, B>,
-    /// The same pool, **pinned to HTTP/1.1**, used only for a protocol switch.
+    /// The scheme and origin authority `destination` reuses on every request — parsed once here
+    /// rather than per request by `Uri::Builder`.
+    destination: Arc<DestinationBase>,
+    /// **One pool per current-thread runtime, chosen by the runtime making the request.**
     ///
-    /// Two clients rather than one because a `client-legacy` pool key carries the protocol: an h1
-    /// connection and an h2 one to the same authority are separate entries, and asking for
-    /// `Version::HTTP_2` on a hop that negotiated `h2` is the only way to reach the h2 state machine.
-    /// A switch needs the opposite — an h1 connection, whatever ALPN would prefer — and it cannot be
-    /// asked for per request, because the version selects the *state machine* rather than the
-    /// connection. So the second client exists, its pool is never shared with the first, and a
-    /// switch gets a connection of its own. That is honest rather than wasteful: a switched
-    /// connection cannot be pooled at all, since the origin hands it to the tunnel.
+    /// `hyper-util`'s pool hands a connection to whichever caller asks next, and its connection
+    /// task belongs to the runtime that dialled it. On the front-end's one-runtime-per-thread
+    /// shape that would let a request on thread A await a connection task on thread B — a futex
+    /// each way per request, the exact cost the per-thread runtimes remove everywhere else. Keying
+    /// the pool by `Handle::id()` keeps every connection on the runtime that dialled it.
     ///
-    /// `None` when the origin's transport is already HTTP/1.1 for certain — a plaintext origin with
-    /// no `protocol = "h2c"` — in which case the first client can never produce an h2 connection and
-    /// a second one would be a pool that is never used.
-    switch_client: Option<Client<connect::Connector, B>>,
+    /// A multi-threaded runtime keeps the single shared pool below and never takes the lock: all
+    /// of its threads share one runtime id anyway, and the old contention-free path is worth
+    /// The shared pool for multi-threaded runtimes, and for any runtime this client cannot
+    shared: RuntimePools<B>,
+    current_thread:
+        std::sync::Mutex<std::collections::HashMap<tokio::runtime::Id, RuntimePools<B>>>,
+    /// The configuration a new per-runtime pool is built from.
+    config: Arc<PoolConfig>,
     idle_timeout: Duration,
+}
+
+/// The per-runtime pair of clients.
+struct RuntimePools<B> {
+    client: Client<connect::Connector, B>,
+    switch_client: Option<Client<connect::Connector, B>>,
+}
+
+impl<B> std::fmt::Debug for RuntimePools<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimePools")
+            .field("switch_client", &self.switch_client.is_some())
+            .finish()
+    }
+}
+
+/// What every per-runtime client is built from.
+#[derive(Debug)]
+struct PoolConfig {
+    connector: connect::Connector,
+    switch_connector: Option<connect::Connector>,
+    idle_timeout: Option<Duration>,
 }
 
 impl<B> Clone for UpstreamClient<B> {
     fn clone(&self) -> Self {
         Self {
             origin: self.origin.clone(),
-            client: self.client.clone(),
-            switch_client: self.switch_client.clone(),
+            destination: self.destination.clone(),
+            shared: RuntimePools {
+                client: self.shared.client.clone(),
+                switch_client: self.shared.switch_client.clone(),
+            },
+            current_thread: std::sync::Mutex::new(
+                self.current_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .map(|(id, pools)| {
+                        (
+                            *id,
+                            RuntimePools {
+                                client: pools.client.clone(),
+                                switch_client: pools.switch_client.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            config: self.config.clone(),
             idle_timeout: self.idle_timeout,
         }
     }
 }
-
 /// How long an idle pooled connection is kept when the caller names no timeout.
 ///
 /// The same ninety seconds `client-legacy` defaults to, restated here so the number is visible in
@@ -179,26 +223,59 @@ where
     /// offered because the alternative would be an operator discovering it by experiment.
     pub fn new(origin: Origin, idle_timeout: Option<Duration>) -> Result<Self> {
         let connector = connect::Connector::new(&origin)?;
+        // **A hop that can be HTTP/2 needs a second, HTTP/1.1-only connector for a switch.** `Some`
+        // exactly when ALPN (or `protocol = "h2c"`) could hand this client an h2 connection, which
+        // is the only case a switch would have to avoid one. See the `switch_client` field.
+        //
+        // The connector is rebuilt rather than cloned so its **handshake** differs too: offering
+        // `h2` in ALPN and then speaking HTTP/1.1 over it is a protocol violation RFC 9113 §3.1
+        // lets an origin answer with a connection error, so the switch client must not offer `h2`
+        // at all. See `Connector::http1_only`.
+        let can_negotiate_h2 = origin.speaks_h2() || origin.tls().is_some_and(|tls| tls.http2());
+        let switch_connector = match can_negotiate_h2 {
+            true => Some(connect::Connector::http1_only(&origin)?),
+            false => None,
+        };
+        let config = Arc::new(PoolConfig {
+            connector,
+            switch_connector,
+            idle_timeout,
+        });
+        let shared = build_pools::<B>(&config);
+        Ok(Self {
+            destination: Arc::new(DestinationBase::of(&origin)),
+            origin: Arc::new(origin),
+            shared,
+            current_thread: std::sync::Mutex::new(std::collections::HashMap::new()),
+            config,
+            idle_timeout: idle_timeout.unwrap_or(Duration::ZERO),
+        })
+    }
+}
+
+/// Build one pair of clients, on the runtime that is current when a pool is first asked for.
+fn build_pools<B>(config: &PoolConfig) -> RuntimePools<B>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    // The `Host` header is kept as the client sent it rather than re-derived (see
+    // `translate::prepare_request`): the origin is addressed separately from the name the client
+    // asked for, and only the latter is semantic to the origin.
+    //
+    // **Measured, and defensive rather than load-bearing.** Turning this to `true` does not change
+    // the HTTP/1.1 wire while the request carries a `Host` header — `prepare_request` always copies
+    // the client's, and hyper writes the URI's authority only when the header is absent.
+    // `tests/host_on_the_wire.rs` asserts the header either way. It is `false` because the URI's
+    // authority is the *origin*, so deriving from it would be right only by accident.
+    //
+    // On an h2 hop this line cannot reach `:authority`, which is hyper's own derivation from that
+    // URI — which is why `preserve_host` changes the URI instead. See `destination`.
+    let build = |connector: connect::Connector| -> Client<connect::Connector, B> {
         let mut builder = Client::builder(TokioExecutor::new());
-        builder.pool_timer(hyper_util::rt::TokioTimer::new());
-        // The `Host` header is kept as the client sent it rather than re-derived (see
-        // `translate::prepare_request`): the origin is addressed separately from the name the
-        // client asked for, and only the latter is semantic to the origin.
-        //
-        // **Measured, and defensive rather than load-bearing.** Turning this to `true` does not
-        // change the HTTP/1.1 wire while the request carries a `Host` header — `prepare_request`
-        // always copies the client's, and hyper writes the URI's authority only when the header is
-        // absent. `tests/host_on_the_wire.rs` asserts the header either way. It is `false` because
-        // the URI's authority is the *origin*, so deriving from it would be right only by accident.
-        //
-        // On an h2 hop this line cannot reach `:authority`, which is hyper's own derivation from
-        // that URI — which is why `preserve_host` changes the URI instead. See `destination`.
-        //
-        // It stays `false` rather than `true` because the distinction is real even though the
-        // current wire does not show it: `true` would make hyper's own derivation the source of the
-        // header whenever the client sent none, and that derivation names the origin.
+        builder.pool_timer(crate::fast_timer::timer());
         builder.set_host(false);
-        match idle_timeout {
+        match config.idle_timeout {
             Some(idle_timeout) => {
                 builder.pool_idle_timeout(idle_timeout);
             }
@@ -206,43 +283,13 @@ where
                 builder.pool_max_idle_per_host(0);
             }
         }
-        let client = builder.build::<connect::Connector, B>(connector);
-        // **A hop that can be HTTP/2 needs a second, HTTP/1.1-only client for a switch.** `Some`
-        // exactly when ALPN (or `protocol = "h2c"`) could hand this client an h2 connection, which
-        // is the only case a switch would have to avoid one. See the field's own note.
-        //
-        // The connector is rebuilt rather than cloned so its **handshake** differs too: offering
-        // `h2` in ALPN and then speaking HTTP/1.1 over it is a protocol violation RFC 9113 §3.1
-        // lets an origin answer with a connection error, so the switch client must not offer `h2`
-        // at all. See `Connector::http1_only`.
-        let can_negotiate_h2 = origin.speaks_h2() || origin.tls().is_some_and(|tls| tls.http2());
-        let switch_client = match can_negotiate_h2 {
-            true => {
-                let pinned = connect::Connector::http1_only(&origin)?;
-                let mut builder = Client::builder(TokioExecutor::new());
-                builder.pool_timer(hyper_util::rt::TokioTimer::new());
-                builder.set_host(false);
-                match idle_timeout {
-                    Some(idle_timeout) => {
-                        builder.pool_idle_timeout(idle_timeout);
-                    }
-                    None => {
-                        builder.pool_max_idle_per_host(0);
-                    }
-                }
-                Some(builder.build::<connect::Connector, B>(pinned))
-            }
-            false => None,
-        };
-        Ok(Self {
-            origin: Arc::new(origin),
-            client,
-            switch_client,
-            idle_timeout: idle_timeout.unwrap_or(Duration::ZERO),
-        })
+        builder.build::<connect::Connector, B>(connector)
+    };
+    RuntimePools {
+        client: build(config.connector.clone()),
+        switch_client: config.switch_connector.clone().map(build),
     }
 }
-
 impl<B> UpstreamClient<B> {
     /// The configured origin.
     pub fn origin(&self) -> &Origin {
@@ -252,6 +299,45 @@ impl<B> UpstreamClient<B> {
     /// How long an idle connection is kept. Zero when pooling is off.
     pub fn idle_timeout(&self) -> Duration {
         self.idle_timeout
+    }
+
+    /// The client pair for the runtime that is current, creating it the first time that runtime
+    /// asks.
+    ///
+    /// A **multi-threaded** runtime uses `shared`, which every worker thread shares and which is
+    /// built when the `UpstreamClient` is created — its tasks may run on any of its threads, so
+    /// there is no affinity to preserve and no lock to take per request. A **current-thread**
+    /// runtime (one per listener thread) gets its own pair keyed by its runtime id, so every
+    /// connection task it dials stays on the one thread that will await it.
+    fn pools_for_current_runtime(&self) -> RuntimePools<B>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return RuntimePools {
+                client: self.shared.client.clone(),
+                switch_client: self.shared.switch_client.clone(),
+            };
+        };
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread {
+            return RuntimePools {
+                client: self.shared.client.clone(),
+                switch_client: self.shared.switch_client.clone(),
+            };
+        }
+        let id = handle.id();
+        let mut pools = self
+            .current_thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = pools
+            .entry(id)
+            .or_insert_with(|| build_pools::<B>(&self.config));
+        RuntimePools {
+            client: entry.client.clone(),
+            switch_client: entry.switch_client.clone(),
+        }
     }
 }
 
@@ -266,8 +352,14 @@ where
     /// and one that buffers collects it itself. Reading it here would decide that for both.
     pub async fn request(&self, request: UpstreamRequest<B>) -> Result<UpstreamResponse> {
         let switching = request.switches_protocol();
-        let host = request.headers.get(hyper::header::HOST).cloned();
-        let uri = destination(&self.origin, &request.uri, host.as_ref())?;
+        // Read only when the origin routes on the client's name: otherwise the answer is not used,
+        // and cloning the `HeaderValue` would be a refcount pair per request for nothing.
+        let host = if self.origin.preserves_host() {
+            request.headers.get(hyper::header::HOST).cloned()
+        } else {
+            None
+        };
+        let uri = destination(&self.destination, &self.origin, &request.uri, host.as_ref())?;
         let mut outgoing = Request::builder()
             .method(request.method)
             .uri(uri)
@@ -298,9 +390,13 @@ where
         //
         // So a switch takes the HTTP/1.1-pinned client, which is the only way `client-legacy` lets
         // a caller choose a state machine.
-        let answer = match (switching, &self.switch_client) {
+        // **Every client used here belongs to the runtime that is current** — see the
+        // `current_thread` field. A `Client` clone is an `Arc` bump, and the map lock is held only
+        // for that one lookup.
+        let pools = self.pools_for_current_runtime();
+        let answer = match (switching, &pools.switch_client) {
             // Every ordinary request, and a switch over a transport that can only be HTTP/1.1.
-            (false, _) | (true, None) => self.send(&self.client, outgoing).await?,
+            (false, _) | (true, None) => self.send(&pools.client, outgoing).await?,
             (true, Some(client)) => match self.send(client, outgoing).await {
                 Ok(answer) => answer,
                 // This hop offers nothing but `h2`, so an HTTP/1.1 switch has no connection to
@@ -398,44 +494,81 @@ fn box_body(body: hyper::body::Incoming) -> UpstreamBody {
 /// The connector ignores the URI entirely — it dials `Origin::host_port` and verifies
 /// `Origin::verification_name`, both read off the origin — so a different authority here changes what
 /// the origin is *told* and nothing about where the connection goes.
+/// **The static parts are parsed once and reused.** `Uri::Builder::scheme`/`authority` parse a
+/// string on every call and copy an authority that is not a static `&'static str` into a fresh
+/// `Bytes`; the scheme and the origin's authority never change between requests, and the path
+/// arrives already parsed as a `PathAndQuery` on the request's own `Uri`. So `destination` clones
+/// the origin's scheme+authority `Uri` (a `Bytes` refcount each) and the request's `PathAndQuery`
+/// (also `Bytes`), then runs only `from_parts`' presence checks.
+#[derive(Debug, Clone)]
+struct DestinationBase {
+    /// The origin's scheme and authority with no path, or the `unix://localhost` placeholder for a
+    /// socket — where it is ignored by the connector, which has already been given the path.
+    origin: hyper::Uri,
+}
+
+impl DestinationBase {
+    fn of(origin: &Origin) -> Self {
+        match origin {
+            Origin::Network { base, .. } => Self {
+                origin: base.clone(),
+            },
+            #[cfg(unix)]
+            Origin::Socket { .. } => Self {
+                origin: hyper::Uri::from_static("unix://localhost"),
+            },
+        }
+    }
+}
+
 fn destination(
+    base: &DestinationBase,
     origin: &Origin,
     path_and_query: &hyper::Uri,
     host: Option<&hyper::header::HeaderValue>,
 ) -> Result<hyper::Uri> {
     let path = path_and_query
         .path_and_query()
-        .map(|path| path.as_str())
-        .unwrap_or("/");
-    let path = if path.is_empty() { "/" } else { path };
-
-    let builder = hyper::http::uri::Builder::new();
-    // A socket path is refused at parse time on every platform that cannot dial one, so the
-    // fallback is only reachable on unix — where it is a placeholder the connector ignores.
-    let builder = builder.scheme(origin.scheme().unwrap_or("unix"));
-    let authority = match (origin.preserves_host(), host) {
-        // The client's own name, which is what a vhost origin routes on. `header::HeaderValue` is
-        // already a validated token, so this cannot fail for a reason the origin did not cause —
-        // and a `Host` that is not a valid authority is refused rather than silently replaced with
-        // the dialled one, because guessing would route the request to the wrong site.
-        (true, Some(host)) => host.to_str().map_err(|_| {
-            UpstreamError::BadRequest(format!(
-                "the client's Host header {:?} is not a valid authority, and this origin is \
-                 configured to route on it (`preserve_host = true`)",
-                String::from_utf8_lossy(host.as_bytes())
-            ))
-        })?,
-        // Every other case, including `preserve_host` on a request with no `Host` at all: the
-        // origin's own authority, which is the behaviour this client had before the key existed.
-        _ => match origin.authority() {
-            Some(authority) => authority.as_str(),
-            // Nothing dials this; the connector has already been given the socket path.
-            None => "localhost",
-        },
+        .cloned()
+        .unwrap_or_else(|| hyper::http::uri::PathAndQuery::from_static("/"));
+    let path = if path.as_str().is_empty() {
+        hyper::http::uri::PathAndQuery::from_static("/")
+    } else {
+        path
     };
-    let builder = builder.authority(authority);
-    builder.path_and_query(path).build().map_err(|source| {
-        UpstreamError::BadRequest(format!("{path:?} cannot be sent to an origin: {source}"))
+
+    let mut parts = base.origin.clone().into_parts();
+    // The client's own name, which is what a vhost origin routes on. `header::HeaderValue` is
+    // already a validated token, so this cannot fail for a reason the origin did not cause —
+    // and a `Host` that is not a valid authority is refused rather than silently replaced with
+    // the dialled one, because guessing would route the request to the wrong site.
+    if origin.preserves_host() {
+        if let Some(host) = host {
+            let name = host.to_str().map_err(|_| {
+                UpstreamError::BadRequest(format!(
+                    "the client's Host header {:?} is not a valid authority, and this origin is \
+                     configured to route on it (`preserve_host = true`)",
+                    String::from_utf8_lossy(host.as_bytes())
+                ))
+            })?;
+            parts.authority = Some(name.parse::<hyper::http::uri::Authority>().map_err(
+                |source| {
+                    UpstreamError::BadRequest(format!(
+                        "{:?} cannot be sent to an origin: {source}",
+                        path.as_str()
+                    ))
+                },
+            )?);
+        }
+    }
+    // Kept for the error message only; a `PathAndQuery` clone is a `Bytes` refcount, not a copy.
+    let error_path = path.clone();
+    parts.path_and_query = Some(path);
+    hyper::Uri::from_parts(parts).map_err(|source| {
+        UpstreamError::BadRequest(format!(
+            "{:?} cannot be sent to an origin: {source}",
+            error_path.as_str()
+        ))
     })
 }
 
@@ -528,15 +661,23 @@ mod tests {
         // `Uri`'s authority renders `[::1]:3000`, and a client that stripped the brackets would
         // send a request line naming a malformed host.
         let origin = Origin::parse("http://[::1]:3000").expect("parses");
-        let uri = destination(&origin, &hyper::Uri::from_static("/api"), None).expect("builds");
+        let base = DestinationBase::of(&origin);
+        let uri =
+            destination(&base, &origin, &hyper::Uri::from_static("/api"), None).expect("builds");
         assert_eq!(uri.to_string(), "http://[::1]:3000/api");
     }
 
     #[test]
     fn the_query_survives_the_destination() {
         let origin = Origin::parse("http://127.0.0.1:3000").expect("parses");
-        let uri =
-            destination(&origin, &hyper::Uri::from_static("/api?x=1&y=2"), None).expect("builds");
+        let base = DestinationBase::of(&origin);
+        let uri = destination(
+            &base,
+            &origin,
+            &hyper::Uri::from_static("/api?x=1&y=2"),
+            None,
+        )
+        .expect("builds");
         assert_eq!(uri.to_string(), "http://127.0.0.1:3000/api?x=1&y=2");
     }
 
@@ -545,7 +686,9 @@ mod tests {
         // `/api/` and `/api` are different routes to many frameworks, so normalising one into the
         // other here would silently change which handler the origin picks.
         let origin = Origin::parse("http://127.0.0.1:3000").expect("parses");
-        let uri = destination(&origin, &hyper::Uri::from_static("/api/"), None).expect("builds");
+        let base = DestinationBase::of(&origin);
+        let uri =
+            destination(&base, &origin, &hyper::Uri::from_static("/api/"), None).expect("builds");
         assert_eq!(uri.to_string(), "http://127.0.0.1:3000/api/");
     }
 
