@@ -317,29 +317,58 @@ impl VariantKey {
         fields: &[String],
         headers: &dyn volucer_core::HeaderLookup,
     ) -> Self {
-        let mut variant = Vec::with_capacity(64);
+        // Assembled into one buffer: when `fields` is empty — the common case — the variant suffix
+        // is nothing and the key is `primary ++ 0xff` in a single allocation, rather than a suffix
+        // `Vec` and a second buffer to join the two.
+        let mut bytes = Vec::with_capacity(primary.bytes.len() + 1 + fields.len() * 32);
+        bytes.extend_from_slice(&primary.bytes);
+        bytes.push(0xff);
+        let variant_start = bytes.len();
         for field in fields {
-            push_component(&mut variant, field.as_bytes());
+            push_component(&mut bytes, field.as_bytes());
             // **Absent and empty differ.** A client that sent no `Accept-Language` is not the same
             // representation as one that sent an empty one, and a cache that merged them would answer
             // one with the other's bytes. The `Option` is encoded rather than the empty string.
             match headers.header(field) {
                 Some(value) => {
-                    variant.push(1);
-                    push_component(&mut variant, value.as_bytes());
+                    bytes.push(1);
+                    push_component(&mut bytes, value.as_bytes());
                 }
-                None => variant.push(0),
+                None => bytes.push(0),
             }
         }
-        let mut bytes = Vec::with_capacity(primary.bytes.len() + 1 + variant.len());
-        bytes.extend_from_slice(&primary.bytes);
-        bytes.push(0xff);
-        bytes.extend_from_slice(&variant);
+        let variant = bytes[variant_start..].to_vec();
         VariantKey {
             primary: primary.clone(),
             variant,
             bytes,
         }
+    }
+
+    /// The same key, without an owned [`PrimaryKey`] clone.
+    ///
+    /// For the lookup path, which has the primary key beside it and only needs the bytes to index the
+    /// store: a `VariantKey` clones the primary — bytes, URL parts and an `Arc` bump — for a value that
+    /// is dropped as soon as the lookup returns.
+    pub fn build_bytes(
+        primary: &PrimaryKey,
+        fields: &[String],
+        headers: &dyn volucer_core::HeaderLookup,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(primary.bytes.len() + 1 + fields.len() * 32);
+        bytes.extend_from_slice(&primary.bytes);
+        bytes.push(0xff);
+        for field in fields {
+            push_component(&mut bytes, field.as_bytes());
+            match headers.header(field) {
+                Some(value) => {
+                    bytes.push(1);
+                    push_component(&mut bytes, value.as_bytes());
+                }
+                None => bytes.push(0),
+            }
+        }
+        bytes
     }
 
     /// The URL this variant belongs to, for a purge and for the per-URL variant limit.

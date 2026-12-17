@@ -472,6 +472,11 @@ pub struct Store {
     /// scan is a handful of comparisons. This is Varnish's ban list with the ordering replaced by an expiry,
     /// and the honesty of it is that a deployment purging every second would rather have a TTL.
     purged: RwLock<HashMap<String, Vec<PurgeRecord>>>,
+    /// How many records `purged` holds across its paths, maintained by every writer.
+    ///
+    /// A relaxed load lets a hit skip the ban list entirely when nothing has ever been purged, instead of
+    /// taking its write lock to prune records that do not exist.
+    purged_len: AtomicUsize,
     /// When this process last read a shared epoch from its server.
     ///
     /// `None` means never, which is also the answer for a local epoch — so the first lookup of a shared pool
@@ -516,6 +521,7 @@ impl Store {
             collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
             invalidation: AtomicU64::new(0),
             purged: RwLock::new(HashMap::new()),
+            purged_len: AtomicUsize::new(0),
             last_epoch_read: RwLock::new(None),
             stats: PoolStats::default(),
         })
@@ -656,11 +662,25 @@ impl Store {
     /// without touching a shard. The `Vec` is cloned rather than borrowed because the caller needs it after the
     /// lock is released, and it is a handful of short strings.
     pub fn vary_fields(&self, primary: &PrimaryKey) -> Option<Vec<String>> {
+        self.with_vary_fields(primary, |fields| fields.to_vec())
+    }
+
+    /// Borrow the `Vary` field names for `primary` while the index's read lock is held.
+    ///
+    /// The lookup path only needs the names long enough to build a [`VariantKey`], so cloning the
+    /// `Vec` and every `String` in it — which `vary_fields` does — is allocation per request that
+    /// a cache hit never uses again. `body` must not re-enter the store: the lock is held for its
+    /// duration, and the shard locks are taken after this guard is released.
+    pub fn with_vary_fields<R>(
+        &self,
+        primary: &PrimaryKey,
+        body: impl FnOnce(&[String]) -> R,
+    ) -> Option<R> {
         self.vary_fields
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(primary.as_bytes())
-            .map(|record| record.fields.clone())
+            .map(|record| body(&record.fields))
     }
 
     /// Record removals and one addition in the `Vary` index, under one lock.
@@ -747,15 +767,26 @@ impl Store {
     /// one a fill published *after* the purge returned, which is the case a counter compared only at insert
     /// cannot catch. See [`Store::purged_since`] and [`Store::purged_under`].
     pub fn lookup(&self, key: &VariantKey, now: Instant) -> Lookup {
-        let index = self.shard_of(key.as_bytes());
+        self.lookup_key(key.as_bytes(), key.primary().url(), now)
+    }
+
+    /// The same, with the key bytes and the URL they name passed separately.
+    ///
+    /// For the request path, which builds the key bytes straight from the primary key it already holds:
+    /// a [`VariantKey`] clones the primary — bytes, URL parts and an `Arc` bump — for a value that is
+    /// dropped as soon as the lookup returns.
+    pub fn lookup_key(&self, key: &[u8], url: &crate::key::UrlParts, now: Instant) -> Lookup {
+        let index = self.shard_of(key);
         let shard = &self.shards[index];
         let mut dead = false;
         let found = {
             let guard = shard
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.entries.get(key.as_bytes()) {
-                Some(slot) if slot.dead_at > now => Some(Arc::clone(&slot.entry)),
+            match guard.entries.get(key) {
+                Some(slot) if slot.dead_at > now => {
+                    Some((Arc::clone(&slot.entry), slot.last_used, guard.tick))
+                }
                 Some(_) => {
                     dead = true;
                     None
@@ -763,7 +794,7 @@ impl Store {
                 None => None,
             }
         };
-        if let Some(entry) = found {
+        if let Some((entry, last_used, tick)) = found {
             // **Two comparisons, because there are two ways a purge can have named this entry.**
             //
             // 1. The per-url records answer an *exact* purge or a prefix ban this process performed. They are
@@ -776,14 +807,7 @@ impl Store {
             // The coarse half costs one revalidation per entry per fleet-wide invalidation, which is the price
             // of correctness without a shared ban list. Varnish avoids it by keeping the ban list in each node
             // and comparing positions; a shared counter cannot, so it over-invalidates rather than under-.
-            let mut purged = self
-                .purged_since(key.primary().url(), now)
-                .into_iter()
-                .chain(self.purged_under(key.primary().url(), now))
-                .max();
-            if self.plan.shared_epoch {
-                purged = purged.max(Some(self.invalidation()));
-            }
+            let purged = self.purge_epoch(url, now);
             if let Some(epoch) = purged {
                 if entry.epoch < epoch {
                     // **Served as stale, not refused**, which is exactly what a soft purge does and reuses the
@@ -800,16 +824,57 @@ impl Store {
                 }
             }
             self.stats.hits.fetch_add(1, Ordering::Relaxed);
-            self.touch(key.as_bytes(), shard);
+            self.touch(last_used, tick, key, shard);
             return Lookup::Hit(entry);
         }
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
         if dead {
             // Removed under the write guard the caller would have needed to store anyway, so a lookup that
             // finds a dead entry leaves the shard as it found it minus one unusable entry.
-            self.drop_key(index, key.as_bytes(), Eviction::Expired);
+            self.drop_key(index, key, Eviction::Expired);
         }
         Lookup::Miss
+    }
+
+    /// The newest purge epoch that names `url`, or `None` when no purge can apply.
+    ///
+    /// **The ban list is usually empty, and the common case must not touch it.** Both readers below take a
+    /// write lock to prune expired records, so on a deployment that never purged this was a write lock on
+    /// every hit. One relaxed load of the record count answers the empty case with a shared read and no
+    /// locking at all; the writers maintain the count.
+    fn purge_epoch(&self, url: &crate::key::UrlParts, now: Instant) -> Option<u64> {
+        let mut epoch = if self.purged_len.load(Ordering::Relaxed) == 0 {
+            None
+        } else {
+            let since = self.purged_since(url, now);
+            let under = self.purged_under(url, now);
+            match (since, under) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        };
+        if self.plan.shared_epoch {
+            epoch = epoch.max(Some(self.invalidation()));
+        }
+        epoch
+    }
+
+    /// Borrow the entry for `key` without counting a hit or miss.
+    ///
+    /// For a caller that has already counted the request's outcome — the lookup path counts a hit when it
+    /// serves one and the collapse path counts a joined waiter as a hit — so counting it again here would
+    /// double a hit ratio. Returns `None` when nothing is stored under the key at `now`.
+    pub fn peek(&self, key: &[u8], now: Instant) -> Option<Arc<Entry>> {
+        let shard = &self.shards[self.shard_of(key)];
+        let guard = shard
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.entries.get(key) {
+            Some(slot) if slot.dead_at > now => Some(Arc::clone(&slot.entry)),
+            _ => None,
+        }
     }
 
     /// Refresh the recency stamp, if this entry has not already been stamped at the shard's latest
@@ -819,16 +884,16 @@ impl Store {
     /// being hit and not written performs no writes at all. Only a stamp behind the shard's tick takes the
     /// write guard, which happens at most once per entry per mutation. Recency is therefore exact within a
     /// burst of hits and coarse between bursts.
-    fn touch(&self, key: &[u8], shard: &RwLock<Shard>) {
-        {
-            let guard = shard
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.entries.get(key) {
-                Some(slot) if slot.last_used < guard.tick => {}
-                // Already stamped, or gone: either way there is nothing to write.
-                _ => return,
-            }
+    ///
+    /// `last_used` and `tick` are passed in rather than re-read: the caller's own read guard already saw the
+    /// slot and the shard's tick, so the common case — an entry already at the current tick — takes no lock
+    /// here at all. A shard that changed tick between the caller's read and this one only makes `last_used`
+    /// look older, never newer, and a stale stamp is refreshed by the next hit — the same approximation the
+    /// read-before-write already had.
+    fn touch(&self, last_used: u64, tick: u64, key: &[u8], shard: &RwLock<Shard>) {
+        // Already stamped: there is nothing to write.
+        if last_used >= tick {
+            return;
         }
         let mut guard = shard
             .write()
@@ -1206,7 +1271,10 @@ impl Store {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let list = records.get_mut(&url.path)?;
+        let before = list.len();
         list.retain(|record| record.forget_after > now);
+        self.purged_len
+            .fetch_sub(before - list.len(), Ordering::Relaxed);
         if list.is_empty() {
             records.remove(&url.path);
             return None;
@@ -1292,7 +1360,10 @@ impl Store {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         records.retain(|_, list| {
+            let before = list.len();
             list.retain(|record| record.forget_after > now);
+            self.purged_len
+                .fetch_sub(before - list.len(), Ordering::Relaxed);
             !list.is_empty()
         });
         records
@@ -1350,11 +1421,14 @@ impl Store {
                     existing.forget_after = forget_after;
                 }
             }
-            None => list.push(PurgeRecord {
-                epoch,
-                selector: selector.clone(),
-                forget_after,
-            }),
+            None => {
+                list.push(PurgeRecord {
+                    epoch,
+                    selector: selector.clone(),
+                    forget_after,
+                });
+                self.purged_len.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1593,10 +1667,14 @@ impl Store {
         self.advance_invalidation();
         // Every record is redundant once nothing is stored: a clear leaves no entry to catch, and a fill that
         // publishes afterwards carries the new epoch. Keeping them would be a ban list that only grows.
-        self.purged
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        {
+            let mut records = self
+                .purged
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            records.clear();
+            self.purged_len.store(0, Ordering::Relaxed);
+        }
         let mut removed = 0;
         for shard in self.shards.iter() {
             let mut guard = shard

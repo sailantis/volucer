@@ -538,9 +538,7 @@ pub(crate) async fn lookup<'a>(
     // read. Doing it here rather than inside the store is what keeps the store synchronous and its tests free
     // of a runtime — and it means the value is current for the lookup below, which is the only reader of it on
     // this path.
-    pools
-        .refresh_epoch(&policy_source.pool, std::time::Instant::now())
-        .await;
+    pools.refresh_epoch(&policy_source.pool).await;
 
     let key_request = KeyRequest {
         site,
@@ -582,18 +580,24 @@ pub(crate) async fn lookup<'a>(
         // **Which fields this URL varies by is a property of what was stored**, so it is asked of the store before a
         // variant key can be built. The *variant* key is what a collapse is keyed on, so a URL with no field list
         // yet has no variant key — see the cold arm.
-        let reading = match store.vary_fields(&primary) {
-            Some(vary) => {
-                let fields = with_configured_vary(vary, &policy_source.key.vary_headers);
-                // Rebuilt here rather than borrowed from above: the matcher's lookup must not outlive its statement,
-                // or the whole future stops being `Send`. This one is used and dropped inside the iteration.
-                let variant = VariantKey::build(
-                    &primary,
-                    &fields,
-                    &crate::listener::HttpHeaders::new(headers),
-                );
+        //
+        // The field list is borrowed under the index's read lock and the key bytes built inside it: cloning the
+        // stored list — a `Vec` and a `String` per field — on every lookup was allocation a hit never needed.
+        // The lock is released again before the shard lookup below, which takes a different lock.
+        let configured = &policy_source.key.vary_headers;
+        let variant = store.with_vary_fields(&primary, |vary| {
+            let fields = merge_configured_vary(vary, configured);
+            VariantKey::build_bytes(
+                &primary,
+                &fields,
+                &crate::listener::HttpHeaders::new(headers),
+            )
+        });
+        let (reading, collapse_key) = match variant {
+            Some(variant) => {
+                // One clock read for both the store's expiry check and the freshness decision below.
                 let now = Instant::now();
-                let reading = match store.lookup(&variant, now) {
+                let reading = match store.lookup_key(&variant, &primary.url, now) {
                     volucer_cache::Lookup::Hit(entry) => match entry.timing.freshness(
                         now,
                         entry.lifetime,
@@ -616,7 +620,7 @@ pub(crate) async fn lookup<'a>(
                     },
                     volucer_cache::Lookup::Miss => Reading::Cold,
                 };
-                (reading, variant.as_bytes().to_vec())
+                (reading, variant)
             }
             None => {
                 store.count_miss();
@@ -628,7 +632,6 @@ pub(crate) async fn lookup<'a>(
                 (Reading::Cold, primary.as_bytes().to_vec())
             }
         };
-        let (reading, collapse_key) = reading;
         // **What this turn owes the outcome partition if it ends up reaching the origin.** A cold key is a `miss`; an
         // entry that expired with no window permitting it is a `revalidation`. Deferred to the one point where the
         // request is certainly going to a producer, because a request that waits for a fill and is then answered from
@@ -942,14 +945,12 @@ impl CacheFill<'_> {
         }
         // **`Date` is stamped when the origin sent none**, because `Age` cannot be computed without a baseline and
         // a cache that reported no age would let a downstream cache treat a ten-minute-old copy as new.
+        let wall_now = std::time::SystemTime::now();
         if !pairs.iter().any(|(name, _)| name == DATE) {
-            if let Ok(value) =
-                HeaderValue::from_str(&httpdate::fmt_http_date(std::time::SystemTime::now()))
-            {
+            if let Ok(value) = HeaderValue::from_str(&httpdate::fmt_http_date(wall_now)) {
                 pairs.push((DATE, value));
             }
         }
-        let wall_now = std::time::SystemTime::now();
         // **Tags are accepted only when the deployment asked for them**, and the same switch is what decided the
         // headers were stripped above — otherwise a tag would be recorded and still sent to every client.
         let mut metadata = CachingMetadata::parse(&pairs, wall_now, self.policy.enable_tags);
@@ -976,7 +977,11 @@ impl CacheFill<'_> {
         // **The policy's own `vary_headers` augment the response's `Vary`**, and the public header is rewritten so a
         // downstream cache sees the same representation boundary this one uses. Without the rewrite, a client could
         // be sent a variant it did not ask for and could not tell apart.
-        let vary = with_configured_vary(metadata.vary.clone(), &self.key.vary_headers);
+        let vary = if self.key.vary_headers.is_empty() {
+            metadata.vary.clone()
+        } else {
+            with_configured_vary(metadata.vary.clone(), &self.key.vary_headers)
+        };
         metadata.vary = vary.clone();
 
         let lifetime = metadata.effective_lifetime(
@@ -1091,35 +1096,33 @@ fn answer(
     age: std::time::Duration,
     request_headers: &hyper::HeaderMap,
 ) -> Response<ResponseBody> {
-    let mut builder = Response::builder().status(entry.response.status);
-    if let Some(headers) = builder.headers_mut() {
-        for (name, value) in &entry.response.headers {
-            headers.append(name, value.clone());
-        }
-        headers.insert(AGE, volucer_cache::age_value(age));
+    // Built directly rather than through `Response::builder`: the builder validates the status and
+    // assembles a default `HeaderMap` that is then extended, reallocating as it grows. The stored
+    // list is already the whole map, plus `Age` and `Content-Length`.
+    let mut headers = hyper::HeaderMap::with_capacity(entry.response.headers.len() + 2);
+    for (name, value) in &entry.response.headers {
+        headers.append(name, value.clone());
     }
+    headers.insert(AGE, volucer_cache::age_value(age));
 
     if not_modified(entry, request_headers) {
-        if let Some(headers) = builder.headers_mut() {
-            // **A `304` carries no body and no length.** RFC 9110 §15.4.5: the response is the header section the
-            // client already has, so claiming a length would describe bytes that are not sent.
-            headers.remove(CONTENT_LENGTH);
-            headers.remove(CONTENT_TYPE);
-        }
-        return builder
-            .status(HyperStatus::NOT_MODIFIED)
-            .body(body_of(Bytes::new()))
-            .unwrap_or_else(|_| error_response());
+        // **A `304` carries no body and no length.** RFC 9110 §15.4.5: the response is the header section the
+        // client already has, so claiming a length would describe bytes that are not sent.
+        headers.remove(CONTENT_LENGTH);
+        headers.remove(CONTENT_TYPE);
+        let mut response = Response::new(body_of(Bytes::new()));
+        *response.status_mut() = HyperStatus::NOT_MODIFIED;
+        *response.headers_mut() = headers;
+        return response;
     }
 
-    if let Some(headers) = builder.headers_mut() {
-        if let Ok(value) = HeaderValue::from_str(&entry.response.body.len().to_string()) {
-            headers.insert(CONTENT_LENGTH, value);
-        }
-    }
-    builder
-        .body(body_of(entry.response.body.clone()))
-        .unwrap_or_else(|_| error_response())
+    // From the integer, not through a `String`: one allocation instead of two on every hit.
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(entry.response.body.len()));
+    let mut response = Response::new(body_of(entry.response.body.clone()));
+    *response.status_mut() =
+        HyperStatus::from_u16(entry.response.status).unwrap_or(HyperStatus::INTERNAL_SERVER_ERROR);
+    *response.headers_mut() = headers;
+    response
 }
 
 /// Whether the client already holds this representation.
@@ -1176,11 +1179,13 @@ fn is_origin_failure(status: u16) -> bool {
 /// **Inserted, not appended**, so a response carrying its own copy of the name — an application that happened to
 /// emit one, or a value stored before this was turned on — cannot end up with two values and an ambiguous reading.
 fn stamp(response: &mut Response<ResponseBody>, outcome: Outcome) {
-    let name = HeaderName::from_static(DIAGNOSTIC_HEADER);
     response
         .headers_mut()
-        .insert(name, HeaderValue::from_static(outcome.as_str()));
+        .insert(DIAGNOSTIC_NAME, HeaderValue::from_static(outcome.as_str()));
 }
+
+/// The diagnostic header's name, parsed once at compile time.
+const DIAGNOSTIC_NAME: HeaderName = HeaderName::from_static(DIAGNOSTIC_HEADER);
 
 /// The response's own `Vary` fields plus the policy's, canonicalised and de-duplicated.
 ///
@@ -1196,6 +1201,21 @@ fn with_configured_vary(mut fields: Vec<String>, configured: &[String]) -> Vec<S
     }
     fields.sort();
     fields
+}
+
+/// The same, borrowing the response's field list instead of cloning it.
+///
+/// The fill path builds an entry from the list anyway, so this only matters for the lookup path: a
+/// deployment that configured no `vary_headers` — the ordinary one — hands the stored list straight
+/// to the key builder with no `Vec` or `String` allocated.
+fn merge_configured_vary<'a>(
+    own: &'a [String],
+    configured: &[String],
+) -> std::borrow::Cow<'a, [String]> {
+    if configured.is_empty() {
+        return std::borrow::Cow::Borrowed(own);
+    }
+    std::borrow::Cow::Owned(with_configured_vary(own.to_vec(), configured))
 }
 
 /// `HeaderLookup` over the request's header map, for a variant key and for a fill.

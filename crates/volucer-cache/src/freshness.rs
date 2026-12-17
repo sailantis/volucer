@@ -176,9 +176,26 @@ impl EntryTiming {
 /// correct value, and omitting it would leave a downstream cache unable to tell a fresh response from
 /// an unaged one.
 pub fn age_value(age: Duration) -> HeaderValue {
-    HeaderValue::from_str(&age.as_secs().to_string())
-        .expect("a decimal age is a valid header value")
+    // From the integer rather than through a `String`: one allocation instead of two and no
+    // parse-and-copy, on the hit path where every request pays it.
+    let seconds = age.as_secs();
+    // Most hits answer with an age of a few seconds, and the header's text for each is a constant:
+    // rendered once into a table and cloned (a refcount bump) rather than formatted.
+    if (seconds as usize) < SMALL_AGES {
+        let values = SMALL_AGE_VALUES.get_or_init(|| {
+            (0..SMALL_AGES as u64)
+                .map(HeaderValue::from)
+                .collect::<Vec<_>>()
+        });
+        return values[seconds as usize].clone();
+    }
+    HeaderValue::from(seconds)
 }
+
+/// How many age values are pre-rendered.
+const SMALL_AGES: usize = 256;
+
+static SMALL_AGE_VALUES: std::sync::OnceLock<Vec<HeaderValue>> = std::sync::OnceLock::new();
 
 /// The representation an entry holds, with the timing that describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]

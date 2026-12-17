@@ -301,6 +301,44 @@ fn a_stored_entry_is_served_and_accounted() {
 }
 
 #[test]
+fn a_lookup_built_from_the_primary_key_bytes_sees_the_same_entry_as_the_variant_key() {
+    // The request path builds the key bytes straight from the primary key it already holds, and passes
+    // those bytes to `lookup_key` rather than cloning them into a `VariantKey`. The two spellings must
+    // be the same key, or a lookup through one would miss an entry stored through the other.
+    let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
+    let variant = key("/a");
+    store
+        .insert(
+            &variant,
+            entry(1000, Duration::from_secs(60)),
+            Instant::now(),
+        )
+        .expect("it fits");
+    let bytes = VariantKey::build_bytes(variant.primary(), &[], &NoHeaders);
+    assert_eq!(bytes, variant.as_bytes(), "both spellings are one key");
+    let hit = store.lookup_key(&bytes, variant.primary().url(), Instant::now());
+    assert!(hit.is_hit(), "{hit:?}");
+
+    // And the `peek` used after a joined fill finds the same entry without counting a hit or a miss.
+    let before = store
+        .stats()
+        .hits
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let peeked = store
+        .peek(&bytes, Instant::now())
+        .expect("the entry is there");
+    assert_eq!(peeked.response.body.len(), 1000);
+    assert_eq!(
+        store
+            .stats()
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed),
+        before,
+        "peek is not a lookup and must not count one"
+    );
+}
+
+#[test]
 fn a_missing_key_is_a_miss_and_an_expired_one_is_not_served() {
     let store = Store::new(&plan(1 << 20, 1 << 19, CacheEviction::Lru));
     assert!(!store.lookup(&key("/absent"), Instant::now()).is_hit());
@@ -932,6 +970,22 @@ fn must_revalidate_and_no_cache_forbid_serving_a_stale_copy() {
         Freshness::Expired,
         "no-cache forces revalidation even while fresh"
     );
+}
+
+#[test]
+fn the_age_header_is_the_whole_seconds_including_zero_and_past_the_pre_rendered_table() {
+    // Zero is written rather than omitted, and the values the table pre-renders are the same as the
+    // ones formatted on the slow path past its end.
+    let small = crate::age_value(Duration::from_secs(0));
+    assert_eq!(small, "0");
+    assert_eq!(crate::age_value(Duration::from_secs(255)), "255");
+    assert_eq!(
+        crate::age_value(Duration::from_millis(1999)),
+        "1",
+        "sub-second remainders are truncated, not rounded"
+    );
+    assert_eq!(crate::age_value(Duration::from_secs(256)), "256");
+    assert_eq!(crate::age_value(Duration::from_secs(86_400)), "86400");
 }
 
 #[test]
@@ -2048,6 +2102,43 @@ fn a_clear_drops_every_purge_record_as_well_as_every_entry() {
 }
 
 /// Two purges of one URL leave the newer epoch in force, so an entry stored between them is still caught.
+/// The empty-ban-list shortcut must not let a purged entry be served once a record does exist.
+#[test]
+fn a_lookup_with_no_purge_records_still_sees_one_once_it_is_raised() {
+    let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));
+    let variant = key("/products/7");
+    let stale_epoch = store.invalidation();
+    store
+        .insert_at_generation(
+            &variant,
+            entry(10, Duration::from_secs(60)),
+            Instant::now(),
+            stale_epoch,
+        )
+        .expect("it fits");
+    // Nothing purged: the shortcut applies and the entry is fresh.
+    assert!(matches!(
+        store.lookup(&variant, Instant::now()),
+        Lookup::Hit(served) if served.lifetime == Duration::from_secs(60)
+    ));
+
+    store.purge_primary(variant.primary());
+    // Put an entry back whose stamp predates the purge, as a fill that raced it would have published.
+    let mut fetched = entry(10, Duration::from_secs(60));
+    fetched.epoch = stale_epoch;
+    store
+        .insert(&variant, fetched, Instant::now())
+        .expect("the insert check compares against the current epoch, which this fill saw");
+    let stale = matches!(
+        store.lookup(&variant, Instant::now()),
+        Lookup::Hit(served) if served.lifetime == Duration::ZERO
+    );
+    assert!(
+        stale,
+        "a purge record must make an older entry stale rather than fresh"
+    );
+}
+
 #[test]
 fn a_second_purge_of_one_url_takes_the_newer_epoch() {
     let store = Store::new(&plan(1 << 20, 1 << 20, CacheEviction::Lru));

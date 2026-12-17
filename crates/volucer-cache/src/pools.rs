@@ -200,14 +200,16 @@ impl Pools {
     /// compares against an epoch at most one interval old. That is the fail-closed direction for invalidation —
     /// nothing becomes fresh, it only becomes less promptly stale.
     #[cfg(feature = "redis")]
-    pub async fn refresh_epoch(&self, pool: &str, now: std::time::Instant) {
+    pub async fn refresh_epoch(&self, pool: &str) {
         let Some(store) = self.stores.get(pool) else {
             return;
         };
         let Some(reader) = self.epochs.get(pool) else {
             return;
         };
-        if !store.take_epoch_read(now) {
+        // Read the clock only once a reader exists: a deployment with a local epoch would
+        // otherwise pay a clock read per request for a check that cannot matter.
+        if !store.take_epoch_read(std::time::Instant::now()) {
             return;
         }
         let epoch = reader.read(pool).await;
@@ -216,7 +218,7 @@ impl Pools {
 
     /// The same, for a build that cannot have a shared epoch: nothing to read.
     #[cfg(not(feature = "redis"))]
-    pub async fn refresh_epoch(&self, _pool: &str, _now: std::time::Instant) {}
+    pub async fn refresh_epoch(&self, _pool: &str) {}
 
     /// Publish an invalidation's epoch so the rest of the fleet sees it.
     ///
