@@ -44,6 +44,17 @@ tokio = { version = "1", features = ["sync", "time"] }
 # (7.0.15 lists neither `GT` nor `LT` in `HELP SET`). `connection-manager` reconnects a dropped socket, which is
 # the difference between a server restart being a blip and being a purge that never propagated.
 redis = { workspace = true, features = ["tokio-comp", "connection-manager", "script"], optional = true }
+# The disk driver's read-only mapping. A hit slices the body out of the mapping and wraps it in
+# `Bytes::from_owner`, so no decode and no copy happens per hit; `disk.rs` is the only module that
+# calls the unsafe `map`.
+memmap2 = "0.9"
+[target.'cfg(unix)'.dependencies]
+# The directory/file permissions and the advisory lock a disk cache directory takes for the
+# lifetime of the process.
+libc = "0.2"
+[target.'cfg(windows)'.dependencies]
+# `LockFileEx` for the same directory lock on Windows.
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [dev-dependencies]
 # `tests/epoch.rs` awaits an `EpochReader`, which is asynchronous because it owns a `ConnectionManager`.

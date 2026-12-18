@@ -320,6 +320,16 @@ pub struct PoolReport {
     pub refused_eviction_budget: u64,
     /// Inserts refused because an invalidation arrived while the fill was at the origin.
     pub refused_invalidated: u64,
+    /// The resolved directory of a disk pool, if this is one.
+    pub disk_path: Option<String>,
+    /// `Some(true)` while a disk pool's background scan is still running.
+    pub disk_loading: Option<bool>,
+    /// Entries loaded from disk since startup.
+    pub disk_loaded: Option<u64>,
+    /// Files rejected as corrupt or from another policy.
+    pub disk_corrupt: Option<u64>,
+    /// Disk writes or journal appends that failed.
+    pub disk_write_failures: Option<u64>,
 }
 
 impl PoolReport {
@@ -364,6 +374,27 @@ struct Slot {
     dead_at: Instant,
     /// The URL this variant belongs to, so a purge can find siblings.
     primary: PrimaryKey,
+    /// The bytes this slot accounts against its shard.
+    ///
+    /// The entry's estimated size in memory, or the actual file length for a disk pool. Kept here rather
+    /// than recomputed from `entry` so every removal subtracts exactly what insertion added.
+    accounted: usize,
+    /// The disk file this slot owns, when the pool is disk-backed.
+    disk: Option<crate::disk::DiskMapping>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Dropping a slot is every eviction, purge, ban and clear — but also the store itself shutting
+        // down. `keep_files` tells those apart: a shutdown leaves files for the next start, while a
+        // removal marks the file for deletion once its last mapping owner (possibly an in-flight
+        // response) has dropped.
+        if let Some(disk) = &self.disk {
+            if !disk.keep_files.load(Ordering::Acquire) {
+                disk.remove_on_drop.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// One URL's `Vary` field list, and how many stored entries still carry it.
@@ -485,6 +516,16 @@ pub struct Store {
     /// epoch is local.
     last_epoch_read: RwLock<Option<Instant>>,
     stats: PoolStats,
+    /// The disk directory, lock and journal for a disk pool.
+    disk: Option<Arc<crate::disk::DiskBacking>>,
+    /// Set when this store is dropped, so disk slots left at shutdown keep their files.
+    keep_files: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.keep_files.store(true, Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for Store {
@@ -524,7 +565,80 @@ impl Store {
             purged_len: AtomicUsize::new(0),
             last_epoch_read: RwLock::new(None),
             stats: PoolStats::default(),
+            disk: None,
+            keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// A disk-backed store rooted at `root`.
+    ///
+    /// The directory must already be resolved against the configuration file. Opening takes the
+    /// exclusive directory lock and replays the invalidation journal; the file scan runs on a background
+    /// thread, so callers can bind immediately and serve loaded entries as they appear.
+    pub fn open_disk(
+        plan: &CachePoolPlan,
+        root: std::path::PathBuf,
+    ) -> std::result::Result<Arc<Self>, String> {
+        let backing = crate::disk::DiskBacking::open(&root, plan.fingerprint).map_err(|err| {
+            format!(
+                "cache pool {}: cannot open disk directory {}: {err}",
+                plan.name,
+                root.display()
+            )
+        })?;
+        let shards = (0..plan.shards.max(1))
+            .map(|_| RwLock::new(Shard::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let store = Arc::new(Store {
+            plan: plan.clone(),
+            shards,
+            used_bytes: AtomicUsize::new(0),
+            entries: AtomicUsize::new(0),
+            vary_fields: RwLock::new(HashMap::new()),
+            collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
+            // A restart continues from the journal's epoch rather than from zero, so an entry written
+            // before a purge cannot look newer than the purge after a restart.
+            invalidation: AtomicU64::new(backing.restored_epoch()),
+            purged: RwLock::new(HashMap::new()),
+            purged_len: AtomicUsize::new(0),
+            last_epoch_read: RwLock::new(None),
+            stats: PoolStats::default(),
+            disk: Some(Arc::clone(&backing)),
+            keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        backing.start_scan(Arc::downgrade(&store));
+        Ok(store)
+    }
+
+    /// Whether this store's entries live in files on disk.
+    pub fn is_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    /// Whether any in-memory slot is mapping `path`.
+    ///
+    /// The background scan can restart after a concurrent invalidation; it must not mistake a file
+    /// it already admitted for a duplicate or a corrupt leftover.
+    pub fn is_loaded_path(&self, path: &std::path::Path) -> bool {
+        for shard in self.shards.iter() {
+            let guard = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard
+                .entries
+                .values()
+                .any(|slot| slot.disk.as_ref().is_some_and(|disk| disk.path == path))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The disk directory, when this is a disk pool.
+    pub fn disk_root(&self) -> Option<&std::path::Path> {
+        self.disk.as_ref().map(|disk| disk.root.as_path())
     }
 
     /// The fills in flight in this pool.
@@ -597,7 +711,7 @@ impl Store {
             bytes += guard
                 .entries
                 .values()
-                .map(|slot| slot.entry.counted_bytes())
+                .map(|slot| slot.accounted)
                 .sum::<usize>();
         }
         Recount { entries, bytes }
@@ -653,6 +767,26 @@ impl Store {
             refused_too_large: stats.refused_too_large.load(Ordering::Relaxed),
             refused_eviction_budget: stats.refused_eviction_budget.load(Ordering::Relaxed),
             refused_invalidated: stats.refused_invalidated.load(Ordering::Relaxed),
+            disk_path: self
+                .disk
+                .as_ref()
+                .map(|disk| disk.root.display().to_string()),
+            disk_loading: self
+                .disk
+                .as_ref()
+                .map(|disk| disk.loading.load(Ordering::Acquire)),
+            disk_loaded: self
+                .disk
+                .as_ref()
+                .map(|disk| disk.loaded.load(Ordering::Relaxed)),
+            disk_corrupt: self
+                .disk
+                .as_ref()
+                .map(|disk| disk.corrupt_files.load(Ordering::Relaxed)),
+            disk_write_failures: self
+                .disk
+                .as_ref()
+                .map(|disk| disk.write_failures.load(Ordering::Relaxed)),
         }
     }
 
@@ -954,23 +1088,85 @@ impl Store {
         // that produces an entry locally leaves it [`UNSTAMPED`] and gets the current epoch, which is the honest
         // answer for something this process just produced; a fill that knows when its fetch began sets its own,
         // and that value must survive because it is the only record of when the fetch started.
+        //
+        // Stamped *before* any disk write, because the epoch written into the file is what a later restart
+        // compares against the journal. Leaving it `UNSTAMPED` would write `u64::MAX` and make the entry
+        // survive every purge after a restart.
         if entry.epoch == UNSTAMPED {
             entry.epoch = seen;
         }
-        let counted = entry.counted_bytes(); // **The `Vary` field list, taken from the entry itself.** It is the only authoritative answer — the
-                                             // response said what it varies by — and it is what a later lookup must be told before it can build its
-                                             // variant key. Captured before the entry moves into an `Arc`.
-        let vary = entry.metadata.vary.clone();
-        if counted > self.plan.max_object_bytes.as_usize() {
+        let estimated = entry.counted_bytes();
+        if estimated > self.plan.max_object_bytes.as_usize() {
             self.stats.refused_too_large.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 pool = %self.plan.name,
-                bytes = counted,
+                bytes = estimated,
                 max_object_bytes = self.plan.max_object_bytes.as_usize(),
                 "a response was not cached because it is larger than the pool's object bound"
             );
             return Err(Refusal::TooLarge);
         }
+        let mut disk_mapping = None;
+        if let Some(backing) = &self.disk {
+            // **The file is written before any shard lock is taken.** A disk write can block; holding a
+            // shard lock through it would stall every lookup on that shard for the duration of a filesystem
+            // call. The generation is checked again below, and a superseded write is simply removed.
+            let plan = match crate::disk::plan_write(&backing.root, key.as_bytes()) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    backing.write_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(pool = %self.plan.name, %err, "could not prepare a disk cache file");
+                    self.stats
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Refusal::EvictionBudget);
+                }
+            };
+            let header = crate::disk::encode_header(&entry, key, backing.fingerprint);
+            let body_offset = header.len();
+            let body_len = entry.response.body.len();
+            let written = match crate::disk::write_entry(&plan, &header, &entry.response.body) {
+                Ok(len) => len,
+                Err(err) => {
+                    backing.write_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(pool = %self.plan.name, path = %plan.final_path.display(), %err, "could not write a disk cache file");
+                    self.stats
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Refusal::EvictionBudget);
+                }
+            };
+            if written as usize > self.plan.max_object_bytes.as_usize() {
+                let _ = std::fs::remove_file(&plan.final_path);
+                self.stats.refused_too_large.fetch_add(1, Ordering::Relaxed);
+                return Err(Refusal::TooLarge);
+            }
+            match crate::disk::map_written(&plan.final_path, body_offset, body_len) {
+                Ok((body, mut mapping)) => {
+                    mapping.keep_files = Arc::clone(&self.keep_files);
+                    entry.response.body = body;
+                    disk_mapping = Some(mapping);
+                }
+                Err(err) => {
+                    backing.write_failures.fetch_add(1, Ordering::Relaxed);
+                    let _ = std::fs::remove_file(&plan.final_path);
+                    tracing::warn!(pool = %self.plan.name, path = %plan.final_path.display(), %err, "could not map a disk cache file");
+                    self.stats
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(Refusal::EvictionBudget);
+                }
+            }
+        }
+        let counted = if let Some(mapping) = &disk_mapping {
+            // The actual file length, so `max_bytes` bounds disk space rather than the in-memory estimate.
+            std::fs::metadata(&mapping.path)
+                .map(|meta| meta.len() as usize)
+                .unwrap_or(estimated)
+        } else {
+            estimated
+        };
+        let vary = entry.metadata.vary.clone();
         let stale = entry
             .metadata
             .stale_while_revalidate
@@ -1006,6 +1202,9 @@ impl Store {
         // still going to arrive and remove what was written. Both directions are correct, which is why one
         // comparison is enough — and it is a relaxed load against a word already in hand, so nothing is paid.
         if self.invalidation() != seen {
+            if let Some(mapping) = &disk_mapping {
+                mapping.remove_on_drop.store(true, Ordering::Release);
+            }
             self.stats
                 .refused_invalidated
                 .fetch_add(1, Ordering::Relaxed);
@@ -1028,12 +1227,12 @@ impl Store {
         // which is the leak this exists to prevent, reintroduced by the error path.
         let outcome = 'admit: {
             if let Some(slot) = guard.entries.remove(key.as_bytes()) {
-                let bytes = slot.entry.counted_bytes();
+                let bytes = slot.accounted;
                 guard.bytes = guard.bytes.saturating_sub(bytes);
                 self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
                 self.entries.fetch_sub(1, Ordering::Relaxed);
                 self.stats.replaced.fetch_add(1, Ordering::Relaxed);
-                removed.push(slot.primary);
+                removed.push(slot.primary.clone());
             }
 
             // Sweep the dead before evicting a live entry: they are free to remove and their bytes are exactly
@@ -1050,12 +1249,12 @@ impl Store {
                         break;
                     }
                     if let Some(slot) = guard.entries.remove(&key) {
-                        let bytes = slot.entry.counted_bytes();
+                        let bytes = slot.accounted;
                         guard.bytes = guard.bytes.saturating_sub(bytes);
                         self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
                         self.entries.fetch_sub(1, Ordering::Relaxed);
                         self.stats.evicted_expired.fetch_add(1, Ordering::Relaxed);
-                        removed.push(slot.primary);
+                        removed.push(slot.primary.clone());
                     }
                 }
             }
@@ -1091,11 +1290,11 @@ impl Store {
                 let Some(slot) = guard.entries.remove(&victim) else {
                     continue;
                 };
-                let bytes = slot.entry.counted_bytes();
+                let bytes = slot.accounted;
                 guard.bytes = guard.bytes.saturating_sub(bytes);
                 self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
                 self.entries.fetch_sub(1, Ordering::Relaxed);
-                removed.push(slot.primary);
+                removed.push(slot.primary.clone());
                 let reason = match self.plan.eviction {
                     CacheEviction::Lru => {
                         self.stats.evicted_lru.fetch_add(1, Ordering::Relaxed);
@@ -1119,6 +1318,8 @@ impl Store {
                     expires_at,
                     dead_at,
                     primary: key.primary().clone(),
+                    accounted: counted,
+                    disk: disk_mapping.take(),
                 },
             );
             self.used_bytes.fetch_add(counted, Ordering::Relaxed);
@@ -1128,6 +1329,12 @@ impl Store {
             break 'admit Ok(last);
         };
         drop(guard);
+
+        let refused_mapping = if !stored { disk_mapping } else { None };
+        if let Some(mapping) = &refused_mapping {
+            // The file was written before the shard lock was taken; a refusal means no slot now owns it.
+            mapping.remove_on_drop.store(true, Ordering::Release);
+        }
 
         // **The `Vary` index is written after the shard is released**, and that ordering is deliberate: the
         // index is consulted before a shard is even chosen, so a lookup reads it and then a shard's, while a
@@ -1146,6 +1353,104 @@ impl Store {
             },
         );
         outcome
+    }
+
+    /// Admit one entry loaded from a disk file, without writing it back.
+    ///
+    /// Returns `Ok(true)` when admitted, `Ok(false)` when a newer entry already occupies the key, and
+    /// `Err(())` when an invalidation landed during admission, which tells the loader to restart its scan.
+    #[allow(clippy::result_unit_err)]
+    pub fn admit_loaded(
+        &self,
+        key: VariantKey,
+        entry: Entry,
+        mut mapping: crate::disk::DiskMapping,
+        file_len: usize,
+        seen: u64,
+        stale_deadline: Option<Instant>,
+    ) -> std::result::Result<bool, ()> {
+        mapping.keep_files = Arc::clone(&self.keep_files);
+        if self.invalidation() != seen {
+            return Err(());
+        }
+        if file_len > self.plan.max_object_bytes.as_usize() {
+            mapping.remove_on_drop.store(true, Ordering::Release);
+            return Ok(false);
+        }
+        let now = Instant::now();
+        let stale = entry
+            .metadata
+            .stale_while_revalidate
+            .unwrap_or_default()
+            .max(entry.metadata.stale_if_error.unwrap_or_default());
+        // A loaded entry has already spent part of its lifetime on disk. `EntryTiming::age` counts that
+        // offset; the slot deadlines must too, or an eviction sweep would see an already-aged entry as new.
+        let already_aged = entry.timing.age_offset;
+        let expires_at = now + entry.lifetime.saturating_sub(already_aged);
+        let dead_at = stale_deadline
+            .unwrap_or_else(|| now + (entry.lifetime + stale).saturating_sub(already_aged));
+        if dead_at <= now {
+            mapping.remove_on_drop.store(true, Ordering::Release);
+            return Ok(false);
+        }
+        let index = self.shard_of(key.as_bytes());
+        let share = self.share_of(index);
+        let shard = &self.shards[index];
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.invalidation() != seen {
+            return Err(());
+        }
+        if let Some(existing) = guard.entries.get(key.as_bytes()) {
+            // A request or an earlier scan already filled this key. Prefer the entry with the newer
+            // wall-clock store time; ties keep the one already in memory. Never delete the file the
+            // existing slot is still mapping when a restart rescans the same path.
+            if existing.entry.timing.stored_wall >= entry.timing.stored_wall {
+                let same_file = existing
+                    .disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.path == mapping.path);
+                if !same_file {
+                    mapping.remove_on_drop.store(true, Ordering::Release);
+                }
+                return Ok(false);
+            }
+        }
+        // The loader obeys the same per-shard bound as an insert: if this entry does not fit, it is
+        // skipped rather than evicting a hot entry during startup.
+        if guard.bytes.saturating_add(file_len) > share {
+            mapping.remove_on_drop.store(true, Ordering::Release);
+            return Ok(false);
+        }
+        let tick = guard.tick + 1;
+        guard.tick = tick;
+        if let Some(old) = guard.entries.remove(key.as_bytes()) {
+            let bytes = old.accounted;
+            guard.bytes = guard.bytes.saturating_sub(bytes);
+            self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+        }
+        let primary = key.primary().clone();
+        let vary = entry.metadata.vary.clone();
+        guard.bytes += file_len;
+        guard.entries.insert(
+            key.as_bytes().to_vec(),
+            Slot {
+                entry: Arc::new(entry),
+                last_used: tick,
+                expires_at,
+                dead_at,
+                primary: primary.clone(),
+                accounted: file_len,
+                disk: Some(mapping),
+            },
+        );
+        self.used_bytes.fetch_add(file_len, Ordering::Relaxed);
+        self.entries.fetch_add(1, Ordering::Relaxed);
+        drop(guard);
+        self.adjust_vary(&[], Some((&primary, vary)));
+        Ok(true)
     }
 
     /// Count one lookup that found nothing, for a caller that could not even build a variant key.
@@ -1191,19 +1496,19 @@ impl Store {
     /// removed the entry and then let the in-flight fill put it back would be a purge that silently did nothing.
     pub fn purge_primary(&self, primary: &PrimaryKey) -> usize {
         let epoch = self.advance_invalidation();
+        let selector = crate::key::UrlSelector {
+            scheme: Some(primary.url().scheme.clone()).filter(|scheme| !scheme.is_empty()),
+            host: Some(primary.url().host.clone()).filter(|host| !host.is_empty()),
+            path: primary.url().path.clone(),
+            query: Some(primary.url().query.clone()),
+        };
         // **Every purge records itself, and records before it removes.** The record is what catches a fill that
         // publishes after this returns with an answer the purge was raised against: it is not the entries the
         // purge found that matter, but the ones that did not exist yet.
-        self.record_purge(
-            &crate::key::UrlSelector {
-                scheme: Some(primary.url().scheme.clone()).filter(|scheme| !scheme.is_empty()),
-                host: Some(primary.url().host.clone()).filter(|host| !host.is_empty()),
-                path: primary.url().path.clone(),
-                query: Some(primary.url().query.clone()),
-            },
-            epoch,
-            self.forget_after(),
-        );
+        self.record_purge(&selector, epoch, self.forget_after());
+        if let Some(disk) = &self.disk {
+            disk.record(crate::disk::JournalRecord::HardUrl(selector, epoch));
+        }
         let mut removed = 0;
         // Counted removals, so the `Vary` record is decremented by exactly as many as were taken — a purge that
         // dropped the record wholesale would lose the count of a variant a concurrent fill had just stored.
@@ -1220,11 +1525,11 @@ impl Store {
                 .collect();
             for key in doomed {
                 if let Some(slot) = guard.entries.remove(&key) {
-                    let bytes = slot.entry.counted_bytes();
+                    let bytes = slot.accounted;
                     guard.bytes = guard.bytes.saturating_sub(bytes);
                     self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     self.entries.fetch_sub(1, Ordering::Relaxed);
-                    drained.push(slot.primary);
+                    drained.push(slot.primary.clone());
                     removed += 1;
                 }
             }
@@ -1460,7 +1765,16 @@ impl Store {
     /// Returns how many entries were marked. The generation advances, so a fill that started before this cannot
     /// publish a copy the operator asked to have revalidated.
     pub fn expire_primary(&self, primary: &PrimaryKey) -> usize {
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        if let Some(disk) = &self.disk {
+            let selector = crate::key::UrlSelector {
+                scheme: Some(primary.url().scheme.clone()).filter(|scheme| !scheme.is_empty()),
+                host: Some(primary.url().host.clone()).filter(|host| !host.is_empty()),
+                path: primary.url().path.clone(),
+                query: Some(primary.url().query.clone()),
+            };
+            disk.record(crate::disk::JournalRecord::SoftUrl(selector, epoch));
+        }
         let now = Instant::now();
         let mut marked = 0;
         for shard in self.shards.iter() {
@@ -1504,6 +1818,9 @@ impl Store {
     pub fn purge_matching(&self, selector: &crate::key::UrlSelector) -> usize {
         let epoch = self.advance_invalidation();
         self.record_purge(selector, epoch, self.forget_after());
+        if let Some(disk) = &self.disk {
+            disk.record(crate::disk::JournalRecord::HardUrl(selector.clone(), epoch));
+        }
         self.remove_matching(|slot| slot.primary.url.matches(selector))
     }
 
@@ -1514,7 +1831,10 @@ impl Store {
     /// "stale, serve it while one request refreshes". The stale window survives, which is what makes the next request
     /// a refresh rather than a wait.
     pub fn expire_matching(&self, selector: &crate::key::UrlSelector) -> usize {
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        if let Some(disk) = &self.disk {
+            disk.record(crate::disk::JournalRecord::SoftUrl(selector.clone(), epoch));
+        }
         let now = Instant::now();
         let mut marked = 0;
         for shard in self.shards.iter() {
@@ -1553,6 +1873,9 @@ impl Store {
     /// shared epoch the counter alone would do, and the record costs one extra revalidation of the root.
     pub fn mark_all_stale(&self) -> usize {
         let epoch = self.advance_invalidation();
+        if let Some(disk) = &self.disk {
+            disk.record(crate::disk::JournalRecord::StaleAll(epoch));
+        }
         self.record_purge(
             &crate::key::UrlSelector {
                 scheme: None,
@@ -1620,7 +1943,13 @@ impl Store {
         if tags.is_empty() {
             return 0;
         }
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        if let Some(disk) = &self.disk {
+            disk.record(crate::disk::JournalRecord::HardTags(
+                tags.iter().map(|tag| tag.as_ref().to_string()).collect(),
+                epoch,
+            ));
+        }
         self.remove_matching(|slot| slot.entry.metadata.matches_any_tag(tags))
     }
 
@@ -1638,6 +1967,14 @@ impl Store {
             return 0;
         }
         let epoch = self.advance_invalidation();
+        if let Some(disk) = &self.disk {
+            for prefix in prefixes {
+                disk.record(crate::disk::JournalRecord::HardPrefix(
+                    prefix.as_ref().to_string(),
+                    epoch,
+                ));
+            }
+        }
         // **A prefix ban records the prefix as a path selector, so a fill that publishes afterwards is caught.**
         // The record's path is the prefix itself, and `purged_since` is asked with an entry's own URL — which is
         // why the path comparison here is a prefix test rather than equality. A prefix of `""` records under `""`
@@ -1664,7 +2001,10 @@ impl Store {
 
     /// Empty the pool. Returns how many entries were dropped.
     pub fn clear(&self) -> usize {
-        self.advance_invalidation();
+        let epoch = self.advance_invalidation();
+        if let Some(disk) = &self.disk {
+            disk.record(crate::disk::JournalRecord::Clear(epoch));
+        }
         // Every record is redundant once nothing is stored: a clear leaves no entry to catch, and a fill that
         // publishes afterwards carries the new epoch. Keeping them would be a ban list that only grows.
         {
@@ -1718,11 +2058,11 @@ impl Store {
                 .collect();
             for key in keys {
                 if let Some(slot) = guard.entries.remove(&key) {
-                    let bytes = slot.entry.counted_bytes();
+                    let bytes = slot.accounted;
                     guard.bytes = guard.bytes.saturating_sub(bytes);
                     self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     self.entries.fetch_sub(1, Ordering::Relaxed);
-                    drained.push(slot.primary);
+                    drained.push(slot.primary.clone());
                     removed += 1;
                 }
             }
@@ -1743,14 +2083,14 @@ impl Store {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match guard.entries.remove(key) {
                 Some(slot) => {
-                    let bytes = slot.entry.counted_bytes();
+                    let bytes = slot.accounted;
                     guard.bytes = guard.bytes.saturating_sub(bytes);
                     self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     self.entries.fetch_sub(1, Ordering::Relaxed);
                     if reason == Eviction::Expired {
                         self.stats.evicted_expired.fetch_add(1, Ordering::Relaxed);
                     }
-                    Some(slot.primary)
+                    Some(slot.primary.clone())
                 }
                 None => None,
             }

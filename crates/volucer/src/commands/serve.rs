@@ -121,8 +121,9 @@ pub(crate) fn serve(
     // The stores are allocated here and **never replaced by a reload**: they own bytes, and an emptied cache after
     // every `SIGHUP` would be a stampede nobody asked for. The *policy* travels with each generation through
     // `Reloaded::with_cache`, which is why `[server.cache.pools]` is restart-only and `check` says so.
+    let config_dir_early = source.dir();
     let (site_cache, cache_pools) =
-        volucer_cache::Pools::from_config(&config).map_err(|reason| {
+        volucer_cache::Pools::from_config_in(&config, &config_dir_early).map_err(|reason| {
             ServerError::Misconfigured {
                 backend: "<server.cache>".to_string(),
                 reason,

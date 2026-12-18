@@ -1375,90 +1375,29 @@ pub(crate) fn check(
             } else {
                 pool.sites.join(", ")
             };
-            // **The headline carries only what this process enforces.** For a shared pool the byte bound
-            // and the eviction policy are the server's, so printing them here would be a report of a
-            // setting volucer does not apply — the `IGNORED` line below is the honest statement, and the
-            // object bound is the one that still applies because admission checks it before the store.
-            if pool.driver.enforces_its_own_bound() {
-                println!(
-                    "    pool {}: {}, {} max object, {} shard(s), eviction {}",
-                    pool.name,
-                    human_bytes(pool.max_bytes.as_u64()),
-                    human_bytes(pool.max_object_bytes.as_u64()),
-                    pool.shards,
-                    pool.eviction.as_str()
-                );
-            } else {
-                println!(
-                    "    pool {}: {} max object, {} shard(s)",
-                    pool.name,
-                    human_bytes(pool.max_object_bytes.as_u64()),
-                    pool.shards,
-                );
-            }
+            println!(
+                "    pool {}: {}, {} max object, {} shard(s), eviction {}",
+                pool.name,
+                human_bytes(pool.max_bytes.as_u64()),
+                human_bytes(pool.max_object_bytes.as_u64()),
+                pool.shards,
+                pool.eviction.as_str()
+            );
             println!("      driver:          {}", pool.driver.as_str());
-            // **The bound's owner, printed because a shared pool does not enforce it.** `max_bytes` and
-            // `eviction` describe a heap; on Redis the bound is `maxmemory` and the policy is
-            // `maxmemory-policy`, both owned by that server and shared with every other user of it. Printing
-            // the number as though this process applied it would be the exact silent setting this command
-            // exists to surface.
-            if !pool.driver.enforces_its_own_bound() {
-                if let Some(shared) = &pool.shared {
-                    println!(
-                        "      storage:         {} (key prefix {})",
-                        shared.redacted_url(),
-                        shared.key_prefix
-                    );
-                    println!(
-                        "      bound:           by Redis — maxmemory and maxmemory-policy, over the \
-                         whole server and shared with every pool naming it"
-                    );
-                } else {
-                    println!(
-                        "      UNBUILDABLE:     driver is \"redis\" but no url reached the plan, so no \
-                         store is opened and every lookup for this pool's sites is a miss"
-                    );
-                }
-                // The keys stated and not used. Named rather than counted, because an operator fixes a
-                // named key.
-                let stated = config
-                    .server
-                    .cache
-                    .pools
-                    .get(&pool.name)
-                    .map(|declared| {
-                        declared.stated_keys_ignored_by(declared.driver.unwrap_or(pool.driver))
-                    })
-                    .unwrap_or_else(|| {
-                        config
-                            .server
-                            .cache
-                            .default_pool()
-                            .stated_keys_ignored_by(config.server.cache.driver)
-                    });
-                if !stated.is_empty() {
-                    println!(
-                        "      IGNORED:         {} — a shared driver's bound and policy belong to the \
-                         server, so these keys change nothing",
-                        stated.join(", ")
-                    );
-                }
+            if let Some(path) = &pool.path {
+                let resolved = volucer_core::config::resolve_cache_path(path, &config_dir);
+                println!("      path:            {}", resolved.display());
             }
             println!("      sites:           {assigned}");
             if !pool.is_used() {
-                if pool.driver.enforces_its_own_bound() {
-                    println!(
-                        "      UNUSED:          no site selects this pool, so its bound is memory \
-                         nothing will fill"
-                    );
+                let what = if pool.driver.is_disk() {
+                    "disk space and metadata nothing will fill"
                 } else {
-                    // A shared pool allocates nothing here, so the warning is a different one rather
-                    // than absent: the keys still exist once something fills them, and nothing will.
-                    println!(
-                        "      UNUSED:          no site selects this pool, so nothing fills it and its \
-                         keys accumulate in Redis until they expire"
-                    );
-                }
+                    "memory nothing will fill"
+                };
+                println!(
+                    "      UNUSED:          no site selects this pool, so its bound is {what}"
+                );
             }
         }
     }
@@ -1563,14 +1502,14 @@ pub(crate) fn check(
         // difference only shows up as a page that came back — so the window is stated beside it.
         println!(
             "      invalidation:    {}",
-            if config.server.cache.purge.epoch.is_shared() {
+            if config.server.cache.epoch.driver.is_shared() {
                 format!(
-                    "shared — a purge reaches every instance within {} (entries stay in this process)",
-                    config.server.cache.purge.epoch_refresh
+                    "shared — a purge reaches every instance within {} (entries stay on this node)",
+                    config.server.cache.epoch.refresh
                 )
             } else {
                 "local — a purge reaches this process only; purge every instance, or set \
-                 [server.cache.purge] epoch = \"shared\""
+                 [server.cache.epoch] driver = \"redis\""
                     .to_string()
             }
         );

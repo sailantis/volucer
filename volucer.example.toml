@@ -522,8 +522,9 @@ fastcgi = "127.0.0.1:9080"
 #
 # [server.cache]
 # enabled = true
-# driver = "memory"              # "memory" (this process's heap) or "redis" (--features redis)
-# max_bytes = "256MiB"           # body bytes plus metadata, not the map's own overhead
+# driver = "memory"              # "memory" (this process's heap) or "disk" (one file per variant)
+# # path = "var/cache/http"      # required for driver = "disk"; named pools without one get <path>/<pool>
+# max_bytes = "256MiB"           # memory: body + metadata estimate; disk: stored file bytes
 # max_object_bytes = "2MiB"      # a larger response is streamed and never committed
 # eviction = "lru"               # or "ttl-first"; what to evict when an entry does not fit
 # lock_wait = "1s"               # how long a request waits for an identical in-flight fill
@@ -536,27 +537,19 @@ fastcgi = "127.0.0.1:9080"
 # allow_static = false           # static files use the filesystem path unless this is on
 # diagnostic = false             # write X-Volucer-Cache (HIT/MISS/STALE/REFRESH/ERROR/UNCACHED)
 #
-# A **shared epoch**, so an invalidation in one Volucer instance reaches the others.
-# Only in a build with `--features redis`; without it the line is a parse error naming
-# the driver it does not have. The four keys below are refused by name beside
-# `driver = "memory"`, where nothing would read them.
+# **Where the invalidation counter lives.** Storage (`driver` above) and the epoch are two
+# axes: a memory or disk pool can share its counter. `local` (the default) keeps this
+# process's counter; `redis` reads and publishes one counter in Redis so several Volucer
+# instances share invalidation. It needs the `redis` feature, and entries still stay on
+# this node (in its heap, or in its own disk directory).
 #
-# **The entries stay in this process's heap — only the counter is shared.** That is
-# deliberate: the hit path reads memory and never touches the network, and what a
-# shared counter buys is that a purge in one instance is seen by the rest within
-# `[server.cache.purge] epoch_refresh` (below). Entries therefore still cost each
-# instance its own `max_bytes`, and a cold second instance fills from the origin.
-#
-# `max_bytes` and `eviction` are **not** enforced for a redis pool: `maxmemory` and
-# `maxmemory-policy` belong to that server and cover every user of it, so `check`
-# prints the owner and names those two keys as ignored. `max_object_bytes` still
-# applies, because it is checked at admission, before the store is asked.
-#
-# driver = "redis"
-# url = "redis://127.0.0.1:6379/0"   # a password needs rediss://, never redis://
-# pool_size = 16                     # connections; the request path is async, so this bounds concurrency
-# read_timeout = "2s"                # past this the lookup fails open to the origin, never stalls it
-# key_prefix = "volucer:cache:"      # this pool's name is appended, so two pools cannot share keys
+# [server.cache.epoch]
+# driver = "local"                 # or "redis" (--features redis)
+# refresh = "1s"                   # visibility window for a shared epoch; "0s" is refused
+# url = "redis://127.0.0.1:6379/0" # required for "redis"; a password needs rediss://
+# pool_size = 16
+# read_timeout = "2s"
+# key_prefix = "volucer:cache:"
 #
 # The hard deny-list, consulted **before any rule** and impossible to loosen from a
 # site: a site's lists are added to these. `Authorization`, any `Cookie` and `Range`
@@ -588,13 +581,8 @@ fastcgi = "127.0.0.1:9080"
 # enable_tags = true
 # soft_purge = false             # mark stale and revalidate rather than remove at once
 #
-# **Whether an invalidation reaches only this process or the whole fleet.**
-# `shared` makes the counter one key in the pool's Redis, so a purge in one
-# instance is seen by the others within `epoch_refresh` — **not instantly**.
-# Needs the `redis` feature and a `driver = "redis"` pool; entries stay in
-# memory either way, so the hit path still never touches the network.
-# epoch = "local"                # or "shared"
-# epoch_refresh = "1s"           # the window; "0s" is refused
+# **Whether an invalidation reaches only this process or the whole fleet** is configured
+# on [server.cache.epoch] above (`driver = "redis"` and `refresh`).
 #
 # **What a completed roll does to the cache.** A deploy replaces the code
 # behind every URL, so what is stored describes a version that no longer

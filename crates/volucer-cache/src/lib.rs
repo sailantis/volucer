@@ -9,7 +9,8 @@
 //! 2. how a URL and a representation are named — [`key::PrimaryKey`], [`key::VariantKey`];
 //! 3. how old an entry is and whether it may be served — [`freshness::EntryTiming`],
 //!    [`freshness::Freshness`];
-//! 4. where the bytes live — [`store::Store`], one per pool, bounded and evicting.
+//! 4. where the bytes live — [`store::Store`], one per pool, bounded and evicting; a `disk` pool keeps
+//!    the entry in one file and maps the body through [`disk`].
 //!
 //! It does **not** know what a request is. There is no `hyper` request here, no listener, no configuration
 //! file: the caller resolves a policy from [`volucer_core::cache`] and hands this crate the answers. That split
@@ -32,9 +33,10 @@
 //! afterwards. A hit and a miss therefore produce the same final header set, which is a test rather than an
 //! intention.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod collapse;
+pub mod disk;
 #[cfg(feature = "redis")]
 pub mod epoch;
 pub mod freshness;

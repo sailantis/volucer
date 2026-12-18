@@ -218,10 +218,10 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   which purge cannot reach, so they are a separate decision.
 - It does not support regular-expression path rules. A path pattern is a literal prefix
   or an exact path, so what a rule can match is bounded by what a reader can see.
-- It does not share **entries** across processes. `epoch = "shared"` shares the invalidation counter, so a
-  purge reaches every instance, but the bytes stay in each process's own memory. Putting the entries
-  themselves in another process needs atomic fill publication and a distributed store, and that is a later
-  phase.
+- It does not share **entries** across processes. A shared epoch shares the invalidation counter, so a
+  purge reaches every instance, but each process keeps its own bytes (in its heap or in its own disk
+  directory). Putting the entries themselves in another process needs atomic fill publication and a
+  distributed store, and that is a later phase.
 - **It does not serve a stale entry** outside the windows below: past `stale_if_error` an
   entry is dead, and the origin's failure is the client's.
 - **It does not cache an unknown-length response.** A relayed response and an origin's
@@ -243,7 +243,8 @@ implementations beside them:
 1. the site and the route are resolved, and a route redirect answers before the cache is
    consulted;
 2. the cache decides from the request alone — method, path, host, headers — and looks the
-   entry up, which reaches neither the filesystem nor a backend on a hit;
+   entry up, which reaches neither a backend nor the filesystem on a memory hit (a disk
+   pool reads its own mapped file, which the operating system keeps in the page cache);
 3. the producer answers, and its response is offered to the cache on the way out;
 4. the stored bytes are what the client would have received, so a hit replays the origin's
    header list verbatim except for the two headers a cache owns.
@@ -533,21 +534,21 @@ By default two Volucer processes do not share invalidation. A purge reaches the 
 answered `POST`, and nothing else — no gossip, no notification. A deployment running several instances behind a
 load balancer must purge each of them, or use short TTLs.
 
-**`[server.cache.purge] epoch = "shared"` changes that, for the counter only.** The invalidation epoch becomes
-one key in the pool's Redis, so a purge in one instance is seen by every other one. Entries themselves never
-leave the process — the hit path still reads memory and never touches the network — and the per-URL purge
-records stay local.
+**`[server.cache.epoch] driver = "redis"` changes that, for the counter only.** The invalidation epoch becomes
+one key in Redis, so a purge in one instance is seen by every other one. Entries themselves never leave the
+process — a memory hit still reads memory and never touches the network, and a disk hit reads only its own
+mapped file — and the per-URL purge records stay local.
 
-| | `epoch = "local"` (default) | `epoch = "shared"` |
+| | `driver = "local"` (default) | `driver = "redis"` |
 |---|---|---|
 | Entries | this process | this process — **still local** |
-| A purge reaches | this process | every instance, within `epoch_refresh` |
-| A hit touches | memory | memory, plus one counter refresh per `epoch_refresh` |
+| A purge reaches | this process | every instance, within `refresh` |
+| A hit touches | memory, or this pool's mapped file | same, plus one counter refresh per `refresh` |
 | Costs | nothing | a Redis, and the `redis` feature |
 
 Two things follow from the entry staying local, and both are deliberate:
 
-- **The window is `epoch_refresh`, not zero.** A purge in another instance is noticed when this process next
+- **The window is `refresh`, not zero.** A purge in another instance is noticed when this process next
   reads the counter, so a `"1s"` value means up to a second of a peer serving what was just invalidated.
   `"0s"` is refused rather than accepted: it would put a round trip on every hit, which is the one cost the
   design exists to avoid. A deployment that needs the window to be zero needs a fan-out to every instance, the
@@ -556,6 +557,44 @@ Two things follow from the entry staying local, and both are deliberate:
   whether an epoch it has not seen named a particular entry — and it revalidates rather than risk serving what
   was purged. The price is one revalidation per entry per purge. Varnish avoids it by keeping a ban list in
   every node and comparing positions; one shared counter cannot.
+
+### The disk driver
+
+`driver = "disk"` stores each variant in one file under the pool's `path` and keeps the parsed metadata
+and a read-only mapping in memory. A hit slices the body out of the mapping and hands it to the response
+as `Bytes`; nothing is decoded or copied on the hit path. The file holds a small checksummed header (the
+cache key, status, header pairs, `Vary`, tags, timing and the policy fingerprint) followed by the raw body.
+
+- **One file per variant**, named by a stable hash of the variant key under two hex directory levels. A new
+  revision is written to a temporary name and renamed into place; an existing mapped file is never rewritten
+  or truncated in place.
+- **One process per directory.** The directory's `.lock` is taken exclusively for the life of the process.
+  A second Volucer process pointed at the same directory fails startup naming it; two processes would keep
+  separate indexes and delete each other's files.
+- **Background loading.** The process opens and locks the directory, replays its invalidation journal, and
+  scans files on a dedicated thread while the listener starts. Requests before a file is loaded are ordinary
+  misses. A file already admitted is never overwritten by the scan, and a fill that lands during the scan
+  wins over the older persisted copy.
+- **Accounting is in file bytes.** `max_bytes` bounds the sum of stored file lengths, and `eviction` evicts
+  by LRU or soonest expiry within each shard as for memory pools.
+- **Restart correctness.** The policy fingerprint is compared against each file; a configuration change
+  discards mismatched files instead of serving them under the new policy. Hard purge, ban and clear, soft
+  purge and `on_roll = "stale"` append a record to `.journal`, which is replayed on the next start, and the
+  invalidation counter resumes from the journal's highest epoch rather than from zero. Entry age is carried
+  across the restart by persisting the original store time.
+- **Permissions.** The directory is `0700` and files are `0600` on Unix, matching the file KV driver and
+  ACME cache.
+- **Static files** still need `allow_static = true` exactly as for a memory pool. A disk hit costs the same
+  as a memory hit in a measured A/B: on a 12-core server with a separate `wrk` client at `c=128`, a
+  4,976-byte file went from 237.7k rps uncached to 257.5k with a memory pool and 261.6k with a disk pool,
+  a 100,000-byte file from 54.3k to 74.2k and 73.6k, and a 1 MiB file from 6.3k to 6.7k for both. With the
+  client pinned to the same host at `c=128`, server CPU per request fell from 21.1 µs to 16.9 µs (memory)
+  and 17.3 µs (disk) for 4,976 bytes, from 24.9 µs to 19.1 µs for 20,000 bytes, and from 132.7 µs to 32.2 µs
+  and 32.5 µs for 100,000 bytes. The disk hit path therefore needs no static-specific optimisation; caching
+  static files is still opt-in because of the deploy-staleness trade, not because of a performance cost.
+
+The directory is exclusively Volucer's: do not edit, truncate or replace files inside it while the process
+is running. External mutation is outside the guarantees a mapped file can give.
 
 ### A deploy invalidates what it made stale
 

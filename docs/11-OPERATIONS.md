@@ -1188,28 +1188,31 @@ with only HTTP, the process used 18 threads at the old per-core default and 10 w
 `TOKIO_WORKER_THREADS=4`; adding `[status]` raised those counts to 21 and 13.
 ## The HTTP cache
 
-`[server.cache]` stores cacheable responses in this process's memory, so a hit reaches neither a
-backend nor the disk. It is off unless a deployment writes `enabled = true`; see [The HTTP
-cache](15-HTTP-CACHE.md) for the policy and [`[server.cache]`](01-CONFIGURATION.md#servercache) for
-every key.
+`[server.cache]` stores cacheable responses in this process's memory or in files on disk
+(`driver = "disk"`), so a hit reaches neither a backend nor (for a memory pool) the disk. It is off
+unless a deployment writes `enabled = true`; see [The HTTP cache](15-HTTP-CACHE.md) for the policy and
+[`[server.cache]`](01-CONFIGURATION.md#servercache) for every key.
 
 Three operational facts matter more than the configuration:
 
-- **Sizing is per pool, and `check` reports it.** `max_bytes` counts body bytes plus a metadata
-  estimate, and the map's own overhead is roughly two to three times the counted figure — so
-  `"256MiB"` is a process that may hold substantially more heap. `volucer check` prints each pool's
-  bound, its shard count and the sites assigned to it, and reports a pool no site names as memory
-  nothing will fill.
+- **Sizing is per pool, and `check` reports it.** For a memory pool `max_bytes` counts body bytes plus a
+  metadata estimate, and the map's own overhead is roughly two to three times the counted figure — so
+  `"256MiB"` is a process that may hold substantially more heap. For a disk pool it counts stored file
+  bytes. `volucer check` prints each pool's bound, its shard count, its disk path and the sites assigned
+  to it, and reports a pool no site names as memory or disk space nothing will fill.
 - **Invalidation is local to this process unless the epoch is shared.** By default two Volucer processes
   do not share a cache, and a purge on one does not reach the other; behind a load balancer the options are
   a short lifetime, or a purge sent to every process by whatever knows the process list.
-  `[server.cache.purge] epoch = "shared"` is the third option and the one to reach for: it makes the
-  invalidation counter one key in the pool's Redis, so a purge in one instance is seen by the others within
-  `epoch_refresh` (default `"1s"`, and `"0s"` is refused). **Entries still stay in memory** — this shares the
-  counter, not the cache — so a hit never touches the network. Two consequences worth stating: the window is
-  not zero, and a fleet-wide purge over-invalidates, because this process has no record of what a peer
-  purged. It needs the `redis` cargo feature and a `driver = "redis"` pool to reach, and a build without the
-  feature refuses `epoch = "shared"` by name rather than starting a reader it cannot make.
+  `[server.cache.epoch] driver = "redis"` is the third option and the one to reach for: it makes the
+  invalidation counter one key in Redis, so a purge in one instance is seen by the others within
+  `refresh` (default `"1s"`, and `"0s"` is refused). **Entries still stay local to each process** — this
+  shares the counter, not the cache — so a hit never touches the network. Two consequences worth stating:
+  the window is not zero, and a fleet-wide purge over-invalidates, because this process has no record of
+  what a peer purged. It needs the `redis` cargo feature, a `url`, and a build without the feature refuses
+  `driver = "redis"` by name rather than starting a reader it cannot make.
+- **A disk cache directory belongs to one process.** The directory is exclusively locked for the process
+  lifetime; a second Volucer process pointed at the same path fails startup. A restart reloads entries in
+  the background, with purge/clear/stale records replayed from the journal.
 - **A configuration change does not retroactively purge, but it does make old entries unreachable.**
   The reload counter and the matching rule's name are both part of every cache key, so a reload lands
   on a new generation and no request can be answered from an entry stored under the previous one. What

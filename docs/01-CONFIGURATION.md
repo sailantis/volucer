@@ -641,8 +641,9 @@ change without touching routing.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `enabled` | bool | **required** | Whether this deployment caches at all. |
-| `driver` | string | `"memory"` | The storage driver. `memory` is the only one that exists. |
-| `max_bytes` | size | `"256MiB"` | The bound on held bytes, body plus a metadata estimate. |
+| `driver` | string | `"memory"` | Where entries live: `memory` (this process's heap) or `disk` (one file per variant). |
+| `path` | path | *(required for `disk`)* | The directory a `disk` pool stores its files in, relative to the configuration file. A named pool with no `path` gets `<base>/<pool name>`. Refused beside `driver = "memory"`. |
+| `max_bytes` | size | `"256MiB"` | The bound on held bytes: disk file bytes for a `disk` pool, body plus a metadata estimate for a `memory` pool. |
 | `max_object_bytes` | size | `"2MiB"` | The largest single response stored; a larger one is streamed and never committed. |
 | `eviction` | string | `"lru"` | `"lru"` or `"ttl-first"`: what to evict when an entry does not fit. |
 | `lock_wait` | duration | `"1s"` | How long a request waits for an identical in-flight fill. `0s` disables collapse. |
@@ -656,6 +657,7 @@ change without touching routing.
 | `bypass` | table | *(none)* | The hard deny-list. See below. |
 | `key` | table | *(none)* | The primary and variant key. See below. |
 | `purge` | table | *(none)* | Tag ingestion and purge behaviour. |
+| `epoch` | table | *(local)* | Where the invalidation counter lives; see [`[server.cache.epoch]`](#servercacheepoch). |
 | `rules` | array of tables | *(empty)* | The ordered cache rules. |
 | `pools` | table of tables | *(empty)* | Additional pools, with the same storage keys. |
 
@@ -697,9 +699,26 @@ says.
 |---|---|---|---|
 | `enable_tags` | bool | `false` | Accept `Surrogate-Key`/`Cache-Tag` from a backend as a tag source; the header is stripped before a client sees it. |
 | `soft_purge` | bool | `false` | Mark an entry stale rather than removing it, so one request revalidates. |
-| `epoch` | string | `"local"` | Whether an invalidation reaches **only this process** (`local`) or **every instance** (`shared`). `shared` needs the `redis` cargo feature and a `driver = "redis"` pool to reach; a build without the feature refuses it by name rather than starting a reader it cannot make. |
-| `epoch_refresh` | duration | `"1s"` | **The visibility window**, and it is not zero: a purge in another instance is noticed when this process next reads the counter, so up to this much of a peer serving what was just invalidated. `"0s"` is refused — it would put a network round trip on every hit. |
 | `on_roll` | string | `"none"` | What a **completed** roll (`SIGUSR2`, `workers restart`, or a `[reload]` watcher set to `roll`) does to the cache. `stale` marks every entry for revalidation, so a warm cache stays warm at one origin request per URL; `clear` empties every pool, which is the most correct answer and the most expensive one. **A partial sweep never invalidates** — it has not deployed everything yet, and the sweep that finishes it would invalidate again. `volucer check` prints the setting when it is not `none`. |
+
+### `[server.cache.epoch]`
+
+Whether an invalidation reaches only this process or every instance, and how a shared counter is reached.
+**Storage is a separate axis**: a pool's `driver` says where entries live (`memory` or `disk`), and this
+table says where the invalidation counter lives. A disk pool can share its epoch, and a memory pool can too.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `driver` | string | `"local"` | `local` keeps this process's own counter. `redis` reads and publishes one counter for the fleet; it needs the `redis` cargo feature and a `url`. |
+| `refresh` | duration | `"1s"` | **The visibility window** for a shared epoch. A purge in another instance is noticed when this process next reads the counter, so up to this much of a peer serving what was just invalidated. `"0s"` is refused — it would put a network round trip on every hit. |
+| `url` | string | *(required for `redis`)* | `redis://host:port/db` or `rediss://…`. A password over plaintext `redis://` is refused — the same rule every other Redis table in this book follows. `check` prints the address with the userinfo removed. |
+| `pool_size` | int | `16` | Connections the epoch reader keeps. |
+| `read_timeout` | duration | `"2s"` | How long one epoch command may take before the read falls back to the last value this process saw. |
+| `key_prefix` | string | `"volucer:cache:"` | The prefix the epoch key carries; both ends of a fleet must state the same value to share a counter. |
+
+`driver = "redis"` used to sit directly on `[server.cache]` and mean a shared epoch rather than a storage
+driver; that spelling, `[server.cache.purge] epoch/epoch_refresh`, and the flat `url`/`pool_size`/`read_timeout`/
+`key_prefix` keys are refused with a message naming `[server.cache.epoch]`.
 
 ### `[[server.cache.rules]]`
 
@@ -738,95 +757,50 @@ instead of load-bearing, and `volucer check` prints it as "by response status".
 ### `[server.cache.pools.<name>]`
 
 A second pool, stating **storage only** and inheriting whatever it omits: `driver`,
-`url`, `pool_size`, `read_timeout`, `key_prefix`, `max_bytes`, `max_object_bytes`,
-`eviction`, `lock_wait`. A site selects one with
+`path`, `max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`. A site selects one with
 `[sites.<name>.cache] pool = "<name>"`; a pool no site names is reported by `volucer
-check` as memory nothing will fill. The shard budget is divided across pools, so ten
-pools do not multiply the lock count.
+check` as memory or disk space nothing will fill. The shard budget is divided across
+pools, so ten pools do not multiply the lock count.
 
 `[server.cache]` **is** the default pool. A deployment cannot declare a pool called
 `default`, because then one name would be two tables.
 
-#### `driver`, and the four keys that come with `redis`
+#### `driver` and `path`
 
-`driver = "memory"` (the default) keeps entries in this process's heap.
-`driver = "redis"` states that this pool's invalidation epoch lives in a server another
-process owns, so **several Volucer instances share one invalidation**. It does **not**
-move the entries: they stay in each process's heap, and the hit path never touches the
-network. It exists only in a build compiled with `--features redis`; without it,
-`driver = "redis"` is a parse error naming the driver it does not have.
+`driver = "memory"` (the default) keeps entries in this process's heap. `driver = "disk"`
+writes one file per variant under `path` and keeps only the parsed metadata and a mapping
+in memory, so a hit slices the mapped body without decoding or copying it. A disk pool
+still enforces its own `max_bytes` (counted in file bytes) and `eviction` (`lru` or
+`ttl-first`).
 
-**What is shared is the counter, not the bytes.** That is the whole design — see
-[`15-HTTP-CACHE.md`](15-HTTP-CACHE.md#this-is-one-process-unless-the-epoch-is-shared) for
-why, and for the two consequences (`epoch_refresh` is a real window, and a fleet-wide
-purge over-invalidates). A `driver = "redis"` pool with `epoch = "local"` shares nothing at
-all: it is a single-node cache that has been told where a counter *could* live.
+A named pool that states no `path` gets `<server.cache.path>/<pool name>`, so two pools
+can never share one directory. A `path` beside `driver = "memory"` is refused by name, and
+`driver = "disk"` with no path is refused at validation.
 
-| Key | Applies to | What it does |
-|---|---|---|
-| `url` | `redis` | `redis://host:port/db` or `rediss://…`. A password over plaintext `redis://` is refused — the same rule every other Redis table in this book follows. `check` prints the address with the userinfo removed. |
-| `pool_size` | `redis` | Connections to keep. Default `16`. A cache lookup is not one-per-worker: the request path is asynchronous, so this bounds concurrency rather than matching a worker count. |
-| `read_timeout` | `redis` | How long one command may take before the lookup **fails open to the origin**. Default `"2s"` — a Redis that cannot answer is a miss, never a stall. |
-| `key_prefix` | `redis` | The prefix this pool's keys carry, default `"volucer:cache:"`. **The pool's own name is appended to it**, so two pools of one deployment cannot share entries whatever the file says. Two deployments sharing a Redis namespace each other with this. |
+**One Volucer process per disk directory.** The directory's `.lock` is held exclusively
+for the life of the process; a second process fails startup naming the directory. A
+restart reloads entries in the background, and hard/soft purges, bans, clears and
+`on_roll` survive the restart through a small journal. A change to the cache policy
+fingerprint discards files stored under the previous policy. See
+[`15-HTTP-CACHE.md`](15-HTTP-CACHE.md#the-disk-driver) for the file layout and the
+restart guarantees.
 
-All four are **refused by name beside `driver = "memory"`**, where nothing would read
-them — a `url` on a memory pool is a client nobody constructs, and left silent it is an
-operator who believes the cache is in Redis.
+#### What the Redis epoch user has to be allowed to run
 
-#### What the Redis user has to be allowed to run
-
-Volucer connects as whatever user the `url` names, so a restricted ACL user has to be
-granted the commands it actually issues. The list below was derived by running every
-Redis-backed suite under such a user and adding what it refused; the two entries marked
-below are the ones that are not obvious.
-
-```text
-+ping +get +set +del +expire +pttl +scan +mget +time      # connections, KV, key reads
-+eval +evalsha +script                                     # the driver scripts
-+multi +exec +discard +watch +unwatch                      # redis-rs pipelines — see below
-+select +echo +client                                      # connection setup
-+hget +hset +hdel +hexists +hlen +hgetall +hincrby         # locks and the job's hash
-+lpush +rpush +lpop +llen +zadd +zrem +zcount +zrangebyscore
-~volucer:*                                                 # the whole namespace
-```
-
-- **`+multi`/`+exec` are required even for a single command.** `redis-rs` opens a
-  `MULTI`/`EXEC` around several call sites, and without them the failure is not a clean
-  `NOPERM`: `redis-rs` 1.7 underflows computing an error offset and panics with
-  *attempt to subtract with overflow*, so the symptom points at the client rather than at
-  the missing permission.
-- **`+ping` is required, and it is not in most hand-written ACLs.** Every driver pings on
-  connect, so a user without it fails at startup with `NOPERM … 'ping'`.
-
-A user that is meant to hold **only** the cache's epoch needs much less — `~<key_prefix>*`,
-`+get`, `+set`, `+eval`, `+evalsha`, `+script`, `+ping`. The cache keeps its entries in
-memory; the epoch is the single key it reads and writes.
-
-#### What a shared pool does **not** enforce
-
-`max_bytes` and `eviction` describe a heap. On Redis the bound is `maxmemory` and the
-policy is `maxmemory-policy`, both properties of that **server** and shared with every
-other user of it. `volucer check` therefore prints who owns them and names the keys that
-will not take effect:
-
-```
-pool default: 2 MiB max object, 8 shard(s)
-  driver:          redis
-  storage:         redis://cache.internal:6379/3 (key prefix volucer:cache:default:)
-  bound:           by Redis — maxmemory and maxmemory-policy, over the whole server and shared with every pool naming it
-  IGNORED:         max_bytes, eviction — a shared driver's bound and policy belong to the server, so these keys change nothing
-```
-
-They are reported rather than refused, because one file may name either driver. The two
-bounds that **do** apply unchanged are `max_object_bytes`, which is checked at admission
-before the store is asked, and `lock_wait`, because request collapse is never distributed
-— a miss must not wait on a network round trip to decide whether to ask the origin.
+Volucer connects as whatever user `[server.cache.epoch] url` names, and the cache's epoch
+needs only `~<key_prefix>*` (read and publish one key) plus `+get`, `+set`, `+eval`,
+`+evalsha`, `+script` and `+ping`. `redis-rs` opens a `MULTI`/`EXEC` around several call
+sites, so `+multi`, `+exec`, `+discard`, `+watch`, `+unwatch`, `+select`, `+echo` and
+`+client` are also required; a user missing `+multi` can see `redis-rs` 1.7 panic with
+*attempt to subtract with overflow* rather than a clean `NOPERM`. `+ping` is required at
+connect.
 
 ### `[sites.<name>.cache]`
 
 This site's own policy. The keys that describe *this process* stay server-only, and a
 site that states one is refused by name with a sentence saying where it belongs —
-`driver`, `max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`, `pools` and `purge`.
+`driver`, `path`, `max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`, `pools`,
+`purge` and `epoch`.
 
 | Key | What it does |
 |---|---|

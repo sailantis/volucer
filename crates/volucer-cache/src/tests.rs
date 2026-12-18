@@ -28,9 +28,11 @@ fn plan(max_bytes: usize, max_object_bytes: usize, eviction: CacheEviction) -> C
     CachePoolPlan {
         name: "test".to_string(),
         driver: CacheDriver::Memory,
+        path: None,
         max_bytes: ByteSize::from_bytes(max_bytes as u64),
         max_object_bytes: ByteSize::from_bytes(max_object_bytes as u64),
         eviction,
+        fingerprint: 1,
         lock_wait: volucer_core::quantity::TimeSpan::from_secs(1),
         shards: 1,
         sites: vec!["<default>".to_string()],
@@ -64,6 +66,7 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
             stored_at: Instant::now(),
             stored_wall: SystemTime::now(),
             date: SystemTime::now(),
+            age_offset: Duration::ZERO,
         },
         metadata: CachingMetadata::default(),
         lifetime,
@@ -860,6 +863,7 @@ fn timing_ago(age: Duration) -> EntryTiming {
         stored_at: Instant::now() - age,
         stored_wall: SystemTime::now() - age,
         date: SystemTime::now() - (age + Duration::from_secs(5)),
+        age_offset: Duration::ZERO,
     }
 }
 
@@ -998,6 +1002,7 @@ fn age_includes_the_time_the_response_spent_upstream_and_not_the_residence_twice
         stored_at: Instant::now() - Duration::from_secs(1),
         stored_wall: SystemTime::now() - Duration::from_secs(1),
         date: SystemTime::now() - Duration::from_secs(31),
+        age_offset: Duration::ZERO,
     };
     let age = timing.client_age(Instant::now());
     assert!(
@@ -1014,6 +1019,7 @@ fn an_origin_whose_clock_is_ahead_yields_a_zero_age_rather_than_underflowing() {
         stored_at: Instant::now(),
         stored_wall: SystemTime::now(),
         date: SystemTime::now() + Duration::from_secs(60),
+        age_offset: Duration::ZERO,
     };
     let age = timing.client_age(Instant::now());
     assert!(

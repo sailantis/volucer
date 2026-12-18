@@ -171,6 +171,9 @@ impl Config {
         if let Some(refusal) = crate::config::find_server_only_site_cache_key(&table) {
             return Err(Error::Config(refusal));
         }
+        if let Some(refusal) = crate::config::find_legacy_cache_key(&table) {
+            return Err(Error::Config(refusal));
+        }
         Ok(toml::Value::Table(table).try_into()?)
     }
 

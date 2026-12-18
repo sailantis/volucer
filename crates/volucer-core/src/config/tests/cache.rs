@@ -951,190 +951,14 @@ diagnostic = true
 }
 
 // ---------------------------------------------------------------------------------------------
-// The shared driver
+// Storage drivers and the shared invalidation epoch
 //
-// `driver = "redis"` is a storage choice, and the tests below pin the three things a file can get
-// wrong about one: writing its keys beside a heap driver, naming no server, and expecting a heap's
-// bound to apply. The fourth — that the whole table is refused by a build without the feature — is
-// the `#[cfg]` pair at the end, because it is a property of the *build* rather than of the file.
+// These are two axes. `driver` says where entries live (`memory` or `disk`); the `[server.cache.epoch]`
+// table says whether the invalidation counter is this process's own or one Redis holds for the fleet.
 // ---------------------------------------------------------------------------------------------
 
-/// A file with the cache on and one `driver` line, plus whatever a case needs.
-#[cfg(feature = "redis")]
-fn shared(tail: &str) -> String {
-    format!(
-        r#"
-[server]
-http = "127.0.0.1:8080"
-
-[server.cache]
-enabled = true
-driver = "redis"
-url = "redis://127.0.0.1:6379"
-{tail}
-"#
-    )
-}
-
-#[cfg(feature = "redis")]
 #[test]
-fn a_shared_pool_carries_its_location_and_its_name_scoped_prefix() {
-    let config = Config::from_toml(&shared("")).expect("the file parses");
-    config.validate().expect("the configuration is valid");
-    let cache = SiteCache::from_config(&config).expect("the cache resolves");
-    let pool = cache
-        .pools()
-        .get(crate::cache::DEFAULT_POOL_NAME)
-        .expect("the default pool is planned");
-
-    assert_eq!(pool.driver, CacheDriver::Redis);
-    assert!(pool.driver.is_shared());
-    let settings = pool
-        .shared
-        .as_ref()
-        .expect("a shared pool carries where it lives");
-    assert_eq!(settings.url, "redis://127.0.0.1:6379");
-    // **The pool's name is appended, whatever the prefix says.** A file that gave two pools one
-    // prefix would otherwise be a file in which two pools share entries, and a purge in one would
-    // remove the other's.
-    assert_eq!(
-        settings.key_prefix,
-        format!("{}default:", crate::config::DEFAULT_CACHE_KEY_PREFIX)
-    );
-    assert_eq!(settings.read_timeout, TimeSpan::from_secs(2));
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn two_shared_pools_cannot_be_given_one_prefix_even_by_a_file_that_names_it_once() {
-    let config = Config::from_toml(&shared(
-        r#"
-[server.cache.pools.assets]
-key_prefix = "shared:"
-"#,
-    ))
-    .expect("the file parses");
-    config.validate().expect("a pool may state a prefix");
-    let cache = SiteCache::from_config(&config).expect("the cache resolves");
-    let assets = cache.pools().get("assets").expect("the pool is planned");
-    let assets = assets.shared.as_ref().expect("it is shared");
-
-    assert_eq!(assets.key_prefix, "shared:assets:");
-    assert!(
-        !assets.key_prefix.starts_with(&format!(
-            "{}default:",
-            crate::config::DEFAULT_CACHE_KEY_PREFIX
-        )),
-        "a pool's own prefix replaces the default rather than nesting inside it"
-    );
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn a_redis_key_beside_a_heap_driver_is_refused_because_nothing_would_read_it() {
-    let text = r#"
-[server]
-http = "127.0.0.1:8080"
-
-[server.cache]
-enabled = true
-url = "redis://127.0.0.1:6379"
-"#;
-    let error = refuse(text);
-    assert!(
-        error.contains("url is stated while driver is \"memory\""),
-        "the refusal must name the key and the driver: {error}"
-    );
-    assert!(
-        error.contains("add driver = \"redis\""),
-        "and must name the fix, because the missing driver line is the usual cause: {error}"
-    );
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn a_shared_pool_with_no_url_is_refused_rather_than_opened_against_an_empty_one() {
-    let text = r#"
-[server]
-http = "127.0.0.1:8080"
-
-[server.cache]
-enabled = true
-driver = "redis"
-"#;
-    let error = refuse(text);
-    assert!(
-        error.contains("no url is stated"),
-        "the refusal must say what is missing: {error}"
-    );
-    // The inheritance hint, because a deployment with several pools states the URL once.
-    assert!(
-        error.contains("state it once on [server.cache]"),
-        "and must name the inheritance that makes one URL enough: {error}"
-    );
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn a_pool_that_names_a_different_server_may_do_so_and_inherits_what_it_omits() {
-    let config = Config::from_toml(&shared(
-        r#"
-pool_size = 8
-
-[server.cache.pools.other]
-url = "rediss://10.0.0.2:6380"
-read_timeout = "500ms"
-"#,
-    ))
-    .expect("the file parses");
-    config.validate().expect("two pools may name two servers");
-
-    let cache = SiteCache::from_config(&config).expect("the cache resolves");
-    let other = cache.pools().get("other").expect("the pool is planned");
-    let other = other.shared.as_ref().expect("it is shared");
-    assert_eq!(other.url, "rediss://10.0.0.2:6380");
-    assert_eq!(other.read_timeout, TimeSpan::from_millis(500));
-    // Inherited, because the pool stated no count.
-    assert_eq!(other.pool_size, 8);
-
-    let default = cache
-        .pools()
-        .get(crate::cache::DEFAULT_POOL_NAME)
-        .and_then(|pool| pool.shared.as_ref())
-        .expect("the default pool is shared too");
-    assert_eq!(default.url, "redis://127.0.0.1:6379");
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn a_shared_bound_is_reported_as_ignored_rather_than_silently_unenforced() {
-    // The bound is stated and legal: `max_bytes` on a shared pool is a key the server owns, so it is
-    // reported rather than refused — an operator may be writing one file that names either driver.
-    let config = Config::from_toml(&shared("max_bytes = \"64MiB\"\neviction = \"lru\""))
-        .expect("the file parses");
-    config.validate().expect("the configuration is valid");
-    let declared = config.server.cache.default_pool();
-    assert_eq!(
-        declared.stated_keys_ignored_by(CacheDriver::Redis),
-        vec!["max_bytes", "eviction"],
-        "both keys describe a heap and neither reaches Redis"
-    );
-    // The same pool under a heap driver enforces them, so nothing is ignored.
-    assert!(declared
-        .stated_keys_ignored_by(CacheDriver::Memory)
-        .is_empty());
-    // And the two that do apply to both drivers are not in the list.
-    assert!(
-        !declared
-            .stated_keys_ignored_by(CacheDriver::Redis)
-            .contains(&"max_object_bytes"),
-        "the object bound is checked at admission, before the store is asked, so it applies unchanged"
-    );
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn a_credential_in_a_shared_url_is_never_printed_by_a_report() {
+fn a_memory_pool_is_the_default_and_enforces_its_own_bound() {
     let config = Config::from_toml(
         r#"
 [server]
@@ -1142,124 +966,116 @@ http = "127.0.0.1:8080"
 
 [server.cache]
 enabled = true
-driver = "redis"
-url = "rediss://user:hunter2@cache.internal:6379/2"
 "#,
     )
     .expect("the file parses");
-    config
-        .validate()
-        .expect("a credential over an encrypted connection is legal");
+    config.validate().expect("a plain cache is valid");
     let cache = SiteCache::from_config(&config).expect("the cache resolves");
-    let settings = cache
+    let pool = cache
         .pools()
         .get(crate::cache::DEFAULT_POOL_NAME)
-        .and_then(|pool| pool.shared.as_ref())
-        .expect("the pool is shared");
-
-    let redacted = settings.redacted_url();
-    assert_eq!(redacted, "rediss://cache.internal:6379/2");
-    assert!(
-        !redacted.contains("hunter2") && !redacted.contains("user"),
-        "a report must carry the address and not the credential: {redacted}"
-    );
+        .expect("the default pool is planned");
+    assert_eq!(pool.driver, CacheDriver::Memory);
+    assert!(pool.path.is_none());
+    assert!(pool.shared.is_none());
+    assert!(pool.driver.enforces_its_own_bound());
 }
 
-#[cfg(feature = "redis")]
 #[test]
-fn a_password_over_a_plaintext_shared_connection_is_refused_like_every_other_redis_table() {
-    let text = r#"
+fn a_disk_pool_requires_a_path_and_a_named_pool_gets_its_own_subdirectory() {
+    let missing = refuse(
+        r#"
 [server]
 http = "127.0.0.1:8080"
 
 [server.cache]
 enabled = true
-driver = "redis"
-url = "redis://user:hunter2@cache.internal:6379"
-"#;
-    let error = refuse(text);
-    assert!(
-        error.contains("carries a credential"),
-        "the same refusal the KV, lock and jobs tables give: {error}"
+driver = "disk"
+"#,
     );
     assert!(
-        !error.contains("hunter2"),
-        "and it must not repeat the credential it is refusing: {error}"
-    );
-}
-
-#[cfg(feature = "redis")]
-#[test]
-fn a_zero_pool_size_or_timeout_is_refused_rather_than_becoming_a_cache_that_never_hits() {
-    let size = refuse(&shared("pool_size = 0"));
-    assert!(
-        size.contains("pool_size is 0"),
-        "a pool of no connections can never answer a lookup: {size}"
+        missing.contains("no path is stated"),
+        "a disk pool with nowhere to store is refused: {missing}"
     );
 
-    let timeout = refuse(&shared("read_timeout = \"0s\""));
-    assert!(
-        timeout.contains("read_timeout is 0"),
-        "a zero deadline is a command that expires before it is sent: {timeout}"
-    );
-}
-
-/// `driver = "redis"` in a build without the feature is a **parse** error, not a runtime one.
-///
-/// Written as one test with two `cfg` halves because the two answers are one question — "what does a
-/// file naming a feature-gated driver do" — and the answer must differ by the *build* rather than by
-/// the file. A configuration that named `redis` and silently got no store would be worse than either
-/// answer: `check` would pass and every lookup would miss.
-#[test]
-fn a_shared_driver_is_refused_by_a_build_that_cannot_construct_it() {
-    let text = r#"
+    let config = Config::from_toml(
+        r#"
 [server]
 http = "127.0.0.1:8080"
 
 [server.cache]
 enabled = true
-driver = "redis"
-url = "redis://127.0.0.1:6379"
-"#;
-    let parsed = Config::from_toml(text);
+driver = "disk"
+path = "var/cache"
+max_bytes = "1GiB"
 
-    #[cfg(feature = "redis")]
-    {
-        parsed
-            .expect("the feature is compiled in, so this parses")
-            .validate()
-            .expect("and it is a valid configuration");
-    }
+[server.cache.pools.assets]
+max_bytes = "4GiB"
+"#,
+    )
+    .expect("parses");
+    config.validate().expect("valid");
+    let cache = SiteCache::from_config(&config).expect("resolves");
+    let default = cache.pools().get("default").expect("default");
+    let assets = cache.pools().get("assets").expect("assets");
+    assert_eq!(default.driver, CacheDriver::Disk);
+    assert_eq!(
+        default.path.as_deref(),
+        Some(std::path::Path::new("var/cache"))
+    );
+    assert_eq!(assets.driver, CacheDriver::Disk);
+    assert_eq!(
+        assets.path.as_deref(),
+        Some(std::path::Path::new("var/cache/assets")),
+        "two disk pools must not share one directory"
+    );
 
-    #[cfg(not(feature = "redis"))]
-    {
-        let error = parsed.expect_err("the feature is not compiled in, so this must not parse");
-        let error = error.to_string();
-        // The same assertion the KV table's own test makes, for the same reason: the refusal must say
-        // the driver is *unknown* to this build rather than misspelled, and list what it does have.
-        // Serde's message names both, and the KV, lock and jobs tables rely on that deliberately rather
-        // than hand-writing a fourth version of it.
-        assert!(
-            error.contains("unknown variant `redis`"),
-            "the refusal must name the variant, so an operator knows the driver is absent rather \
-             than misspelled: {error}"
-        );
-        assert!(
-            error.contains("`memory`"),
-            "and list what this build does have: {error}"
-        );
+    let stray = refuse(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+path = "var/cache"
+"#,
+    );
+    assert!(
+        stray.contains("path is stated while driver is \"memory\""),
+        "a path beside a memory driver is refused by name: {stray}"
+    );
+}
+
+#[test]
+fn the_moved_epoch_and_redis_spellings_are_refused_by_name() {
+    for (text, expected) in [
+        (
+            "[server]\nhttp=\"127.0.0.1:8080\"\n[server.cache]\nenabled=true\ndriver=\"redis\"\n",
+            "server.cache.driver = \"redis\" no longer selects storage",
+        ),
+        (
+            "[server]\nhttp=\"127.0.0.1:8080\"\n[server.cache]\nenabled=true\nurl=\"redis://127.0.0.1:6379\"\n",
+            "moved to server.cache.epoch.url",
+        ),
+        (
+            "[server]\nhttp=\"127.0.0.1:8080\"\n[server.cache]\nenabled=true\n[server.cache.purge]\nepoch=\"shared\"\n",
+            "moved to server.cache.epoch.driver",
+        ),
+        (
+            "[server]\nhttp=\"127.0.0.1:8080\"\n[server.cache]\nenabled=true\n[server.cache.purge]\nepoch_refresh=\"1s\"\n",
+            "moved to server.cache.epoch.refresh",
+        ),
+        (
+            "[server]\nhttp=\"127.0.0.1:8080\"\n[server.cache]\nenabled=true\n[server.cache.pools.assets]\nkey_prefix=\"x:\"\n",
+            "server.cache.pools.assets.key_prefix was removed",
+        ),
+    ] {
+        let error = Config::from_toml(text).expect_err("the old spelling is refused").to_string();
+        assert!(error.contains(expected), "expected {expected:?}, got: {error}");
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The shared invalidation epoch
-//
-// `epoch = "shared"` makes a purge reach every instance, and it is the *only* thing that crosses a
-// process boundary: entries stay local, so the hit path never touches a network. Three refusals guard
-// it, and each would otherwise be a deployment that believes its purges are fleet-wide.
-// ---------------------------------------------------------------------------------------------
-
-/// A file with the cache on, a shared pool, and the epoch stated.
+/// A file with a shared epoch and whatever a case needs.
 #[cfg(feature = "redis")]
 fn shared_epoch(tail: &str) -> String {
     format!(
@@ -1269,11 +1085,10 @@ http = "127.0.0.1:8080"
 
 [server.cache]
 enabled = true
+
+[server.cache.epoch]
 driver = "redis"
 url = "redis://127.0.0.1:6379"
-
-[server.cache.purge]
-epoch = "shared"
 {tail}
 "#
     )
@@ -1281,27 +1096,21 @@ epoch = "shared"
 
 #[cfg(feature = "redis")]
 #[test]
-fn a_shared_epoch_is_carried_to_the_plan_with_its_refresh_window() {
-    let config =
-        Config::from_toml(&shared_epoch("epoch_refresh = \"250ms\"")).expect("the file parses");
-    config
-        .validate()
-        .expect("a shared epoch beside a shared pool is valid");
+fn a_shared_epoch_is_carried_to_every_pool_with_its_refresh_window() {
+    let config = Config::from_toml(&shared_epoch("refresh = \"250ms\"")).expect("the file parses");
+    config.validate().expect("a shared epoch is valid");
     let cache = SiteCache::from_config(&config).expect("the cache resolves");
     let pool = cache
         .pools()
         .get(crate::cache::DEFAULT_POOL_NAME)
         .expect("the default pool is planned");
-
-    assert!(
-        pool.shared_epoch,
-        "the plan has to carry it, because the lookup's purge check is what reads it"
-    );
-    assert_eq!(
-        pool.epoch_refresh,
-        TimeSpan::from_millis(250),
-        "and the window, because that is what a purge costs in visibility"
-    );
+    assert!(pool.shared_epoch, "the plan carries the shared-epoch flag");
+    assert_eq!(pool.epoch_refresh, TimeSpan::from_millis(250));
+    let settings = pool.shared.as_ref().expect("the epoch location");
+    assert_eq!(settings.url, "redis://127.0.0.1:6379");
+    assert_eq!(settings.pool_size, 16);
+    assert_eq!(settings.read_timeout, TimeSpan::from_secs(2));
+    assert_eq!(settings.key_prefix, "volucer:cache:");
 }
 
 #[test]
@@ -1317,13 +1126,7 @@ enabled = true
     )
     .expect("the file parses");
     config.validate().expect("a plain cache is valid");
-
-    assert_eq!(
-        config.server.cache.purge.epoch,
-        CacheEpoch::Local,
-        "an operator who writes nothing keeps this process's counter, which is what every \
-         existing deployment already has"
-    );
+    assert_eq!(config.server.cache.epoch.driver, CacheEpochDriver::Local);
     let cache = SiteCache::from_config(&config).expect("the cache resolves");
     assert!(
         !cache
@@ -1331,12 +1134,10 @@ enabled = true
             .get(crate::cache::DEFAULT_POOL_NAME)
             .expect("the default pool")
             .shared_epoch,
-        "and the lookup therefore compares only against its own records"
+        "and the lookup compares only against its own records"
     );
 }
 
-/// `shared` with no `redis` in the build is refused, because the alternative is a deployment that believes
-/// its purges are fleet-wide while they reach one process.
 #[test]
 fn a_shared_epoch_is_refused_by_a_build_that_cannot_read_one() {
     let text = r#"
@@ -1346,45 +1147,33 @@ http = "127.0.0.1:8080"
 [server.cache]
 enabled = true
 
-[server.cache.purge]
-epoch = "shared"
+[server.cache.epoch]
+driver = "redis"
+url = "redis://127.0.0.1:6379"
 "#;
-    let config = Config::from_toml(text);
-    let parsed = config
-        .expect("the key parses whatever the build is: it is a configuration, not a driver line");
+    let parsed = Config::from_toml(text).expect("the table parses");
 
     #[cfg(feature = "redis")]
     {
-        let error = parsed
+        parsed
             .validate()
-            .expect_err("there is no shared pool, so there is no counter to read");
-        let error = error.to_string();
-        assert!(
-            error.contains("no pool has driver = \"redis\""),
-            "the refusal must name the missing server rather than the key: {error}"
-        );
+            .expect("a Redis epoch with a URL is valid");
     }
 
     #[cfg(not(feature = "redis"))]
     {
         let error = parsed
             .validate()
-            .expect_err("the build has no Redis client");
-        let error = error.to_string();
-        assert!(
-            error.contains("--features redis"),
-            "the refusal must name the build as the reason: {error}"
-        );
-        assert!(
-            error.contains("epoch = \"local\""),
-            "and name the fix, which is the honest default: {error}"
-        );
+            .expect_err("the build has no Redis client")
+            .to_string();
+        assert!(error.contains("--features redis"), "{error}");
+        assert!(error.contains("driver = \"local\""), "{error}");
     }
 }
 
 #[cfg(feature = "redis")]
 #[test]
-fn a_shared_epoch_with_no_shared_pool_is_refused_rather_than_silently_local() {
+fn a_shared_epoch_with_no_url_is_refused() {
     let config = Config::from_toml(
         r#"
 [server]
@@ -1393,40 +1182,70 @@ http = "127.0.0.1:8080"
 [server.cache]
 enabled = true
 
-[server.cache.purge]
-epoch = "shared"
+[server.cache.epoch]
+driver = "redis"
 "#,
     )
     .expect("the file parses");
     let error = config
         .validate()
-        .expect_err("no pool has a server")
+        .expect_err("no url to connect to")
         .to_string();
-    assert!(
-        error.contains("no pool has driver = \"redis\""),
-        "an operator who asked for a shared epoch and wrote no shared pool must be told, rather than \
-         getting a local one under a shared name: {error}"
-    );
+    assert!(error.contains("no url is stated"), "{error}");
 }
 
-/// A zero refresh would put a read in front of every hit, which is the cost this design exists to avoid.
 #[cfg(feature = "redis")]
 #[test]
 fn a_zero_epoch_refresh_is_refused_because_it_is_the_one_cost_the_design_avoids() {
-    let config =
-        Config::from_toml(&shared_epoch("epoch_refresh = \"0s\"")).expect("the file parses");
+    let config = Config::from_toml(&shared_epoch("refresh = \"0s\"")).expect("the file parses");
     let error = config
         .validate()
         .expect_err("a zero window is a read per hit")
         .to_string();
+    assert!(error.contains("every cache hit"), "{error}");
+    assert!(error.contains("\"1s\""), "{error}");
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_credential_in_a_shared_url_is_never_printed_by_a_report() {
+    let config = Config::from_toml(&shared_epoch(
+        "url = \"rediss://user:hunter2@cache.internal:6379/2\"",
+    ))
+    .expect("the file parses");
+    config
+        .validate()
+        .expect("a credential over an encrypted connection is legal");
+    let cache = SiteCache::from_config(&config).expect("the cache resolves");
+    let settings = cache
+        .pools()
+        .get(crate::cache::DEFAULT_POOL_NAME)
+        .and_then(|pool| pool.shared.as_ref())
+        .expect("the pool is shared");
+    let redacted = settings.redacted_url();
+    assert_eq!(redacted, "rediss://cache.internal:6379/2");
     assert!(
-        error.contains("every cache hit"),
-        "the refusal must say what it would cost: {error}"
+        !redacted.contains("hunter2") && !redacted.contains("user"),
+        "{redacted}"
     );
-    assert!(
-        error.contains("\"1s\""),
-        "and offer the value that is the point of the key: {error}"
-    );
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_password_over_a_plaintext_shared_connection_is_refused_like_every_other_redis_table() {
+    let text = shared_epoch("url = \"redis://user:hunter2@cache.internal:6379\"");
+    let error = refuse(&text);
+    assert!(error.contains("carries a credential"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_zero_pool_size_or_timeout_is_refused_rather_than_becoming_a_cache_that_never_hits() {
+    let size = refuse(&shared_epoch("pool_size = 0"));
+    assert!(size.contains("pool_size is 0"), "{size}");
+    let timeout = refuse(&shared_epoch("read_timeout = \"0s\""));
+    assert!(timeout.contains("read_timeout is 0"), "{timeout}");
 }
 
 // ---------------------------------------------------------------------------------------------

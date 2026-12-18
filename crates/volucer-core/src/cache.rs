@@ -1090,12 +1090,23 @@ pub struct CachePoolPlan {
     pub name: String,
     /// Which driver holds it.
     pub driver: crate::config::CacheDriver,
+    /// The directory a disk pool stores its files in, relative to the configuration file, with a named
+    /// pool's own subdirectory appended. `None` for a memory pool, or for a disk pool whose path the
+    /// file omitted (validation refuses that).
+    pub path: Option<std::path::PathBuf>,
     /// Its byte bound.
     pub max_bytes: ByteSize,
     /// The largest response it may store.
     pub max_object_bytes: ByteSize,
     /// What it evicts when full.
     pub eviction: CacheEviction,
+    /// A stable fingerprint of the policy that decides what an entry means.
+    ///
+    /// A cache key includes the reload generation, which starts at zero on every restart. A disk entry
+    /// persisted under one configuration therefore cannot rely on that number alone to become
+    /// unreachable when the configuration changes; this fingerprint is stored beside it and a mismatch
+    /// discards the old file.
+    pub fingerprint: u64,
     /// How long a request may wait for an in-flight fill of the same key.
     pub lock_wait: TimeSpan,
     /// How many shards it gets out of [`CACHE_SHARD_BUDGET`].
@@ -1203,32 +1214,37 @@ impl CachePools {
         names.extend(cache.pools.keys().cloned());
 
         let shards = divide_shards(names.len());
+        let fingerprint = cache_fingerprint(cache, sites);
         let mut pools = Vec::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
             let resolved = match cache.pools.get(name) {
                 Some(pool) => pool.resolved_against(cache),
                 None => cache.default_pool(),
             };
-            // **Only a shared driver carries a location, and a shared pool without one is a pool that
-            // cannot be built.** Validation refuses a `driver = "redis"` with no `url`, so the `None`
-            // here is a caller that skipped it: the pool is planned with no location and `serve`
-            // refuses to allocate it, which is louder than a store opened against an empty URL.
-            let shared = if resolved.driver.unwrap_or_default().is_shared() {
-                resolved.url.as_deref().map(|url| SharedCacheSettings {
+            let driver = resolved.driver.unwrap_or_default();
+            // **The epoch is one per process, not per pool.** Every pool carries the same settings so a
+            // store can ask its plan without reaching for a second table; the shared key itself carries
+            // no pool suffix because an invalidation names a URL and reaches every pool.
+            let shared = if cache.epoch.driver.is_shared() {
+                cache.epoch.url.as_deref().map(|url| SharedCacheSettings {
                     url: url.to_string(),
-                    pool_size: resolved
-                        .pool_size
-                        .unwrap_or(crate::config::DEFAULT_CACHE_REDIS_POOL_SIZE),
-                    read_timeout: resolved.read_timeout.unwrap_or_default(),
-                    // The pool's name is appended unconditionally, so a file that gives two pools one
-                    // prefix still cannot make them share entries.
-                    key_prefix: format!(
-                        "{}{name}:",
-                        resolved
-                            .key_prefix
-                            .as_deref()
-                            .unwrap_or(crate::config::DEFAULT_CACHE_KEY_PREFIX)
-                    ),
+                    pool_size: cache.epoch.pool_size,
+                    read_timeout: cache.epoch.read_timeout,
+                    key_prefix: cache.epoch.key_prefix.clone(),
+                })
+            } else {
+                None
+            };
+            // **A named disk pool gets its own directory.** Two pools with one path would each keep
+            // their own index over files the other writes, which is the single-process bug the lock
+            // exists for. The default pool uses the configured path as written.
+            let path = if driver.is_disk() {
+                resolved.path.as_ref().map(|base| {
+                    if name == DEFAULT_POOL_NAME {
+                        base.clone()
+                    } else {
+                        base.join(name)
+                    }
                 })
             } else {
                 None
@@ -1249,7 +1265,8 @@ impl CachePools {
             }
             pools.push(CachePoolPlan {
                 name: name.clone(),
-                driver: resolved.driver.unwrap_or_default(),
+                driver,
+                path,
                 max_bytes: resolved
                     .max_bytes
                     .unwrap_or_else(|| ByteSize::from_bytes(0)),
@@ -1260,12 +1277,13 @@ impl CachePools {
                 lock_wait: resolved.lock_wait.unwrap_or_default(),
                 shards: shards[index],
                 sites: assigned,
+                fingerprint,
                 shared,
                 // **A local epoch answers exactly**, because every purge it can see left a record here.
                 // A shared one also compares against the fleet counter, which is what catches a purge another
                 // instance performed — at the cost of over-invalidating rather than under-.
-                shared_epoch: cache.purge.epoch.is_shared(),
-                epoch_refresh: cache.purge.epoch_refresh,
+                shared_epoch: cache.epoch.driver.is_shared(),
+                epoch_refresh: cache.epoch.refresh,
             });
         }
         CachePools { pools }
@@ -1300,6 +1318,32 @@ impl CachePools {
     pub fn total_shards(&self) -> usize {
         self.pools.iter().map(|pool| pool.shards).sum()
     }
+}
+
+/// A stable fingerprint of the policy that decides what an entry means.
+///
+/// Hashing the `Debug` form is enough here because it is compared only against a file written by the
+/// same binary family; a change to a type's debug format changes the hash and conservatively discards
+/// old disk entries, which is the fail-safe direction. Pool storage settings are deliberately absent:
+/// resizing a pool or moving its directory does not change whether an entry is storable or fresh.
+fn cache_fingerprint(cache: &CacheConfig, sites: &BTreeMap<String, SiteConfig>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!(
+        "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+        cache.key,
+        cache.max_ttl,
+        cache.default_ttl,
+        cache.negative_ttl,
+        cache.respect_origin_headers,
+        cache.stale_while_revalidate,
+        cache.stale_if_error,
+        cache.purge,
+        cache.rules,
+        sites.values().map(|site| &site.cache).collect::<Vec<_>>()
+    )
+    .hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Divide the shard budget across `count` pools.

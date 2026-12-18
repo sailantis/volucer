@@ -1,15 +1,13 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-#[cfg(unix)]
-use volucer_fcgi::AsyncClient;
 use volucer_fcgi::{Client, Request, Response};
 
 use crate::error::{Result, ServerError};
 
 use super::exchange::exchange;
 #[cfg(unix)]
-use super::exchange::{connect_awaited, exchange_async};
+use super::exchange::{connect_awaited, exchange_async, retryable};
 use super::permits::PermitGuard;
 use super::slot::{Mode, Slot, WarmClient};
 use super::*;

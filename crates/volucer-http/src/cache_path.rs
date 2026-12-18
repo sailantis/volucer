@@ -880,10 +880,26 @@ impl CacheFill<'_> {
             // **`invalidated`, not `insert`, because this fill read the store before it went to the origin.** A purge
             // raised in between asked for this answer to be forgotten, and storing it would undo the purge — with
             // nothing telling the operator they had to purge again.
-            if store
-                .insert_at_generation(&variant, entry, Instant::now(), self.invalidated)
-                .is_err()
-            {
+            let inserted = if store.is_disk() {
+                // A disk pool writes and maps a file, which is blocking I/O. Keep it off the async runtime
+                // thread: the fill is already after the response exists, and the listener awaits this call.
+                let store_for_insert = Arc::clone(store);
+                let variant_for_insert = variant.clone();
+                let seen = self.invalidated;
+                tokio::task::spawn_blocking(move || {
+                    store_for_insert.insert_at_generation(
+                        &variant_for_insert,
+                        entry,
+                        Instant::now(),
+                        seen,
+                    )
+                })
+                .await
+                .unwrap_or(Err(volucer_cache::Refusal::EvictionBudget))
+            } else {
+                store.insert_at_generation(&variant, entry, Instant::now(), self.invalidated)
+            };
+            if inserted.is_err() {
                 // A refusal is a decision, and the store has already counted it and logged the reason.
             }
         }
@@ -1039,6 +1055,7 @@ impl CacheFill<'_> {
                 stored_at: Instant::now(),
                 stored_wall: wall_now,
                 date,
+                age_offset: Duration::ZERO,
             },
             // **The tags the metadata parsed**, taken here rather than re-read from the header list, because the pair
             // list has already had `surrogate-key`/`cache-tag` stripped as storage metadata — a tag recorded and still

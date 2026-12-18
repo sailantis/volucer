@@ -47,24 +47,20 @@ pub struct CacheConfig {
     /// A site may state its own `enabled`, which is what lets one host cache and another not.
     pub enabled: bool,
 
-    /// Which driver holds the pool's **invalidation epoch**.
+    /// Which storage driver holds the pool's entries.
     ///
-    /// **One driver per process**, so this key is server-only; a site states `pool` instead. `memory`
-    /// is this process's own counter; `redis` is a counter in a server another process owns, shared
-    /// between Volucer instances and surviving a restart of one. `redis` exists only behind the `redis`
-    /// cargo feature, so a build without it refuses the table at *parse* time rather than starting a
-    /// server whose every lookup fails.
-    ///
-    /// **The entries stay in this process's heap either way.** `redis` moves the counter, never the
-    /// bytes: the hit path reads memory and never touches the network, which is the whole reason the
-    /// lookup can stay a comparison of numbers it already holds. What a shared counter buys is that a
-    /// purge in one instance is seen by the others within `[server.cache.purge] epoch_refresh` — so a
-    /// `redis` pool with `epoch = "local"` shares nothing at all.
-    ///
-    /// Its own settings — `url`, `pool_size`, `read_timeout`, `key_prefix` — are flat siblings of this
-    /// key and are refused by name when `driver = "memory"`, where nothing would read them.
+    /// `memory` keeps entries in this process's heap; `disk` stores each entry in one file under
+    /// [`CacheConfig::path`] and keeps only the metadata and a mapping in memory. Invalidation sharing is a
+    /// separate axis: see [`CacheConfig::epoch`].
     #[serde(default)]
     pub driver: CacheDriver,
+
+    /// The directory a `driver = "disk"` pool stores its files in, relative to the configuration file.
+    ///
+    /// A named pool that states no `path` gets its own subdirectory of this one, so two pools can never
+    /// share a directory. Refused when the pool's driver is `memory`, where nothing would read it.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
 
     /// How many bytes of responses this pool may hold.
     ///
@@ -175,6 +171,13 @@ pub struct CacheConfig {
     #[serde(default)]
     pub purge: CachePurgeConfig,
 
+    /// Where the invalidation epoch lives, and how a shared one is reached.
+    ///
+    /// One per process rather than per pool: an invalidation names a URL and reaches every pool, so a
+    /// fleet either shares its counter or does not.
+    #[serde(default)]
+    pub epoch: CacheEpochConfig,
+
     /// Ordered cache rules: **the first one whose selectors all match wins**.
     ///
     /// The same first-match convention the route table uses, applied to a different question, and
@@ -190,31 +193,6 @@ pub struct CacheConfig {
     /// reported by `volucer check` rather than allocating memory nothing will fill.
     #[serde(default)]
     pub pools: BTreeMap<String, CachePoolConfig>,
-
-    /// The Redis URL, for `driver = "redis"`, and the default for every pool that states none.
-    ///
-    /// Flat beside `driver` for the reason [`CachePoolConfig`] documents. **Redacted by `check` and
-    /// `config.describe`**, because it may carry a password.
-    #[serde(default)]
-    pub url: Option<String>,
-
-    /// How many connections a shared pool keeps, inherited by every pool that states none.
-    ///
-    /// `Option` rather than a defaulted number, so "the file wrote `pool_size`" stays distinguishable
-    /// from "resolution filled it in" — which is what makes a redis key written beside a heap driver
-    /// detectable at all. [`CacheConfig::default_pool`] applies the default.
-    #[serde(default)]
-    pub pool_size: Option<usize>,
-
-    /// How long one Redis command may take before the lookup fails open, inherited by every pool.
-    #[serde(default)]
-    pub read_timeout: Option<TimeSpan>,
-
-    /// The key prefix a shared pool's keys carry, inherited by every pool that states none.
-    ///
-    /// The pool's own name is appended to it, so two pools cannot share entries whatever this says.
-    #[serde(default)]
-    pub key_prefix: Option<String>,
 }
 
 impl CacheConfig {
@@ -232,26 +210,14 @@ impl CacheConfig {
     }
 
     /// The default pool, which is this table's own storage keys.
-    ///
-    /// The shared driver's three non-optional keys are defaulted **here** rather than by `serde` on the
-    /// table, so that the file's own spelling stays `Option` and "was it written" is answerable. The
-    /// URL is the exception and stays `Option`: a shared pool with no server is a refusal, and a default
-    /// of `127.0.0.1:6379` would be a cache that silently points somewhere an operator never named.
     pub fn default_pool(&self) -> CachePoolConfig {
         CachePoolConfig {
             driver: Some(self.driver),
+            path: self.path.clone(),
             max_bytes: Some(self.max_bytes),
             max_object_bytes: Some(self.max_object_bytes),
             eviction: Some(self.eviction),
             lock_wait: Some(self.lock_wait),
-            url: self.url.clone(),
-            pool_size: Some(self.pool_size.unwrap_or(DEFAULT_CACHE_REDIS_POOL_SIZE)),
-            read_timeout: Some(self.read_timeout.unwrap_or_else(default_cache_read_timeout)),
-            key_prefix: Some(
-                self.key_prefix
-                    .clone()
-                    .unwrap_or_else(default_cache_key_prefix),
-            ),
         }
     }
 }
@@ -273,31 +239,17 @@ fn default_cache_key_prefix() -> String {
 
 /// Which storage driver holds cache entries.
 ///
-/// Two variants, and the second is behind the `redis` cargo feature for the reason every other
-/// driver in this tree gives: a build that cannot construct the store refuses the table at *parse*
-/// time rather than starting a server whose every lookup fails.
-///
-/// **A `Copy` enum rather than a tagged table**, unlike `KvStorageConfig`. The difference is that a
-/// cache pool's driver is one of a fixed set and its settings are flat siblings of `driver` — so a
-/// tagged enum would mean either duplicating `max_bytes`, `eviction` and `lock_wait` into each arm or
-/// inventing an untyped table, and the second is exactly what `services.rs` argues against. The
-/// driver-specific keys are refused by name beside `driver = "memory"` instead, which is a check that
-/// can name the mistake.
+/// `memory` keeps entries in this process's heap; `disk` stores each entry in one file under the pool's
+/// `path` and keeps only the metadata and a mapping in memory. The invalidation epoch is a separate table,
+/// [`CacheEpochConfig`], so a deployment can pair a disk pool with either a local or a shared counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheDriver {
-    /// This process's own counter, and its own heap.
+    /// This process's heap.
     #[default]
     Memory,
-    /// A Redis server another process owns: the counter is shared between Volucer instances.
-    ///
-    /// **The counter, not the entries.** The heap is still this process's, which is why this is not
-    /// called a "store" driver: what crosses the process boundary is one number.
-    ///
-    /// Behind the `redis` cargo feature, so `driver = "redis"` is a parse error in a build without it
-    /// rather than a table whose store cannot be built.
-    #[cfg(feature = "redis")]
-    Redis,
+    /// One file per variant under the pool's `path`.
+    Disk,
 }
 
 impl CacheDriver {
@@ -305,32 +257,21 @@ impl CacheDriver {
     pub fn as_str(self) -> &'static str {
         match self {
             CacheDriver::Memory => "memory",
-            #[cfg(feature = "redis")]
-            CacheDriver::Redis => "redis",
+            CacheDriver::Disk => "disk",
         }
     }
 
-    /// Whether this driver's storage is shared between processes.
-    ///
-    /// The question the request path and the control plane both have to ask, and the reason it is one
-    /// function: a purge that answered `synchronous` about a store it could not reach, or a
-    /// documentation table that described the wrong half, would each be a separate place for the same
-    /// fact to be wrong.
-    pub fn is_shared(self) -> bool {
-        match self {
-            CacheDriver::Memory => false,
-            #[cfg(feature = "redis")]
-            CacheDriver::Redis => true,
-        }
+    /// Whether this driver keeps its entries in files on disk.
+    pub fn is_disk(self) -> bool {
+        matches!(self, CacheDriver::Disk)
     }
 
     /// Whether this driver enforces its byte bound itself.
     ///
-    /// `false` for a shared driver, where the bound belongs to the server (`maxmemory`) and covers
-    /// every pool and every other user of that server. `check` reports the owner rather than a number
-    /// volucer does not apply, and warns when a pool states one of the keys that then does nothing.
+    /// Both drivers do; the method exists because the reporting code and the `check` output ask the
+    /// question rather than matching on the enum in two places.
     pub fn enforces_its_own_bound(self) -> bool {
-        !self.is_shared()
+        true
     }
 }
 
@@ -380,70 +321,26 @@ pub struct CachePoolConfig {
     /// This pool's driver, inherited from `[server.cache]` when omitted.
     #[serde(default)]
     pub driver: Option<CacheDriver>,
+    /// The directory this pool's files live in, for `driver = "disk"`.
+    ///
+    /// Refused beside `driver = "memory"`. A named pool that omits it gets a subdirectory of the
+    /// server's path named after the pool, so two pools cannot share one directory.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
     /// This pool's byte bound.
     ///
-    /// **Enforced by volucer for `memory`, and by the server for `redis`.** A shared pool's `max_bytes`
-    /// is not the bound that applies — `maxmemory` is, and it covers every pool and every other user of
-    /// that Redis — so `check` reports the owner and warns rather than printing a number nothing
-    /// enforces.
+    /// Counted from the stored files for a disk pool and from body plus metadata for a memory pool.
     #[serde(default)]
     pub max_bytes: Option<ByteSize>,
     /// The largest response this pool may store.
-    ///
-    /// The one bound that applies to **both** drivers: it is checked at admission, before the store is
-    /// asked to insert anything.
     #[serde(default)]
     pub max_object_bytes: Option<ByteSize>,
     /// This pool's eviction policy.
-    ///
-    /// `memory` only, for the same reason `max_bytes` is: a shared driver's eviction is
-    /// `maxmemory-policy` on the server.
     #[serde(default)]
     pub eviction: Option<CacheEviction>,
     /// This pool's collapse wait.
-    ///
-    /// Local to the process in every driver, because request collapse is never distributed: a miss
-    /// must not wait on a network round trip to decide whether to ask the origin.
     #[serde(default)]
     pub lock_wait: Option<TimeSpan>,
-
-    /// The Redis URL, for `driver = "redis"`. `redis://127.0.0.1:6379`, optionally with a username,
-    /// a password and a database number.
-    ///
-    /// **May carry a credential, so `config.describe` and `check` redact the userinfo** and keep the
-    /// host and database, which is what an operator is checking. Refused beside `driver = "memory"`,
-    /// where it would be a client nobody constructs.
-    ///
-    /// A `unix:` URL is not accepted even where the client supports it, for the reason
-    /// `RedisKvConfig::url` gives: a socket path is spelled differently by every client, and an
-    /// operator copying one would get a connection error rather than a message about the spelling.
-    #[serde(default)]
-    pub url: Option<String>,
-
-    /// How many connections a shared pool keeps.
-    ///
-    /// A lookup is one or two round trips and the request path is asynchronous, so unlike the KV store
-    /// this is a bound on concurrency rather than one connection per worker. Defaults to
-    /// [`DEFAULT_CACHE_REDIS_POOL_SIZE`].
-    #[serde(default)]
-    pub pool_size: Option<usize>,
-
-    /// How long one Redis command may take before the lookup fails open to the origin.
-    ///
-    /// **The key that keeps a cache from becoming an outage.** A cache must never make a site
-    /// unavailable, so a command past this deadline is a miss rather than a stall. Defaults to
-    /// [`default_cache_read_timeout`].
-    #[serde(default)]
-    pub read_timeout: Option<TimeSpan>,
-
-    /// The prefix every key of this pool carries.
-    ///
-    /// Two deployments may share one Redis — a staging and a production, or two applications with
-    /// different TTLs — and a `clear` on one must not empty the other. Redis's `FLUSHDB` would, so
-    /// `clear` walks this prefix with `SCAN` instead, and a shared prefix is how two pools would come
-    /// to share entries. Defaults to `volucer:cache:`.
-    #[serde(default)]
-    pub key_prefix: Option<String>,
 }
 
 impl CachePoolConfig {
@@ -451,59 +348,12 @@ impl CachePoolConfig {
     pub fn resolved_against(&self, base: &CacheConfig) -> CachePoolConfig {
         CachePoolConfig {
             driver: Some(self.driver.unwrap_or(base.driver)),
+            path: self.path.clone().or_else(|| base.path.clone()),
             max_bytes: Some(self.max_bytes.unwrap_or(base.max_bytes)),
             max_object_bytes: Some(self.max_object_bytes.unwrap_or(base.max_object_bytes)),
             eviction: Some(self.eviction.unwrap_or(base.eviction)),
             lock_wait: Some(self.lock_wait.unwrap_or(base.lock_wait)),
-            url: self.url.clone().or_else(|| base.url.clone()),
-            pool_size: self.pool_size.or(base.pool_size),
-            read_timeout: self.read_timeout.or(base.read_timeout),
-            key_prefix: self.key_prefix.clone().or_else(|| base.key_prefix.clone()),
         }
-    }
-
-    /// The Redis keys this pool states, by name, that its driver will ignore.
-    ///
-    /// **The list an operator needs and a number would hide.** `max_bytes` and `eviction` describe a
-    /// heap; a shared driver's bound is `maxmemory` and its policy is `maxmemory-policy`, both owned by
-    /// the server and shared with every other user of it. A pool configured with either is a setting
-    /// that looks applied and is not — the exact shape `check` exists to name.
-    ///
-    /// `max_object_bytes` and `lock_wait` are deliberately **not** here: both apply unchanged to a
-    /// shared driver, one at admission and the other because collapse is never distributed.
-    pub fn stated_keys_ignored_by(&self, driver: CacheDriver) -> Vec<&'static str> {
-        let mut ignored = Vec::new();
-        if driver.enforces_its_own_bound() {
-            return ignored;
-        }
-        if self.max_bytes.is_some() {
-            ignored.push("max_bytes");
-        }
-        if self.eviction.is_some() {
-            ignored.push("eviction");
-        }
-        ignored
-    }
-
-    /// The Redis keys stated on this table, for a pool that has no server to reach.
-    ///
-    /// Read only from what a file **declares**, never from a resolved pool: `resolved_against` fills
-    /// the inherited defaults in, so a resolved memory pool always appears to state `pool_size` and
-    /// every ordinary deployment would refuse itself. The caller passes the table it read, not the
-    /// value resolution produced.
-    pub fn stray_redis_keys(&self) -> Vec<&'static str> {
-        let mut stray = Vec::new();
-        for (key, stated) in [
-            ("url", self.url.is_some()),
-            ("pool_size", self.pool_size.is_some()),
-            ("read_timeout", self.read_timeout.is_some()),
-            ("key_prefix", self.key_prefix.is_some()),
-        ] {
-            if stated {
-                stray.push(key);
-            }
-        }
-        stray
     }
 }
 
@@ -655,27 +505,6 @@ pub struct CachePurgeConfig {
     #[serde(default)]
     pub soft_purge: bool,
 
-    /// Whether an invalidation reaches only this process or every instance.
-    ///
-    /// **`local` is the default and answers exactly**, because every purge this process can see also left a
-    /// record here. `shared` makes the counter one key for the fleet, so a purge in one instance is seen by the
-    /// others — and the lookup then also compares an entry's stamp against that counter, which over-invalidates
-    /// rather than risking an entry a peer's purge named.
-    ///
-    /// A `shared` epoch needs the `redis` cargo feature and a `driver = "redis"` pool to reach, but it does
-    /// **not** put entries in Redis: the hit path never touches the network.
-    #[serde(default)]
-    pub epoch: CacheEpoch,
-
-    /// How often a shared epoch is refreshed from the server.
-    ///
-    /// **This is the visibility window, and it is not zero.** A purge in another instance is noticed when this
-    /// process next reads the counter, so a `"1s"` value means up to a second of a peer serving what was just
-    /// invalidated. `"0s"` is refused rather than accepted, because it would put a network round trip on every
-    /// hit — the one thing this design exists to avoid.
-    #[serde(default = "default_cache_epoch_refresh")]
-    pub epoch_refresh: TimeSpan,
-
     /// What a **completed** roll does to the cache.
     ///
     /// A deploy replaces the code behind every URL, so whatever is in the cache describes a version of the
@@ -733,39 +562,89 @@ impl Default for CachePurgeConfig {
         CachePurgeConfig {
             enable_tags: false,
             soft_purge: false,
-            epoch: CacheEpoch::Local,
-            epoch_refresh: default_cache_epoch_refresh(),
             on_roll: CacheOnRoll::None,
         }
     }
 }
 
-/// Where a cache's invalidation epoch lives.
+/// Where the cache's invalidation epoch lives, and how a shared one is reached.
+///
+/// Separate from the storage driver because the two answer different questions: a disk pool can keep
+/// entries locally while still sharing its invalidation counter, and a memory pool can share one too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheEpochConfig {
+    /// Which driver holds the invalidation counter.
+    ///
+    /// `local` is this process's own counter and needs nothing. `redis` reads and publishes one counter in
+    /// a server another process owns, so a purge reaches every instance within [`CacheEpochConfig::refresh`].
+    #[serde(default)]
+    pub driver: CacheEpochDriver,
+
+    /// How often a shared epoch is refreshed from the server.
+    ///
+    /// **This is the visibility window, and it is not zero.** A purge in another instance is noticed when this
+    /// process next reads the counter, so a `"1s"` value means up to a second of a peer serving what was just
+    /// invalidated. `"0s"` is refused — it would put a network round trip on every hit.
+    #[serde(default = "default_cache_epoch_refresh")]
+    pub refresh: TimeSpan,
+
+    /// The Redis URL, for `driver = "redis"`. May carry a credential, so reports redact the userinfo.
+    #[serde(default)]
+    pub url: Option<String>,
+
+    /// How many connections a shared epoch keeps.
+    #[serde(default = "default_cache_epoch_pool_size")]
+    pub pool_size: usize,
+
+    /// How long one Redis command may take before the read fails back to the last value this process saw.
+    #[serde(default = "default_cache_read_timeout")]
+    pub read_timeout: TimeSpan,
+
+    /// The prefix the epoch key carries; the deployment shares one counter under it.
+    #[serde(default = "default_cache_key_prefix")]
+    pub key_prefix: String,
+}
+
+impl Default for CacheEpochConfig {
+    fn default() -> Self {
+        CacheEpochConfig {
+            driver: CacheEpochDriver::Local,
+            refresh: default_cache_epoch_refresh(),
+            url: None,
+            pool_size: default_cache_epoch_pool_size(),
+            read_timeout: default_cache_read_timeout(),
+            key_prefix: default_cache_key_prefix(),
+        }
+    }
+}
+
+/// Which driver holds the cache's invalidation epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CacheEpoch {
+pub enum CacheEpochDriver {
     /// This process's own counter. Correct for one node, and the default.
     #[default]
     Local,
-    /// One counter for the fleet, read from the pool's Redis.
+    /// One counter for the fleet, read from Redis.
     ///
-    /// Behind the `redis` cargo feature in effect rather than in name: `validate` refuses it in a build that
-    /// cannot read the counter, because the alternative is a deployment that believes its purges are shared.
-    Shared,
+    /// Behind the `redis` cargo feature in effect: `validate` refuses it in a build that cannot read the
+    /// counter, and a build without the feature has no way to parse it meaningfully.
+    Redis,
 }
 
-impl CacheEpoch {
+impl CacheEpochDriver {
     /// The value's name, as it is written in configuration.
     pub fn as_str(self) -> &'static str {
         match self {
-            CacheEpoch::Local => "local",
-            CacheEpoch::Shared => "shared",
+            CacheEpochDriver::Local => "local",
+            CacheEpochDriver::Redis => "redis",
         }
     }
 
     /// Whether a purge reaches other processes.
     pub fn is_shared(self) -> bool {
-        matches!(self, CacheEpoch::Shared)
+        matches!(self, CacheEpochDriver::Redis)
     }
 }
 
@@ -775,6 +654,10 @@ impl CacheEpoch {
 /// enough that a busy pool reads the counter once per thousand requests rather than once per request.
 fn default_cache_epoch_refresh() -> TimeSpan {
     TimeSpan::from_secs(1)
+}
+
+fn default_cache_epoch_pool_size() -> usize {
+    DEFAULT_CACHE_REDIS_POOL_SIZE
 }
 
 /// One ordered cache rule: its selectors, and the policy it applies to what they select.
@@ -991,6 +874,15 @@ pub const SERVER_ONLY_CACHE_KEYS: &[(&str, &str)] = &[
         "one driver per process, so it is chosen on [server.cache]",
     ),
     (
+        "path",
+        "the disk directory describes a pool, and pools are declared on [server.cache] and \
+         [server.cache.pools.<name>]",
+    ),
+    (
+        "epoch",
+        "there is one invalidation epoch per process, so it is configured on [server.cache.epoch]",
+    ),
+    (
         "max_bytes",
         "a byte bound describes a pool, and pools are declared on [server.cache] and \
          [server.cache.pools.<name>]",
@@ -1045,6 +937,77 @@ pub fn find_server_only_site_cache_key(table: &toml::Table) -> Option<String> {
                     "sites.{name}.cache.{key} is not a site key: {reason} \
                      (sites.{name}.cache states only this site's policy, and `pool` to choose \
                      where its entries live)"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Refuse the cache spellings this release moved, before deserialization reports them as unknown.
+///
+/// `driver = "redis"` used to mean a shared invalidation epoch rather than a storage driver, and its
+/// connection keys sat flat on `[server.cache]` or a pool. They now live on `[server.cache.epoch]`.
+pub fn find_legacy_cache_key(table: &toml::Table) -> Option<String> {
+    let cache = table
+        .get("server")
+        .and_then(toml::Value::as_table)
+        .and_then(|server| server.get("cache"))
+        .and_then(toml::Value::as_table)?;
+
+    if matches!(
+        cache.get("driver").and_then(toml::Value::as_str),
+        Some("redis")
+    ) {
+        return Some(
+            "server.cache.driver = \"redis\" no longer selects storage: the cache stores entries in \
+             `memory` or on `disk`, and a shared invalidation epoch is configured on \
+             [server.cache.epoch] with driver = \"redis\""
+                .to_string(),
+        );
+    }
+    for key in ["url", "pool_size", "read_timeout", "key_prefix"] {
+        if cache.contains_key(key) {
+            return Some(format!(
+                "server.cache.{key} moved to server.cache.epoch.{key}, because it configures the \
+                 shared invalidation epoch rather than the storage driver"
+            ));
+        }
+    }
+    if let Some(purge) = cache.get("purge").and_then(toml::Value::as_table) {
+        for (old, new) in [("epoch", "driver"), ("epoch_refresh", "refresh")] {
+            if purge.contains_key(old) {
+                return Some(format!(
+                    "server.cache.purge.{old} moved to server.cache.epoch.{new}; the invalidation \
+                     epoch now has its own [server.cache.epoch] table"
+                ));
+            }
+        }
+    }
+    for (name, pool) in cache
+        .get("pools")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+    {
+        let Some(pool) = pool.as_table() else {
+            continue;
+        };
+        if matches!(
+            pool.get("driver").and_then(toml::Value::as_str),
+            Some("redis")
+        ) {
+            return Some(format!(
+                "server.cache.pools.{name}.driver = \"redis\" no longer selects storage: use \
+                 driver = \"memory\" or \"disk\" on the pool, and configure the shared epoch on \
+                 [server.cache.epoch]"
+            ));
+        }
+        for key in ["url", "pool_size", "read_timeout", "key_prefix"] {
+            if pool.contains_key(key) {
+                return Some(format!(
+                    "server.cache.pools.{name}.{key} was removed: the shared invalidation epoch is \
+                     configured once on server.cache.epoch.{key}, not per pool"
                 ));
             }
         }

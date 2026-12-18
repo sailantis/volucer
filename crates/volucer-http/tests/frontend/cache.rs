@@ -1800,6 +1800,46 @@ fn median_round_trip(address: &str, rounds: usize) -> Duration {
 }
 
 #[test]
+fn a_disk_hit_is_served_without_reaching_the_origin() {
+    let origin = Origin::start(Answer::Cacheable);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "volucer-disk-frontend-{}-{unique}",
+        std::process::id()
+    ));
+    let base = config_for(&origin, "");
+    let listener_config = base.replace(
+        "enabled = true\nmax_bytes = \"4MiB\"\nmax_object_bytes = \"256KiB\"\n",
+        &format!(
+            "enabled = true\ndriver = \"disk\"\npath = {:?}\nmax_bytes = \"4MiB\"\nmax_object_bytes = \"256KiB\"\n",
+            root.display().to_string()
+        ),
+    );
+    let Some((server, _pools)) = listener_with_pools(&listener_config) else {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    let _ = timed_get(&server.address);
+    let before = origin.requests();
+    let exchange = exchange(
+        &server.address,
+        b"GET /bench HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(exchange.status, 200);
+    assert_eq!(exchange.body, b"cached page body");
+    assert_eq!(
+        origin.requests(),
+        before,
+        "a disk hit must be answered from the mapped file, not the origin"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow() {
     let origin = Origin::start(Answer::Cacheable);
     // The listener's own pools, so a purge between miss rounds empties the store the *server* reads. Building a
@@ -1822,10 +1862,6 @@ fn a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow() {
     for _ in 0..BENCH_ROUNDS {
         pools.purge_selector(&all, false);
         misses.push(timed_get(&server.address));
-    }
-    // DELIBERATE BREAK: the hit arm stops being a hit.
-    for _ in 0..BENCH_ROUNDS {
-        pools.purge_selector(&all, false);
     }
     assert!(
         origin.requests() - before_misses >= BENCH_ROUNDS,

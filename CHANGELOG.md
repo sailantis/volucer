@@ -9,6 +9,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Cache storage and invalidation sharing are now separate axes.** `[server.cache] driver` selects where
+  entries live (`memory` or the new `disk`), and `[server.cache.epoch]` selects whether the invalidation
+  counter is local or shared through Redis (`driver = "local" | "redis"`, `refresh`, `url`, `pool_size`,
+  `read_timeout`, `key_prefix`). `driver = "redis"`, `[server.cache.purge] epoch/epoch_refresh`, and the flat
+  Redis keys on `[server.cache]` and pools are refused with migration errors naming `[server.cache.epoch]`.
+
+- **The HTTP cache gained a disk driver.** `driver = "disk"` writes one file per variant under `path` (a named
+  pool without one gets `<path>/<pool name>`), keeps parsed metadata and a read-only mapping in memory, and
+  slices the body out of the mapping on a hit with no decode or copy. `max_bytes` bounds stored file bytes and
+  `eviction` still chooses LRU or soonest-expiry. A directory is exclusively locked for one process. Entries
+  reload lazily in the background after a restart; a policy fingerprint discards files stored under another
+  configuration, and hard/soft purges, bans, clears and `on_roll` survive restart through a small journal that
+  also resumes the invalidation epoch. Disk fills write through `spawn_blocking` so the runtime thread never
+  blocks on filesystem I/O.
+
 - **An absent `[server] threads` is now half the cores for every deployment, not only one with
   embedded interpreter lanes.** The half-cores rule was introduced for `embedded_language` lanes
   (p99 2.06 ms at twelve threads against 1.44 ms at six). Re-measured on the sibling-VM rig with

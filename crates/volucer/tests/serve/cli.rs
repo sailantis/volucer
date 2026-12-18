@@ -1450,21 +1450,15 @@ max_bytes = "1GiB"
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A shared pool's report names the bound's **owner** rather than a number this process does not apply.
+/// A disk pool's report names its directory and still prints its own bound.
 ///
-/// The failure this prevents is a `check` that passes and a cache that is bounded by something nobody
-/// wrote: `max_bytes` and `eviction` describe a heap, and on Redis the bound is `maxmemory` over the
-/// whole server, shared with every other user of it. The report therefore drops both from the headline,
-/// says who owns them, and names the keys the file wrote that change nothing.
-///
-/// Behind the `redis` feature, because the driver is: a build without it refuses `driver = "redis"` at
-/// parse time, and a test asserting on a report that cannot be produced would be a `cfg` puzzle rather
-/// than a check.
-#[cfg(feature = "redis")]
+/// Storage and epoch are independent axes now: `driver = "disk"` moves entries to files while the
+/// `[server.cache.epoch]` table decides whether invalidation is shared. `check` prints the resolved
+/// directory against the configuration file, the pool's bound, and the shared epoch's settings.
 #[test]
-fn check_reports_a_shared_pools_bound_as_the_servers() {
+fn check_reports_a_disk_pool_and_a_shared_epoch_separately() {
     require_binary!(binary);
-    let root = std::env::temp_dir().join(format!("volucer-check-shared-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("volucer-check-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the root");
 
@@ -1476,14 +1470,16 @@ document_root = "."
 
 [server.cache]
 enabled = true
-driver = "redis"
-url = "redis://cache.internal:6379/3"
+driver = "disk"
+path = "var/cache"
 max_bytes = "64MiB"
 eviction = "ttl-first"
 max_object_bytes = "2MiB"
 
+[server.cache.epoch]
+driver = "local"
+
 [server.cache.pools.assets]
-key_prefix = "assets:"
 max_object_bytes = "8MiB"
 "#;
     std::fs::write(&config_path, config).expect("write the config");
@@ -1497,45 +1493,22 @@ max_object_bytes = "8MiB"
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
 
-    // The driver, and where it points. The address is printed with the pool-resolved prefix, which is
-    // the fact an operator needs to find the keys.
-    assert!(text.contains("driver:          redis"), "{text}");
+    assert!(text.contains("driver:          disk"), "{text}");
     assert!(
-        text.contains("redis://cache.internal:6379/3"),
-        "the server is reported, because a purge and a `clear` reach it: {text}"
+        text.contains(&root.display().to_string()) && text.contains("var/cache"),
+        "the disk path resolves against the configuration file: {text}"
     );
     assert!(
-        text.contains("key prefix volucer:cache:default:"),
-        "and the prefix, so an operator can find the keys: {text}"
-    );
-
-    // **The bound's owner, and the keys that do not apply.** Both halves are the point: the first says
-    // who enforces what, the second says what the file wrote that will not take effect.
-    assert!(
-        text.contains("bound:           by Redis"),
-        "a shared bound belongs to the server and the report must say so: {text}"
+        text.contains("pool default: 64 MiB"),
+        "a disk pool enforces its own byte bound: {text}"
     );
     assert!(
-        text.contains("IGNORED:") && text.contains("max_bytes") && text.contains("eviction"),
-        "a key that changes nothing must be named rather than silently dropped: {text}"
+        text.contains("pool assets:"),
+        "and so does a named disk pool: {text}"
     );
-
-    // **The headline carries no byte bound for a shared pool.** `64 MiB` is in the file and is not what
-    // applies, so printing it above the `IGNORED` line would be a report of a setting nothing enforces.
     assert!(
-        !text.contains("pool default: 64 MiB"),
-        "the heap bound must not be presented as in force: {text}"
-    );
-    // The object bound is the one that survives, because admission checks it before the store is asked.
-    assert!(
-        text.contains("pool default: 2 MiB max object"),
-        "the object bound applies to both drivers and stays in the headline: {text}"
-    );
-
-    // A pool that states its own prefix keeps it, and the pool's name is appended to it.
-    assert!(
-        text.contains("key prefix assets:assets:"),
-        "a pool's own prefix replaces the default, and its name is still appended: {text}"
+        text.contains("invalidation:    local"),
+        "the epoch is reported separately from storage: {text}"
     );
 
     let _ = std::fs::remove_dir_all(&root);

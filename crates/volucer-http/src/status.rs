@@ -855,6 +855,13 @@ impl CacheControl for PoolCacheControl {
                         "eviction_budget": report.refused_eviction_budget,
                         "invalidated": report.refused_invalidated,
                     },
+                    "disk": report.disk_path.as_ref().map(|path| serde_json::json!({
+                        "path": path,
+                        "loading": report.disk_loading.unwrap_or(false),
+                        "loaded": report.disk_loaded.unwrap_or(0),
+                        "corrupt": report.disk_corrupt.unwrap_or(0),
+                        "write_failures": report.disk_write_failures.unwrap_or(0),
+                    })),
                 })
             })
             .collect();

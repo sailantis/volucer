@@ -46,3 +46,16 @@ pub fn resolve_kv_path(path: &Path, config_dir: &Path) -> PathBuf {
         config_dir.join(path)
     }
 }
+
+/// A `[server.cache]` disk pool's directory, resolved against the directory holding the config file.
+///
+/// The same rule [`resolve_kv_path`] follows and deliberately its own name for the reason that function
+/// documents: `check`, `serve` and the store all resolve the same setting through one place.
+#[must_use]
+pub fn resolve_cache_path(path: &Path, config_dir: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        config_dir.join(path)
+    }
+}

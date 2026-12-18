@@ -210,6 +210,18 @@ impl UrlSelector {
 }
 
 impl PrimaryKey {
+    /// Rebuild a primary key from its stored components and raw key bytes.
+    ///
+    /// A disk entry is loaded before any request exists, so its key bytes and URL parts come from the
+    /// file rather than from [`PrimaryKey::build`]. The bytes are the exact bytes the cache hashed and
+    /// indexed; the URL parts are what a purge compares against.
+    pub fn from_persisted(bytes: Vec<u8>, url: UrlParts) -> Self {
+        PrimaryKey {
+            bytes,
+            url: Arc::new(url),
+        }
+    }
+
     /// Build the primary key for a request under a key policy.
     ///
     /// The order of the components is fixed and documented beside each `push` below, because an
@@ -374,6 +386,22 @@ impl VariantKey {
     /// The URL this variant belongs to, for a purge and for the per-URL variant limit.
     pub fn primary(&self) -> &PrimaryKey {
         &self.primary
+    }
+
+    /// Rebuild a variant key from its stored key bytes and a rebuilt primary key.
+    ///
+    /// The variant suffix is the bytes after the `0xff` separator that [`VariantKey::build`] wrote.
+    pub fn from_persisted(primary: PrimaryKey, bytes: Vec<u8>) -> Self {
+        let variant_start = primary.bytes.len() + 1;
+        let variant = bytes
+            .get(variant_start..)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        VariantKey {
+            primary,
+            variant,
+            bytes,
+        }
     }
 
     /// The key's bytes, as the store indexes them.

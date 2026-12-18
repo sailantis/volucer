@@ -70,8 +70,18 @@ impl Pools {
         plan: &CachePools,
         site_pools: impl Iterator<Item = (String, String)>,
     ) -> Arc<Self> {
+        Self::build_in(plan, site_pools, std::path::Path::new("."))
+            .expect("in-memory pools cannot fail to open")
+    }
+
+    /// Build every store, resolving disk paths against `config_dir`.
+    pub fn build_in(
+        plan: &CachePools,
+        site_pools: impl Iterator<Item = (String, String)>,
+        config_dir: &std::path::Path,
+    ) -> std::result::Result<Arc<Self>, String> {
         if plan.is_empty() {
-            return Arc::new(Pools::default());
+            return Ok(Arc::new(Pools::default()));
         }
         let mut stores = BTreeMap::new();
         // A pool's epoch reader is a connection, so it cannot be built here — `from_config` dials it and
@@ -85,7 +95,19 @@ impl Pools {
             if !pool.is_used() {
                 continue;
             }
-            stores.insert(pool.name.clone(), Store::new(pool));
+            let store = if pool.driver.is_disk() {
+                let relative = pool.path.as_deref().ok_or_else(|| {
+                    format!(
+                        "cache pool {}: driver is \"disk\" but no path reached the plan",
+                        pool.name
+                    )
+                })?;
+                let root = volucer_core::config::resolve_cache_path(relative, config_dir);
+                Store::open_disk(pool, root)?
+            } else {
+                Store::new(pool)
+            };
+            stores.insert(pool.name.clone(), store);
         }
         let mut by_site = BTreeMap::new();
         for (site, pool) in site_pools {
@@ -96,12 +118,12 @@ impl Pools {
                 by_site.insert(site, pool);
             }
         }
-        Arc::new(Pools {
+        Ok(Arc::new(Pools {
             stores,
             #[cfg(feature = "redis")]
             epochs,
             by_site,
-        })
+        }))
     }
 
     /// Resolve a configuration's cache into the pair a front-end needs, allocating the stores.
@@ -119,8 +141,19 @@ impl Pools {
     pub fn from_config(
         config: &volucer_core::config::Config,
     ) -> std::result::Result<(volucer_core::cache::SiteCache, Arc<Self>), String> {
+        Self::from_config_in(config, std::path::Path::new("."))
+    }
+
+    /// Resolve a configuration and open its pools with disk paths relative to `config_dir`.
+    ///
+    /// The relative base matters for disk pools: a `path = "var/cache"` resolves against the
+    /// configuration file's directory exactly as a disk pool's path does in `check` and `serve`.
+    pub fn from_config_in(
+        config: &volucer_core::config::Config,
+        config_dir: &std::path::Path,
+    ) -> std::result::Result<(volucer_core::cache::SiteCache, Arc<Self>), String> {
         let cache = volucer_core::cache::SiteCache::from_config(config)?;
-        let pools = Pools::build(
+        let pools = Pools::build_in(
             cache.pools(),
             cache
                 .iter()
@@ -128,7 +161,8 @@ impl Pools {
                 // and allocate memory no request can reach.
                 .filter(|(_, policy)| policy.enabled)
                 .map(|(name, policy)| (name.clone(), policy.pool.clone())),
-        );
+            config_dir,
+        )?;
         Ok((cache, pools))
     }
 

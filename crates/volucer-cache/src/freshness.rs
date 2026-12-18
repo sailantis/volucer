@@ -77,12 +77,18 @@ pub struct EntryTiming {
     /// This is what `Age` is computed from: an origin whose `Date` is ten seconds old at fill time was
     /// already ten seconds stale, and a downstream cache has to be told.
     pub date: SystemTime,
+    /// Residence before this process mapped the entry from disk.
+    ///
+    /// A persistent entry's `stored_at` is reset to the moment it is loaded, because `Instant` has no
+    /// representation on disk. This offset carries the wall-clock time it had already spent in the cache,
+    /// so age and freshness survive a restart without pretending the entry is new.
+    pub age_offset: Duration,
 }
 
 impl EntryTiming {
     /// How old this entry is now.
     pub fn age(&self, now: std::time::Instant) -> Duration {
-        now.saturating_duration_since(self.stored_at)
+        self.age_offset + now.saturating_duration_since(self.stored_at)
     }
 
     /// Evaluate freshness against the policy that stored the entry.

@@ -11,7 +11,6 @@
 
 use super::*;
 use crate::cache::{CachePools, SiteCache, CACHE_MIN_SHARDS, DEFAULT_POOL_NAME};
-use crate::config::cache::DEFAULT_CACHE_REDIS_POOL_SIZE;
 
 impl Config {
     /// The cache's own rules.
@@ -93,7 +92,6 @@ impl Config {
         }
 
         self.validate_cache_pools()?;
-        self.validate_cache_shared()?;
         self.validate_cache_epoch()?;
 
         // Every site's cache, resolved and compiled. This is one pass over the rule lists of the
@@ -108,175 +106,62 @@ impl Config {
         Ok(())
     }
 
-    /// Every key `driver = "redis"` needs, and every key it makes pointless.
-    ///
-    /// Three refusals, each of which would otherwise be a cache that starts and does not work:
-    ///
-    /// - a shared pool with no `url` has nothing to connect to;
-    /// - a `url` beside `driver = "memory"` is a client nobody constructs, and left silent it is an
-    ///   operator who believes the cache is in Redis;
-    /// - a `url` that carries a password over `redis://` is a credential on the wire, which every other
-    ///   Redis table in this tree already refuses.
-    ///
-    /// `max_bytes` and `eviction` beside a shared driver are **not** refused. They are reported by
-    /// `check` as keys the server owns instead, because an operator may be writing one file that names
-    /// either driver, and a refusal would make that file un-editable rather than informative.
-    fn validate_cache_shared(&self) -> Result<()> {
-        let cache = &self.server.cache;
-
-        // **The stray-key check reads the raw table, not a resolved pool.** `default_pool()` fills the
-        // inherited defaults in, so a resolved pool always looks as though `pool_size` was written —
-        // which made every ordinary memory pool refuse itself. What this needs is "did the file say
-        // it", and that is only answerable before resolution.
-        if !cache.driver.is_shared() {
-            for (key, stated) in [
-                ("url", cache.url.is_some()),
-                ("pool_size", cache.pool_size.is_some()),
-                ("read_timeout", cache.read_timeout.is_some()),
-                ("key_prefix", cache.key_prefix.is_some()),
-            ] {
-                if stated {
-                    return Err(Error::Config(format!(
-                        "server.cache.{key} is stated while driver is \"memory\", which has no server \
-                         to reach; either add driver = \"redis\" to this table, or remove it"
-                    )));
-                }
-            }
-        }
-        for (name, pool) in &cache.pools {
-            // **The inherited driver, not the pool's own line.** A pool that states `key_prefix` and no
-            // `driver` takes `[server.cache]`'s, so reading only `pool.driver` made every pool of a
-            // shared deployment look like a heap — and refused the ordinary case of one `driver` line
-            // at the top with several pools below it.
-            let driver = pool.driver.unwrap_or(cache.driver);
-            if driver.is_shared() {
-                continue;
-            }
-            if let Some(first) = pool.stray_redis_keys().first() {
-                return Err(Error::Config(format!(
-                    "server.cache.pools.{name}.{first} is stated while driver is \"memory\", which has \
-                     no server to reach; either add driver = \"redis\" to that pool, or remove it"
-                )));
-            }
-        }
-
-        // Every pool the file can describe, resolved, so a pool's answer comes from the same
-        // inheritance the store will use.
-        let mut pools: Vec<(String, CachePoolConfig)> =
-            vec![("server.cache".to_string(), cache.default_pool())];
-        for (name, pool) in &cache.pools {
-            pools.push((
-                format!("server.cache.pools.{name}"),
-                pool.resolved_against(cache),
-            ));
-        }
-
-        for (label, pool) in pools {
-            let driver = pool.driver.unwrap_or_default();
-            if !driver.is_shared() {
-                continue;
-            }
-            let Some(url) = pool.url.as_deref() else {
-                return Err(Error::Config(format!(
-                    "{label}.driver is \"redis\" but no url is stated, so there is nothing to connect \
-                     to; add url = \"redis://127.0.0.1:6379\", or state it once on [server.cache] for \
-                     every pool to inherit"
-                )));
-            };
-            // **The same helper every other Redis table uses**, rather than a fourth copy of "does it
-            // start with redis://, and is a password crossing the wire in the clear". `pool_size` is
-            // passed as 1 because this pool's count is `Option` and may be inherited; the zero case is
-            // checked below, once it is resolved.
-            #[cfg(feature = "redis")]
-            super::services::validate_redis(&label, url, 1)?;
-            // Without the feature a `driver = "redis"` never parses, so this arm is unreachable; the
-            // binding is still consumed so the code is identical in both builds.
-            #[cfg(not(feature = "redis"))]
-            let _ = url;
-            if let Some(prefix) = pool.key_prefix.as_deref() {
-                if prefix.trim().is_empty() {
-                    return Err(Error::Config(format!(
-                        "{label}.key_prefix is empty, so this pool's keys would be the bare \
-                         \"{{pool}}:entry:...\" and could collide with another deployment's; remove \
-                         the key to use the default"
-                    )));
-                }
-                if prefix.chars().any(char::is_whitespace) {
-                    return Err(Error::Config(format!(
-                        "{label}.key_prefix contains whitespace, which Redis permits in a key and a \
-                         `SCAN MATCH` pattern reads literally; use a prefix of printable characters"
-                    )));
-                }
-            }
-            if pool.pool_size == Some(0) {
-                return Err(Error::Config(format!(
-                    "{label}.pool_size is 0, so no lookup could ever complete; remove the key to use \
-                     the default of {DEFAULT_CACHE_REDIS_POOL_SIZE}"
-                )));
-            }
-            if pool.read_timeout.is_some_and(|timeout| timeout.is_zero()) {
-                return Err(Error::Config(format!(
-                    "{label}.read_timeout is 0, so every command would time out before it was sent and \
-                     the cache would never serve a hit; remove the key to use the default"
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
     /// The shared-epoch rules: what it needs, and why a zero refresh would defeat the point.
-    ///
-    /// Three refusals, each of which would otherwise be a deployment that believes its purges are shared:
-    ///
-    /// - `epoch = "shared"` in a build with no `redis` feature cannot read a counter at all;
-    /// - `epoch = "shared"` with no `driver = "redis"` pool has no server to read it from;
-    /// - `epoch_refresh = "0s"` would put a round trip on every hit, which is the cost this design exists to
-    ///   avoid — and a *silently* slow cache is worse than a refused one.
-    ///
-    /// A `shared` epoch does **not** require entries in Redis, and that asymmetry is the point: the counter is
-    /// shared, the bytes are not.
     fn validate_cache_epoch(&self) -> Result<()> {
         let cache = &self.server.cache;
-        let epoch = cache.purge.epoch;
+        let epoch = &cache.epoch;
 
-        if !epoch.is_shared() {
+        if !epoch.driver.is_shared() {
             return Ok(());
         }
 
         #[cfg(not(feature = "redis"))]
         return Err(Error::Config(
-            "server.cache.purge.epoch is \"shared\", which needs the Redis client this build does not have; \
-             rebuild with --features redis, or set epoch = \"local\" and purge every instance"
+            "server.cache.epoch.driver is \"redis\", which needs the Redis client this build does \
+             not have; rebuild with --features redis, or set driver = \"local\" and purge every \
+             instance"
                 .to_string(),
         ));
 
         #[cfg(feature = "redis")]
         {
-            let has_shared_pool = cache.driver.is_shared()
-                || cache
-                    .pools
-                    .values()
-                    .any(|pool| pool.driver.unwrap_or(cache.driver).is_shared());
-            if !has_shared_pool {
+            let Some(url) = epoch.url.as_deref() else {
                 return Err(Error::Config(
-                    "server.cache.purge.epoch is \"shared\" but no pool has driver = \"redis\", so there is \
-                     no server to read the counter from; set a pool's driver, or set epoch = \"local\""
+                    "server.cache.epoch.driver is \"redis\" but no url is stated, so there is \
+                     nothing to connect to; add url = \"redis://127.0.0.1:6379\""
+                        .to_string(),
+                ));
+            };
+            super::services::validate_redis("server.cache.epoch", url, epoch.pool_size)?;
+            if epoch.refresh.is_zero() {
+                return Err(Error::Config(
+                    "server.cache.epoch.refresh is \"0s\", which would read the shared counter on \
+                     every cache hit — a network round trip in front of every served byte. Use a \
+                     value such as \"1s\", which is the visibility window a purge costs"
                         .to_string(),
                 ));
             }
-            if cache.purge.epoch_refresh.is_zero() {
+            if epoch.key_prefix.trim().is_empty() {
                 return Err(Error::Config(
-                    "server.cache.purge.epoch_refresh is \"0s\", which would read the shared counter on every \
-                     cache hit — a network round trip in front of every served byte. Use a value such as \
-                     \"1s\", which is the visibility window a purge costs"
+                    "server.cache.epoch.key_prefix is empty, so the epoch key would be the bare \
+                     \"epoch\" and could collide with another deployment's; remove the key to use \
+                     the default"
+                        .to_string(),
+                ));
+            }
+            if epoch.key_prefix.chars().any(char::is_whitespace) {
+                return Err(Error::Config(
+                    "server.cache.epoch.key_prefix contains whitespace, which Redis permits in a \
+                     key and a `SCAN MATCH` pattern reads literally; use a prefix of printable \
+                     characters"
                         .to_string(),
                 ));
             }
             Ok(())
         }
     }
-    /// The pool table: names, bounds and the shard budget.
+
+    /// The pool table: names, bounds, paths, and the shard budget.
     fn validate_cache_pools(&self) -> Result<()> {
         let cache = &self.server.cache;
 
@@ -318,7 +203,10 @@ impl Config {
                     bound.as_u64()
                 )));
             }
+            validate_cache_pool_path(cache, &format!("server.cache.pools.{name}"), &resolved)?;
         }
+        let default = cache.default_pool();
+        validate_cache_pool_path(cache, "server.cache", &default)?;
 
         // A site naming a pool nobody declared would be a request path reaching for a store that was
         // never built. Refused with both candidate readings named, because the two mistakes — a typo,
@@ -359,4 +247,31 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// A pool's disk path: required for `disk`, refused for `memory`.
+fn validate_cache_pool_path(
+    cache: &CacheConfig,
+    label: &str,
+    pool: &CachePoolConfig,
+) -> Result<()> {
+    let driver = pool.driver.unwrap_or(cache.driver);
+    if driver.is_disk() {
+        let path = pool
+            .path
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty());
+        if path.is_none() {
+            return Err(Error::Config(format!(
+                "{label}.driver is \"disk\" but no path is stated, so there is nowhere to store \
+                 entries; add path = \"var/cache/http\", or use driver = \"memory\""
+            )));
+        }
+    } else if pool.path.is_some() {
+        return Err(Error::Config(format!(
+            "{label}.path is stated while driver is \"memory\", which stores entries in this \
+             process's heap; either add driver = \"disk\" to that table, or remove path"
+        )));
+    }
+    Ok(())
 }
