@@ -344,7 +344,14 @@ fn the_poller_reports_a_change_and_then_goes_quiet() {
     // Change the tree shortly after the poller primes, then stop it.
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(60));
-        std::fs::write(prime_path.join("app/Controller.php"), "<?php echo 1;").expect("write");
+        // Written beside the target and renamed into place: an in-place `write` truncates the file
+        // before writing it, so a poll landing in that gap sees an intermediate zero-length file
+        // and the next tick reports a second change. The rename is one transition however the
+        // poller's timing falls.
+        let target = prime_path.join("app/Controller.php");
+        let staged = prime_path.join("app/Controller.php.tmp");
+        std::fs::write(&staged, "<?php echo 1;").expect("stage the new contents");
+        std::fs::rename(&staged, &target).expect("rename into place");
         std::thread::sleep(std::time::Duration::from_millis(120));
         stopper.store(true, Ordering::Relaxed);
     });
