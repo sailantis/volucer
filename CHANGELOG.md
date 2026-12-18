@@ -9,6 +9,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **On Unix TCP listeners the HTTP front-end runs one single-threaded runtime per thread, each accepting on its own `SO_REUSEPORT` socket.** The client task and its pooled upstream connection task live on the same thread, so the cross-thread futex wake per request is gone, and the front-end shares one `FrontEnd` (stats, connection registry, shutdown, reload state) across the sockets exactly as before. Non-Unix platforms, unix-socket listeners and a single thread keep the multi-threaded runtime. A cached once-a-second `Date` header and a cached-clock, lazy-sleep `hyper::rt::Timer` take the per-request and per-poll clock reads off the header-read timeout and upstream pool timer, and a handful of per-request allocations and formatting work were removed. At `c=128` against the same 12-worker origin, the upstream arm rose from ~95k rps to ~140–145k (best noisy-VM run 169–173k), against nginx's ~146k on the same origin.
+
+- **The cache hit path no longer clones per request.** `with_vary_fields` borrows the stored `Vary` list under the index read lock, `VariantKey::build_bytes` plus `lookup_key` build the variant key bytes straight from the already-held primary key, `peek` gives the collapse path an uncounted lookup, an empty purge list skips the ban-list write lock, `touch` takes no lock when the entry is already stamped, `age_value` clones pre-rendered `Age` headers for 0–255 s, and `answer` builds a pre-sized `HeaderMap` with `Content-Length` from the integer. `refresh_epoch` no longer reads the clock unless a shared-epoch reader exists, and `offer` shares one `SystemTime::now()` with the entry timing and skips `Vary` merging when no `vary_headers` are configured.
+
 - **Cache storage and invalidation sharing are now separate axes.** `[server.cache] driver` selects where
   entries live (`memory` or the new `disk`), and `[server.cache.epoch]` selects whether the invalidation
   counter is local or shared through Redis (`driver = "local" | "redis"`, `refresh`, `url`, `pool_size`,
@@ -540,6 +544,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The queue is also **bounded** now (4 queued jobs per lane, at least 256), so memory is a function of
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
+
+## [0.10.0-rc.2] - 2026-12-18
+
+Second release candidate for 0.10.0. It adds the disk cache driver and the storage/epoch configuration
+split to the cache first shipped in `v0.10.0-rc.1`, together with the runtime and cache-hit changes below.
+
+- **The HTTP cache gained a disk driver**, with `[server.cache] driver = "disk"` and `path`. Storage and
+  invalidation sharing are now separate axes: `[server.cache.epoch]` carries `driver = "local" | "redis"`,
+  `refresh`, `url`, `pool_size`, `read_timeout` and `key_prefix`. The old `driver = "redis"` spelling,
+  `[server.cache.purge] epoch`/`epoch_refresh` and the flat Redis keys are refused with migration messages
+  naming `[server.cache.epoch]`. Disk hits slice the body out of a read-only mapping with no decode or copy,
+  and measured the same as memory hits for static files (a 4,976-byte file at `c=128`: server CPU 21.1 µs →
+  16.9 µs memory / 17.3 µs disk per request; 100,000 bytes: 132.7 µs → 32.2 µs / 32.5 µs).
+- **On Unix TCP listeners the HTTP front-end runs one single-threaded runtime per thread over `SO_REUSEPORT`
+  sockets**, with cached `Date`/clock helpers and per-request allocations removed; the upstream arm closed
+  the gap to nginx (from ~95k to ~140–145k rps against the same 12-worker origin).
+- **The cache hit path stopped cloning per request** (`Vary` borrowing, key bytes straight from the primary
+  key, no ban-list write lock when empty, pre-rendered `Age` values).
+- **The listener, dispatcher, call registry, FastCGI pool and worker pool were split into submodules** with
+  no behaviour change, and a reload poller test no longer races an in-place write.
+- **The archive smoke test falls back to `7z` or `bsdtar` when `unzip` is absent** on Windows.
 
 ## [0.10.0-rc.1] - 2026-12-16
 
@@ -1144,7 +1169,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.1...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.2...HEAD
+[0.10.0-rc.2]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.1...v0.10.0-rc.2
 [0.10.0-rc.1]: https://github.com/sailantis/volucer/compare/v0.9.0...v0.10.0-rc.1
 [0.9.0]: https://github.com/sailantis/volucer/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/sailantis/volucer/compare/v0.7.0...v0.8.0

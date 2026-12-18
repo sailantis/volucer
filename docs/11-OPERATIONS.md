@@ -1299,10 +1299,13 @@ one process used 54.1 µs of front-end CPU per request on 12 cores and 47.4 µs 
 suggests per-request cost can increase as threads span more cores, while additional cores can
 raise the throughput ceiling.
 
-This layout currently requires an external load balancer and CPU affinity (for example,
-`CPUAffinity=` in systemd); Volucer does not support `SO_REUSEPORT`. Against nginx in front of
-the same pool, it measured 68,796 vs. 63,763 rps at concurrency 100 and 76,545 vs. 70,829 at
-concurrency 200.
+At the time of that measurement this layout required an external load balancer and CPU
+affinity (for example, `CPUAffinity=` in systemd); Volucer did not support `SO_REUSEPORT` then.
+It now does on Unix TCP listeners: with more than one resolved thread, the HTTP front-end runs
+one single-threaded runtime per thread, each with its own `SO_REUSEPORT` socket sharing one
+`FrontEnd`, so the pinned four-process layout above is no longer needed to separate threads
+across cores. Against nginx in front of the same pool, the 4-process layout measured 68,796 vs.
+63,763 rps at concurrency 100 and 76,545 vs. 70,829 at concurrency 200.
 
 If one process on the available host is insufficient, test multiple processes pinned to fewer
 cores, then consider adding hosts.
@@ -1361,15 +1364,19 @@ Two configuration settings can limit throughput before CPU capacity:
   memory use and context switching. On this host, throughput rose from 61.1k to 101.7k rps
   with 12 to 96 children; 144 children measured 101.2k. Roughly one child per core captured
   most of the throughput in this test.
-- **`[server] threads` (half the cores by default).** The HTTP front-end's runtime is `tokio`'s
-  multi-threaded one. With no value written it uses **half the cores** of
-  `std::thread::available_parallelism()` — the process's share, not the machine's — because a
-  process that also runs backend processes or interpreter lanes oversubscribes them at one thread
-  per core; see [Half the cores by default](#half-the-cores-by-default). `TOKIO_WORKER_THREADS` is
-  still honoured when the key is absent. A process confined by `taskset`, a cgroup CPU quota, or
-  a container `--cpus` still sees the host's total, so write the number it may use when that is
-  smaller than the host. Unlike `max_connections`, `0` is refused: a runtime with no worker
-  threads cannot answer.
+- **`[server] threads` (half the cores by default).** With no value written it uses **half the
+  cores** of `std::thread::available_parallelism()` — the process's share, not the machine's —
+  because a process that also runs backend processes or interpreter lanes oversubscribes them at
+  one thread per core; see [Half the cores by default](#half-the-cores-by-default). On Unix TCP
+  listeners with more than one resolved thread, the front-end runs **one single-threaded
+  `tokio` runtime per thread**, each accepting on its own `SO_REUSEPORT` socket and sharing one
+  `FrontEnd`; that keeps a request's client task and its pooled upstream connection task on the
+  same thread. Non-Unix platforms, unix-socket listeners and a single thread keep `tokio`'s
+  multi-threaded runtime. `TOKIO_WORKER_THREADS` is still honoured when the key is absent, in
+  which case `tokio` sizes the multi-threaded runtime itself. A process confined by `taskset`, a
+  cgroup CPU quota, or a container `--cpus` still sees the host's total, so write the number it
+  may use when that is smaller than the host. Unlike `max_connections`, `0` is refused: a
+  runtime with no worker threads cannot answer.
 
 #### WebSocket connection and file-descriptor limits
 
