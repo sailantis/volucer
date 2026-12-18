@@ -1,0 +1,453 @@
+use super::*;
+use volucer_fcgi::cgi;
+
+/// Build the CGI request and decide which backend serves it.
+///
+/// One function for both branches in [`prepare`]: the hop-less path calls it on a runtime thread and
+/// the blocking path inside `spawn_blocking`, and the two must not be able to drift. Everything in
+/// it is encoding — the router is given a path that either cannot name a script or the caller has
+/// already decided must be resolved on a blocking thread — so it is only the *caller* that knows
+/// whether blocking is acceptable.
+///
+/// The body is taken by value rather than borrowed: it is the request's own `Vec`, and both call
+/// sites have already cloned it once if they needed to keep a copy.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_request(
+    parts: &hyper::http::request::Parts,
+    body: Option<Vec<u8>>,
+    routing: &Routing,
+    routes: &[volucer_core::config::RouteConfig],
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    outbound_traceparent: Option<&str>,
+    front_end: &FrontEnd,
+    skips_stat: bool,
+    strip_prefix: Option<&str>,
+) -> std::result::Result<(String, volucer_fcgi::Request), BackendFailure> {
+    let mut cgi_request = if skips_stat {
+        to_cgi_routed(
+            parts,
+            body.unwrap_or_default(),
+            routing,
+            server_port,
+            remote_addr,
+        )?
+    } else {
+        to_cgi(
+            parts,
+            body.unwrap_or_default(),
+            routing,
+            server_port,
+            remote_addr,
+        )?
+    };
+    if let Some(traceparent) = outbound_traceparent {
+        set_cgi_param(&mut cgi_request, "HTTP_TRACEPARENT", traceparent);
+    }
+    let selected = front_end
+        .dispatcher
+        .backend_for_routes(routes, &cgi_request)
+        .to_string();
+    // **The path a `worker` or `attach` backend reads, rewritten once the route has decided.** The
+    // CGI environment carries the target twice — `REQUEST_URI` is what the client asked for and
+    // `PATH_INFO` is what the application dispatches on — and both have to move together or an
+    // application that builds a URL from one and routes on the other disagrees with itself.
+    //
+    // `SCRIPT_FILENAME` and `SCRIPT_NAME` are deliberately untouched: `Config::validate` refuses
+    // `strip_prefix` on a backend that resolves scripts, so a request reaching here named no file
+    // for the router to have resolved. A backend kind that did would be a startup error, not a
+    // request-time surprise.
+    if let Some(target) = strip_prefix {
+        set_cgi_param(&mut cgi_request, "REQUEST_URI", target);
+        // The path half only: `PATH_INFO` is not a URI and a query in it would make an application
+        // that appends it to a link produce `/api/send?x=1?y=2`.
+        let path_only = target.split('?').next().unwrap_or(target);
+        set_cgi_param(&mut cgi_request, "PATH_INFO", path_only);
+    }
+    // **The header the client may not assert, dropped before the backend reads it.** Applied here
+    // rather than inside `to_cgi` because the list is a property of the *backend*, and the backend
+    // is only known once the route table has chosen it — which happens on the line above. This is
+    // also the one point both preparation branches pass through, so the hop-less path and the
+    // `spawn_blocking` path cannot strip differently.
+    //
+    // The rule itself lives in `volucer-core` because the FastCGI front-end applies it to the same
+    // names in the same CGI spelling, and one implementation is what makes "stripped" mean the same
+    // thing on both protocols.
+    let stripped = front_end.dispatcher.stripped_headers(&selected);
+    let removed = volucer_core::strip::remove_from_params(&mut cgi_request.params, stripped);
+    if removed > 0 {
+        tracing::debug!(
+            backend = %selected,
+            removed,
+            "dropped client-supplied request headers before dispatch"
+        );
+    }
+    front_end
+        .dispatcher
+        .inject_rpc_params(&selected, &mut cgi_request);
+    Ok((selected, cgi_request))
+}
+
+/// Build the CGI request a backend understands.
+///
+/// The request is expressed as the CGI environment plus a body, which is what
+/// every backend in the configuration already speaks. Doing it here rather than
+/// teaching each front-end its own dialect is what makes `dispatch` one path.
+///
+/// Public, with `Parts` in the signature, so that the allocation cost of translating one
+/// request can be measured in a test binary of its own — a `#[global_allocator]` is
+/// per-binary, and this is the only place the translation can be driven from outside.
+#[doc(hidden)]
+pub fn to_cgi(
+    parts: &hyper::http::request::Parts,
+    body: Vec<u8>,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+) -> Result<volucer_fcgi::Request> {
+    to_cgi_with(parts, body, routing, server_port, remote_addr, false)
+}
+
+/// Build the CGI request for a path a route has already claimed.
+///
+/// Identical to [`to_cgi`] except that a path naming no script is handed to the backend
+/// rather than answered 404 here — see [`cgi::route_or_dispatch`] for why that is safe.
+/// Called only when a route's `skip_stat` says so, because skipping the check
+/// unconditionally would send every unmatched path to a backend.
+#[doc(hidden)]
+pub fn to_cgi_routed(
+    parts: &hyper::http::request::Parts,
+    body: Vec<u8>,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+) -> Result<volucer_fcgi::Request> {
+    to_cgi_with(parts, body, routing, server_port, remote_addr, true)
+}
+
+/// Whether routing this request can be answered without touching the filesystem.
+///
+/// The router calls `is_file` to decide which script a path names, and that is the only reason
+/// the front-end hands a whole request to a blocking thread. Most requests cannot name a script
+/// at all: a path whose last segment has no script extension is application input, and the front
+/// controller — not the path — decides which file runs. Asking *that* before the hand-off is what
+/// lets such a request be prepared on the runtime thread instead, and it is deliberately the same
+/// predicate the router itself applies first, in [`cgi::route`], so the two cannot disagree about
+/// which paths are "looks like a script" and which are not.
+///
+/// # Why this is safe to decide from the path alone
+///
+/// The answer depends only on the request's path and the site's configured extensions — no I/O, no
+/// clock, no mutable state — so evaluating it here and again inside the router gives the same
+/// answer. It is a *permission*, not an optimisation that changes what the router does:
+/// [`to_cgi_routed`] is still what runs, and it still routes; this only says the routing will not
+/// block.
+///
+/// A path that names no front controller is `false`, because then a script-shaped path really does
+/// have to be resolved on disk before the answer is known.
+///
+/// # The three cases it must refuse
+///
+/// - **A path that could name a script.** `cgi::route` stats it, so the hop stays. This is the
+///   conservative direction: a wrong `false` costs a thread hand-off, a wrong `true` would move a
+///   `stat` onto a runtime thread.
+/// - **A path with `..` in it.** `climbs_out` refuses it before any stat, but the refusal has to
+///   be reachable, and answering `true` here would skip the very routing that produces it.
+/// - **A path with a dotfile segment.** `cgi::route_or_dispatch` refuses it in its fallback, and
+///   that fallback is reached *through* the routing this would skip.
+///
+/// # Every segment, not just the last
+///
+/// `cgi::split_at_script` walks the path's boundaries looking for a *prefix* that names a script,
+/// which is what makes `/index.php/foo/bar` resolve `SCRIPT_NAME = /index.php` and
+/// `PATH_INFO = /foo/bar`. It therefore stats a path whose **last** segment has no extension at
+/// all — `/app/index.php/orders` ends in `orders` — whenever an earlier segment is script-shaped.
+/// Checking only the final segment would have waved that through and moved its `stat` onto a
+/// runtime thread, so every segment is tested here.
+pub(crate) fn routes_without_a_stat(
+    path: &str,
+    routing: &Routing,
+    extensions: &volucer_core::ScriptExtensions,
+) -> bool {
+    // No front controller: an unmatched path is a 404 the router only learns by statting.
+    if routing.front_controller.is_none() {
+        return false;
+    }
+
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    // Refusals happen before the stat, but they happen *inside* the routing, which is the thing
+    // being skipped — so a path that would be refused keeps its hop.
+    if cgi::climbs_out(path) {
+        return false;
+    }
+    let decoded = cgi::percent_decode_cow(path);
+    let relative = decoded.trim_start_matches('/');
+
+    // A segment is a prefix boundary for `split_at_script` and the last one is what `route` tests
+    // first, so this is the same set of candidates the router will walk.
+    let mut statable = false;
+    for segment in relative.split('/') {
+        if segment.starts_with('.') {
+            return false;
+        }
+        if extensions.matches(segment) {
+            statable = true;
+        }
+    }
+    !statable
+}
+
+/// Build the CGI request for a **streamed** body, whose length is the client's own declaration.
+///
+/// Identical to [`to_cgi`] except for two things that follow from the body not being in hand:
+///
+/// - `RequestInfo::body_len` is the client's `Content-Length`, or `0` when it sent none (a chunked
+///   upload). `build_params_for` therefore emits a `CONTENT_LENGTH` exactly when the client declared
+///   one, which is the honest answer — PHP's SDK builds the same value from the bytes it receives,
+///   and inventing a number here would make the two disagree.
+/// - `volucer_fcgi::Request::body` is empty, because the bytes are still on the socket. The worker
+///   path never reads it; a CGI backend is never offered a streamed request at all (see
+///   `Backend::streams_request_bodies`).
+#[doc(hidden)]
+pub fn to_cgi_routed_streaming(
+    parts: &hyper::http::request::Parts,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    declared_len: Option<u64>,
+) -> Result<volucer_fcgi::Request> {
+    to_cgi_streaming_with(parts, routing, server_port, remote_addr, declared_len, true)
+}
+
+#[doc(hidden)]
+pub fn to_cgi_streaming(
+    parts: &hyper::http::request::Parts,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    declared_len: Option<u64>,
+) -> Result<volucer_fcgi::Request> {
+    to_cgi_streaming_with(
+        parts,
+        routing,
+        server_port,
+        remote_addr,
+        declared_len,
+        false,
+    )
+}
+
+fn to_cgi_streaming_with(
+    parts: &hyper::http::request::Parts,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    declared_len: Option<u64>,
+    allow_no_script: bool,
+) -> Result<volucer_fcgi::Request> {
+    let len = declared_len
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0);
+    build_cgi(
+        parts,
+        Vec::new(),
+        len,
+        routing,
+        server_port,
+        remote_addr,
+        allow_no_script,
+    )
+}
+
+fn to_cgi_with(
+    parts: &hyper::http::request::Parts,
+    body: Vec<u8>,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    allow_no_script: bool,
+) -> Result<volucer_fcgi::Request> {
+    let body_len = body.len();
+    build_cgi(
+        parts,
+        body,
+        body_len,
+        routing,
+        server_port,
+        remote_addr,
+        allow_no_script,
+    )
+}
+
+/// The shared half of every `to_cgi*`: the environment, the route, and the frame.
+///
+/// `body_len` is passed rather than read from `body` because the streamed case has an empty body and
+/// a length the client declared — the two are genuinely separate facts, and conflating them is how a
+/// streamed request would end up telling PHP it had no body.
+fn build_cgi(
+    parts: &hyper::http::request::Parts,
+    body: Vec<u8>,
+    body_len: usize,
+    routing: &Routing,
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    allow_no_script: bool,
+) -> Result<volucer_fcgi::Request> {
+    let path = parts.uri.path();
+    let target = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let query = parts.uri.query().unwrap_or("");
+
+    // Resolved once, before building the environment, so a missing or forbidden path
+    // can be told apart from a backend failure. `build_params` would report both as a
+    // bad request, which is right for FastCGI and wrong for HTTP: a path that names no
+    // script is a 404.
+    //
+    // The answer is then handed to `build_params_for`, which does not route again. Doing
+    // it twice walked the path and called `is_file` on its candidates a second time on
+    // every request, for a result already in hand.
+    let route = match if allow_no_script {
+        cgi::route_or_dispatch(path, routing)
+    } else {
+        cgi::route(path, routing)
+    } {
+        Route::NotFound => return Err(HttpError::NotFound(path.to_string())),
+        Route::Forbidden => return Err(HttpError::Forbidden(path.to_string())),
+        resolved => resolved,
+    };
+
+    let host = request_host(&parts.headers, &parts.uri);
+    let (server_name, server_port) = split_host(host, server_port);
+
+    let body_len_used = body_len;
+    let mut headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter(|(name, _)| !is_hop_by_hop(name.as_str()))
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
+    // **The authority becomes a synthetic `Host`.** `HTTP_HOST` is not something this crate can
+    // omit: it is what PHP reads (`$_SERVER['HTTP_HOST']`) to build absolute URLs and to decide
+    // which virtual host it is serving, and `sites`/`routes` matching below depends on the name
+    // existing. An `h2` or `h3` request carries no `Host` header at all — the name is in
+    // `:authority` — so without this line such a request reached the application with
+    // `SERVER_NAME` set and `HTTP_HOST` absent, which is a state no HTTP/1.1 request can produce.
+    //
+    // Only when absent: a real `Host` is the name a proxy rewrote and outranks the authority (see
+    // [`request_host`]), so it is never overwritten.
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        if let Some(authority) = parts.uri.authority() {
+            headers.push(("Host".to_string(), authority.as_str().to_string()));
+        }
+    }
+
+    let info = RequestInfo {
+        method: parts.method.as_str().to_string(),
+        uri: target.to_string(),
+        query_string: query.to_string(),
+        protocol: protocol_name(parts.version).to_string(),
+        headers,
+        remote_addr: remote_addr.map(str::to_string),
+        server_name,
+        server_port,
+        body_len: body_len_used,
+        // Nothing can arrive here over HTTPS yet.
+        https: false,
+    };
+
+    let params = cgi::build_params_for(&info, routing, &route).map_err(map_cgi_error)?;
+
+    Ok(volucer_fcgi::Request {
+        params,
+        body,
+        // The front-end decides keep-alive from its own protocol, so the
+        // backend is always asked to stay up.
+        keep_conn: true,
+        // **Never an event.** This is the FastCGI front-end's translation of an HTTP request, and a
+        // FastCGI exchange has no upgraded socket behind it — a WebSocket endpoint naming this backend
+        // is refused by name at validation. Stated rather than defaulted so the one place that builds a
+        // `Request` without an event says why.
+        websocket: None,
+    })
+}
+
+/// Split a `Host` header into a name and a port.
+///
+/// A `Host` without a port is the common case, and an IPv6 literal needs its
+/// brackets stripped before the port can be found, so the naive `rsplit_once`
+/// is not enough on its own.
+///
+/// `fallback_port` is `None` on a listener with no port, and the answer is then a bare name rather
+/// than one with an invented number: `SERVER_PORT` becomes `80` (the CGI default, which is what an
+/// application that reads it as a number already expects), while the host stays exactly as the client
+/// wrote it.
+pub(super) fn split_host(host: Option<&str>, fallback_port: Option<u16>) -> (String, u16) {
+    let Some(host) = host else {
+        return ("localhost".to_string(), fallback_port.unwrap_or(80));
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return ("localhost".to_string(), fallback_port.unwrap_or(80));
+    }
+
+    if let Some(rest) = host.strip_prefix('[') {
+        // `[::1]:8080` or `[::1]`
+        if let Some((address, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|port| port.parse().ok())
+                .unwrap_or_else(|| fallback_port.unwrap_or(80));
+            return (address.to_string(), port);
+        }
+        return (host.to_string(), fallback_port.unwrap_or(80));
+    }
+
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => (
+            name.to_string(),
+            port.parse().unwrap_or_else(|_| fallback_port.unwrap_or(80)),
+        ),
+        _ => (host.to_string(), fallback_port.unwrap_or(80)),
+    }
+}
+
+/// The CGI name for an HTTP version.
+pub(super) fn protocol_name(version: hyper::Version) -> &'static str {
+    match version {
+        hyper::Version::HTTP_09 => "HTTP/0.9",
+        hyper::Version::HTTP_10 => "HTTP/1.0",
+        hyper::Version::HTTP_2 => "HTTP/2.0",
+        hyper::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// Headers that belong to one hop and must not be forwarded.
+///
+/// `Host` is deliberately absent: it becomes `HTTP_HOST`, which is what PHP reads
+/// and what the route table matches on. `Content-Type` is absent too — it becomes
+/// `CONTENT_TYPE`, which `build_params` does.
+pub(super) fn is_hop_by_hop(name: &str) -> bool {
+    const HOP_BY_HOP: [&str; 7] = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+    ];
+    HOP_BY_HOP.iter().any(|hop| name.eq_ignore_ascii_case(hop))
+}

@@ -529,7 +529,7 @@ fn concurrent_requests_are_served_in_parallel() {
 #[test]
 fn an_upgrade_h2c_offer_is_answered_in_http_1_1() {
     // Pinned as a *decision* rather than as a limitation. `hyper-util`'s `auto::Builder` only
-    // honours an `Upgrade` through `serve_connection_with_upgrades`; `listener.rs` calls plain
+    // honours an `Upgrade` through `serve_connection_with_upgrades`; `listener/connection.rs` calls plain
     // `serve_connection`, and the choice is deliberate: prior knowledge is what a real reverse
     // proxy uses for h2c, and a browser-facing listener gets HTTP/2 over ALPN instead.
     //

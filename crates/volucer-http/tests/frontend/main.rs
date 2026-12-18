@@ -2,7 +2,7 @@
 //!
 //! These are the tests that prove the front-end actually works end to end: a real `volucer-http`
 //! listener, a real HTTP client over a real socket, a real worker pool, and the shipped PHP SDK on
-//! the far end. The unit tests in `listener.rs` cover the two conversions in isolation; what is
+//! the far end. The unit tests in `src/listener/` cover the two conversions in isolation; what is
 //! under test here is everything between a browser-shaped request and the bytes that come back.
 //!
 //! Two things are asserted that a unit test cannot reach. First, that the blocking backends are
