@@ -1,4 +1,6 @@
 #[cfg(unix)]
+use crate::error::ServerError;
+#[cfg(unix)]
 use crate::pool::exchange::exchange_async;
 use crate::pool::exchange::is_connection_error;
 #[cfg(unix)]
