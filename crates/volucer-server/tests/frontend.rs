@@ -274,7 +274,7 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
         green: None,
         socket: format!("127.0.0.1:{port}"),
         max_connections: None,
-        request_timeout: None,
+        request_timeout: Some(volucer_core::TimeSpan::from_millis(DEAD_BACKEND_TIMEOUT_MS)),
         services: Vec::new(),
         reload: None,
         reload_timeout: None,
@@ -364,6 +364,17 @@ fn fastcgi_connection(address: std::net::SocketAddr) -> std::io::BufReader<TcpSt
 /// than the default `request_timeout_ms` an `external` backend is given, which is what keeps a test
 /// that dispatches to a dead socket from *passing* after 30 s of waiting.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a fixture backend that is *meant* to be unreachable gets to fail.
+///
+/// The dead-pool fixtures point at `127.0.0.1:1` and friends and expect the connect to be
+/// refused, which fails the dispatch immediately and names the backend. That is true of a normal
+/// loopback stack, but not of WSL2's mirrored networking, where a connection to an unbound
+/// `127.0.0.1` port is blackholed until the backend's `request_timeout` — 30 s by default, far past
+/// [`READ_TIMEOUT`], so a test waits out its own read timeout before the assertion about which
+/// pool was chosen is ever reached. A short deadline makes the refusal arrive well inside the read
+/// timeout whichever way the stack treats a closed port.
+const DEAD_BACKEND_TIMEOUT_MS: u64 = 500;
 
 /// Send one request on an existing connection, and read the answer.
 ///
@@ -473,16 +484,19 @@ document_root = {root:?}
 [backends.{pool}]
 kind = "external"
 socket = "{socket}"
+request_timeout = "{timeout}ms"
 
 [backends.unreachable]
 kind = "external"
 socket = "127.0.0.1:9"
+request_timeout = "{timeout}ms"
 
 [[server.routes]]
 path_suffix = "{path_suffix}"
 backend = "{pool}"
 "#,
             root = root.to_string_lossy(),
+            timeout = DEAD_BACKEND_TIMEOUT_MS,
         );
         let config = Config::from_toml(&text).expect("config parses");
         config.validate().expect("config validates");
@@ -572,7 +586,7 @@ fn a_backend_failure_becomes_a_502_rather_than_a_broken_connection() {
                 green: None,
                 socket: "127.0.0.1:1".to_string(),
                 max_connections: None,
-                request_timeout: None,
+                request_timeout: Some(volucer_core::TimeSpan::from_millis(DEAD_BACKEND_TIMEOUT_MS)),
                 services: Vec::new(),
                 reload: None,
                 reload_timeout: None,
