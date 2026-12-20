@@ -26,6 +26,34 @@
 /// an allocation and a copy. IPv6 needs at most 45 characters and IPv4 at most 15, so a fixed
 /// stack buffer covers every address.
 fn format_peer(peer: std::net::IpAddr) -> hyper::header::HeaderValue {
+    // **IPv4 is rendered by hand.** `write!(…, "{peer}")` was still, in perf, ~1.5% of this
+    // front-end's user CPU on a proxied request: going through `core::fmt` for four decimal
+    // octets builds the formatter state and the `Display`/`Formatter` machinery for a value that
+    // is at most fifteen ASCII digits. Four bytes, four divisions, no abstraction.
+    if let std::net::IpAddr::V4(v4) = peer {
+        let octets = v4.octets();
+        let mut buf = [0u8; 15];
+        let mut len = 0;
+        for (index, octet) in octets.into_iter().enumerate() {
+            if index > 0 {
+                buf[len] = b'.';
+                len += 1;
+            }
+            if octet >= 100 {
+                buf[len] = b'0' + octet / 100;
+                len += 1;
+            }
+            if octet >= 10 {
+                buf[len] = b'0' + (octet / 10) % 10;
+                len += 1;
+            }
+            buf[len] = b'0' + octet % 10;
+            len += 1;
+        }
+        return hyper::header::HeaderValue::from_bytes(&buf[..len])
+            .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("0.0.0.0"));
+    }
+
     use std::fmt::Write as _;
 
     struct StackString {
@@ -74,10 +102,10 @@ use crate::client::{connection_named, UpstreamRequest, UpstreamResponse};
 /// than to forward whatever arrived.
 /// The same list as `HeaderName`s, for maps that hold them.
 ///
-/// **Parsed once, at compile time.** `remove("x-forwarded-for")` or `remove(name)` on a string
-/// parses the name on every lookup — a `StandardHeader::from_bytes` scan and a hash — and this
-/// list is removed from every request and every response. `HeaderName::from_static` is `const` in
-/// `http` 1.5, so the names cost nothing to build and a `remove(&name)` is a direct hash.
+/// **Parsed once, at compile time.** `HeaderName::from_static` is `const`, so the names cost
+/// nothing to build and comparing an incoming name against them is a byte comparison rather than a
+/// `StandardHeader::from_bytes` scan. The lists are consumed by a single `HeaderMap::retain` pass
+/// over each message (`http` 1.6); see [`prepare_request`].
 static NEVER_FORWARDED: [HeaderName; 10] = [
     HeaderName::from_static("connection"),
     HeaderName::from_static("keep-alive"),
@@ -274,9 +302,6 @@ pub fn prepare_request<B>(
     // — a lookup and a `to_str` per value — is skipped rather than done to collect zero names.
     let named: Vec<HeaderName> = if headers.contains_key(CONNECTION) {
         connection_named(&headers)
-            .into_iter()
-            .filter(|name| !never_forwarded(name))
-            .collect()
     } else {
         Vec::new()
     };
@@ -294,56 +319,47 @@ pub fn prepare_request<B>(
         .filter(|host| host.to_str().is_ok())
         .cloned();
 
-    // **Filtered in place rather than copied into a second map.** This used to build a fresh
-    // `HeaderMap::with_capacity(headers.len())` and `append` every surviving name and value into
-    // it, which rehashed the whole map and cloned every value — the largest single allocation cost
-    // on this path, and entirely avoidable, because `http` 1.x has no `retain` but `remove` is
-    // already in-place.
+    // **Filtered in place, in one pass over the map.** This used to be eleven `remove` lookups
+    // against the fixed list plus one per `Connection`-named, stripped or replaced name — each a
+    // SipHash of the name and a probe, on a map with a handful of entries. `retain` (added in
+    // `http` 1.6) instead visits every entry once: no hashing, no probes, no reallocation, and the
+    // headers that survive are never touched.
     //
-    // Three loops rather than one, because each has a different source of names and one of them is
-    // not a per-entry predicate:
+    // The predicate covers three sources of removal:
     //
     //   1. the fixed hop-by-hop list plus `Content-Length`, by name;
     //   2. the names *this message's* `Connection` header declared hop-local;
     //   3. the names the operator's `strip_headers` and `forwarded_for = "replace"` remove.
     //
-    // `remove` is O(1) per name on a map with no duplicates, so step 1 is ten lookups and step 2 is
-    // usually zero. The old loop was O(n) rehashes plus O(n) clones; this is O(1) per removed name
-    // and nothing at all for the headers that survive.
-    for name in &NEVER_FORWARDED {
-        headers.remove(name);
-    }
-    headers.remove(CONTENT_LENGTH);
-    for name in &named {
-        headers.remove(name);
-    }
     // **`Replace` discards the client's whole claim about the hop**, not only the address. Done as
-    // its own loop so a name added to `ADDRESS_HEADERS` later cannot be stripped on the CGI side
-    // and forwarded here.
-    //
-    // Only reachable under `forwarded_for = "replace"`; the default is `Append`, where this loop
-    // does not run at all. The parse is therefore on a path an operator chose rather than on the
-    // hot default one.
-    if !forwarded_for.keeps_the_clients_value() {
-        for candidate in volucer_core::config::ADDRESS_HEADERS {
-            if let Ok(name) = HeaderName::from_bytes(candidate.as_bytes()) {
-                headers.remove(&name);
-            }
+    // its own predicate so a name added to `ADDRESS_HEADERS` later cannot be stripped on the CGI
+    // side and forwarded here.
+    let replace_claim = !forwarded_for.keeps_the_clients_value();
+    headers.retain(|name, _| {
+        if never_forwarded(name) || name == CONTENT_LENGTH {
+            return false;
         }
-    }
-    // The operator's own list, applied before this function writes anything — so naming
-    // `X-Forwarded-For` here yields the resolved address and not an empty header.
-    //
-    // `HeaderName` normalises to lowercase, so `remove` matches the case-insensitively compared
-    // names `is_stripped` used to test. `stripped` is empty in every ordinary deployment, which is
-    // why the guard is worth having: the loop and its parses are skipped entirely.
-    if !stripped.is_empty() {
-        for name in stripped {
-            if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
-                headers.remove(&name);
-            }
+        if !named.is_empty() && named.iter().any(|candidate| candidate == name) {
+            return false;
         }
-    }
+        // The operator's own list, applied before this function writes anything — so naming
+        // `X-Forwarded-For` here yields the resolved address and not an empty header.
+        //
+        // `is_stripped` compares case-insensitively, which is the same match `remove` gave after
+        // `HeaderName` normalised the name to lowercase. `stripped` is empty in every ordinary
+        // deployment, so the guard is what keeps that loop out of the common path.
+        if !stripped.is_empty() && volucer_core::is_stripped(name.as_str(), stripped) {
+            return false;
+        }
+        if replace_claim
+            && volucer_core::config::ADDRESS_HEADERS
+                .iter()
+                .any(|candidate| name.as_str().eq_ignore_ascii_case(candidate))
+        {
+            return false;
+        }
+        true
+    });
     let mut outgoing = headers;
 
     // **Constructed, not relayed.** The client's `Connection` may be `keep-alive, Upgrade`, and
@@ -414,11 +430,11 @@ pub fn prepare_request<B>(
 /// frames it reads, so a mismatch is a clean protocol error rather than a desynchronised
 /// connection — which is the failure mode to prefer.
 ///
-/// **The map is filtered in place.** This used to allocate a second `HeaderMap` and `append` every
-/// surviving name and value into it, on the response leg of every request; `remove` by name does the
-/// same job without rehashing or cloning anything that survives. `http` 1.x has no `retain`, so the
-/// two loops below are the in-place equivalent: the fixed hop-by-hop list, then the names this
-/// message's own `Connection` header declared hop-local.
+/// **The map is filtered in place, in one pass.** This used to allocate a second `HeaderMap` and
+/// `append` every surviving name and value into it, on the response leg of every request, and was
+/// then an in-place `remove` per name. `HeaderMap::retain` (`http` 1.6) visits each entry once and
+/// hashes nothing: the fixed hop-by-hop list and the names this message's own `Connection` header
+/// declared hop-local are both tested per entry.
 pub fn translate_response(mut response: UpstreamResponse) -> UpstreamResponse {
     // **Read before the filter loop, which removes the headers it needs.** A granted switch is the
     // one answer allowed to keep `Connection` and `Upgrade`: both are read here so the `101`'s
@@ -432,12 +448,11 @@ pub fn translate_response(mut response: UpstreamResponse) -> UpstreamResponse {
     } else {
         Vec::new()
     };
-    for name in &NEVER_FORWARDED {
-        response.headers.remove(name);
-    }
-    for name in &named {
-        response.headers.remove(name);
-    }
+    // One pass over the map rather than ten hashed lookups plus one per `Connection`-named
+    // header; see the request-side filter in [`prepare_request`] for the reasoning.
+    response.headers.retain(|name, _| {
+        !never_forwarded(name) && !named.iter().any(|candidate| candidate == name)
+    });
 
     if granted {
         for (name, value) in upgrade_pairs {

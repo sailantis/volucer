@@ -28,46 +28,47 @@ If a factor range includes 1.0, the measured range includes equal throughput. Th
 
 ### OPcache on
 
-![OPcache on at c=32](images/benchmarks/benchmarks/benchmarks-echo-on-c32.svg)
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-echo-on-c64.svg)
-![OPcache on at c=96](images/benchmarks/benchmarks/benchmarks-echo-on-c96.svg)
+![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-echo-on-c64.svg?v=226754d00c)
+![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-echo-on-c128.svg?v=76fec43148)
+![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-echo-on-c256.svg?v=4392a08c6a)
+![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-echo-on-c384.svg?v=a460f8d9ac)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
 | server | model | PHP procs | rps | p50 | p99 | factor (range) |
 |---|---|---:|---:|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 32 | **110,814** | 0.817 ms | 2.06 ms | x1.0 |
-| volucer | worker (warm, pipe) | 32 | **103,594** | 0.837 ms | 3.07 ms | x1.1 (1.05–1.08) |
-| volucer | worker (warm, pipe) | 16 | **97,369** | 0.92 ms | 3.29 ms | x1.1 (1.12–1.21) |
-| volucer | worker (warm, unix socket) | 32 | **88,744** | 1.03 ms | 2.62 ms | x1.2 (1.24–1.27) |
-| volucer | attach (warm, unix relay) | 16 | **86,237** | 1.08 ms | 3.28 ms | x1.3 (1.27–1.31) |
-| volucer | worker (warm, pipe) | 8 | **74,377** | 1.26 ms | 5.18 ms | x1.5 (1.42–1.55) |
-| RoadRunner | worker (warm, pipe) | 32 | **73,761** | 1.16 ms | 3.67 ms | x1.5 (1.48–1.53) |
-| FrankenPHP | worker (warm, embedded) | 8 threads | **73,458** | 1.16 ms | 4.32 ms | x1.5 (1.48–1.53) |
-| volucer | worker (warm, unix socket) | 16 | **73,125** | 1.28 ms | 3.83 ms | x1.5 (1.51–1.53) |
-| RoadRunner | worker (warm, pipe) | 16 | **69,226** | 1.3 ms | 2.73 ms | x1.6 (1.58–1.62) |
-| volucer | attach (warm, unix relay) | 8 | **58,798** | 1.63 ms | 6.17 ms | x1.9 (1.86–1.89) |
-| volucer | worker (warm, unix socket) | 8 | **53,641** | 1.79 ms | 6.69 ms | x2.1 (1.96–2.15) |
-| RoadRunner | worker (warm, pipe) | 8 | **52,031** | 1.76 ms | 3.02 ms | x2.1 (2.10–2.15) |
-| FrankenPHP | worker (warm, embedded) | 16 threads | **50,454** | 1.77 ms | 5.32 ms | x2.2 (2.17–2.43) |
-| FrankenPHP | worker (warm, embedded) | 32 threads | **44,952** | 1.92 ms | 5.9 ms | x2.5 (2.43–2.48) |
-| nginx + php-fpm | cold, unix socket | 32 | **40,791** | 2.25 ms | 4.2 ms | x2.7 (2.68–2.75) |
-| volucer | spawn_cgi (cold, unix, children) | 32 | **40,061** | 2.32 ms | 4.87 ms | x2.8 (2.75–2.78) |
-| nginx + php-fpm | cold, unix socket | 16 | **37,694** | 2.51 ms | 3.32 ms | x2.9 (2.86–2.95) |
-| volucer | spawn_cgi (cold, unix, children) | 16 | **33,899** | 2.81 ms | 7.23 ms | x3.3 (3.23–3.38) |
-| nginx + php-fpm | cold, unix socket | 8 | **33,016** | 2.87 ms | 3.66 ms | x3.4 (3.25–3.37) |
-| volucer | spawn_cgi (cold, unix, children) | 8 | **26,345** | 3.6 ms | 11.2 ms | x4.2 (4.08–4.34) |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 32 | **215,439** | 1.45 ms | 5.42 ms | x1.0 |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 | **212,520** | 1.48 ms | 76.53 ms | x1.0 (0.93–1.07) — tie |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | 12 | **209,912** | 0.9 ms | 44.27 ms | x1.0 (0.99–1.13) — tie |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 | **165,197** | 2.1 ms | 5.14 ms | x1.3 (1.26–1.43) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 32 | **159,958** | 2.18 ms | 5.18 ms | x1.3 (1.19–1.48) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 | **151,456** | 1.75 ms | 41.28 ms | x1.4 (1.39–1.58) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 64 | **147,584** | 2.3 ms | 9.37 ms | x1.5 (1.42–1.59) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 | **143,638** | 1.4 ms | 13.62 ms | x1.5 (1.47–1.67) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | 12 | **137,849** | 2.67 ms | 5.12 ms | x1.6 (1.48–1.72) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | 12 | **135,855** | 2.79 ms | 4.51 ms | x1.6 (1.56–1.64) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 64 | **132,570** | 2.64 ms | 7.11 ms | x1.6 (1.58–1.78) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 | **120,141** | 1 ms | 75.64 ms | x1.8 (1.75–1.93) |
+| volucer | attach (warm, unix relay) | 64 | **95,118** | 3.62 ms | 18.4 ms | x2.3 (2.23–2.47) |
+| volucer | attach (warm, unix relay) | 32 | **93,304** | 4.04 ms | 21.67 ms | x2.3 (2.27–2.60) |
+| FrankenPHP | worker (warm, embedded) | 4 threads | **71,636** | 5.01 ms | 10.12 ms | x3.0 (2.98–3.08) |
+| FrankenPHP | worker (warm, embedded) | 8 threads | **65,013** | 5.57 ms | 10.52 ms | x3.3 (3.26–3.67) |
+| RoadRunner | worker (warm, pipe) | 32 | **53,739** | 6.8 ms | 10.95 ms | x4.0 (3.95–4.40) |
+| RoadRunner | worker (warm, pipe) | 12 | **42,153** | 8.96 ms | 11.56 ms | x5.1 (5.05–5.59) |
+| volucer | spawn_cgi (cold, unix, children) | 64 | **41,548** | 9.05 ms | 44.27 ms | x5.2 (5.08–5.68) |
+| volucer | spawn_cgi (cold, unix, children) | 32 | **38,634** | 9.92 ms | 55.13 ms | x5.6 (5.49–6.11) |
+| nginx + php-fpm | cold, unix socket | 64 | **38,468** | 9.75 ms | 14.22 ms | x5.6 (5.45–6.18) |
+| nginx + php-fpm | cold, unix socket | 32 | **37,595** | 10.13 ms | 12.36 ms | x5.7 (5.52–6.29) |
+| volucer | spawn_cgi (cold, unix, children) | 12 | **27,127** | 14.38 ms | 63.97 ms | x7.9 (7.89–8.72) |
 
 This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
 
 | PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
 |---:|---|---|---:|---:|
-| 8 | volucer | spawn_cgi (cold, unix, children) | **26,345** | x0.80 |
-| 8 | nginx + php-fpm | cold, unix socket | **33,016** | — |
-| 16 | volucer | spawn_cgi (cold, unix, children) | **33,899** | x0.90 |
-| 16 | nginx + php-fpm | cold, unix socket | **37,694** | — |
-| 32 | volucer | spawn_cgi (cold, unix, children) | **40,061** | x0.98 |
-| 32 | nginx + php-fpm | cold, unix socket | **40,791** | — |
+| 32 | volucer | spawn_cgi (cold, unix, children) | **38,634** | x1.03 |
+| 32 | nginx + php-fpm | cold, unix socket | **37,595** | — |
+| 64 | volucer | spawn_cgi (cold, unix, children) | **41,548** | x1.08 |
+| 64 | nginx + php-fpm | cold, unix socket | **38,468** | — |
 
 The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
 
@@ -75,20 +76,17 @@ This table compares each arm across each step between consecutive published sizi
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
 |---|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 8 → 16 | 58,798 | 86,237 | x1.47 (1.44–1.48) |
-| volucer | attach (warm, unix relay) | 16 → 32 | 86,237 | 110,814 | x1.29 (1.27–1.31) |
-| volucer | worker (warm, pipe) | 8 → 16 | 74,377 | 97,369 | x1.31 (1.24–1.38) |
-| volucer | worker (warm, pipe) | 16 → 32 | 97,369 | 103,594 | x1.06 (1.06–1.12) |
-| volucer | worker (warm, unix socket) | 8 → 16 | 53,641 | 73,125 | x1.36 (1.30–1.40) |
-| volucer | worker (warm, unix socket) | 16 → 32 | 73,125 | 88,744 | x1.21 (1.20–1.22) |
-| RoadRunner | worker (warm, pipe) | 8 → 16 | 52,031 | 69,226 | x1.33 (1.32–1.34) |
-| RoadRunner | worker (warm, pipe) | 16 → 32 | 69,226 | 73,761 | x1.07 (1.05–1.08) |
-| FrankenPHP | worker (warm, embedded) | 8 → 16 threads | 73,458 | 50,454 | x0.69 (0.61–0.70) |
-| FrankenPHP | worker (warm, embedded) | 16 → 32 threads | 50,454 | 44,952 | x0.89 (0.88–1.00) — tie |
-| volucer | spawn_cgi (cold, unix, children) | 8 → 16 | 26,345 | 33,899 | x1.29 (1.25–1.32) |
-| volucer | spawn_cgi (cold, unix, children) | 16 → 32 | 33,899 | 40,061 | x1.18 (1.16–1.23) |
-| nginx + php-fpm | cold, unix socket | 8 → 16 | 33,016 | 37,694 | x1.14 (1.10–1.17) |
-| nginx + php-fpm | cold, unix socket | 16 → 32 | 37,694 | 40,791 | x1.08 (1.07–1.09) |
+| volucer | attach (warm, unix relay) | 32 → 64 | 93,304 | 95,118 | x1.02 (1.01–1.05) |
+| volucer | spawn_cgi (cold, unix, children) | 12 → 32 | 27,127 | 38,634 | x1.42 (1.40–1.44) |
+| volucer | spawn_cgi (cold, unix, children) | 32 → 64 | 38,634 | 41,548 | x1.08 (1.07–1.08) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 → 32 | 120,141 | 151,456 | x1.26 (1.22–1.27) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 → 64 | 151,456 | 147,584 | x0.97 (0.96–0.99) |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 → 32 | 212,520 | 215,439 | x1.01 (0.93–1.07) — tie |
+| RoadRunner | worker (warm, pipe) | 12 → 32 | 42,153 | 53,739 | x1.27 (1.26–1.29) |
+| FrankenPHP | worker (warm, embedded) | 4 → 8 threads | 71,636 | 65,013 | x0.91 (0.90–0.91) |
+| nginx + php-fpm | cold, unix socket | 32 → 64 | 37,595 | 38,468 | x1.02 (1.01–1.04) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 → 64 | 143,638 | 132,570 | x0.92 (0.91–0.95) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 → 32 | 165,197 | 159,958 | x0.97 (0.93–1.10) — tie |
 
 ## What it costs in memory
 
@@ -96,40 +94,24 @@ Memory is measured after the run across the full process tree. The table reports
 
 RSS is shown in parentheses for reference. Summed across processes, RSS counts shared pages once for every process that maps them, while PSS divides their contribution among those processes.
 
-![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-echo.svg)
+![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-echo.svg?v=07841ce7b7)
 
-| server | model | 8 procs | 16 procs | 32 procs |
-|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 66.2 (273) | 79.8 (484) | 99.1 (880) |
-| volucer | worker (warm, pipe) | 216.5 (473) | 387.3 (921) | 715.2 (1,805) |
-| volucer | worker (warm, unix socket) | 209.5 (466) | 376.4 (909) | 699.0 (1,789) |
-| RoadRunner | worker (warm, pipe) | 251.3 (505) | 418.2 (950) | 745.7 (1,835) |
-| FrankenPHP | worker (warm, embedded), threads | 130.8 (131) | 150.0 (150) | 173.5 (174) |
-| volucer | spawn_cgi (cold, unix, children) | 67.6 (304) | 74.1 (527) | 94.1 (977) |
-| nginx + php-fpm | cold, unix socket | 52.2 (313) | 61.6 (542) | 79.4 (1,005) |
+| server | model | 4 procs | 8 procs | 12 procs | 32 procs | 64 procs |
+|---|---|---:|---:|---:|---:|---:|
+| volucer | attach (warm, unix relay) | - | - | - | 118.2 (1,006) | 157.8 (1,910) |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | - | - | 94.9 (439) | - | - |
+| volucer | spawn_cgi (cold, unix, children) | - | - | 85.2 (445) | 104.9 (1,038) | 135.6 (1,989) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | - | - | 85.8 (443) | 105.2 (1,039) | 135.3 (1,986) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | - | - | 129.5 (500) | - | - |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | - | - | 115.8 (488) | 143.0 (1,064) | - |
+| RoadRunner | worker (warm, pipe) | - | - | 390.8 (824) | 867.6 (2,080) | - |
+| FrankenPHP | worker (warm, embedded), threads | 148.2 (148) | 161.0 (161) | - | - | - |
+| nginx + php-fpm | cold, unix socket | - | - | - | 94.2 (1,065) | 126.5 (2,043) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | - | - | - | 95.7 (1,069) | 126.6 (2,043) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | - | - | 90.2 (482) | - | - |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | - | - | 85.4 (475) | 115.4 (1,072) | - |
 
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
-
-### The same PHP processes, arranged two ways
-
-This comparison holds the number of serving PHP processes constant and changes only how each process came to exist: one boot per process, or one boot forked into every process.
-
-![The same PHP processes, arranged two ways](images/benchmarks/benchmarks/benchmarks-memory-same-processes-echo.svg)
-
-| pair | PHP processes | booted per process | forked | forked vs booted |
-|---|---:|---:|---:|---:|
-| warm pool: worker → attach | 8 | 216.5 | **66.2** | **3.3× less** |
-|  | 16 | 387.3 | **79.8** | **4.9× less** |
-|  | 32 | 715.2 | **99.1** | **7.2× less** |
-| warm pool: unix → attach | 8 | 209.5 | **66.2** | **3.2× less** |
-|  | 16 | 376.4 | **79.8** | **4.7× less** |
-|  | 32 | 699.0 | **99.1** | **7.1× less** |
-
-Both columns are PSS in MiB for the same number of serving PHP processes. The **forked vs booted** value is the booted median divided by the forked one, so `more` means forking *cost* memory at that count rather than saving it.
-
-Forked children share memory pages inherited from their master, and PSS accounts for that sharing — which is why two arrangements with the same number of serving processes can have very different totals. How much it saves is a property of the *pair*: it grows with the process count above, because the boot each booted process pays is a fixed cost and the forked pool pays it once no matter how many children it has.
-
-`worker` and `attach` differ in transport as well as in boot model — a pipe against a socket — so the warm pair is not single-variable by construction. It does not need to be, because the transport's own contribution is measured beside it: `unix` is the same server as `worker` over a socket, so the gap between those two rows is the transport's share of the footprint and the gap from `unix` to `attach` is the boot model's. Read together, they are why the wire is not the explanation — the second gap is larger than the first at every process count.
 
 ## C2 — Home — `GET /`
 
@@ -149,46 +131,47 @@ If a factor range includes 1.0, the measured range includes equal throughput. Th
 
 ### OPcache on
 
-![OPcache on at c=32](images/benchmarks/benchmarks/benchmarks-root-on-c32.svg)
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-root-on-c64.svg)
-![OPcache on at c=96](images/benchmarks/benchmarks/benchmarks-root-on-c96.svg)
+![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-root-on-c64.svg?v=cd70a715b6)
+![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-root-on-c128.svg?v=0c296c981c)
+![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-root-on-c256.svg?v=ced5a6da40)
+![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-root-on-c384.svg?v=c401f0bbd4)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
 | server | model | PHP procs | rps | p50 | p99 | factor (range) |
 |---|---|---:|---:|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 32 | **96,858** | 0.94 ms | 2.31 ms | x1.0 |
-| volucer | worker (warm, pipe) | 32 | **86,094** | 1.01 ms | 3.52 ms | x1.1 (1.09–1.14) |
-| volucer | worker (warm, pipe) | 16 | **84,900** | 1.06 ms | 3.68 ms | x1.1 (1.10–1.17) |
-| volucer | worker (warm, unix socket) | 32 | **75,526** | 1.21 ms | 3.03 ms | x1.3 (1.27–1.30) |
-| volucer | attach (warm, unix relay) | 16 | **74,002** | 1.25 ms | 3.75 ms | x1.3 (1.28–1.33) |
-| volucer | worker (warm, pipe) | 8 | **65,077** | 1.46 ms | 6.02 ms | x1.5 (1.45–1.59) |
-| volucer | worker (warm, unix socket) | 16 | **62,277** | 1.5 ms | 4.39 ms | x1.6 (1.53–1.59) |
-| RoadRunner | worker (warm, pipe) | 32 | **56,905** | 1.52 ms | 4.43 ms | x1.7 (1.67–1.73) |
-| RoadRunner | worker (warm, pipe) | 16 | **54,365** | 1.64 ms | 3.4 ms | x1.8 (1.78–1.81) |
-| volucer | attach (warm, unix relay) | 8 | **51,834** | 1.86 ms | 7.06 ms | x1.9 (1.80–1.89) |
-| volucer | worker (warm, unix socket) | 8 | **47,332** | 2.04 ms | 7.61 ms | x2.0 (1.98–2.09) |
-| RoadRunner | worker (warm, pipe) | 8 | **43,601** | 2.08 ms | 3.47 ms | x2.2 (2.20–2.22) |
-| volucer | spawn_cgi (cold, unix, children) | 32 | **30,807** | 3.05 ms | 6.21 ms | x3.1 (3.08–3.19) |
-| FrankenPHP | worker (warm, embedded) | 8 threads | **30,671** | 2.93 ms | 5.28 ms | x3.2 (3.10–3.24) |
-| nginx + php-fpm | cold, unix socket | 32 | **30,180** | 3.07 ms | 5.11 ms | x3.2 (3.16–3.24) |
-| volucer | spawn_cgi (cold, unix, children) | 16 | **26,989** | 3.52 ms | 9.18 ms | x3.6 (3.50–3.65) |
-| nginx + php-fpm | cold, unix socket | 16 | **26,765** | 3.54 ms | 4.62 ms | x3.6 (3.59–3.68) |
-| FrankenPHP | worker (warm, embedded) | 16 threads | **25,694** | 3.47 ms | 6.93 ms | x3.8 (3.72–3.82) |
-| FrankenPHP | worker (warm, embedded) | 32 threads | **24,347** | 3.56 ms | 10.16 ms | x4.0 (3.92–10.82) |
-| nginx + php-fpm | cold, unix socket | 8 | **22,972** | 4.12 ms | 5.32 ms | x4.2 (4.12–4.38) |
-| volucer | spawn_cgi (cold, unix, children) | 8 | **20,837** | 4.56 ms | 13.97 ms | x4.6 (4.58–4.75) |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 32 | **203,464** | 1.58 ms | 6.34 ms | x1.0 |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 | **191,253** | 1.7 ms | 6.2 ms | x1.1 (0.99–1.12) — tie |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | 12 | **183,352** | 1.01 ms | 50.59 ms | x1.1 (1.01–1.20) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 32 | **153,872** | 2.25 ms | 5.51 ms | x1.3 (1.17–1.46) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 | **144,276** | 2.41 ms | 5.93 ms | x1.4 (1.25–1.53) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | 12 | **124,532** | 2.92 ms | 7.44 ms | x1.6 (1.56–1.72) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | 12 | **116,136** | 3.24 ms | 5.59 ms | x1.8 (1.58–1.90) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 | **110,322** | 2.08 ms | 81.57 ms | x1.8 (1.72–1.96) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 64 | **108,819** | 3.08 ms | 19.86 ms | x1.9 (1.75–1.97) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 | **100,934** | 2.03 ms | 21 ms | x2.0 (1.88–2.14) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 64 | **98,365** | 3.52 ms | 11.21 ms | x2.1 (1.93–2.18) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 | **86,116** | 1.41 ms | 105 ms | x2.4 (2.21–2.50) |
+| volucer | attach (warm, unix relay) | 64 | **78,366** | 4.46 ms | 22.12 ms | x2.6 (2.46–2.76) |
+| volucer | attach (warm, unix relay) | 32 | **72,723** | 5.19 ms | 27.3 ms | x2.8 (2.63–2.95) |
+| RoadRunner | worker (warm, pipe) | 32 | **41,190** | 8.9 ms | 13.37 ms | x4.9 (4.62–5.21) |
+| RoadRunner | worker (warm, pipe) | 12 | **34,136** | 11.1 ms | 13.69 ms | x6.0 (5.52–6.29) |
+| volucer | spawn_cgi (cold, unix, children) | 64 | **28,696** | 13.19 ms | 67.37 ms | x7.1 (6.62–7.47) |
+| volucer | spawn_cgi (cold, unix, children) | 32 | **27,112** | 14.13 ms | 76.75 ms | x7.5 (7.03–7.87) |
+| FrankenPHP | worker (warm, embedded) | 4 threads | **25,591** | 14.87 ms | 17.9 ms | x8.0 (7.53–8.32) |
+| nginx + php-fpm | cold, unix socket | 64 | **24,870** | 15.15 ms | 21.09 ms | x8.2 (7.72–8.58) |
+| nginx + php-fpm | cold, unix socket | 32 | **24,551** | 15.55 ms | 17.91 ms | x8.3 (7.77–8.73) |
+| FrankenPHP | worker (warm, embedded) | 8 threads | **22,253** | 17.1 ms | 20.75 ms | x9.1 (8.52–9.63) |
+| volucer | spawn_cgi (cold, unix, children) | 12 | **19,079** | 20.38 ms | 81.21 ms | x10.7 (9.91–11.15) |
 
 This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
 
 | PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
 |---:|---|---|---:|---:|
-| 8 | volucer | spawn_cgi (cold, unix, children) | **20,837** | x0.91 |
-| 8 | nginx + php-fpm | cold, unix socket | **22,972** | — |
-| 16 | volucer | spawn_cgi (cold, unix, children) | **26,989** | x1.01 |
-| 16 | nginx + php-fpm | cold, unix socket | **26,765** | — |
-| 32 | volucer | spawn_cgi (cold, unix, children) | **30,807** | x1.02 |
-| 32 | nginx + php-fpm | cold, unix socket | **30,180** | — |
+| 32 | volucer | spawn_cgi (cold, unix, children) | **27,112** | x1.10 |
+| 32 | nginx + php-fpm | cold, unix socket | **24,551** | — |
+| 64 | volucer | spawn_cgi (cold, unix, children) | **28,696** | x1.15 |
+| 64 | nginx + php-fpm | cold, unix socket | **24,870** | — |
 
 The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
 
@@ -196,20 +179,17 @@ This table compares each arm across each step between consecutive published sizi
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
 |---|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 8 → 16 | 51,834 | 74,002 | x1.43 (1.38–1.47) |
-| volucer | attach (warm, unix relay) | 16 → 32 | 74,002 | 96,858 | x1.31 (1.28–1.33) |
-| volucer | worker (warm, pipe) | 8 → 16 | 65,077 | 84,900 | x1.30 (1.29–1.35) |
-| volucer | worker (warm, pipe) | 16 → 32 | 84,900 | 86,094 | x1.01 (0.98–1.05) — tie |
-| volucer | worker (warm, unix socket) | 8 → 16 | 47,332 | 62,277 | x1.32 (1.28–1.35) |
-| volucer | worker (warm, unix socket) | 16 → 32 | 62,277 | 75,526 | x1.21 (1.20–1.23) |
-| RoadRunner | worker (warm, pipe) | 8 → 16 | 43,601 | 54,365 | x1.25 (1.22–1.25) |
-| RoadRunner | worker (warm, pipe) | 16 → 32 | 54,365 | 56,905 | x1.05 (1.03–1.07) |
-| FrankenPHP | worker (warm, embedded) | 8 → 16 threads | 30,671 | 25,694 | x0.84 (0.81–0.85) |
-| FrankenPHP | worker (warm, embedded) | 16 → 32 threads | 25,694 | 24,347 | x0.95 (0.35–0.96) |
-| volucer | spawn_cgi (cold, unix, children) | 8 → 16 | 20,837 | 26,989 | x1.30 (1.26–1.31) |
-| volucer | spawn_cgi (cold, unix, children) | 16 → 32 | 26,989 | 30,807 | x1.14 (1.13–1.16) |
-| nginx + php-fpm | cold, unix socket | 8 → 16 | 22,972 | 26,765 | x1.17 (1.13–1.22) |
-| nginx + php-fpm | cold, unix socket | 16 → 32 | 26,765 | 30,180 | x1.13 (1.12–1.15) |
+| volucer | attach (warm, unix relay) | 32 → 64 | 72,723 | 78,366 | x1.08 (1.06–1.08) |
+| volucer | spawn_cgi (cold, unix, children) | 12 → 32 | 19,079 | 27,112 | x1.42 (1.41–1.44) |
+| volucer | spawn_cgi (cold, unix, children) | 32 → 64 | 27,112 | 28,696 | x1.06 (1.05–1.07) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 → 32 | 86,116 | 110,322 | x1.28 (1.27–1.29) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 → 64 | 110,322 | 108,819 | x0.99 (0.98–1.00) — tie |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 → 32 | 191,253 | 203,464 | x1.06 (0.99–1.12) — tie |
+| RoadRunner | worker (warm, pipe) | 12 → 32 | 34,136 | 41,190 | x1.21 (1.20–1.22) |
+| FrankenPHP | worker (warm, embedded) | 4 → 8 threads | 25,591 | 22,253 | x0.87 (0.85–0.88) |
+| nginx + php-fpm | cold, unix socket | 32 → 64 | 24,551 | 24,870 | x1.01 (1.01–1.02) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 → 64 | 100,934 | 98,365 | x0.97 (0.96–0.98) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 → 32 | 144,276 | 153,872 | x1.07 (0.92–1.10) — tie |
 
 ## What it costs in memory
 
@@ -217,40 +197,24 @@ Memory is measured after the run across the full process tree. The table reports
 
 RSS is shown in parentheses for reference. Summed across processes, RSS counts shared pages once for every process that maps them, while PSS divides their contribution among those processes.
 
-![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-root.svg)
+![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-root.svg?v=07841ce7b7)
 
-| server | model | 8 procs | 16 procs | 32 procs |
-|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 66.2 (273) | 79.8 (484) | 99.1 (880) |
-| volucer | worker (warm, pipe) | 216.5 (473) | 387.3 (921) | 715.2 (1,805) |
-| volucer | worker (warm, unix socket) | 209.5 (466) | 376.4 (909) | 699.0 (1,789) |
-| RoadRunner | worker (warm, pipe) | 251.3 (505) | 418.2 (950) | 745.7 (1,835) |
-| FrankenPHP | worker (warm, embedded), threads | 130.8 (131) | 150.0 (150) | 173.5 (174) |
-| volucer | spawn_cgi (cold, unix, children) | 67.6 (304) | 74.1 (527) | 94.1 (977) |
-| nginx + php-fpm | cold, unix socket | 52.2 (313) | 61.6 (542) | 79.4 (1,005) |
+| server | model | 4 procs | 8 procs | 12 procs | 32 procs | 64 procs |
+|---|---|---:|---:|---:|---:|---:|
+| volucer | attach (warm, unix relay) | - | - | - | 118.2 (1,006) | 157.8 (1,910) |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | - | - | 94.9 (439) | - | - |
+| volucer | spawn_cgi (cold, unix, children) | - | - | 85.2 (445) | 104.9 (1,038) | 135.6 (1,989) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | - | - | 85.8 (443) | 105.2 (1,039) | 135.3 (1,986) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | - | - | 129.5 (500) | - | - |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | - | - | 115.8 (488) | 143.0 (1,064) | - |
+| RoadRunner | worker (warm, pipe) | - | - | 390.8 (824) | 867.6 (2,080) | - |
+| FrankenPHP | worker (warm, embedded), threads | 148.2 (148) | 161.0 (161) | - | - | - |
+| nginx + php-fpm | cold, unix socket | - | - | - | 94.2 (1,065) | 126.5 (2,043) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | - | - | - | 95.7 (1,069) | 126.6 (2,043) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | - | - | 90.2 (482) | - | - |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | - | - | 85.4 (475) | 115.4 (1,072) | - |
 
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
-
-### The same PHP processes, arranged two ways
-
-This comparison holds the number of serving PHP processes constant and changes only how each process came to exist: one boot per process, or one boot forked into every process.
-
-![The same PHP processes, arranged two ways](images/benchmarks/benchmarks/benchmarks-memory-same-processes-root.svg)
-
-| pair | PHP processes | booted per process | forked | forked vs booted |
-|---|---:|---:|---:|---:|
-| warm pool: worker → attach | 8 | 216.5 | **66.2** | **3.3× less** |
-|  | 16 | 387.3 | **79.8** | **4.9× less** |
-|  | 32 | 715.2 | **99.1** | **7.2× less** |
-| warm pool: unix → attach | 8 | 209.5 | **66.2** | **3.2× less** |
-|  | 16 | 376.4 | **79.8** | **4.7× less** |
-|  | 32 | 699.0 | **99.1** | **7.1× less** |
-
-Both columns are PSS in MiB for the same number of serving PHP processes. The **forked vs booted** value is the booted median divided by the forked one, so `more` means forking *cost* memory at that count rather than saving it.
-
-Forked children share memory pages inherited from their master, and PSS accounts for that sharing — which is why two arrangements with the same number of serving processes can have very different totals. How much it saves is a property of the *pair*: it grows with the process count above, because the boot each booted process pays is a fixed cost and the forked pool pays it once no matter how many children it has.
-
-`worker` and `attach` differ in transport as well as in boot model — a pipe against a socket — so the warm pair is not single-variable by construction. It does not need to be, because the transport's own contribution is measured beside it: `unix` is the same server as `worker` over a socket, so the gap between those two rows is the transport's share of the footprint and the gap from `unix` to `attach` is the boot model's. Read together, they are why the wire is not the explanation — the second gap is larger than the first at every process count.
 
 ## C6 — API Items — `GET /api/items-fast`
 
@@ -270,46 +234,47 @@ If a factor range includes 1.0, the measured range includes equal throughput. Th
 
 ### OPcache on
 
-![OPcache on at c=32](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c32.svg)
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c64.svg)
-![OPcache on at c=96](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c96.svg)
+![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c64.svg?v=346b85145e)
+![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c128.svg?v=a0ae5faaac)
+![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c256.svg?v=0553387bac)
+![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c384.svg?v=b8852e788b)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
 | server | model | PHP procs | rps | p50 | p99 | factor (range) |
 |---|---|---:|---:|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 32 | **72,280** | 1.25 ms | 3.11 ms | x1.0 |
-| volucer | worker (warm, pipe) | 32 | **63,378** | 1.41 ms | 4.07 ms | x1.1 (1.11–1.17) |
-| volucer | worker (warm, pipe) | 16 | **62,434** | 1.46 ms | 5.07 ms | x1.2 (1.11–1.18) |
-| FrankenPHP | worker (warm, embedded) | 8 threads | **61,900** | 1.37 ms | 4.82 ms | x1.2 (1.15–1.19) |
-| volucer | attach (warm, unix relay) | 16 | **55,078** | 1.7 ms | 4.82 ms | x1.3 (1.27–1.32) |
-| volucer | worker (warm, unix socket) | 32 | **54,729** | 1.68 ms | 3.93 ms | x1.3 (1.30–1.37) |
-| volucer | worker (warm, pipe) | 8 | **47,395** | 2.04 ms | 8.62 ms | x1.5 (1.50–1.55) |
-| volucer | worker (warm, unix socket) | 16 | **47,224** | 2.01 ms | 5.6 ms | x1.5 (1.49–1.56) |
-| RoadRunner | worker (warm, pipe) | 16 | **45,852** | 1.98 ms | 3.75 ms | x1.6 (1.57–1.59) |
-| RoadRunner | worker (warm, pipe) | 32 | **45,267** | 1.98 ms | 4.67 ms | x1.6 (1.57–1.60) |
-| volucer | attach (warm, unix relay) | 8 | **42,712** | 2.26 ms | 8.17 ms | x1.7 (1.65–1.77) |
-| FrankenPHP | worker (warm, embedded) | 16 threads | **41,100** | 2.22 ms | 6.51 ms | x1.8 (1.74–1.78) |
-| volucer | worker (warm, unix socket) | 8 | **39,974** | 2.41 ms | 8.78 ms | x1.8 (1.70–1.88) |
-| RoadRunner | worker (warm, pipe) | 8 | **37,898** | 2.44 ms | 3.89 ms | x1.9 (1.87–1.93) |
-| FrankenPHP | worker (warm, embedded) | 32 threads | **22,606** | 2.5 ms | 7.33 ms | x3.2 (2.09–36.48) |
-| volucer | spawn_cgi (cold, unix, children) | 32 | **15,360** | 6.15 ms | 12.81 ms | x4.7 (4.62–4.75) |
-| nginx + php-fpm | cold, unix socket | 32 | **14,697** | 6.38 ms | 9.15 ms | x4.9 (4.82–4.94) |
-| nginx + php-fpm | cold, unix socket | 16 | **12,906** | 7.36 ms | 9.33 ms | x5.6 (5.55–5.70) |
-| volucer | spawn_cgi (cold, unix, children) | 16 | **12,691** | 7.49 ms | 19.52 ms | x5.7 (5.58–5.85) |
-| nginx + php-fpm | cold, unix socket | 8 | **9,564** | 9.96 ms | 11.88 ms | x7.6 (7.45–7.68) |
-| volucer | spawn_cgi (cold, unix, children) | 8 | **9,346** | 10.22 ms | 29.18 ms | x7.7 (7.52–7.87) |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 32 | **205,261** | 1.53 ms | 6.31 ms | x1.0 |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 | **196,761** | 1.59 ms | 6.36 ms | x1.0 (0.95–1.07) — tie |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | 12 | **168,468** | 0.93 ms | 58.06 ms | x1.2 (1.18–1.24) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 | **156,715** | 2.21 ms | 5.32 ms | x1.3 (1.24–1.40) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 32 | **155,228** | 2.23 ms | 5.55 ms | x1.3 (1.22–1.37) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | 12 | **110,246** | 2.88 ms | 10.74 ms | x1.9 (1.79–1.92) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | 12 | **96,988** | 3.81 ms | 12.97 ms | x2.1 (2.03–2.17) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 64 | **67,747** | 4.63 ms | 111 ms | x3.0 (2.90–3.07) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 | **66,204** | 3.2 ms | 147 ms | x3.1 (2.99–3.14) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 64 | **64,965** | 5.03 ms | 28.99 ms | x3.2 (3.06–3.20) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 | **64,433** | 3.43 ms | 37.62 ms | x3.2 (3.07–3.26) |
+| volucer | attach (warm, unix relay) | 64 | **61,976** | 5.81 ms | 28.79 ms | x3.3 (3.18–3.38) |
+| volucer | attach (warm, unix relay) | 32 | **58,997** | 6.48 ms | 35.75 ms | x3.5 (3.33–3.58) |
+| FrankenPHP | worker (warm, embedded) | 8 threads | **54,125** | 6.68 ms | 13.19 ms | x3.8 (3.65–3.88) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 | **51,355** | 7.64 ms | 148 ms | x4.0 (3.84–4.09) |
+| FrankenPHP | worker (warm, embedded) | 4 threads | **45,781** | 8.24 ms | 10.91 ms | x4.5 (4.27–4.63) |
+| RoadRunner | worker (warm, pipe) | 32 | **35,595** | 10.44 ms | 14.74 ms | x5.8 (5.54–5.91) |
+| RoadRunner | worker (warm, pipe) | 12 | **30,185** | 12.6 ms | 15.41 ms | x6.8 (6.67–6.92) |
+| volucer | spawn_cgi (cold, unix, children) | 32 | **14,204** | 26.95 ms | 125 ms | x14.5 (13.89–14.79) |
+| volucer | spawn_cgi (cold, unix, children) | 64 | **14,196** | 26.81 ms | 151 ms | x14.5 (13.94–14.76) |
+| nginx + php-fpm | cold, unix socket | 64 | **13,488** | 28.08 ms | 33.8 ms | x15.2 (14.64–15.36) |
+| nginx + php-fpm | cold, unix socket | 32 | **13,457** | 28.35 ms | 31.57 ms | x15.3 (14.73–15.48) |
+| volucer | spawn_cgi (cold, unix, children) | 12 | **10,329** | 37.22 ms | 144 ms | x19.9 (19.07–20.48) |
 
 This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
 
 | PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
 |---:|---|---|---:|---:|
-| 8 | volucer | spawn_cgi (cold, unix, children) | **9,346** | x0.98 |
-| 8 | nginx + php-fpm | cold, unix socket | **9,564** | — |
-| 16 | volucer | spawn_cgi (cold, unix, children) | **12,691** | x0.98 |
-| 16 | nginx + php-fpm | cold, unix socket | **12,906** | — |
-| 32 | volucer | spawn_cgi (cold, unix, children) | **15,360** | x1.05 |
-| 32 | nginx + php-fpm | cold, unix socket | **14,697** | — |
+| 32 | volucer | spawn_cgi (cold, unix, children) | **14,204** | x1.06 |
+| 32 | nginx + php-fpm | cold, unix socket | **13,457** | — |
+| 64 | volucer | spawn_cgi (cold, unix, children) | **14,196** | x1.05 |
+| 64 | nginx + php-fpm | cold, unix socket | **13,488** | — |
 
 The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
 
@@ -317,20 +282,17 @@ This table compares each arm across each step between consecutive published sizi
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
 |---|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 8 → 16 | 42,712 | 55,078 | x1.29 (1.25–1.37) |
-| volucer | attach (warm, unix relay) | 16 → 32 | 55,078 | 72,280 | x1.31 (1.27–1.32) |
-| volucer | worker (warm, pipe) | 8 → 16 | 47,395 | 62,434 | x1.32 (1.29–1.36) |
-| volucer | worker (warm, pipe) | 16 → 32 | 62,434 | 63,378 | x1.02 (0.99–1.03) — tie |
-| volucer | worker (warm, unix socket) | 8 → 16 | 39,974 | 47,224 | x1.18 (1.14–1.24) |
-| volucer | worker (warm, unix socket) | 16 → 32 | 47,224 | 54,729 | x1.16 (1.14–1.16) |
-| RoadRunner | worker (warm, pipe) | 8 → 16 | 37,898 | 45,852 | x1.21 (1.19–1.22) |
-| RoadRunner | worker (warm, pipe) | 16 → 32 | 45,852 | 45,267 | x0.99 (0.98–1.01) — tie |
-| FrankenPHP | worker (warm, embedded) | 8 → 16 threads | 61,900 | 41,100 | x0.66 (0.66–0.68) |
-| FrankenPHP | worker (warm, embedded) | 16 → 32 threads | 41,100 | 22,606 | x0.55 (0.05–0.83) |
-| volucer | spawn_cgi (cold, unix, children) | 8 → 16 | 9,346 | 12,691 | x1.36 (1.34–1.36) |
-| volucer | spawn_cgi (cold, unix, children) | 16 → 32 | 12,691 | 15,360 | x1.21 (1.20–1.23) |
-| nginx + php-fpm | cold, unix socket | 8 → 16 | 9,564 | 12,906 | x1.35 (1.33–1.37) |
-| nginx + php-fpm | cold, unix socket | 16 → 32 | 12,906 | 14,697 | x1.14 (1.13–1.16) |
+| volucer | attach (warm, unix relay) | 32 → 64 | 58,997 | 61,976 | x1.05 (1.05–1.07) |
+| volucer | spawn_cgi (cold, unix, children) | 12 → 32 | 10,329 | 14,204 | x1.38 (1.35–1.38) |
+| volucer | spawn_cgi (cold, unix, children) | 32 → 64 | 14,204 | 14,196 | x1.00 (0.99–1.03) — tie |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 → 32 | 51,355 | 66,204 | x1.29 (1.28–1.30) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 → 64 | 66,204 | 67,747 | x1.02 (1.02–1.03) |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 → 32 | 196,761 | 205,261 | x1.04 (0.95–1.07) — tie |
+| RoadRunner | worker (warm, pipe) | 12 → 32 | 30,185 | 35,595 | x1.18 (1.17–1.20) |
+| FrankenPHP | worker (warm, embedded) | 4 → 8 threads | 45,781 | 54,125 | x1.18 (1.16–1.24) |
+| nginx + php-fpm | cold, unix socket | 32 → 64 | 13,457 | 13,488 | x1.00 (1.00–1.01) — tie |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 → 64 | 64,433 | 64,965 | x1.01 (1.00–1.02) — tie |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 → 32 | 156,715 | 155,228 | x0.99 (0.91–1.04) — tie |
 
 ## What it costs in memory
 
@@ -338,40 +300,24 @@ Memory is measured after the run across the full process tree. The table reports
 
 RSS is shown in parentheses for reference. Summed across processes, RSS counts shared pages once for every process that maps them, while PSS divides their contribution among those processes.
 
-![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-api-items-fast.svg)
+![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-api-items-fast.svg?v=07841ce7b7)
 
-| server | model | 8 procs | 16 procs | 32 procs |
-|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 66.2 (273) | 79.8 (484) | 99.1 (880) |
-| volucer | worker (warm, pipe) | 216.5 (473) | 387.3 (921) | 715.2 (1,805) |
-| volucer | worker (warm, unix socket) | 209.5 (466) | 376.4 (909) | 699.0 (1,789) |
-| RoadRunner | worker (warm, pipe) | 251.3 (505) | 418.2 (950) | 745.7 (1,835) |
-| FrankenPHP | worker (warm, embedded), threads | 130.8 (131) | 150.0 (150) | 173.5 (174) |
-| volucer | spawn_cgi (cold, unix, children) | 67.6 (304) | 74.1 (527) | 94.1 (977) |
-| nginx + php-fpm | cold, unix socket | 52.2 (313) | 61.6 (542) | 79.4 (1,005) |
+| server | model | 4 procs | 8 procs | 12 procs | 32 procs | 64 procs |
+|---|---|---:|---:|---:|---:|---:|
+| volucer | attach (warm, unix relay) | - | - | - | 118.2 (1,006) | 157.8 (1,910) |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | - | - | 94.9 (439) | - | - |
+| volucer | spawn_cgi (cold, unix, children) | - | - | 85.2 (445) | 104.9 (1,038) | 135.6 (1,989) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | - | - | 85.8 (443) | 105.2 (1,039) | 135.3 (1,986) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | - | - | 129.5 (500) | - | - |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | - | - | 115.8 (488) | 143.0 (1,064) | - |
+| RoadRunner | worker (warm, pipe) | - | - | 390.8 (824) | 867.6 (2,080) | - |
+| FrankenPHP | worker (warm, embedded), threads | 148.2 (148) | 161.0 (161) | - | - | - |
+| nginx + php-fpm | cold, unix socket | - | - | - | 94.2 (1,065) | 126.5 (2,043) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | - | - | - | 95.7 (1,069) | 126.6 (2,043) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | - | - | 90.2 (482) | - | - |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | - | - | 85.4 (475) | 115.4 (1,072) | - |
 
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
-
-### The same PHP processes, arranged two ways
-
-This comparison holds the number of serving PHP processes constant and changes only how each process came to exist: one boot per process, or one boot forked into every process.
-
-![The same PHP processes, arranged two ways](images/benchmarks/benchmarks/benchmarks-memory-same-processes-api-items-fast.svg)
-
-| pair | PHP processes | booted per process | forked | forked vs booted |
-|---|---:|---:|---:|---:|
-| warm pool: worker → attach | 8 | 216.5 | **66.2** | **3.3× less** |
-|  | 16 | 387.3 | **79.8** | **4.9× less** |
-|  | 32 | 715.2 | **99.1** | **7.2× less** |
-| warm pool: unix → attach | 8 | 209.5 | **66.2** | **3.2× less** |
-|  | 16 | 376.4 | **79.8** | **4.7× less** |
-|  | 32 | 699.0 | **99.1** | **7.1× less** |
-
-Both columns are PSS in MiB for the same number of serving PHP processes. The **forked vs booted** value is the booted median divided by the forked one, so `more` means forking *cost* memory at that count rather than saving it.
-
-Forked children share memory pages inherited from their master, and PSS accounts for that sharing — which is why two arrangements with the same number of serving processes can have very different totals. How much it saves is a property of the *pair*: it grows with the process count above, because the boot each booted process pays is a fixed cost and the forked pool pays it once no matter how many children it has.
-
-`worker` and `attach` differ in transport as well as in boot model — a pipe against a socket — so the warm pair is not single-variable by construction. It does not need to be, because the transport's own contribution is measured beside it: `unix` is the same server as `worker` over a socket, so the gap between those two rows is the transport's share of the footprint and the gap from `unix` to `attach` is the boot model's. Read together, they are why the wire is not the explanation — the second gap is larger than the first at every process count.
 
 ## C5 — HTML Items — `GET /items-fast`
 
@@ -391,46 +337,47 @@ If a factor range includes 1.0, the measured range includes equal throughput. Th
 
 ### OPcache on
 
-![OPcache on at c=32](images/benchmarks/benchmarks/benchmarks-items-fast-on-c32.svg)
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-items-fast-on-c64.svg)
-![OPcache on at c=96](images/benchmarks/benchmarks/benchmarks-items-fast-on-c96.svg)
+![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-items-fast-on-c64.svg?v=37000921c1)
+![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-items-fast-on-c128.svg?v=b6321e614b)
+![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-items-fast-on-c256.svg?v=fefa9ff59f)
+![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-items-fast-on-c384.svg?v=b5f92274fc)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
 | server | model | PHP procs | rps | p50 | p99 | factor (range) |
 |---|---|---:|---:|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 32 | **50,870** | 1.8 ms | 4.18 ms | x1.0 |
-| volucer | worker (warm, pipe) | 16 | **44,945** | 2.07 ms | 7.08 ms | x1.1 (1.12–1.17) |
-| volucer | worker (warm, pipe) | 32 | **43,995** | 2.06 ms | 5.23 ms | x1.2 (1.15–1.19) |
-| volucer | attach (warm, unix relay) | 16 | **41,215** | 2.29 ms | 6.28 ms | x1.2 (1.22–1.28) |
-| volucer | worker (warm, unix socket) | 32 | **39,976** | 2.31 ms | 5.1 ms | x1.3 (1.25–1.32) |
-| volucer | worker (warm, unix socket) | 16 | **35,862** | 2.65 ms | 7.1 ms | x1.4 (1.38–1.44) |
-| volucer | worker (warm, pipe) | 8 | **33,810** | 2.88 ms | 11.27 ms | x1.5 (1.48–1.55) |
-| volucer | attach (warm, unix relay) | 8 | **32,741** | 2.94 ms | 10.42 ms | x1.6 (1.53–1.67) |
-| RoadRunner | worker (warm, pipe) | 32 | **31,559** | 2.87 ms | 6.53 ms | x1.6 (1.60–1.65) |
-| RoadRunner | worker (warm, pipe) | 16 | **30,713** | 2.98 ms | 5.15 ms | x1.7 (1.62–1.67) |
-| volucer | worker (warm, unix socket) | 8 | **30,703** | 3.14 ms | 10.85 ms | x1.7 (1.60–1.69) |
-| RoadRunner | worker (warm, pipe) | 8 | **26,927** | 3.47 ms | 5.12 ms | x1.9 (1.88–1.94) |
-| FrankenPHP | worker (warm, embedded) | 8 threads | **23,374** | 3.94 ms | 6.31 ms | x2.2 (2.16–2.19) |
-| FrankenPHP | worker (warm, embedded) | 16 threads | **19,011** | 4.81 ms | 8.63 ms | x2.7 (2.64–3.13) |
-| FrankenPHP | worker (warm, embedded) | 32 threads | **18,039** | 4.89 ms | 13.5 ms | x2.8 (2.79–2.91) |
-| volucer | spawn_cgi (cold, unix, children) | 32 | **12,577** | 7.53 ms | 14.95 ms | x4.0 (3.96–4.15) |
-| nginx + php-fpm | cold, unix socket | 32 | **12,105** | 7.77 ms | 10.81 ms | x4.2 (4.19–4.27) |
-| nginx + php-fpm | cold, unix socket | 16 | **10,738** | 8.86 ms | 10.87 ms | x4.7 (4.70–4.84) |
-| volucer | spawn_cgi (cold, unix, children) | 16 | **10,615** | 8.96 ms | 23.52 ms | x4.8 (4.74–4.86) |
-| volucer | spawn_cgi (cold, unix, children) | 8 | **8,345** | 11.49 ms | 32.38 ms | x6.1 (6.06–6.25) |
-| nginx + php-fpm | cold, unix socket | 8 | **8,298** | 11.53 ms | 13.47 ms | x6.1 (6.09–6.21) |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 | **181,689** | 1.67 ms | 9 ms | x1.0 |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 32 | **172,077** | 1.78 ms | 9.17 ms | x1.1 (1.02–1.06) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 | **142,542** | 2.4 ms | 6.4 ms | x1.3 (1.23–1.31) |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 32 | **134,516** | 2.52 ms | 6.57 ms | x1.4 (1.29–1.39) |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | 12 | **127,977** | 0.95 ms | 73.72 ms | x1.4 (1.35–1.45) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | 12 | **68,984** | 5.53 ms | 16.34 ms | x2.6 (2.48–2.67) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | 12 | **65,104** | 5.73 ms | 17.38 ms | x2.8 (2.70–2.82) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 64 | **55,442** | 5.7 ms | 147 ms | x3.3 (3.17–3.30) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 | **54,632** | 4.04 ms | 175 ms | x3.3 (3.22–3.37) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 64 | **53,960** | 6.11 ms | 34.58 ms | x3.4 (3.26–3.43) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 | **53,450** | 4.14 ms | 45.45 ms | x3.4 (3.29–3.45) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 | **44,162** | 9 ms | 171 ms | x4.1 (3.97–4.20) |
+| volucer | attach (warm, unix relay) | 64 | **43,402** | 8.47 ms | 41.33 ms | x4.2 (4.08–4.23) |
+| volucer | attach (warm, unix relay) | 32 | **41,479** | 9.23 ms | 50.43 ms | x4.4 (4.28–4.43) |
+| RoadRunner | worker (warm, pipe) | 32 | **25,589** | 14.76 ms | 19.26 ms | x7.1 (6.87–7.18) |
+| RoadRunner | worker (warm, pipe) | 12 | **22,298** | 17.14 ms | 19.69 ms | x8.1 (7.81–8.24) |
+| FrankenPHP | worker (warm, embedded) | 8 threads | **18,268** | 20.77 ms | 24.85 ms | x9.9 (9.62–10.08) |
+| FrankenPHP | worker (warm, embedded) | 4 threads | **18,166** | 21.08 ms | 23.99 ms | x10.0 (9.56–10.14) |
+| volucer | spawn_cgi (cold, unix, children) | 32 | **11,309** | 33.81 ms | 155 ms | x16.1 (15.26–16.45) |
+| volucer | spawn_cgi (cold, unix, children) | 64 | **11,193** | 34.08 ms | 177 ms | x16.2 (15.76–16.34) |
+| nginx + php-fpm | cold, unix socket | 64 | **10,892** | 35.01 ms | 41.25 ms | x16.7 (16.13–16.87) |
+| nginx + php-fpm | cold, unix socket | 32 | **10,825** | 35.4 ms | 38.85 ms | x16.8 (16.23–16.91) |
+| volucer | spawn_cgi (cold, unix, children) | 12 | **8,553** | 45.08 ms | 176 ms | x21.2 (20.56–21.74) |
 
 This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
 
 | PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
 |---:|---|---|---:|---:|
-| 8 | volucer | spawn_cgi (cold, unix, children) | **8,345** | x1.01 |
-| 8 | nginx + php-fpm | cold, unix socket | **8,298** | — |
-| 16 | volucer | spawn_cgi (cold, unix, children) | **10,615** | x0.99 |
-| 16 | nginx + php-fpm | cold, unix socket | **10,738** | — |
-| 32 | volucer | spawn_cgi (cold, unix, children) | **12,577** | x1.04 |
-| 32 | nginx + php-fpm | cold, unix socket | **12,105** | — |
+| 32 | volucer | spawn_cgi (cold, unix, children) | **11,309** | x1.04 |
+| 32 | nginx + php-fpm | cold, unix socket | **10,825** | — |
+| 64 | volucer | spawn_cgi (cold, unix, children) | **11,193** | x1.03 |
+| 64 | nginx + php-fpm | cold, unix socket | **10,892** | — |
 
 The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
 
@@ -438,20 +385,17 @@ This table compares each arm across each step between consecutive published sizi
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
 |---|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 8 → 16 | 32,741 | 41,215 | x1.26 (1.24–1.34) |
-| volucer | attach (warm, unix relay) | 16 → 32 | 41,215 | 50,870 | x1.23 (1.22–1.28) |
-| volucer | worker (warm, pipe) | 8 → 16 | 33,810 | 44,945 | x1.33 (1.30–1.33) |
-| volucer | worker (warm, pipe) | 16 → 32 | 44,945 | 43,995 | x0.98 (0.95–1.00) — tie |
-| volucer | worker (warm, unix socket) | 8 → 16 | 30,703 | 35,862 | x1.17 (1.14–1.22) |
-| volucer | worker (warm, unix socket) | 16 → 32 | 35,862 | 39,976 | x1.11 (1.09–1.14) |
-| RoadRunner | worker (warm, pipe) | 8 → 16 | 26,927 | 30,713 | x1.14 (1.14–1.17) |
-| RoadRunner | worker (warm, pipe) | 16 → 32 | 30,713 | 31,559 | x1.03 (1.00–1.03) — tie |
-| FrankenPHP | worker (warm, embedded) | 8 → 16 threads | 23,374 | 19,011 | x0.81 (0.69–0.83) |
-| FrankenPHP | worker (warm, embedded) | 16 → 32 threads | 19,011 | 18,039 | x0.95 (0.92–1.11) — tie |
-| volucer | spawn_cgi (cold, unix, children) | 8 → 16 | 8,345 | 10,615 | x1.27 (1.26–1.29) |
-| volucer | spawn_cgi (cold, unix, children) | 16 → 32 | 10,615 | 12,577 | x1.18 (1.15–1.20) |
-| nginx + php-fpm | cold, unix socket | 8 → 16 | 8,298 | 10,738 | x1.29 (1.27–1.30) |
-| nginx + php-fpm | cold, unix socket | 16 → 32 | 10,738 | 12,105 | x1.13 (1.11–1.15) |
+| volucer | attach (warm, unix relay) | 32 → 64 | 41,479 | 43,402 | x1.05 (1.03–1.05) |
+| volucer | spawn_cgi (cold, unix, children) | 12 → 32 | 8,553 | 11,309 | x1.32 (1.31–1.35) |
+| volucer | spawn_cgi (cold, unix, children) | 32 → 64 | 11,309 | 11,193 | x0.99 (0.96–1.01) — tie |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 12 → 32 | 44,162 | 54,632 | x1.24 (1.22–1.26) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | 32 → 64 | 54,632 | 55,442 | x1.01 (1.00–1.02) — tie |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | 12 → 32 | 181,689 | 172,077 | x0.95 (0.94–0.98) |
+| RoadRunner | worker (warm, pipe) | 12 → 32 | 22,298 | 25,589 | x1.15 (1.13–1.15) |
+| FrankenPHP | worker (warm, embedded) | 4 → 8 threads | 18,166 | 18,268 | x1.01 (0.99–1.02) — tie |
+| nginx + php-fpm | cold, unix socket | 32 → 64 | 10,825 | 10,892 | x1.01 (1.00–1.01) — tie |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | 32 → 64 | 53,450 | 53,960 | x1.01 (1.00–1.02) — tie |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | 12 → 32 | 142,542 | 134,516 | x0.94 (0.92–1.02) — tie |
 
 ## What it costs in memory
 
@@ -459,40 +403,24 @@ Memory is measured after the run across the full process tree. The table reports
 
 RSS is shown in parentheses for reference. Summed across processes, RSS counts shared pages once for every process that maps them, while PSS divides their contribution among those processes.
 
-![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-items-fast.svg)
+![Proportional memory against the number of PHP processes](images/benchmarks/benchmarks/benchmarks-memory-items-fast.svg?v=07841ce7b7)
 
-| server | model | 8 procs | 16 procs | 32 procs |
-|---|---|---:|---:|---:|
-| volucer | attach (warm, unix relay) | 66.2 (273) | 79.8 (484) | 99.1 (880) |
-| volucer | worker (warm, pipe) | 216.5 (473) | 387.3 (921) | 715.2 (1,805) |
-| volucer | worker (warm, unix socket) | 209.5 (466) | 376.4 (909) | 699.0 (1,789) |
-| RoadRunner | worker (warm, pipe) | 251.3 (505) | 418.2 (950) | 745.7 (1,835) |
-| FrankenPHP | worker (warm, embedded), threads | 130.8 (131) | 150.0 (150) | 173.5 (174) |
-| volucer | spawn_cgi (cold, unix, children) | 67.6 (304) | 74.1 (527) | 94.1 (977) |
-| nginx + php-fpm | cold, unix socket | 52.2 (313) | 61.6 (542) | 79.4 (1,005) |
+| server | model | 4 procs | 8 procs | 12 procs | 32 procs | 64 procs |
+|---|---|---:|---:|---:|---:|---:|
+| volucer | attach (warm, unix relay) | - | - | - | 118.2 (1,006) | 157.8 (1,910) |
+| volucer | attach + HTTP cache (warm, disk, 85/15 hit) | - | - | 94.9 (439) | - | - |
+| volucer | spawn_cgi (cold, unix, children) | - | - | 85.2 (445) | 104.9 (1,038) | 135.6 (1,989) |
+| volucer | spawn_cgi (cold, unix, children) + cache (disk, 85/15 hit) | - | - | 85.8 (443) | 105.2 (1,039) | 135.3 (1,986) |
+| volucer -> Swoole | upstream (warm origin, HTTP hop) | - | - | 129.5 (500) | - | - |
+| volucer -> Swoole | upstream + HTTP cache (warm, disk, 85/15 hit) | - | - | 115.8 (488) | 143.0 (1,064) | - |
+| RoadRunner | worker (warm, pipe) | - | - | 390.8 (824) | 867.6 (2,080) | - |
+| FrankenPHP | worker (warm, embedded), threads | 148.2 (148) | 161.0 (161) | - | - | - |
+| nginx + php-fpm | cold, unix socket | - | - | - | 94.2 (1,065) | 126.5 (2,043) |
+| nginx + php-fpm | cold, unix socket, fastcgi_cache (85/15 hit) | - | - | - | 95.7 (1,069) | 126.6 (2,043) |
+| nginx -> Swoole | proxy_pass (warm origin, HTTP hop) | - | - | 90.2 (482) | - | - |
+| nginx -> Swoole | proxy_cache (warm origin, 85/15 hit) | - | - | 85.4 (475) | 115.4 (1,072) | - |
 
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
-
-### The same PHP processes, arranged two ways
-
-This comparison holds the number of serving PHP processes constant and changes only how each process came to exist: one boot per process, or one boot forked into every process.
-
-![The same PHP processes, arranged two ways](images/benchmarks/benchmarks/benchmarks-memory-same-processes-items-fast.svg)
-
-| pair | PHP processes | booted per process | forked | forked vs booted |
-|---|---:|---:|---:|---:|
-| warm pool: worker → attach | 8 | 216.5 | **66.2** | **3.3× less** |
-|  | 16 | 387.3 | **79.8** | **4.9× less** |
-|  | 32 | 715.2 | **99.1** | **7.2× less** |
-| warm pool: unix → attach | 8 | 209.5 | **66.2** | **3.2× less** |
-|  | 16 | 376.4 | **79.8** | **4.7× less** |
-|  | 32 | 699.0 | **99.1** | **7.1× less** |
-
-Both columns are PSS in MiB for the same number of serving PHP processes. The **forked vs booted** value is the booted median divided by the forked one, so `more` means forking *cost* memory at that count rather than saving it.
-
-Forked children share memory pages inherited from their master, and PSS accounts for that sharing — which is why two arrangements with the same number of serving processes can have very different totals. How much it saves is a property of the *pair*: it grows with the process count above, because the boot each booted process pays is a fixed cost and the forked pool pays it once no matter how many children it has.
-
-`worker` and `attach` differ in transport as well as in boot model — a pipe against a socket — so the warm pair is not single-variable by construction. It does not need to be, because the transport's own contribution is measured beside it: `unix` is the same server as `worker` over a socket, so the gap between those two rows is the transport's share of the footprint and the gap from `unix` to `attach` is the boot model's. Read together, they are why the wire is not the explanation — the second gap is larger than the first at every process count.
 
 ## What was measured
 
@@ -503,11 +431,12 @@ These are the software versions recorded for this benchmark run. Results may dif
 | PHP (CLI) | PHP 8.5.11 (cli) |
 | PHP (CGI) | PHP 8.5.11 (cgi-fcgi) |
 | PHP (FPM) | PHP 8.5.11 (fpm-fcgi) |
-| Volucer | volucer 0.6.0 |
-| Volucer commit | 132f560 |
+| Volucer | volucer 0.10.0-rc.2 |
+| Volucer commit | 94c35da5 |
+| Swoole | 6.2.3 |
 | RoadRunner | 3.0.1 |
 | FrankenPHP | v1.13.4 |
-| nginx | nginx/1.24.0 (Ubuntu) (worker_processes 4) |
-| Bench app commit | cb21f89 |
+| nginx | nginx/1.30.9 (worker_processes 4) |
+| Bench app commit | a7d7393 |
 
 Each chart also identifies the host, measurement method, and software versions, so it can be understood independently of this page.

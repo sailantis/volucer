@@ -282,9 +282,14 @@ pub(super) async fn prepare(
         .await;
     }
 
-    let backend = route
-        .and_then(|route| route.backend.clone())
-        .unwrap_or_else(|| front_end.dispatcher.default_backend().to_string());
+    // Borrowed rather than cloned: the route's name lives in the routing snapshot for the whole
+    // request, and the default backend's lives in the dispatcher. `to_string()` here was a heap
+    // allocation on every request that named no route of its own — which is most of them.
+    let backend: std::borrow::Cow<'_, str> = match route.and_then(|route| route.backend.as_deref())
+    {
+        Some(name) => std::borrow::Cow::Borrowed(name),
+        None => std::borrow::Cow::Borrowed(front_end.dispatcher.default_backend()),
+    };
 
     // **The one place a route may change the path a backend receives.** Validated at startup to be
     // impossible for a backend that resolves scripts, so this cannot produce a `SCRIPT_FILENAME` for

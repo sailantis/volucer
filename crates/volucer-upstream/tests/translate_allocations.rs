@@ -7,9 +7,8 @@
 //! # What this test is for
 //!
 //! Both functions used to build a **second `HeaderMap`** and `append` every surviving name and
-//! value into it. `http` 1.x has no `retain`, so "filter this map" was written as "copy what
-//! survives into a new map", which rehashed and cloned the whole thing. The rewrite filters in
-//! place with `remove`, and the numbers here are the difference:
+//! value into it. `http` 1.6's `HeaderMap::retain` lets "filter this map" be one in-place pass
+//! that hashes nothing, and the numbers here are the difference:
 //!
 //! | | 15 headers |
 //! |---|---:|
