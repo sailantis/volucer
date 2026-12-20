@@ -1360,6 +1360,11 @@ Two configuration settings can limit throughput before CPU capacity:
   served 78.5k rps versus 101.0k uncapped. Set the limit to cover clients' open connections
   and raise the file-descriptor limit accordingly. The default `ulimit -n` of 1024 may be the
   next limit; use `LimitNOFILE` in systemd or the container runtime's `--ulimit nofile=`.
+  Volucer grows its own open-file table to match `max_connections` at startup (and in each
+  `embedded_prefork` worker right after the fork), before any threads exist. Linux otherwise
+  grows a multi-threaded process's descriptor table from its initial 64 entries inside the next
+  `accept4`, waiting out an RCU grace period there — an intermittent 100–300 ms latency spike on
+  a freshly started server under load that disappears once the kernel has grown the table.
 - **Child count.** More children increase throughput until the pool is saturated, then add
   memory use and context switching. On this host, throughput rose from 61.1k to 101.7k rps
   with 12 to 96 children; 144 children measured 101.2k. Roughly one child per core captured

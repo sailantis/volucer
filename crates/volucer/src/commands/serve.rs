@@ -42,6 +42,12 @@ pub(crate) fn serve(
     // which made `[server] max_connections` unreachable — a flag with a `default_value` is
     // indistinguishable from one the operator typed, so the config could never win.
     let max_connections = max_connections.unwrap_or_else(|| config.server.max_connections());
+    // **Before the first thread exists.** Linux grows a multi-threaded process's descriptor table
+    // with `synchronize_rcu()`, so an `accept4` that crosses the 64-descriptor boundary waits out a
+    // full grace period — measured as a 100–300 ms p99 stall on a freshly started server at high
+    // concurrency. Growing the table now, while this process is still single-threaded, costs
+    // microseconds. See `volucer_server::fdtable`.
+    volucer_server::fdtable::widen(max_connections);
     let document_root = absolute_document_root(&resolve_document_root(document_root_flag, &config));
     let front_controller = config
         .server

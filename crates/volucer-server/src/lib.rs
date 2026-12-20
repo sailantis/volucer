@@ -11,6 +11,7 @@ pub mod dispatch;
 pub mod embedded;
 pub mod error;
 pub mod external_pool;
+pub mod fdtable;
 pub mod frontend;
 pub mod jobs;
 pub mod lifecycle;

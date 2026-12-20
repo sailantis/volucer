@@ -828,6 +828,15 @@ fn worker_main(
         return Ok(());
     }
 
+    // **Grow the descriptor table here, while the worker is still single-threaded.** The fork
+    // reset it to the kernel's starting size (64) — `dup_fd` sizes a child's table from the
+    // descriptors actually open, and the widened table the supervisor may have had is not
+    // inherited. Under the first connection burst every worker would otherwise cross the
+    // boundary in `accept4`, and `expand_files()` would block each one for an RCU grace period
+    // (measured: 80–300 ms p99 on 8 workers against 10–15 ms once widened). See
+    // `volucer_server::fdtable`.
+    volucer_server::fdtable::widen(max_connections);
+
     let stop = Arc::new(AtomicBool::new(false));
     {
         use signal_hook::consts::signal::{SIGINT, SIGTERM};
