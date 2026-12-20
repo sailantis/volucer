@@ -216,8 +216,8 @@ fn websocket_backend_refusal(backend: &BackendConfig) -> Option<&'static str> {
         // event down. Named with its own sentence because the fix is different from every arm above —
         // this one is not about who owns the process, it is about the backend having no application
         // loop at all.
-        BackendConfig::EmbeddedLanguage(_) => Some(
-            "which is an `embedded_language` backend — it executes one request per call and keeps no \
+        BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => Some(
+            "which is an embedded interpreter backend — it executes one request per call and keeps no \
              application alive between them, so there is nothing to hold a connection's state; use a \
              `worker` backend, whose application outlives a request",
         ),

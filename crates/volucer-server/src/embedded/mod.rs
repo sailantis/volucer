@@ -300,6 +300,9 @@ pub struct EmbeddedPool {
     stopped: AtomicBool,
     /// The interpreter's own budget, passed to the module per request.
     timeout: Duration,
+    /// Whether this pool adopted an engine inherited through fork(). Such a pool has no owner
+    /// thread and no stop channel: the process ending is the engine's stop.
+    forked: bool,
 }
 
 impl std::fmt::Debug for EmbeddedPool {
@@ -340,6 +343,7 @@ fn spawn_lane(
     mode: volucer_core::config::EmbeddedMode,
     entrypoint: Option<Arc<std::path::PathBuf>>,
     timeout: Duration,
+    adopt: bool,
 ) -> std::result::Result<mpsc::Receiver<std::result::Result<(), String>>, String> {
     let lane_module = Arc::clone(module);
     let lane_shared = Arc::clone(shared);
@@ -355,11 +359,12 @@ fn spawn_lane(
                     &entrypoint,
                     ready_tx,
                     timeout,
+                    adopt,
                 );
             }
             // The per-request arm, and the worker arm's fallback, which cannot happen: `start`
             // only reaches here with `Worker` after resolving an entrypoint.
-            _ => run_lane(index, lane_module, lane_shared, timeout, ready_tx),
+            _ => run_lane(index, lane_module, lane_shared, timeout, ready_tx, adopt),
         })
         .map_err(|err| format!("could not start interpreter lane {index}: {err}"))?;
     Ok(ready_rx)
@@ -396,7 +401,7 @@ fn replace_lane(
     let entrypoint = entrypoint.clone();
     // The name is derived from the lane index rather than a fresh counter, so a replacement is
     // recognisable in a thread dump as the successor of the lane it stands in for.
-    match spawn_lane(index, module, shared, mode, entrypoint, timeout) {
+    match spawn_lane(index, module, shared, mode, entrypoint, timeout, false) {
         Ok(ready_rx) => match ready_rx.recv() {
             Ok(Ok(())) => {
                 shared.live.fetch_add(1, Ordering::AcqRel);
@@ -557,6 +562,7 @@ impl EmbeddedPool {
                 mode,
                 entrypoint.clone(),
                 timeout,
+                false,
             ) {
                 Ok(ready_rx) => match ready_rx.recv() {
                     Ok(Ok(())) => {
@@ -602,6 +608,93 @@ impl EmbeddedPool {
             stop: Mutex::new(Some((stop_tx, stopped_rx))),
             stopped: AtomicBool::new(false),
             timeout,
+            forked: false,
+        })
+    }
+
+    /// Start a single-lane pool over an NTS engine the manager started before forking this worker.
+    ///
+    /// The engine is not started here: it is inherited from the manager, adopted in the lane
+    /// thread (`vm_adopt_after_fork`), then attached. There is no owner thread and no replacement:
+    /// the supervisor replaces a whole worker process.
+    pub fn start_prefork(
+        name: &str,
+        config: &volucer_core::config::EmbeddedPreforkConfig,
+        base_dir: &std::path::Path,
+    ) -> Result<Self> {
+        let bad = |reason: String| ServerError::Misconfigured {
+            backend: name.to_string(),
+            reason,
+        };
+        let language = config.as_language();
+        let path = language.module_path(base_dir);
+        let expected = volucer_module::Expected {
+            language: None,
+            version: config.expect_version.clone(),
+            module_api: config.expect_module_api.map(|api| api as i32),
+        };
+        let module =
+            volucer_module::load_prefork(&path, &expected).map_err(|err| bad(err.to_string()))?;
+        let owner_module = Arc::new(module);
+        let timeout = config.request_timeout();
+        let shared = Arc::new(Shared {
+            name: name.to_string(),
+            queue: ring::Ring::with_capacity(QUEUE_PER_LANE.next_power_of_two().max(256)),
+            ready: tokio::sync::Notify::new(),
+            waiter: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+            lanes_lost: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            replacements: AtomicBool::new(false),
+        });
+        let entrypoint = match config.mode {
+            volucer_core::config::EmbeddedMode::Worker => {
+                let raw = config.entrypoint.as_deref().unwrap_or_default();
+                Some(Arc::new(language.resolve_entrypoint(base_dir, raw)))
+            }
+            volucer_core::config::EmbeddedMode::PerRequest => None,
+        };
+        let ready_rx = spawn_lane(
+            0,
+            &owner_module,
+            &shared,
+            config.mode,
+            entrypoint,
+            timeout,
+            true,
+        )
+        .map_err(bad)?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                shared.live.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(Err(reason)) => {
+                close(&shared);
+                return Err(bad(reason));
+            }
+            Err(_) => {
+                close(&shared);
+                return Err(bad(
+                    "the interpreter lane died before it reported its registration".to_string(),
+                ));
+            }
+        }
+        tracing::info!(
+            backend = %name,
+            language = %owner_module.identity().language,
+            version = %owner_module.identity().version,
+            "embedded prefork interpreter adopted"
+        );
+        Ok(Self {
+            module: owner_module,
+            shared,
+            lanes: 1,
+            mode: config.mode,
+            stop: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            timeout,
+            forked: true,
         })
     }
 
@@ -733,6 +826,11 @@ impl EmbeddedPool {
             return;
         }
         close(&self.shared);
+        if self.forked {
+            // The engine belongs to the manager's process image; the worker simply exits and the
+            // supervisor replaces it. There is no owner thread to stop.
+            return;
+        }
         let handle = lock(&self.stop).take();
         if let Some((stop_tx, stopped_rx)) = handle {
             // A closed receiver means the owner already left, which happens after a failed start; there
@@ -922,7 +1020,27 @@ fn run_lane(
     shared: Arc<Shared>,
     timeout: Duration,
     ready: mpsc::Sender<std::result::Result<(), String>>,
+    adopt: bool,
 ) {
+    if adopt {
+        let Some(adopt) = module.functions().adopt_after_fork else {
+            let _ = ready.send(Err(
+                "the module does not export vm_adopt_after_fork, which embedded_prefork requires"
+                    .to_string(),
+            ));
+            return;
+        };
+        // SAFETY: this is a forked child, and this is the first thing the lane does before
+        // attaching or serving.
+        let rc = unsafe { adopt() };
+        if rc != abi::OK {
+            let _ = ready.send(Err(format!(
+                "interpreter lane {index} could not adopt the inherited engine: {}",
+                module.last_error()
+            )));
+            return;
+        }
+    }
     // SAFETY: registering before the first request on this thread, as the ABI requires.
     let rc = unsafe { (module.functions().thread_attach)() };
     if rc != abi::OK {

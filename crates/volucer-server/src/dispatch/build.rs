@@ -53,6 +53,27 @@ impl Dispatcher {
         config_dir: &Path,
         connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
     ) -> Result<Self> {
+        Self::build(config, routing, config_dir, connections, false)
+    }
+
+    /// [`Dispatcher::from_config_with_connections`], for a forked prefork worker whose engine was
+    /// started by the manager. The embedded backend is adopted rather than started fresh.
+    pub fn from_config_prefork(
+        config: &Config,
+        routing: cgi::Routing,
+        config_dir: &Path,
+        connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
+    ) -> Result<Self> {
+        Self::build(config, routing, config_dir, connections, true)
+    }
+
+    fn build(
+        config: &Config,
+        routing: cgi::Routing,
+        config_dir: &Path,
+        connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
+        prefork: bool,
+    ) -> Result<Self> {
         // The directory is built first and installed on every worker channel as its pool boots, because
         // a channel needs its handler before the handshake and the handshake is inside
         // `WorkerPool::start`. It reaches the pools through a `Weak` filled in at the end of this
@@ -103,7 +124,7 @@ impl Dispatcher {
                 BackendConfig::Upstream(upstream) => upstream.services.as_slice(),
                 // No channel, so no registry: `EmbeddedLanguageConfig::validate` refuses a non-empty
                 // list by name, and this arm states the same fact for a configuration built by hand.
-                BackendConfig::EmbeddedLanguage(_) => &[],
+                BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => &[],
             };
             let registry = (!services.is_empty()).then(|| {
                 let registry = Arc::new(worker_registry(
@@ -120,10 +141,57 @@ impl Dispatcher {
             });
             // A registry is *offered* to a kind that has no channel to install it on; `Backend`
             // ignores it for those, which is the same contract `from_config_with` already had.
-            backends.insert(
-                name.clone(),
-                Backend::from_config_full(name, backend_config, registry, config_dir)?,
-            );
+            let backend = if prefork {
+                match backend_config {
+                    BackendConfig::EmbeddedPrefork(embedded) => {
+                        if connections.is_some() {
+                            return Err(ServerError::Misconfigured {
+                                backend: name.clone(),
+                                reason: "WebSocket endpoints cannot be used with embedded_prefork"
+                                    .to_string(),
+                            });
+                        }
+                        if config.status.is_some()
+                            || !config.kv.is_empty()
+                            || config.lock.is_some()
+                            || config
+                                .jobs
+                                .as_ref()
+                                .is_some_and(|jobs| !jobs.consume.is_empty())
+                            || config.rpc.is_some()
+                        {
+                            return Err(ServerError::Misconfigured {
+                                backend: name.clone(),
+                                reason:
+                                    "embedded_prefork does not support [status], [kv], [lock], \
+                                         [jobs], or [rpc] in its forked workers yet"
+                                        .to_string(),
+                            });
+                        }
+                        Backend::from_prefork_in(name, embedded, config_dir)?
+                    }
+                    other => {
+                        return Err(ServerError::Misconfigured {
+                            backend: name.clone(),
+                            reason: format!(
+                                "embedded_prefork deployments cannot combine a {} backend in the \
+                                 same configuration yet",
+                                other.kind()
+                            ),
+                        })
+                    }
+                }
+            } else {
+                if matches!(backend_config, BackendConfig::EmbeddedPrefork(_)) {
+                    return Err(ServerError::Misconfigured {
+                        backend: name.clone(),
+                        reason: "embedded_prefork requires the forked prefork serve path"
+                            .to_string(),
+                    });
+                }
+                Backend::from_config_full(name, backend_config, registry, config_dir)?
+            };
+            backends.insert(name.clone(), backend);
         }
 
         // The pools are recorded now that they are all up, and recorded *weakly*: see

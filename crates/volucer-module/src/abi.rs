@@ -334,6 +334,9 @@ pub struct LanguageModule {
     /// The optional worker entry points. `None` on a module that predates them, which is why they
     /// are a separate struct rather than fields that would have to be defaulted to a stub.
     pub worker: Option<LanguageWorker>,
+    /// The optional fork-adoption entry point, for a module whose engine was started in a parent and
+    /// inherited by a forked child. `None` on a module that predates prefork mode.
+    pub adopt_after_fork: Option<unsafe extern "C" fn() -> c_int>,
 }
 
 /// The optional entry points a worker-capable module exports.

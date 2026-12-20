@@ -293,6 +293,32 @@ impl tokio::io::AsyncWrite for Accepted {
     }
 }
 
+/// Adopt one already-bound TCP listener for a forked worker.
+#[cfg(unix)]
+pub(in crate::listener) fn adopt_tcp_listener(
+    listener: std::net::TcpListener,
+) -> Result<BoundListener> {
+    match listener.set_nonblocking(true) {
+        Ok(()) => {}
+        Err(source) => {
+            return Err(HttpError::Bind {
+                address: listener
+                    .local_addr()
+                    .map(|address| address.to_string())
+                    .unwrap_or_default(),
+                source,
+            })
+        }
+    }
+    let address = listener
+        .local_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_default();
+    tokio::net::TcpListener::from_std(listener)
+        .map(BoundListener::Tcp)
+        .map_err(|source| HttpError::Bind { address, source })
+}
+
 /// Bind the endpoint a listener was configured with.
 ///
 /// A unix path is a *file*: a path left behind by a crash makes the next bind fail with `EADDRINUSE`

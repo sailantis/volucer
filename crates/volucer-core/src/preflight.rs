@@ -1078,6 +1078,75 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                     ));
                 }
             }
+            BackendConfig::EmbeddedPrefork(embedded) => {
+                let module = resolve_program(&embedded.module);
+                if !module.is_file() {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: the language module {} does not exist",
+                            module.display()
+                        ),
+                        "install the plugin package that contains it, or fix `module` — the path \
+                         is absolute or relative to this configuration file, and nothing else is \
+                         searched",
+                    ));
+                }
+                warnings.push(Warning::plain(format!(
+                    "backends.{name}: runs one NTS interpreter per forked worker process ({} \
+                     process(es)); a crashed worker is replaced by its manager instead of taking \
+                     the listener with it; {} ms per request, {}",
+                    embedded.processes,
+                    embedded.request_timeout,
+                    embedded.mode.describe()
+                )));
+                let as_language = embedded.as_language();
+                let opcache = as_language.ini.as_deref().is_some_and(|ini| {
+                    ini.lines().any(|line| {
+                        let line = line.trim().replace(' ', "");
+                        line.starts_with("opcache.enable=")
+                            && !line.ends_with("=0")
+                            && !line.ends_with("=off")
+                            && !line.ends_with("=false")
+                    })
+                });
+                if !opcache {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: OPcache is not enabled, so every request recompiles \
+                             and re-executes its script from source"
+                        ),
+                        "add an `ini` table with `opcache.enable=1`, \
+                         `opcache.validate_timestamps=0`, `opcache.jit=tracing` and \
+                         `opcache.jit_buffer_size=64M`",
+                    ));
+                }
+                let expectations = [
+                    embedded
+                        .expect_version
+                        .as_deref()
+                        .map(|version| format!("version {version}")),
+                    embedded
+                        .expect_module_api
+                        .map(|api| format!("module API {api}")),
+                ];
+                let stated: Vec<String> = expectations.into_iter().flatten().collect();
+                if stated.is_empty() {
+                    warnings.push(Warning::with_hint(
+                        format!(
+                            "backends.{name}: nothing is declared about which interpreter this \
+                             module must be, so whichever build sits at `module` will serve traffic"
+                        ),
+                        "add `expect_version` and `expect_module_api` to match the package — they \
+                         are checked against the module's own report before the engine starts, and \
+                         a mismatch is a startup failure rather than a page that breaks later",
+                    ));
+                } else {
+                    warnings.push(Warning::plain(format!(
+                        "backends.{name}: the module must report {}, or startup is refused",
+                        stated.join(" and ")
+                    )));
+                }
+            }
         }
     }
 }

@@ -244,11 +244,28 @@ impl Server {
         args: &[&std::ffi::OsStr],
         cwd: Option<&Path>,
     ) -> Option<Self> {
+        Server::spawn_args_with_env(binary, args, cwd, &[])
+    }
+
+    /// The same, with environment variables the server inherits.
+    ///
+    /// A module whose identity a test has to choose — `embedded_prefork` only accepts a
+    /// non-thread-safe one, and the fixture reports itself thread-safe unless told otherwise —
+    /// cannot be configured into that state from the TOML, so the variable is the only way in.
+    pub(crate) fn spawn_args_with_env(
+        binary: &Path,
+        args: &[&std::ffi::OsStr],
+        cwd: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> Option<Self> {
         let mut command = Command::new(binary);
         command
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (name, value) in env {
+            command.env(name, value);
+        }
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }

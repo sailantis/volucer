@@ -36,6 +36,8 @@ mod embedded_crash;
 mod listeners;
 mod logging;
 mod origins;
+#[cfg(unix)]
+mod prefork;
 mod reloads;
 mod rolling;
 mod watching;

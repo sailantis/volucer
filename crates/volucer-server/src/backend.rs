@@ -692,6 +692,11 @@ pub enum Backend {
         name: String,
         pool: Arc<EmbeddedPool>,
     },
+    /// An NTS interpreter in a forked worker process: the `embedded_prefork` backend.
+    EmbeddedPrefork {
+        name: String,
+        pool: Arc<EmbeddedPool>,
+    },
 }
 
 /// A `reload` command for an `external` backend, re-exported from the shared module.
@@ -831,7 +836,27 @@ impl Backend {
                 name: name.to_string(),
                 pool: Arc::new(EmbeddedPool::start(name, embedded, config_dir)?),
             }),
+            BackendConfig::EmbeddedPrefork(_) => Err(ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason:
+                    "embedded_prefork starts its engine in the manager and builds this backend \
+                         in each forked worker; it cannot be constructed in a process that did not \
+                         fork"
+                        .to_string(),
+            }),
         }
+    }
+
+    /// Build a prefork backend in a worker that inherited its engine from the manager.
+    pub fn from_prefork_in(
+        name: &str,
+        config: &volucer_core::config::EmbeddedPreforkConfig,
+        config_dir: &std::path::Path,
+    ) -> Result<Self> {
+        Ok(Backend::EmbeddedPrefork {
+            name: name.to_string(),
+            pool: Arc::new(EmbeddedPool::start_prefork(name, config, config_dir)?),
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -840,7 +865,8 @@ impl Backend {
             | Backend::SpawnCgi { name, .. }
             | Backend::Worker { name, .. }
             | Backend::Upstream { name, .. }
-            | Backend::Embedded { name, .. } => name,
+            | Backend::Embedded { name, .. }
+            | Backend::EmbeddedPrefork { name, .. } => name,
         }
     }
 
@@ -851,6 +877,7 @@ impl Backend {
             Backend::Worker { .. } => "worker",
             Backend::Upstream { .. } => "upstream",
             Backend::Embedded { .. } => "embedded_language",
+            Backend::EmbeddedPrefork { .. } => "embedded_prefork",
         }
     }
 
@@ -862,7 +889,9 @@ impl Backend {
     #[must_use]
     pub fn embedded_lanes_live(&self) -> Option<usize> {
         match self {
-            Backend::Embedded { pool, .. } => Some(pool.lanes_live()),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                Some(pool.lanes_live())
+            }
             _ => None,
         }
     }
@@ -875,7 +904,9 @@ impl Backend {
     #[must_use]
     pub fn embedded_lanes_lost(&self) -> Option<usize> {
         match self {
-            Backend::Embedded { pool, .. } => Some(pool.lanes_lost()),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                Some(pool.lanes_lost())
+            }
             _ => None,
         }
     }
@@ -889,7 +920,9 @@ impl Backend {
     #[must_use]
     pub fn embedded_identity(&self) -> Option<&volucer_module::Identified> {
         match self {
-            Backend::Embedded { pool, .. } => Some(pool.identity()),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                Some(pool.identity())
+            }
             _ => None,
         }
     }
@@ -907,7 +940,9 @@ impl Backend {
     pub fn is_worker(&self) -> bool {
         match self {
             Backend::Worker { .. } => true,
-            Backend::Embedded { pool, .. } => pool.is_application_scoped(),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.is_application_scoped()
+            }
             _ => false,
         }
     }
@@ -922,7 +957,9 @@ impl Backend {
     pub fn interprets_path(&self) -> bool {
         match self {
             Backend::External { .. } | Backend::SpawnCgi { .. } => true,
-            Backend::Embedded { pool, .. } => !pool.is_application_scoped(),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                !pool.is_application_scoped()
+            }
             Backend::Worker { .. } | Backend::Upstream { .. } => false,
         }
     }
@@ -946,7 +983,9 @@ impl Backend {
     pub fn resets_per_request(&self) -> bool {
         match self {
             Backend::External { .. } | Backend::SpawnCgi { .. } => true,
-            Backend::Embedded { pool, .. } => !pool.is_application_scoped(),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                !pool.is_application_scoped()
+            }
             Backend::Worker { .. } | Backend::Upstream { .. } => false,
         }
     }
@@ -966,7 +1005,9 @@ impl Backend {
             Backend::External { .. } => self.request_external(&request),
             Backend::SpawnCgi { pool, .. } => pool.request(&request),
             Backend::Worker { pool, .. } => pool.request(&request),
-            Backend::Embedded { pool, .. } => pool.request(request),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.request(request)
+            }
             Backend::Upstream { name, .. } => Err(ServerError::WrongProtocol {
                 backend: name.clone(),
             }),
@@ -987,7 +1028,9 @@ impl Backend {
             // exchange crosses to the blocking pool inside the embedded backend, which is the same
             // boundary the CGI kinds cross and for the same reason — the call blocks on a condvar and
             // then inside the interpreter, and neither has an `async` form.
-            Backend::Embedded { pool, .. } => pool.request_async(request).await,
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.request_async(request).await
+            }
             // `external` is awaited too. It used to fall through to `request` on the grounds that
             // `volucer-fcgi` had no `async fn` — which was true, and cost a blocking-pool thread
             // per in-flight request: measured at 185 threads against nginx's 5 at concurrency 100,
@@ -1131,7 +1174,7 @@ impl Backend {
             // This is the arm the HTTP front-end's hot path reaches, which is why the request is
             // *moved* into it: the clone it used to take here was the whole of the 40-allocation,
             // 1,225 ns hand-in cost.
-            Backend::Embedded { .. } => self
+            Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => self
                 .request_async(request)
                 .await
                 .map(crate::pool::Delivery::Buffered),
@@ -1162,11 +1205,11 @@ impl Backend {
             // A module call takes the whole body: the ABI has one `body` field and no way to hand over
             // bytes in pieces, and the CGI environment it reads declares `CONTENT_LENGTH` before the
             // interpreter starts — which is the same reason an `external` backend refuses this.
-            Backend::Upstream { name, .. } | Backend::Embedded { name, .. } => {
-                Err(ServerError::WrongProtocol {
-                    backend: name.clone(),
-                })
-            }
+            Backend::Upstream { name, .. }
+            | Backend::Embedded { name, .. }
+            | Backend::EmbeddedPrefork { name, .. } => Err(ServerError::WrongProtocol {
+                backend: name.clone(),
+            }),
         }
     }
 
@@ -1181,7 +1224,7 @@ impl Backend {
             // An origin is streamed to on its own path, never through this question.
             Backend::Upstream { .. } => false,
             // The module takes the whole body, for the reason `request_streaming` gives.
-            Backend::Embedded { .. } => false,
+            Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => false,
         }
     }
 
@@ -1217,7 +1260,7 @@ impl Backend {
             // where a copy is unavoidable: `request_relayed` borrows the request, so the caller keeps
             // it and the backend needs an owned one. The HTTP front-end does not come through here —
             // it uses `request_relayed_async`, which moves.
-            Backend::Embedded { .. } => self
+            Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => self
                 .request(request.clone())
                 .map(crate::pool::Delivery::Buffered),
         }
@@ -1258,7 +1301,9 @@ impl Backend {
             // the lanes are started by the pool's constructor and every one of them reports its
             // registration before `start` returns, so a constructed pool is ready — but a pool that has
             // been shut down is not, and this server can reach that state when a backend is drained.
-            Backend::Embedded { pool, .. } => !pool.is_stopped(),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                !pool.is_stopped()
+            }
             Backend::External { .. } | Backend::SpawnCgi { .. } | Backend::Upstream { .. } => true,
         }
     }
@@ -1288,7 +1333,7 @@ impl Backend {
             // An interpreter's own numbers are worth graphing and are the one thing this backend can
             // report that nothing else can: how many lanes exist, and how many requests the module
             // itself refused. Both are per-process, which is exactly what a gauge is for.
-            Backend::Embedded { name, pool } => {
+            Backend::Embedded { name, pool } | Backend::EmbeddedPrefork { name, pool } => {
                 registry.gauge_set(
                     "rr_http_embedded_lanes",
                     &[("backend", name.as_str())],
@@ -1371,14 +1416,16 @@ impl Backend {
             // embedded interpreter is already done by the time it is asked for. Reported as unmanaged
             // rather than as a silent success, with the sentence that says why, because an operator
             // running a deploy expecting a drain should be told there is nothing here that drains.
-            Backend::Embedded { name, .. } => crate::respawn::RespawnReport::unmanaged_by(
-                name.clone(),
-                0,
-                "this backend runs the interpreter inside volucer's own process, so there is no \
-                 process to replace and its lanes recycle a request at a time; a code change is picked \
-                 up by the next request that reads the script"
-                    .to_string(),
-            ),
+            Backend::Embedded { name, .. } | Backend::EmbeddedPrefork { name, .. } => {
+                crate::respawn::RespawnReport::unmanaged_by(
+                    name.clone(),
+                    0,
+                    "this backend runs the interpreter inside volucer's own process, so there is no \
+                     process to replace and its lanes recycle a request at a time; a code change is picked \
+                     up by the next request that reads the script"
+                        .to_string(),
+                )
+            }
             Backend::External { name, slots } => {
                 if !selector.is_all() && !selector.selects(name, Some(0)) {
                     return crate::respawn::RespawnReport::new(name.clone());
@@ -2110,7 +2157,7 @@ impl Backend {
                 // connection would otherwise leave a child of somebody else's fpm holding it.
                 slots.shutdown();
             }
-            Backend::Embedded { pool, .. } => {
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
                 // Lanes first, then the engine, on the thread that started it — `EmbeddedPool::shutdown`
                 // is that order, and it is idempotent because this is not the only path that reaches it:
                 // the pool's own `Drop` calls it too, and both must stop the engine exactly once.

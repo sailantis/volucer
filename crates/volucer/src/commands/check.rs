@@ -754,6 +754,24 @@ pub(crate) fn check(
         // `external` has no `workers` key at all, and saying so is more useful than leaving the
         // absence to be noticed.
         println!("      concurrency:       {}", backend.concurrency());
+        if let volucer_core::config::BackendConfig::EmbeddedPrefork(embedded) = backend {
+            println!(
+                "      processes:         {} forked worker(s), one NTS interpreter each",
+                embedded.processes
+            );
+            println!(
+                "      workers:           the HTTP front-end runs inside each worker; there is no \
+                 transport hop"
+            );
+            println!(
+                "      cache:             {}",
+                if config.server.cache.is_enabled() {
+                    "per worker (memory driver only)"
+                } else {
+                    "disabled"
+                }
+            );
+        }
         // The request deadline, because thirty seconds is a limit no file states and a sixty-second
         // report would hit it. Printed only for the two kinds whose deadline is applied by a pool
         // volucer owns — `external` prints its resolved value below, where the reason it needs one
@@ -2063,12 +2081,16 @@ pub(crate) fn check(
 fn inspect_packages(config: &volucer_core::Config, config_dir: Option<&Path>) -> Vec<String> {
     let mut problems = Vec::new();
     for (name, backend) in &config.backends {
-        let volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) = backend else {
-            continue;
-        };
-        let module = match config_dir {
-            Some(dir) => embedded.module_path(dir),
-            None => embedded.module_path(Path::new(".")),
+        let module = match backend {
+            volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) => match config_dir {
+                Some(dir) => embedded.module_path(dir),
+                None => embedded.module_path(Path::new(".")),
+            },
+            volucer_core::config::BackendConfig::EmbeddedPrefork(embedded) => match config_dir {
+                Some(dir) => embedded.module_path(dir),
+                None => embedded.module_path(Path::new(".")),
+            },
+            _ => continue,
         };
         let Some(dir) = module.parent() else {
             continue;
@@ -2157,7 +2179,7 @@ fn services_of(backend: &volucer_core::config::BackendConfig) -> &[String] {
         // An embedded interpreter has no channel to this server, so it can be granted nothing — and
         // `EmbeddedLanguageConfig::validate` refuses a non-empty list by name. This arm exists so that
         // `check` prints "none" for a configuration built by hand rather than panicking on it.
-        BackendConfig::EmbeddedLanguage(_) => &[],
+        BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => &[],
     }
 }
 
@@ -2224,6 +2246,7 @@ fn backend_env_names(
         // It runs in *this* process, so it inherits this process's environment and the merge is not
         // hypothetical: an operator's `env` entries really do reach `getenv()` inside the interpreter.
         volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) => &embedded.env,
+        volucer_core::config::BackendConfig::EmbeddedPrefork(embedded) => &embedded.env,
         // Neither starts a process here, so neither receives the baseline — see
         // `ServerConfig::env`.
         volucer_core::config::BackendConfig::Attach(_)

@@ -81,6 +81,7 @@ impl Config {
                 // abandoned — but the interpreter is the only thing that can unwind it safely, which
                 // is why the deadline is handed to PHP rather than enforced by killing a thread.
                 BackendConfig::EmbeddedLanguage(_) => "lane",
+                BackendConfig::EmbeddedPrefork(_) => "worker process",
             };
             return bad(format!(
                 "request_timeout = 0 would give a request no deadline at all, so one hung \
@@ -431,6 +432,16 @@ impl Config {
                 // place they live: an empty module path, a zero lane count, a zero deadline, an ini
                 // line that is not `key=value`, and a `services` list that promises a channel this
                 // backend does not have.
+                e.validate(name).map_err(Error::Config)?;
+            }
+            BackendConfig::EmbeddedPrefork(e) => {
+                if !cfg!(unix) {
+                    return bad(
+                        "is an `embedded_prefork` backend, which needs fork() and is Unix-only; \
+                         use `embedded_language` on this platform"
+                            .to_string(),
+                    );
+                }
                 e.validate(name).map_err(Error::Config)?;
             }
         }

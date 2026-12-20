@@ -27,7 +27,7 @@ pub fn answers_asynchronously(backend: &Backend) -> bool {
         // Answered from the module rather than from the kind, and the answer is always true: the
         // exchange crosses to the blocking pool inside the embedded backend, which is exactly what
         // `answers_asynchronously` means for the two CGI kinds above.
-        Backend::Embedded { .. } => true,
+        Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => true,
     }
 }
 
@@ -46,7 +46,7 @@ pub fn answers_asynchronously(backend: &Backend) -> bool {
 pub fn answers_asynchronously_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "worker" | "attach" | "external" | "spawn_cgi" | "embedded_language"
+        "worker" | "attach" | "external" | "spawn_cgi" | "embedded_language" | "embedded_prefork"
     )
 }
 

@@ -182,6 +182,121 @@ pub struct EmbeddedLanguageConfig {
     pub expect_module_api: Option<u32>,
 }
 
+/// The `embedded_prefork` backend: an NTS interpreter in each forked worker process.
+///
+/// The configuration is the same as [`EmbeddedLanguageConfig`] with one process-level difference:
+/// the interpreter is non-thread-safe, the manager boots it once and forks `processes` workers,
+/// and each worker serves through one interpreter on its main thread. There are no lanes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedPreforkConfig {
+    /// The embedded interpreter module (an NTS build).
+    pub module: String,
+
+    /// Interpreter configuration lines, applied before the engine starts.
+    #[serde(default)]
+    pub ini: Option<String>,
+
+    /// Number of forked worker processes.
+    ///
+    /// Required rather than defaulted: a prefork deployment must choose how many processes it
+    /// wants, and there is no safe machine-derived answer when the front-end runs in each worker.
+    pub processes: u32,
+
+    /// How long one request may take, in milliseconds.
+    pub request_timeout: TimeSpan,
+
+    /// Environment variables for the interpreter's process view.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+
+    /// Request headers this backend must never receive from a client.
+    #[serde(default)]
+    pub strip_headers: Vec<String>,
+
+    /// The call-plane services this backend's application may reach.
+    #[serde(default)]
+    pub services: Vec<String>,
+
+    /// How the interpreter is driven: one resident worker loop or one request at a time.
+    #[serde(default)]
+    pub mode: EmbeddedMode,
+
+    /// The worker entrypoint, required by and only meaningful in `mode = "worker"`.
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+
+    /// The interpreter version this configuration is meant to run, e.g. `"8.5.13"`.
+    #[serde(default)]
+    pub expect_version: Option<String>,
+
+    /// The Zend module API the extensions in this package were built against.
+    #[serde(default)]
+    pub expect_module_api: Option<u32>,
+}
+
+impl EmbeddedPreforkConfig {
+    /// Check everything that can be checked without loading the module or forking.
+    pub fn validate(&self, backend: &str) -> std::result::Result<(), String> {
+        let what = format!("backends.{backend}");
+        if self.processes == 0 {
+            return Err(format!(
+                "{what}.processes is 0, so no request could ever be served; write at least 1"
+            ));
+        }
+        let as_language = self.as_language();
+        as_language.validate(backend)?;
+        Ok(())
+    }
+
+    /// The shared embedded validation view.
+    #[must_use]
+    pub fn as_language(&self) -> EmbeddedLanguageConfig {
+        EmbeddedLanguageConfig {
+            module: self.module.clone(),
+            ini: self.ini.clone(),
+            lanes: Some(1),
+            request_timeout: self.request_timeout,
+            env: self.env.clone(),
+            strip_headers: self.strip_headers.clone(),
+            services: self.services.clone(),
+            mode: self.mode,
+            entrypoint: self.entrypoint.clone(),
+            expect_version: self.expect_version.clone(),
+            expect_module_api: self.expect_module_api,
+        }
+    }
+
+    #[must_use]
+    pub fn request_timeout(&self) -> std::time::Duration {
+        self.request_timeout.as_duration()
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> EmbeddedMode {
+        self.as_language().mode
+    }
+
+    #[must_use]
+    pub fn is_application_scoped(&self) -> bool {
+        self.mode().is_application_scoped()
+    }
+
+    #[must_use]
+    pub fn module_path(&self, base_dir: &std::path::Path) -> std::path::PathBuf {
+        self.as_language().module_path(base_dir)
+    }
+
+    #[must_use]
+    pub fn resolve_entrypoint(
+        &self,
+        base_dir: &std::path::Path,
+        entrypoint: &str,
+    ) -> std::path::PathBuf {
+        self.as_language().resolve_entrypoint(base_dir, entrypoint)
+    }
+}
+
 /// Which way this backend drives the interpreter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -542,5 +657,57 @@ request_timeout = "30s"
         let text = "module = \"m.so\"\nrequest_timeout = \"1s\"\n[env]\n\"A=B\" = \"x\"\n";
         let config: EmbeddedLanguageConfig = toml::from_str(text).unwrap();
         assert!(config.validate("app").is_err());
+    }
+
+    fn prefork(extra: &str) -> EmbeddedPreforkConfig {
+        let text = format!(
+            r#"
+module = "plugins/php-8.5/nts/volucer_php.so"
+processes = 4
+request_timeout = "30s"
+{extra}
+"#
+        );
+        toml::from_str(&text).expect("the prefork fixture parses")
+    }
+
+    #[test]
+    fn a_prefork_table_needs_a_process_count() {
+        let missing: std::result::Result<EmbeddedPreforkConfig, _> =
+            toml::from_str("module = \"m.so\"\nrequest_timeout = \"30s\"\n");
+        assert!(
+            missing.is_err(),
+            "processes has no default: a prefork deployment chooses its worker count"
+        );
+
+        let zero: EmbeddedPreforkConfig =
+            toml::from_str("module = \"m.so\"\nprocesses = 0\nrequest_timeout = \"30s\"\n")
+                .unwrap();
+        let error = zero.validate("app").unwrap_err();
+        assert!(error.contains("backends.app.processes"), "{error}");
+    }
+
+    #[test]
+    fn prefork_reuses_the_embedded_validation_for_everything_else() {
+        // The shared rules still apply: no services, no zero timeout, key=value ini lines.
+        assert!(prefork("services = [\"kv\"]").validate("app").is_err());
+        assert!(prefork("ini = \"opcache.enable=1\"")
+            .validate("app")
+            .is_ok());
+        assert!(prefork("ini = \"not a directive\"")
+            .validate("app")
+            .is_err());
+        // `lanes` is not a prefork key, and `deny_unknown_fields` refuses it rather than
+        // silently ignoring a knob that would otherwise look like it did something.
+        let text = "module = \"m.so\"\nprocesses = 2\nrequest_timeout = \"30s\"\nlanes = 8\n";
+        assert!(toml::from_str::<EmbeddedPreforkConfig>(text).is_err());
+    }
+
+    #[test]
+    fn prefork_reports_processes_as_its_concurrency() {
+        let config = prefork("");
+        assert_eq!(config.processes, 4);
+        assert_eq!(config.as_language().lanes, Some(1));
+        assert_eq!(config.request_timeout(), std::time::Duration::from_secs(30));
     }
 }

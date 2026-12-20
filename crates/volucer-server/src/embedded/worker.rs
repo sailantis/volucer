@@ -460,7 +460,27 @@ pub(super) fn run_lane(
     entrypoint: &std::path::Path,
     ready: std::sync::mpsc::Sender<std::result::Result<(), String>>,
     timeout: Duration,
+    adopt: bool,
 ) {
+    if adopt {
+        let Some(adopt) = module.functions().adopt_after_fork else {
+            let _ = ready.send(Err(
+                "the module does not export vm_adopt_after_fork, which embedded_prefork requires"
+                    .to_string(),
+            ));
+            return;
+        };
+        // SAFETY: this is a forked child, and this is the first thing the lane does before
+        // attaching or serving.
+        let rc = unsafe { adopt() };
+        if rc != super::abi::OK {
+            let _ = ready.send(Err(format!(
+                "interpreter lane {index} could not adopt the inherited engine: {}",
+                module.last_error()
+            )));
+            return;
+        }
+    }
     // SAFETY: registering before the first request on this thread, as the ABI requires.
     let rc = unsafe { (module.functions().thread_attach)() };
     if rc != super::abi::OK {

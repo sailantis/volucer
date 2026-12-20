@@ -1423,6 +1423,47 @@ the engine owns process-global state, so two of them would resolve each other's 
 rather than share the process politely. A deployment that needs two versions runs two listeners, or
 uses `worker`/`attach`/`upstream`.
 
+### `kind = "embedded_prefork"`
+
+An **NTS** interpreter forked into worker processes that each run the front end themselves — the
+Swoole-BASE shape, with no transport between HTTP and PHP. See
+[Backends](02-BACKENDS.md#embedded_prefork) for the process tree, cache semantics and what it does
+not do yet.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `module` | path | **required** | The **non-thread-safe** module. Absolute, or relative to this configuration file. A thread-safe module is refused at load, with that reason. |
+| `processes` | integer | **required** | How many worker processes to fork. There is no default: concurrency is a deployment decision here. `0` is refused. |
+| `ini` | string | empty | As for `embedded_language` |
+| `request_timeout` | integer | **required** | As for `embedded_language`; `0` is refused |
+| `mode` | string | `"per_request"` | As for `embedded_language` |
+| `entrypoint` | path | required by `worker` | As for `embedded_language` |
+| `expect_version`, `expect_module_api` | string / integer | absent | Checked against the module before the engine starts |
+| `env`, `strip_headers` | table / array | empty | As for `embedded_language` |
+| `services` | array of strings | empty | Always refused, as for `embedded_language` |
+
+`lanes` does not exist on this kind — concurrency is `processes` — and writing it is refused rather
+than ignored.
+
+```toml
+[backends.app]
+kind = "embedded_prefork"
+module = "plugins/php-8.5.13/nts/volucer_php.so"
+expect_version = "8.5.13"
+expect_module_api = 20250925
+processes = 8
+request_timeout = "30s"
+ini = """
+opcache.enable=1
+opcache.validate_timestamps=0
+opcache.jit=tracing
+opcache.jit_buffer_size=64M
+"""
+```
+
+**Cache is per worker and memory-only.** Each worker has its own memory cache; disk pools and a
+shared epoch are refused at startup, because there is no multi-process-safe disk lock yet.
+
 ### `kind = "attach"`
 
 This backend uses the `worker` protocol but connects to a relay in a process you supervise

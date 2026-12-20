@@ -5,9 +5,9 @@ that matches how your application runs: as a persistent Volucer worker, a FastCG
 an HTTP server, or an interpreter loaded into this process. PHP, Python, Ruby, and other
 runtimes can all be served through the appropriate backend.
 
-## The six kinds
+## The seven kinds
 
-Set `kind` in `[backends.<name>]` to choose one of six backend types:
+Set `kind` in `[backends.<name>]` to choose one of seven backend types:
 
 | `kind` | What it is | State between requests | Platforms |
 |---|---|---|---|
@@ -17,6 +17,7 @@ Set `kind` in `[backends.<name>]` to choose one of six backend types:
 | `spawn_cgi` | FastCGI processes volucer starts — `php-cgi`, or any command | Reset by the backend, per request | all — **required on Windows** |
 | `upstream` | An HTTP origin: Node, Go, Python, Ruby | The origin's own business | all |
 | `embedded_language` | An interpreter loaded into the Volucer process itself, through a native module | Reset by the interpreter, per request | all |
+| `embedded_prefork` | An NTS interpreter forked into worker processes that each run the front-end themselves | Reset by the interpreter, per request | Unix |
 
 ## Choosing one
 
@@ -2564,9 +2565,90 @@ count is replacement working. Live below the promise means a replacement failed,
 module's reason.
 
 
-
-
 `kind = "spawn_fpm"` is rejected because this backend is not implemented. Volucer does
 not manage `php-fpm` processes; `php-fpm` already provides pool management, recycling,
 multiple pools, and graceful reloads. Use `external` to connect to an existing
 `php-fpm` service.
+
+## `embedded_prefork`
+
+The Swoole-BASE shape: an **NTS** interpreter is started once in a PHP-free manager, forked into
+worker processes, and each worker serves HTTP through its own inherited interpreter with no
+transport between the front-end and PHP. It is the answer to the one thing `embedded_language`
+cannot give: an NTS engine and process isolation without reintroducing the hop.
+
+```toml
+[backends.app]
+kind = "embedded_prefork"
+module = "plugins/php-8.5/nts/volucer_php.so"
+processes = 8
+request_timeout = "30s"
+ini = '''
+opcache.enable=1
+opcache.validate_timestamps=0
+opcache.jit=tracing
+opcache.jit_buffer_size=64M
+'''
+```
+
+| Key | Meaning |
+|---|---|
+| `module` | The **non-thread-safe** module. Absolute, or relative to this configuration file |
+| `processes` | How many worker processes to fork. Required, and `0` is refused |
+| `ini` | Interpreter lines applied before the engine starts, exactly as for `embedded_language` |
+| `request_timeout` | The budget, handed to the interpreter as its own execution limit |
+| `mode` | `per_request` (default) or `worker`, as for `embedded_language` |
+| `entrypoint` | The worker script. Required by `mode = "worker"`, refused otherwise |
+| `env`, `strip_headers` | As for `embedded_language` |
+| `expect_version`, `expect_module_api` | Checked against the module before the engine starts |
+
+Every other `embedded_language` key applies unchanged; `lanes` does not exist here (concurrency is
+`processes`), and writing it is refused rather than ignored.
+
+### The process tree
+
+```
+volucer serve (prefork)
+└── supervisor: single-threaded, no PHP, no tokio; binds the listeners once,
+                forks the manager, restarts it if it dies, replaces generations on reload
+    └── manager: single-threaded; loads the NTS module, starts the engine once,
+    │            forks `processes` workers, reaps and respawns them
+        ├── worker 1: adopts the inherited engine, own current-thread runtime,
+        │             inherited listening sockets, serves
+        └── worker N
+```
+
+- **Two fork levels, on purpose.** The supervisor never loads PHP, so a bad extension or engine
+  problem cannot take the thing that restarts it down. The manager is the warm template: it boots
+  the engine (and OPcache/JIT, and any preload) once, so a replacement worker is a `fork()` from
+  the warm image rather than a fresh PHP boot, and the workers share those pages copy-on-write.
+- **The manager never serves.** It opens no request, accepts no connection and creates no runtime
+  thread — that is what makes the `fork()` safe.
+- **Each worker adopts the inherited engine** (`vm_adopt_after_fork`) on its main thread and then
+  creates its own current-thread tokio runtime, adopting the sockets the supervisor bound. The
+  request crosses only an in-process wake between the runtime thread and the PHP thread.
+- **The engine must be NTS.** A thread-safe module is refused at load, with that reason: a forked
+  thread-safe child inherits TSRM's thread table and cannot be adopted. This is also the point —
+  NTS extensions are what distribution packages ship.
+
+### Crash isolation and replacement
+
+A worker that dies is reaped by the manager and replaced from the warm image, with a backoff for
+repeated failures; the listener never sees the crash. `SIGTERM` to the supervisor drains workers
+within `shutdown_timeout` and exits after printing `stopped`. `kill -HUP` (or the roll signal)
+loads the configuration, spawns a new manager generation against the same sockets and only then
+stops the old one.
+
+### What it does not do yet
+
+`embedded_prefork` refuses, at startup and by name, what the forked worker cannot carry yet: a
+FastCGI listener, `[server.http3]`, ACME, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]` consumers,
+WebSocket endpoints, and `[reload]` watchers. **Cache pools must be `memory`**, and per-worker:
+there is no disk lock that is multi-process safe and no shared epoch, so each worker has its own
+cache (expect at most `processes` misses on a cold entry). Only one backend may be
+`embedded_prefork` in a configuration, and it cannot be combined with another backend in the same
+configuration yet.
+
+Unlike `embedded_language`, a crash here costs one worker rather than the listener — which is the
+reason to choose this kind over `embedded_language` when extensions are not trustworthy or when
+only NTS ones exist.

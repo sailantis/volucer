@@ -218,7 +218,9 @@ impl Config {
                     // non-empty list by name, so reaching this arm means the configuration was built
                     // by hand rather than loaded — and the honest answer is still "nothing granted"
                     // rather than a grant that could never be used.
-                    BackendConfig::EmbeddedLanguage(_) => return None,
+                    BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => {
+                        return None
+                    }
                 };
                 (!services.is_empty()).then(|| (name.clone(), services.clone()))
             })

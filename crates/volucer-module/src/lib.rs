@@ -38,6 +38,6 @@ pub use abi::{
 pub use discovery::{
     discover, find, matches_version, DiscoveryError, Package, MANIFEST_NAME, SEARCH_PATH_ENV,
 };
-pub use loader::{load, load_expecting, Expected, LoadedModule, ModuleError};
+pub use loader::{load, load_expecting, load_prefork, Expected, LoadedModule, ModuleError};
 pub use manifest::{Capability, Manifest, ManifestError, SUPPORTED_ABI};
 pub use package::{verify, verify_package, Problem, Report, VerifyError};

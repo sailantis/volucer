@@ -44,6 +44,14 @@ has that worker mode too: `mode = "worker"` boots an entrypoint once per lane an
 [`embedded_language`](docs/02-BACKENDS.md#embedded_language) for the full table, the
 measurement method, and the shape that exposed the bug.
 
+**`embedded_prefork` is the same shape with an NTS engine and a process per worker.** A PHP-free
+supervisor binds the listeners, a manager starts the NTS interpreter once and forks `processes`
+workers, and each worker serves HTTP through that inherited interpreter with no transport hop —
+the Swoole-BASE layout. It trades a small amount of startup complexity for what `embedded_language`
+cannot give: a crashed extension takes one worker (replaced by the manager) rather than the
+listener, and the engine is the non-thread-safe build that distribution PHP ships extensions for.
+See [`embedded_prefork`](docs/02-BACKENDS.md#embedded_prefork).
+
 **Worker mode is language-agnostic.** Volucer starts a command, completes a protocol
 handshake, and keeps the process available for requests. The command can be
 `php worker.php`, `python worker.py`, `bundle exec worker.rb`, or any other long-running

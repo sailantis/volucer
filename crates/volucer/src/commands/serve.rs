@@ -25,6 +25,19 @@ pub(crate) fn serve(
     max_connections: Option<usize>,
 ) -> Result<(), ServerError> {
     let config = source.load()?;
+    // A prefork deployment has its own process layout — PHP-free supervisor, warm NTS manager,
+    // forked workers — so it is dispatched before any of the single-process wiring below creates
+    // threads or starts an interpreter.
+    #[cfg(unix)]
+    if commands::prefork::is_prefork(&config) {
+        return commands::prefork::serve(
+            source,
+            config,
+            document_root_flag,
+            front_controller_flag,
+            max_connections,
+        );
+    }
     // **The flag wins, then the file, then the default.** The flag used to carry the default itself,
     // which made `[server] max_connections` unreachable — a flag with a `default_value` is
     // indistinguishable from one the operator typed, so the config could never win.

@@ -101,6 +101,8 @@ use websocket::*;
 pub use body::{body_of, Payload, ResponseBody};
 pub(crate) use cgi::routes_without_a_stat;
 pub use cgi::{to_cgi, to_cgi_routed, to_cgi_routed_streaming, to_cgi_streaming};
+#[cfg(unix)]
+pub(in crate::listener) use connection::adopt_tcp_listener;
 pub(crate) use errors::error_response;
 pub(crate) use front_end::{ConnectionRegistry, FrontEnd};
 pub use reload::{ReloadHandle, ReloadHandles};

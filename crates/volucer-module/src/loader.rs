@@ -87,6 +87,15 @@ pub enum ModuleError {
         module: String,
     },
 
+    #[error(
+        "{module} is thread safe, and embedded_prefork requires a non-thread-safe (NTS) engine: a \
+         forked thread-safe child inherits TSRM's thread table"
+    )]
+    NotNonThreadSafe {
+        /// The module's path.
+        module: String,
+    },
+
     #[error("{module} reports {field} {found:?}, and the configuration expects {expected:?}")]
     Unexpected {
         /// The module's path.
@@ -162,6 +171,17 @@ impl std::fmt::Debug for LoadedModule {
 /// module, speaks another ABI, has no engine, or is not thread safe is refused **before** anything is
 /// started or executed.
 pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
+    let module = load_raw(path)?;
+    if !module.identity().thread_safe {
+        return Err(ModuleError::NotThreadSafe {
+            module: path.display().to_string(),
+        });
+    }
+    Ok(module)
+}
+
+/// Load a module without enforcing thread safety, for the callers that decide the model themselves.
+fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
     let library = load_globally(path).map_err(|source| ModuleError::Open {
         path: path.display().to_string(),
         source,
@@ -216,6 +236,11 @@ pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
             _ => None,
         };
 
+        let adopt_after_fork = library
+            .get::<unsafe extern "C" fn() -> i32>(b"vm_adopt_after_fork\0")
+            .ok()
+            .map(|function| *function);
+
         LanguageModule {
             abi_version: resolve!("vm_abi_version", unsafe extern "C" fn() -> i32),
             identity: resolve!(
@@ -245,6 +270,7 @@ pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
                 unsafe extern "C" fn() -> *const std::ffi::c_char
             ),
             worker,
+            adopt_after_fork,
         }
     };
 
@@ -271,12 +297,6 @@ pub fn load(path: &Path) -> Result<LoadedModule, ModuleError> {
     if !identity.linked {
         return Err(ModuleError::no_engine(path, &identity.language));
     }
-    if !identity.thread_safe {
-        return Err(ModuleError::NotThreadSafe {
-            module: path.display().to_string(),
-        });
-    }
-
     Ok(LoadedModule {
         path: path.to_path_buf(),
         library,
@@ -542,6 +562,31 @@ impl Expected {
 /// Every [`ModuleError`] [`load`] can report, plus [`ModuleError::Unexpected`].
 pub fn load_expecting(path: &Path, expected: &Expected) -> Result<LoadedModule, ModuleError> {
     let module = load(path)?;
+    expected.check(path, module.identity())?;
+    Ok(module)
+}
+
+/// Open a language module for `embedded_prefork`: the single-threaded, fork-per-worker path.
+///
+/// Unlike [`load_expecting`], this accepts a non-thread-safe engine, because each forked worker
+/// owns exactly one interpreter and one thread. A thread-safe module is refused: a forked ZTS
+/// child inherits TSRM's thread table and is not a supported child.
+///
+/// The module must export `vm_adopt_after_fork`; a module that cannot adopt its inherited engine
+/// after `fork()` cannot be used by this mode.
+pub fn load_prefork(path: &Path, expected: &Expected) -> Result<LoadedModule, ModuleError> {
+    let module = load_raw(path)?;
+    if module.identity().thread_safe {
+        return Err(ModuleError::NotNonThreadSafe {
+            module: path.display().to_string(),
+        });
+    }
+    if module.functions().adopt_after_fork.is_none() {
+        return Err(ModuleError::MissingSymbol {
+            module: path.display().to_string(),
+            symbol: "vm_adopt_after_fork",
+        });
+    }
     expected.check(path, module.identity())?;
     Ok(module)
 }

@@ -709,12 +709,17 @@ impl Config {
         let embedded: Vec<&String> = self
             .backends
             .iter()
-            .filter(|(_, backend)| matches!(backend, BackendConfig::EmbeddedLanguage(_)))
+            .filter(|(_, backend)| {
+                matches!(
+                    backend,
+                    BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_)
+                )
+            })
             .map(|(name, _)| name)
             .collect();
         if embedded.len() > 1 {
             return Err(Error::Config(format!(
-                "{} are all `embedded_language` backends, and one process can load only one \
+                "{} are all embedded interpreter backends, and one process can load only one \
                  interpreter: an embedded runtime owns process-global state, so a second one would \
                  have to share it. Merge them onto one backend — a single interpreter already serves \
                  any number of routes, sites and entry points — or move the ones that need their own \

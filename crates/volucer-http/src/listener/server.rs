@@ -406,35 +406,34 @@ impl HttpListener {
         Self::bind_with_resolver_reuse(address, dispatcher, handles, limits, settings, false).await
     }
 
-    /// [`HttpListener::bind_with_resolver`], optionally binding its socket with `SO_REUSEPORT` so
-    /// sibling listeners can share the address — one per single-threaded runtime.
-    ///
-    /// `reuse_port` is only meaningful on unix; on other platforms it is ignored, and the socket is
-    /// bound exactly as `bind_with_resolver` binds it.
-    pub(crate) async fn bind_with_resolver_reuse(
+    /// Adopt an inherited listening socket for a forked prefork worker.
+    #[cfg(unix)]
+    pub fn from_std_listener(
         address: &str,
+        listener: std::net::TcpListener,
         dispatcher: Arc<Dispatcher>,
         handles: ReloadHandles,
         limits: HttpLimits,
         settings: ListenerSettings<'_>,
-        reuse_port: bool,
     ) -> Result<Self> {
-        // The redirect *target* comes from the listener's own settings, so a plaintext listener in
-        // a split :80/:443 deployment can name the `https` port with no TLS of its own — which is
-        // exactly why this is separate from `tls` rather than derived from it.
+        let listener = adopt_tcp_listener(listener)?;
+        Self::from_bound_listener(address, listener, dispatcher, handles, limits, settings)
+    }
+
+    fn from_bound_listener(
+        address: &str,
+        listener: BoundListener,
+        dispatcher: Arc<Dispatcher>,
+        handles: ReloadHandles,
+        limits: HttpLimits,
+        settings: ListenerSettings<'_>,
+    ) -> Result<Self> {
         let requested_https_port = settings.https_port;
         let resolver = handles.tls.clone();
-
-        // The `Alt-Svc` value, rendered once here rather than per response. `None` when this
-        // process serves no HTTP/3, or when this *is* the HTTP/3 listener.
-        //
-        // The `ma=` lifetime comes from `[server.http3].alt_svc_max_age`; the port from the
-        // caller, because only a bound socket knows which port it got.
         let alt_svc = settings.alt_svc_port.and_then(|port| {
             let http3 = settings.tls?.config.server.http3.as_ref()?;
             HeaderValue::from_str(&http3.alt_svc_value(port)).ok()
         });
-
         if resolver.is_some() && settings.tls.is_none() {
             return Err(HttpError::Tls {
                 reason: "a certificate resolver was given to a listener with no TLS settings, so \
@@ -442,21 +441,6 @@ impl HttpListener {
                     .to_string(),
             });
         }
-
-        // The acceptor is built before the port is bound, and its failure is reported as a
-        // configuration error: a certificate that cannot be read must not become a listener.
-        //
-        // The order is the point rather than a detail. Binding first and loading afterwards fails
-        // safely but *late*, and it fails after `serve` has already printed the listener lines —
-        // so an operator on a `:80`/`:443` deployment reads that both ports came up and then reads
-        // an error, and a service manager that restarts on failure takes and releases the port in
-        // a loop, with every client arriving in the window getting nothing. Nothing is bound here
-        // until the certificate table that would serve it is in place.
-        //
-        // The resolver is kept as well as the acceptor, and that pair is not redundant: the
-        // acceptor holds a `ServerConfig` that rustls will not let us rebuild, while the
-        // resolver behind it is what a reload replaces. Keeping only the acceptor would make a
-        // renewed certificate wait for a restart.
         let (acceptor, resolver, accept_plain) = match (settings.tls, resolver) {
             (Some(tls), Some(resolver)) => {
                 let server =
@@ -464,24 +448,12 @@ impl HttpListener {
                         .map_err(|source| HttpError::Tls {
                             reason: source.to_string(),
                         })?;
-                tracing::info!(
-                    named_certificates = resolver.named_certificates(),
-                    alpn = ?server.alpn_protocols.iter()
-                        .map(|p| String::from_utf8_lossy(p).into_owned())
-                        .collect::<Vec<_>>(),
-                    plaintext_accepted = tls.config.server.tls.as_ref()
-                        .is_some_and(|t| t.plain),
-                    "TLS enabled"
-                );
                 (
                     Some(Arc::new(tokio_rustls::TlsAcceptor::from(server))),
                     Some(resolver),
                     tls.config.server.tls.as_ref().is_some_and(|t| t.plain),
                 )
             }
-            // Refused above, so this cannot be reached; kept as an explicit arm rather than an
-            // `unreachable!()` so that removing that check could never become a panic in a
-            // listener.
             (None, Some(_)) => {
                 return Err(HttpError::Tls {
                     reason: "a certificate resolver was given to a listener with no TLS settings"
@@ -489,9 +461,6 @@ impl HttpListener {
                 })
             }
             (None, None) => (None, None, false),
-            // TLS settings with no resolver: the caller wanted TLS and supplied no certificate
-            // table. Building one here would mean reading a file, which is the call that refuses
-            // a certificate that is not there *yet*.
             (Some(_), None) => {
                 return Err(HttpError::Tls {
                     reason: "TLS is configured but no certificate table was supplied; use \
@@ -500,30 +469,11 @@ impl HttpListener {
                 })
             }
         };
-
-        let listener = bind_listener_with(address, reuse_port).await?;
-        // The bound port, which matters when port 0 was requested. The port is needed here rather
-        // than by the caller because only the listener knows what it got, and it is `None` for a
-        // unix socket — which has no port to report and must not be given one to report.
         let port = listener.port();
-
-        // A redirect names the `https` port when there is a separate one, and this listener's own
-        // port when TLS shares it. `requested_https_port.unwrap_or(port)` covers both, because
-        // `bind` sets `https_port` only for the split case — and with TLS on this port, redirecting
-        // cleartext to `https://host:this-port` is a real redirect to a real endpoint, not a loop,
-        // since the client comes back speaking TLS.
-        //
-        // `None` for the whole value on a listener with no port: a unix socket cannot be redirected
-        // to an `https://` endpoint, so the capability is absent rather than false. Every reader
-        // below treats that as "no redirect", which is the truthful answer.
         let local = LocalAddress {
             port,
             https_port: port.map(|port| Some(requested_https_port.unwrap_or(port))),
         };
-
-        // Which sites redirect is the *site table's* answer, so the report is derived from the
-        // same table the request path reads rather than from a listener flag. A listener only
-        // knows whether it can redirect at all: it must be able to receive cleartext.
         let table = handles.shared.sites();
         let redirecting: Vec<&str> = std::iter::once(table.default_site())
             .chain(table.named().values())
@@ -537,20 +487,6 @@ impl HttpListener {
                 "cleartext requests will be answered with a 301 to https for these sites"
             );
         }
-
-        // This listener's maps, built once here from a snapshot of the shared table. `port` is the
-        // bound port, which a reload cannot change — the socket is already listening on it.
-        //
-        // The snapshot is built from the shared handle's table, and the holder is *registered*, so
-        // a reload reaches this listener as well as every other one. Registering is the step that
-        // makes a reload reach a listener at all: a snapshot-holder nobody registered is a
-        // front-end the process's own reload path cannot see, which is how a reload comes to take
-        // effect on one protocol and not another.
-        // The grants a listener starts with, in order of what the caller actually said: the handles'
-        // own value when it was set, and otherwise the dispatcher's — which is the configuration the
-        // deployment was built from. The fallback matters because a listener built round a dispatcher
-        // (every test, and the shorthand binders) must not silently serve nothing, which is
-        // indistinguishable from a backend whose `grpc_services` is empty.
         let grpc_grants = if handles.grpc_grants.is_empty() {
             dispatcher.grpc_grants()
         } else {
@@ -563,8 +499,6 @@ impl HttpListener {
             handles.error_pages.clone(),
             handles.sendfile.clone(),
         );
-        // **The cache, when this deployment configured one.** Both halves move together, so a listener either has a
-        // policy and the stores it names or has neither — the same reason `with_cache` takes a pair.
         if let Some((cache, pools)) = &handles.cache {
             state = state.with_cache(
                 cache.clone(),
@@ -576,12 +510,7 @@ impl HttpListener {
         handles
             .registry
             .register(RegisteredFrontEnd::new(Arc::clone(&state), local.port));
-
-        // The drain budget is a *socket* decision, like the ports above: it belongs to the
-        // listener an operator stopped rather than to any site it serves, so it travels on the
-        // settings rather than on the site table a reload replaces.
         let shutdown_timeout = settings.shutdown_timeout;
-
         Ok(HttpListener {
             address: address.to_string(),
             listener,
@@ -602,6 +531,23 @@ impl HttpListener {
             tls: acceptor,
             accept_plain,
         })
+    }
+
+    /// [`HttpListener::bind_with_resolver`], optionally binding its socket with `SO_REUSEPORT` so
+    /// sibling listeners can share the address — one per single-threaded runtime.
+    ///
+    /// `reuse_port` is only meaningful on unix; on other platforms it is ignored, and the socket is
+    /// bound exactly as `bind_with_resolver` binds it.
+    pub(crate) async fn bind_with_resolver_reuse(
+        address: &str,
+        dispatcher: Arc<Dispatcher>,
+        handles: ReloadHandles,
+        limits: HttpLimits,
+        settings: ListenerSettings<'_>,
+        reuse_port: bool,
+    ) -> Result<Self> {
+        let listener = bind_listener_with(address, reuse_port).await?;
+        Self::from_bound_listener(address, listener, dispatcher, handles, limits, settings)
     }
 
     /// A second listener socket for the same front-end, for another single-threaded runtime.

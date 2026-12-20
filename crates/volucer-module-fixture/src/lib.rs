@@ -415,6 +415,34 @@ pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     }
 }
 
+/// Adopt an engine inherited through `fork()`.
+///
+/// The fixture has no interpreter, so adoption is only the bookkeeping a real module has to do:
+/// record that this process is now the engine's owner. `VOLUCER_FIXTURE_NO_ADOPT=1` reports no
+/// engine, which is how a test proves the host needs the symbol and reports its failure.
+///
+/// # Safety
+///
+/// Part of the C ABI; called by the loader with no arguments.
+#[no_mangle]
+pub extern "C" fn vm_adopt_after_fork() -> c_int {
+    if env_flag("VOLUCER_FIXTURE_NO_ADOPT") {
+        set_last_error("vm_adopt_after_fork: no engine to adopt");
+        return VM_ERR_NOT_STARTED;
+    }
+    if let Ok(mut guard) = ENGINE.lock() {
+        if let Some(engine) = guard.as_mut() {
+            engine.owner = std::thread::current().id();
+            engine.attached.clear();
+            return VM_OK;
+        }
+        set_last_error("vm_adopt_after_fork: no engine is running");
+        return VM_ERR_NOT_STARTED;
+    }
+    set_last_error("vm_adopt_after_fork: the engine lock is poisoned");
+    VM_ERR_START_FAILED
+}
+
 /// A name/value pair, identical to `vm_pair`.
 #[repr(C)]
 #[derive(Clone, Copy)]

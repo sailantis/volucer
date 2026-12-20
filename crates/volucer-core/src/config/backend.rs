@@ -68,6 +68,11 @@ pub enum BackendConfig {
     /// segfaults takes the listener with it, exactly as it would with `mod_php`. An interpreter
     /// bailout, `exit()` or a timeout is still contained and arrives as a response.
     EmbeddedLanguage(EmbeddedLanguageConfig),
+    /// An NTS interpreter in each forked worker process: the Swoole-BASE-shaped embedded backend.
+    ///
+    /// One engine per process, started once in a manager/preloader and adopted by each forked
+    /// worker, so requests still cross no transport hop. The front-end runs inside each worker.
+    EmbeddedPrefork(EmbeddedPreforkConfig),
 }
 
 /// Whether a backend resets state between requests in the application's own runtime.
@@ -130,6 +135,9 @@ impl BackendConfig {
             BackendConfig::EmbeddedLanguage(embedded) => {
                 embedded.env = server.env_for(&embedded.env);
             }
+            BackendConfig::EmbeddedPrefork(embedded) => {
+                embedded.env = server.env_for(&embedded.env);
+            }
             BackendConfig::Attach(_) | BackendConfig::External(_) => {}
         }
         merged
@@ -143,6 +151,7 @@ impl BackendConfig {
             BackendConfig::SpawnCgi(_) => "spawn_cgi",
             BackendConfig::Upstream(_) => "upstream",
             BackendConfig::EmbeddedLanguage(_) => "embedded_language",
+            BackendConfig::EmbeddedPrefork(_) => "embedded_prefork",
         }
     }
 
@@ -168,6 +177,13 @@ impl BackendConfig {
             // could say about it.
             BackendConfig::EmbeddedLanguage(config) => {
                 if config.mode.is_application_scoped() {
+                    RequestScope::ApplicationScoped
+                } else {
+                    RequestScope::PerRequest
+                }
+            }
+            BackendConfig::EmbeddedPrefork(config) => {
+                if config.is_application_scoped() {
                     RequestScope::ApplicationScoped
                 } else {
                     RequestScope::PerRequest
@@ -220,6 +236,7 @@ impl BackendConfig {
                     "`lanes` interpreter threads"
                 }
             }
+            BackendConfig::EmbeddedPrefork(_) => "`processes` worker processes",
         }
     }
 
@@ -240,6 +257,7 @@ impl BackendConfig {
                 // bearing on it. The path is resolved *before* the call, so a route that skipped the
                 // stat would hand the module a path nothing had checked.
                 | BackendConfig::EmbeddedLanguage(_)
+                | BackendConfig::EmbeddedPrefork(_)
         )
     }
 
@@ -261,6 +279,7 @@ impl BackendConfig {
             BackendConfig::Attach(a) => a.request_timeout,
             BackendConfig::Upstream(u) => u.request_timeout,
             BackendConfig::EmbeddedLanguage(e) => Some(e.request_timeout),
+            BackendConfig::EmbeddedPrefork(e) => Some(e.request_timeout),
         }
     }
 
@@ -327,6 +346,7 @@ impl BackendConfig {
             BackendConfig::SpawnCgi(c) => &c.strip_headers,
             BackendConfig::Upstream(u) => &u.strip_headers,
             BackendConfig::EmbeddedLanguage(e) => &e.strip_headers,
+            BackendConfig::EmbeddedPrefork(e) => &e.strip_headers,
         }
     }
 }

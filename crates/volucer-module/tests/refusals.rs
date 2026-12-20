@@ -107,6 +107,39 @@ fn every_refusal_a_module_can_make_is_reported_as_that_refusal() {
             matches!(err, ModuleError::NotThreadSafe { .. }),
             "expected a thread-safety refusal, got {err:?}"
         );
+        // The same module is exactly what `embedded_prefork` wants: a non-thread-safe engine is
+        // admissible there, through its own loader, and only through it.
+        let prefork = volucer_module::load_prefork(
+            &path,
+            &volucer_module::Expected {
+                language: None,
+                version: None,
+                module_api: None,
+            },
+        );
+        assert!(
+            prefork.is_ok(),
+            "a non-thread-safe module must load through load_prefork, got {:?}",
+            prefork.err()
+        );
+    }
+
+    // 3b. The mirror image: a thread-safe module is refused by the prefork loader, because a forked
+    //     ZTS child inherits a thread table describing the parent's threads.
+    {
+        let err = volucer_module::load_prefork(
+            &path,
+            &volucer_module::Expected {
+                language: None,
+                version: None,
+                module_api: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ModuleError::NotNonThreadSafe { .. }),
+            "expected a thread-safety refusal for the prefork loader, got {err:?}"
+        );
     }
 
     // 4. A module that is healthy but not the one the configuration asked for. Each expectation is

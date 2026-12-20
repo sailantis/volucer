@@ -1320,10 +1320,16 @@ fn version() {
         "  php floor:        {}",
         volucer_server::MINIMUM_PHP_VERSION
     );
-    // All five `kind` values, in the order `BackendConfig` declares them. `attach` belongs
-    // here even though it is the least-used: it is a shape the configuration accepts, and a
-    // capability list that omits one is a list an operator cannot check a config against.
-    println!("  backends:         worker, attach, external fpm, spawn_cgi, upstream");
+    // Every `kind` value, in the order `BackendConfig` declares them. `attach` belongs here even
+    // though it is the least-used: it is a shape the configuration accepts, and a capability list
+    // that omits one is a list an operator cannot check a config against.
+    //
+    // `embedded_prefork` is Unix-only because it forks, and the configuration refuses it
+    // elsewhere — so the banner must not claim it on a platform that cannot serve it.
+    let prefork = if cfg!(unix) { ", embedded_prefork" } else { "" };
+    println!(
+        "  backends:         worker, attach, external fpm, spawn_cgi, upstream, embedded_language{prefork}"
+    );
     // ACME is advertised only as *available*, because whether it is in use is a property of the
     // configuration rather than of the build — `volucer check` is where a deployment's own answer
     // is printed. Saying "TLS-ALPN-01" rather than "ACME" matters: it is the one challenge this
