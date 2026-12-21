@@ -9,6 +9,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **Routing and upstream translation allocate fewer values per request.** The route backend name is
+  borrowed instead of cloned, IPv4 peer addresses are rendered without a formatter, and header maps are
+  filtered in place with `http` 1.6 `retain`.
+
+- **Prefork workers each accept through their own `SO_REUSEPORT` socket on Linux**, so the kernel spreads
+  connections across workers instead of all of them pulling from one queue (per-worker request share went
+  from 34k–321k to 106k–166k, p99 on `/items-fast` from 18 ms to 13 ms); elsewhere one listening socket is
+  still bound once and inherited. The embedded response path no longer parses its own rendered CGI block
+  back, and `Handoff::build` packs every request string into one arena, one allocation instead of seven.
+
 - **The awaited request path no longer clones request metadata it already owns.** `prepare` borrows the request's header map, method, path and `Host` from `parts` on the awaited dispatch path (the clone is kept only for the `spawn_blocking` path and the upstream branch's `PathAndQuery`), the static file decision borrows its path, host and `Accept-Encoding` instead of copying three `String`s, the `X-Sendfile` check scans the header block once without allocating a `ParsedHeaders` vector, `from_cgi` locates the header block once instead of twice and writes `Content-Length` from the integer, and the call plane's endpoint and token are borrowed by `rpc_params_ref` instead of cloned into two `String`s per request. No behaviour changes; these are the per-request allocations the `upstream` and `attach` profiles put in the front-end's own `volucer_http` bucket.
 
 - **On Unix TCP listeners the HTTP front-end runs one single-threaded runtime per thread, each accepting on its own `SO_REUSEPORT` socket.** The client task and its pooled upstream connection task live on the same thread, so the cross-thread futex wake per request is gone, and the front-end shares one `FrontEnd` (stats, connection registry, shutdown, reload state) across the sockets exactly as before. Non-Unix platforms, unix-socket listeners and a single thread keep the multi-threaded runtime. A cached once-a-second `Date` header and a cached-clock, lazy-sleep `hyper::rt::Timer` take the per-request and per-poll clock reads off the header-read timeout and upstream pool timer, and a handful of per-request allocations and formatting work were removed. At `c=128` against the same 12-worker origin, the upstream arm rose from ~95k rps to ~140–145k (best noisy-VM run 169–173k), against nginx's ~146k on the same origin.
@@ -47,6 +57,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **The `embedded_prefork` backend: an NTS interpreter started once in a PHP-free manager, forked into
+  worker processes that each run the HTTP front-end in the same process.** The Swoole-BASE layout without
+  the transport hop `embedded_language` removes. The supervisor loads no PHP, binds the TCP listeners once,
+  forks a manager, respawns it with backoff and replaces generations on reload; the manager starts the
+  engine once, forks `processes` workers and respawns any that die; each worker adopts the inherited engine
+  (`vm_adopt_after_fork`) and serves over the inherited sockets in its own current-thread runtime. Unix-only
+  and requires a non-thread-safe module; `processes` is required and `lanes` refused. FastCGI, HTTP/3, ACME,
+  status, kv/lock/rpc, job consumers, WebSockets and reload watchers are refused at startup, and cache pools
+  must be memory with a local epoch because each worker has its own.
+
 - **A cache purge can reach every instance, not only the one that answered.** `[server.cache.purge] epoch = "shared"`
   makes the invalidation counter one key in the pool's Redis, so a purge in one process is seen by the others within
   `epoch_refresh` (default `"1s"`). **Entries stay in memory** — this shares the counter, not the cache — so a hit
@@ -64,6 +84,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   zero-loss roll left pre-deploy pages served until `max_ttl`, which with the default is a year.
 
 ### Fixed
+
+- **A freshly started server no longer stalls when the descriptor table grows under a load burst.**
+  A multi-threaded process crossing the initial 64-entry fd table grows it with `synchronize_rcu()`, and
+  the accept that needed the descriptor waited out a full grace period (p99 78–244 ms in 8 of 8
+  fresh-server rounds on `/items-fast` at `c=384` with 8 prefork workers). `volucer-server::fdtable::widen()`
+  raises the table with `F_DUPFD` to `next_power_of_two(max_connections + 64)`, clamped to the soft
+  `RLIMIT_NOFILE`, while the process is still single-threaded — from `serve()` and from the
+  `embedded_prefork` worker right after the fork, since a forked child's table is sized from open
+  descriptors. With the table widened first the same tail is 11–18 ms in 8 of 8 rounds.
 
 - **`epoch = "shared"` could not start a server at all.** `serve` dialled the shared epoch with
   `futures::executor::block_on`, and an `EpochReader` owns a `redis::aio::ConnectionManager` whose connect calls
@@ -546,6 +575,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The queue is also **bounded** now (4 queued jobs per lane, at least 256), so memory is a function of
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
+
+## [0.10.0-rc.3] - 2026-12-21
+
+Third release candidate for 0.10.0. It adds the `embedded_prefork` backend, the `fdtable` widening
+fix for the first-burst accept stall, the per-worker `SO_REUSEPORT` accept queue on Linux, the
+allocation cuts in routing and on the awaited request path, and `threading` verification on
+package manifests plus `volucer-module::probe_raw` for inspecting NTS packages.
+
+- **`embedded_prefork` backend** for an NTS interpreter forked into worker processes that each run the
+  HTTP front-end themselves; requires a non-thread-safe module and refuses the features a forked worker
+  cannot carry.
+- **The fd table is widened before threads exist**, removing the `synchronize_rcu()` stall on the first
+  load burst (p99 78–244 ms → 11–18 ms at `c=384`).
+- **Prefork workers bind their own `SO_REUSEPORT` sockets on Linux** and the embedded response path
+  packs request strings into one arena; together with the plugin's borrowed worker path bare `/echo`
+  on `embedded_prefork` went from 255k to 320k rps.
+- **`threading` on a package manifest is compared against the module rather than trusted**, reporting
+  `Problem::ThreadingMismatch`; `probe_raw` reports an NTS module's identity without refusing it, which
+  is what `verify` uses so NTS packages can be checked too.
+- **Routing and upstream translation, and the awaited request path, clone less per request.**
 
 ## [0.10.0-rc.2] - 2026-12-18
 
@@ -1171,7 +1220,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.2...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.3...HEAD
+[0.10.0-rc.3]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.2...v0.10.0-rc.3
 [0.10.0-rc.2]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.1...v0.10.0-rc.2
 [0.10.0-rc.1]: https://github.com/sailantis/volucer/compare/v0.9.0...v0.10.0-rc.1
 [0.9.0]: https://github.com/sailantis/volucer/compare/v0.8.0...v0.9.0
