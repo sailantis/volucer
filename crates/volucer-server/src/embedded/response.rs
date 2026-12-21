@@ -12,25 +12,29 @@
 //! lets the server choose the status depends on that rule. A module path that skipped it would deliver a
 //! `200` with a `Location` header, which no client follows.
 //!
-//! So the module's answer is rendered into the CGI shape and then parsed by the same function every
-//! other backend's answer goes through. The cost is one format into a buffer and one parse of it, on a
-//! path whose whole purpose is to avoid a syscall — and correctness on a redirect is worth more than the
-//! bytes it costs.
+//! So the module's answer is rendered into the CGI shape — and the buffer is handed to the front-end as
+//! it stands, for the same parser every other backend's answer goes through. The rules apply once, in
+//! the one place they live.
 //!
 //! # What is *not* round-tripped
 //!
-//! The module's own `status` field is used to *write* the `Status:` line, and the parse then reads it
-//! back. That is deliberate rather than wasteful: a module that reported `418` and emitted no `Status:`
-//! would otherwise be silently answered `200` by the rule above, because the parse cannot tell "the
-//! interpreter said 418" from "the interpreter said nothing".
+//! Only rendering happened here, never parsing. The `Status:` line is written from the module's own
+//! `status` field, which is what makes the front-end's parse read it back: a module that reported `418`
+//! and emitted no `Status:` would otherwise be silently answered `200` by the rule above, because the
+//! parse cannot tell "the interpreter said 418" from "the interpreter said nothing". Splitting the
+//! rendered buffer into a head and a body here only to reassemble it was a copy per response and a
+//! second scan of its header block; see [`finish`].
 
-use volucer_fcgi::{parse_response, EndRequest, Response};
-use volucer_module::abi::{self, ResponseView};
+#[cfg(test)]
+use volucer_fcgi::parse_response;
+use volucer_fcgi::{EndRequest, Response};
+use volucer_module::abi::{self, AbiWorkerPair, ResponseView};
 
-/// Render one module response into the bytes the FastCGI path produces, then parse them.
+/// Render one module response into the bytes the FastCGI path produces.
 ///
 /// The returned `Response` is the same type every other backend returns, which is what lets the
-/// dispatcher, the relay policy and both front-ends treat this backend as an ordinary one.
+/// dispatcher, the relay policy and both front-ends treat this backend as an ordinary one, and its
+/// `stdout` is what the front-end's parser reads.
 #[must_use]
 pub fn render(view: &ResponseView) -> Response {
     let mut stdout = Vec::with_capacity(view.body.len() + 64 * (view.headers.len() + 1));
@@ -72,16 +76,56 @@ pub fn render(view: &ResponseView) -> Response {
 /// to declare, because the module reports that through its return value instead.
 #[must_use]
 pub fn render_parts(status: u16, headers: &[(String, String)], body: &[u8]) -> Response {
-    let mut stdout = Vec::with_capacity(body.len() + 64 * (headers.len() + 1));
+    render_borrowed(
+        status,
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        body,
+    )
+}
+
+/// [`render_parts`] over borrowed names and values, which is what the worker callback has.
+///
+/// A worker's headers arrive as one `(ptr, len)` pair each; turning them into `(String, String)` first
+/// was two allocations and two copies per header, for strings that are rendered into the response buffer
+/// and then dropped. The pair array outlives the callback, so rendering reads it directly.
+#[must_use]
+pub fn render_borrowed<'a>(
+    status: u16,
+    headers: impl IntoIterator<Item = (impl AsRef<str> + 'a, impl AsRef<str> + 'a)>,
+    body: &[u8],
+) -> Response {
+    let headers = headers.into_iter();
+    let mut stdout = Vec::with_capacity(body.len() + 64 * (headers.size_hint().0 + 1));
     stdout.extend_from_slice(b"Status: ");
     write_status(&mut stdout, i32::from(status));
     stdout.extend_from_slice(b"\r\n");
     for (name, value) in headers {
-        write_header(&mut stdout, name, value);
+        write_header(&mut stdout, name.as_ref(), value.as_ref());
     }
     stdout.extend_from_slice(b"\r\n");
     stdout.extend_from_slice(body);
     finish(stdout, abi::OUTCOME_OK)
+}
+
+/// Render the borrowed ABI pair array directly, without a per-header `String`.
+#[must_use]
+pub fn render_abi(status: u16, headers: &[AbiWorkerPair], body: &[u8]) -> Response {
+    render_borrowed(
+        status,
+        headers.iter().map(|pair| {
+            // SAFETY: the module promises each pair is valid for the duration of the callback that
+            // owns `headers`, which is the caller's whole scope.
+            unsafe {
+                (
+                    super::text(pair.name, pair.name_len),
+                    super::text(pair.value, pair.value_len),
+                )
+            }
+        }),
+        body,
+    )
 }
 
 /// Append one header, dropping the ones that cannot be rendered.
@@ -105,27 +149,13 @@ fn write_header(stdout: &mut Vec<u8>, name: &str, value: &str) {
     stdout.extend_from_slice(b"\r\n");
 }
 
-/// Parse the rendered block back into the `Response` every other backend returns.
+/// Finish the rendered block as the `Response` every other backend returns.
+///
+/// The buffer is **moved**, not parsed and copied: [`Response::stdout`] is a `Status:` header block, a
+/// blank line and a body, which is exactly what was just rendered. Splitting it here only to reassemble
+/// it — the shape this function used to have — cost a full copy of every response and a second scan of
+/// its header block, to produce the same bytes.
 fn finish(stdout: Vec<u8>, outcome: i32) -> Response {
-    let (status, headers, body) = parse_response(&stdout);
-
-    // The body is copied out because `stdout` is a local. It is the one copy on this path, and it exists
-    // because `Response::stdout` is a single buffer that the relay path slices; splitting it into a head
-    // and a body would need a type every other backend does not produce.
-    let head_len = stdout.len() - body.len();
-    let mut response = Response {
-        stdout: stdout[..head_len].to_vec(),
-        ..Response::default()
-    };
-    response.stdout.extend_from_slice(body);
-    // The parse above ran on the whole buffer, so the status and the headers are the interpreter's. A
-    // module that reported a status and emitted nothing parseable still gets that status, because the
-    // `Status:` line written above is the first line of the block.
-    debug_assert!(
-        outcome != abi::OUTCOME_OK || status != 0,
-        "a completed response must parse to a status"
-    );
-    let _ = headers;
     let mut end = EndRequest::complete();
     end.app_status = match outcome {
         abi::OUTCOME_OK => 0,
@@ -134,8 +164,11 @@ fn finish(stdout: Vec<u8>, outcome: i32) -> Response {
         abi::OUTCOME_TIMEOUT => 3,
         other => u32::try_from(other).unwrap_or(0),
     };
-    response.end = Some(end);
-    response
+    Response {
+        stdout,
+        end: Some(end),
+        ..Response::default()
+    }
 }
 
 /// Write a status code and its reason phrase.

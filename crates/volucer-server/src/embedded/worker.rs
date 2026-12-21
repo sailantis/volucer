@@ -57,26 +57,25 @@ use super::{lock, params, response, Completion, Job, Shared};
 /// answer through another, with the script running in between — so the pointers it was given must stay
 /// valid across both.
 ///
-/// Every `CString` here is kept because the ABI's pointers point into them, and the pair arrays are kept
-/// because the request's `server`/`headers` pointers point into *those*. Dropping this struct is what ends
-/// the request's visibility to PHP, which is why it is released at the start of the next iteration rather
+/// **Every string this request lends lives in one arena** — a single `Vec<u8>` of NUL-terminated parts —
+/// and the pair arrays point into it. One allocation for the whole request, where a `CString` per scalar
+/// field plus two arenas plus two span lists was seven allocations. Dropping this struct is what ends the
+/// request's visibility to PHP, which is why it is released at the start of the next iteration rather
 /// than when the answer is sent: a shutdown function running after `send_response` may still read the body.
 struct Handoff {
-    method: CString,
-    uri: CString,
-    path: CString,
-    query: CString,
-    content_type: Option<CString>,
-    cookie: Option<CString>,
+    /// Every NUL-terminated string the request lends the module, in the order the scalars were pushed and
+    /// then each pair as `name\0value\0`. Its base address is fixed once `build` returns: nothing resizes
+    /// it afterwards.
+    arena: Vec<u8>,
+    /// `(offset, len)` of each scalar field inside [`Handoff::arena`]. `None` is an absent field, which
+    /// the ABI spells as a NULL pointer.
+    method: (usize, usize),
+    uri: (usize, usize),
+    path: (usize, usize),
+    query: (usize, usize),
+    content_type: Option<(usize, usize)>,
+    cookie: Option<(usize, usize)>,
     body: Vec<u8>,
-    /// Every server entry as `name\0value\0`, and every header the same way.
-    ///
-    /// One buffer per list rather than a `CString` per name and per value: the module reads each part by
-    /// its explicit length, but it also passes the name and value to an interpreter that reads them as C
-    /// strings, so the terminators have to be there. Interleaving them costs one allocation per list
-    /// instead of two per entry.
-    server_arena: Vec<u8>,
-    header_arena: Vec<u8>,
     server: Vec<AbiWorkerPair>,
     headers: Vec<AbiWorkerPair>,
     /// Where the answer goes. Taken by `send_response`, which is what makes a second answer impossible
@@ -90,13 +89,19 @@ impl std::fmt::Debug for Handoff {
         // Summarised: an unbounded `Debug` over a 30 MiB upload is how a log line becomes an outage, and
         // the pointers are opaque anyway.
         f.debug_struct("Handoff")
-            .field("method", &self.method)
-            .field("path", &self.path)
+            .field("arena_len", &self.arena.len())
             .field("body_len", &self.body.len())
             .field("server", &self.server.len())
             .field("headers", &self.headers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// A resolved pair that still holds offsets into the arena, so the pointers can be fixed up after the
+/// arena is in its final place.
+struct PairSpan {
+    name: (usize, usize),
+    value: (usize, usize),
 }
 
 impl Handoff {
@@ -109,31 +114,6 @@ impl Handoff {
         let request = &request;
         let (uri, query) = params::uri_and_query(request);
         let path = uri.split('?').next().unwrap_or(uri);
-        let (server, dropped) = params::pairs(&request.params);
-        if !dropped.is_empty() {
-            // Counted once per request rather than logged per entry: a deployment that sends one non-UTF-8
-            // header sends it on every request, and a line per entry is how a log becomes useless.
-            tracing::debug!(
-                backend = %name,
-                lost = dropped.total(),
-                "some CGI entries could not cross into the interpreter"
-            );
-        }
-
-        // The headers, taken from the `HTTP_` entries the front-end translated. That is the only form this
-        // backend has — it never sees a raw header block — and a worker adapter wants them as headers
-        // rather than reconstructing them from `$_SERVER`, which loses the original spelling.
-        let headers: Vec<(&str, &str)> = request
-            .params
-            .iter()
-            .filter_map(|(name, value)| {
-                let rest = name.strip_prefix(b"HTTP_")?;
-                Some((
-                    std::str::from_utf8(rest).ok()?,
-                    std::str::from_utf8(value).ok()?,
-                ))
-            })
-            .collect();
 
         let bad = |field: &str| ServerError::Misconfigured {
             backend: name.to_string(),
@@ -141,93 +121,157 @@ impl Handoff {
                 "the request's {field} contains a NUL and cannot cross into the interpreter"
             ),
         };
-        let to_c = |field: &str, value: &str| CString::new(value).map_err(|_| bad(field));
-
-        let method = to_c(
+        fn field<'a>(
+            bad: &dyn Fn(&str) -> ServerError,
+            name: &str,
+            value: &'a str,
+        ) -> Result<&'a str, ServerError> {
+            if value.contains('\0') {
+                Err(bad(name))
+            } else {
+                Ok(value)
+            }
+        }
+        let method = field(
+            &bad,
             "method",
             params::value(request, "REQUEST_METHOD").unwrap_or("GET"),
         )?;
-        let uri_c = to_c("uri", uri)?;
-        let path_c = to_c("path", path)?;
-        let query_c = to_c("query", query)?;
-        let content_type = match params::content_type(request) {
-            Some(value) => Some(to_c("content_type", value)?),
-            None => None,
-        };
-        let cookie = match params::cookie(request) {
-            Some(value) => Some(to_c("cookie", value)?),
-            None => None,
-        };
+        let uri = field(&bad, "uri", uri)?;
+        let path = field(&bad, "path", path)?;
+        let query = field(&bad, "query", query)?;
+        let content_type = params::content_type(request)
+            .map(|value| field(&bad, "content_type", value))
+            .transpose()?;
+        let cookie = params::cookie(request)
+            .map(|value| field(&bad, "cookie", value))
+            .transpose()?;
 
-        // Both lists go into one arena each, with a NUL after every part. The pair offsets are resolved
-        // after the arenas are in the struct, because a `Vec` that is still being constructed is free to
-        // move.
-        let mut server_arena = Vec::with_capacity(arena_bytes(&server));
-        let mut server_spans = Vec::with_capacity(server.len());
-        for (entry_name, entry_value) in &server {
-            if entry_name.contains('\0') || entry_value.contains('\0') {
-                return Err(bad("server"));
+        // One pass over the environment: the scalars go into the arena first, then the pair lists. The
+        // entries are validated the way `params::pairs` validates them — a name or value that is not
+        // UTF-8, a name that is empty, or either containing a NUL is counted as dropped — so the loss
+        // is reported once per request rather than silently.
+        let mut arena = Vec::with_capacity(
+            method.len()
+                + uri.len()
+                + path.len()
+                + query.len()
+                + content_type.map_or(0, |v| v.len() + 1)
+                + cookie.map_or(0, |v| v.len() + 1)
+                + 6
+                + request
+                    .params
+                    .iter()
+                    .map(|(name, value)| name.len() + value.len() + 2)
+                    .sum::<usize>(),
+        );
+        let push = |arena: &mut Vec<u8>, part: &str| {
+            let at = arena.len();
+            arena.extend_from_slice(part.as_bytes());
+            arena.push(0);
+            (at, part.len())
+        };
+        let method = push(&mut arena, method);
+        let uri = push(&mut arena, uri);
+        let path = push(&mut arena, path);
+        let query = push(&mut arena, query);
+        let content_type = content_type.map(|value| push(&mut arena, value));
+        let cookie = cookie.map(|value| push(&mut arena, value));
+
+        let mut dropped = params::Dropped::default();
+        let mut server: Vec<PairSpan> = Vec::with_capacity(request.params.len());
+        let mut headers: Vec<PairSpan> = Vec::with_capacity(request.params.len());
+        for (name, value) in &request.params {
+            let (Ok(name), Ok(value)) = (std::str::from_utf8(name), std::str::from_utf8(value))
+            else {
+                dropped.unusable += 1;
+                continue;
+            };
+            if name.is_empty() {
+                dropped.unusable += 1;
+                continue;
             }
-            server_spans.push(push_part(&mut server_arena, entry_name));
-            server_spans.push(push_part(&mut server_arena, entry_value));
+            if name.contains('\0') || value.contains('\0') {
+                dropped.nul += 1;
+                continue;
+            }
+            // The `HTTP_` entries are the worker's headers: the only form this backend has of them. The
+            // prefix is stripped because a worker adapter wants headers rather than `$_SERVER` names.
+            let (list, name) = match name.strip_prefix("HTTP_") {
+                Some(rest) => (&mut headers, rest),
+                None => (&mut server, name),
+            };
+            list.push(PairSpan {
+                name: push(&mut arena, name),
+                value: push(&mut arena, value),
+            });
         }
-        let mut header_arena = Vec::with_capacity(arena_bytes(&headers));
-        let mut header_spans = Vec::with_capacity(headers.len());
-        for (header_name, header_value) in &headers {
-            if header_name.contains('\0') || header_value.contains('\0') {
-                return Err(bad("header"));
-            }
-            header_spans.push(push_part(&mut header_arena, header_name));
-            header_spans.push(push_part(&mut header_arena, header_value));
+        if !dropped.is_empty() {
+            tracing::debug!(
+                backend = %name,
+                lost = dropped.total(),
+                "some CGI entries could not cross into the interpreter"
+            );
         }
 
-        let mut handoff = Self {
+        // The arena is now at its final length and is never resized again, so its base address is fixed
+        // and the pair pointers can be resolved against it.
+        let base = arena.as_ptr();
+        let resolve = |pairs: &[PairSpan]| -> Vec<AbiWorkerPair> {
+            pairs
+                .iter()
+                .map(|pair| {
+                    // SAFETY: each offset was recorded while filling `arena`; the arena is owned by the
+                    // struct this is building and does not reallocate afterwards.
+                    AbiWorkerPair {
+                        name: unsafe { base.add(pair.name.0) }.cast(),
+                        name_len: pair.name.1,
+                        value: unsafe { base.add(pair.value.0) }.cast(),
+                        value_len: pair.value.1,
+                    }
+                })
+                .collect()
+        };
+        let server = resolve(&server);
+        let headers = resolve(&headers);
+
+        Ok(Self {
+            arena,
             method,
-            uri: uri_c,
-            path: path_c,
-            query: query_c,
+            uri,
+            path,
+            query,
             content_type,
             cookie,
             body,
-            server: Vec::with_capacity(server.len()),
-            headers: Vec::with_capacity(headers.len()),
-            server_arena,
-            header_arena,
+            server,
+            headers,
             reply: Mutex::new(Some(reply)),
-        };
-        // Now that both arenas have stable addresses, point the pairs into them. Nothing may resize them
-        // afterwards, and nothing does: they are only ever read from here on.
-        //
-        // SAFETY: both span lists were produced by `push_part` against the arena in `handoff`, which is
-        // now in its final place and is never resized.
-        unsafe {
-            handoff.server = resolve_pairs(handoff.server_arena.as_ptr(), &server_spans);
-            handoff.headers = resolve_pairs(handoff.header_arena.as_ptr(), &header_spans);
-        }
-        Ok(handoff)
+        })
     }
 
     /// The borrowed view the module reads.
     fn view(&self) -> AbiWorkerRequest {
+        let base = self.arena.as_ptr();
+        // SAFETY: every recorded span lies inside `arena`, which is never resized after `build`.
+        let at = |(offset, _len): (usize, usize)| unsafe { base.add(offset) };
         AbiWorkerRequest {
-            method: self.method.as_ptr(),
-            method_len: self.method.as_bytes().len(),
-            uri: self.uri.as_ptr(),
-            uri_len: self.uri.as_bytes().len(),
-            path: self.path.as_ptr(),
-            path_len: self.path.as_bytes().len(),
-            query: self.query.as_ptr(),
-            query_len: self.query.as_bytes().len(),
+            method: at(self.method).cast(),
+            method_len: self.method.1,
+            uri: at(self.uri).cast(),
+            uri_len: self.uri.1,
+            path: at(self.path).cast(),
+            path_len: self.path.1,
+            query: at(self.query).cast(),
+            query_len: self.query.1,
             content_type: self
                 .content_type
-                .as_ref()
-                .map_or(std::ptr::null(), |value| value.as_ptr()),
-            content_type_len: self.content_type.as_ref().map_or(0, |v| v.as_bytes().len()),
+                .map_or(std::ptr::null(), |span| at(span).cast::<std::ffi::c_char>()),
+            content_type_len: self.content_type.map_or(0, |span| span.1),
             cookie: self
                 .cookie
-                .as_ref()
-                .map_or(std::ptr::null(), |v| v.as_ptr()),
-            cookie_len: self.cookie.as_ref().map_or(0, |v| v.as_bytes().len()),
+                .map_or(std::ptr::null(), |span| at(span).cast::<std::ffi::c_char>()),
+            cookie_len: self.cookie.map_or(0, |span| span.1),
             body: if self.body.is_empty() {
                 std::ptr::null()
             } else {
@@ -246,48 +290,6 @@ impl Handoff {
     fn take_reply(&self) -> Option<Completion> {
         lock(&self.reply).take()
     }
-}
-
-/// How many bytes an arena needs for a list of pairs, including a terminator after every part.
-fn arena_bytes(pairs: &[(&str, &str)]) -> usize {
-    pairs
-        .iter()
-        .map(|(name, value)| name.len() + value.len() + 2)
-        .sum()
-}
-
-/// Append one part and its terminator, returning where it starts and how long it is.
-fn push_part(arena: &mut Vec<u8>, part: &str) -> (usize, usize) {
-    let at = arena.len();
-    arena.extend_from_slice(part.as_bytes());
-    arena.push(0);
-    (at, part.len())
-}
-
-/// Resolve a list of spans into the ABI's pairs, given the base address of the arena that holds them.
-///
-/// # Safety
-///
-/// Every span must have been produced by [`push_part`] against the same arena whose base is `base`, and
-/// that arena must not move again.
-unsafe fn resolve_pairs(base: *const u8, spans: &[(usize, usize)]) -> Vec<AbiWorkerPair> {
-    spans
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[name, value]| {
-            let (name_at, name_len) = *name;
-            let (value_at, value_len) = *value;
-            // SAFETY: each offset was recorded while filling this arena, so adding it stays inside the
-            // allocation that the caller promised is still in place.
-            AbiWorkerPair {
-                name: unsafe { base.add(name_at) }.cast(),
-                name_len,
-                value: unsafe { base.add(value_at) }.cast(),
-                value_len,
-            }
-        })
-        .collect()
 }
 
 /// One lane's mutable state: the handoff it is currently lending.
@@ -418,26 +420,18 @@ pub(super) unsafe extern "C" fn send_response(
     };
 
     // SAFETY: the module promises every pointer is valid for this call.
-    let headers: Vec<(String, String)> = unsafe {
+    let headers: &[AbiWorkerPair] = unsafe {
         if response.headers.is_null() || response.header_count == 0 {
-            Vec::new()
+            &[]
         } else {
             std::slice::from_raw_parts(response.headers, response.header_count)
-                .iter()
-                .map(|pair| {
-                    (
-                        super::text(pair.name, pair.name_len).to_string(),
-                        super::text(pair.value, pair.value_len).to_string(),
-                    )
-                })
-                .collect()
         }
     };
     // SAFETY: as above.
     let body = unsafe { super::bytes(response.body, response.body_len) };
 
     // A status of zero or less means the script set none. `200` matches what every other backend here does
-    // with an answer that states no status — `response::render_parts` still applies the CGI rule for a
+    // with an answer that states no status — `response::render_abi` still applies the CGI rule for a
     // `Location` header, which is why the status is passed through rather than reinterpreted.
     let status = if response.status > 0 {
         u16::try_from(response.status).unwrap_or(200)
@@ -445,7 +439,7 @@ pub(super) unsafe extern "C" fn send_response(
         200
     };
 
-    reply.send(Ok(response::render_parts(status, &headers, body)));
+    reply.send(Ok(response::render_abi(status, headers, body)));
 }
 
 /// Serve one lane until its loop ends.

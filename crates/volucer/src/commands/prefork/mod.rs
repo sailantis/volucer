@@ -8,6 +8,11 @@
 //! - each **worker** adopts the inherited engine, builds a single-threaded HTTP runtime, adopts the
 //!   inherited listening sockets and serves.
 //!
+//! On Linux the supervisor holds each listener as a **bound-but-not-listening** reservation socket
+//! and every worker binds its own listening socket on the same address with `SO_REUSEPORT`, so the
+//! kernel distributes incoming connections across the workers instead of one shared accept queue
+//! being pulled by all of them. Elsewhere one listening socket is bound once and inherited.
+//!
 //! The supervisor and the manager never create a tokio runtime; the worker is the only process that
 //! does, after the fork.
 #![cfg(unix)]
@@ -381,24 +386,94 @@ fn validate_shape(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// One listening socket the supervisor bound before any fork.
+/// The accept backlog of a prefork listener, matching the multi-runtime listener's.
+#[cfg(target_os = "linux")]
+const LISTEN_BACKLOG: i32 = 1024;
+
+/// How the supervisor holds an endpoint before any fork.
+enum Holding {
+    /// Linux: a socket bound to the address but **not listening**, with `SO_REUSEPORT` set. It
+    /// reserves the port without forming an accept queue, and every worker binds its own listening
+    /// socket on the same address with `SO_REUSEPORT`, so the kernel spreads connections over the
+    /// workers instead of all of them pulling from one shared queue.
+    #[cfg(target_os = "linux")]
+    Reserved {
+        /// Held for the process lifetime so the port stays reserved.
+        _reservation: socket2::Socket,
+        bind_addr: std::net::SocketAddr,
+    },
+    /// Elsewhere: one listening socket, bound and listening, inherited by every worker.
+    Inherited(TcpListener),
+}
+
+/// One endpoint the supervisor holds before any fork.
 struct Bound {
     /// The endpoint as configured, for the reload comparison and for messages.
     spec: String,
-    listener: TcpListener,
+    holding: Holding,
 }
 
 impl Bound {
     /// The endpoint as a client reaches it — the bound address, which resolves `:0` too.
     fn address(&self) -> String {
-        self.listener
-            .local_addr()
-            .map(|address| address.to_string())
-            .unwrap_or_else(|_| self.spec.clone())
+        match &self.holding {
+            #[cfg(target_os = "linux")]
+            Holding::Reserved { bind_addr, .. } => bind_addr.to_string(),
+            Holding::Inherited(listener) => listener
+                .local_addr()
+                .map(|address| address.to_string())
+                .unwrap_or_else(|_| self.spec.clone()),
+        }
+    }
+
+    fn port(&self) -> Option<u16> {
+        match &self.holding {
+            #[cfg(target_os = "linux")]
+            Holding::Reserved { bind_addr, .. } => Some(bind_addr.port()),
+            Holding::Inherited(listener) => {
+                listener.local_addr().ok().map(|address| address.port())
+            }
+        }
+    }
+
+    /// The listening socket one worker serves on.
+    ///
+    /// Under a reservation this is a fresh socket on the same address, so each worker owns its own
+    /// queue; otherwise it is a duplicate of the inherited one.
+    fn worker_listener(&self, what: &str) -> Result<TcpListener> {
+        match &self.holding {
+            #[cfg(target_os = "linux")]
+            Holding::Reserved { bind_addr, .. } => {
+                use socket2::{Domain, Protocol, Socket, Type};
+                let domain = if bind_addr.is_ipv4() {
+                    Domain::IPV4
+                } else {
+                    Domain::IPV6
+                };
+                let socket =
+                    Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|err| {
+                        ServerError::Listener {
+                            reason: format!("could not create the {what} listener: {err}"),
+                        }
+                    })?;
+                let set = |result: std::io::Result<()>| {
+                    result.map_err(|err| ServerError::Listener {
+                        reason: format!("could not configure the {what} listener: {err}"),
+                    })
+                };
+                set(socket.set_reuse_address(true))?;
+                set(socket.set_reuse_port(true))?;
+                set(socket.bind(&(*bind_addr).into()))?;
+                set(socket.listen(LISTEN_BACKLOG))?;
+                Ok(socket.into())
+            }
+            Holding::Inherited(listener) => adopt_inherited(listener, what),
+        }
     }
 }
 
-/// Bound listeners owned by the supervisor and inherited by every generation.
+/// What the supervisor holds for each configured endpoint, for its own lifetime and the
+/// generations it forks.
 struct Sockets {
     http: Option<Bound>,
     https: Option<Bound>,
@@ -430,18 +505,69 @@ impl Sockets {
                 ),
             });
         };
-        let listener = TcpListener::bind(socket).map_err(|source| ServerError::Listener {
-            reason: format!("could not bind {what} listener {spec}: {source}"),
-        })?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|source| ServerError::Listener {
-                reason: format!("could not set {what} listener {spec} non-blocking: {source}"),
+        #[cfg(target_os = "linux")]
+        {
+            use socket2::{Domain, Protocol, Socket, Type};
+            let domain = if socket.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            };
+            let reservation =
+                Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).map_err(|source| {
+                    ServerError::Listener {
+                        reason: format!("could not create {what} listener {spec}: {source}"),
+                    }
+                })?;
+            let configure = |result: std::io::Result<()>| {
+                result.map_err(|source| ServerError::Listener {
+                    reason: format!("could not configure {what} listener {spec}: {source}"),
+                })
+            };
+            configure(reservation.set_reuse_address(true))?;
+            let reuse_port = reservation.set_reuse_port(true).is_ok();
+            configure(reservation.set_nonblocking(true))?;
+            configure(reservation.bind(&socket.into()))?;
+            if reuse_port {
+                // Bound, not listening: the port is held and each worker binds its own socket.
+                let bind_addr = reservation
+                    .local_addr()
+                    .ok()
+                    .and_then(|address| address.as_socket())
+                    .ok_or_else(|| ServerError::Listener {
+                        reason: format!("could not read the bound address of {what} {spec}"),
+                    })?;
+                Ok(Some(Bound {
+                    spec: spec.to_string(),
+                    holding: Holding::Reserved {
+                        _reservation: reservation,
+                        bind_addr,
+                    },
+                }))
+            } else {
+                // No `SO_REUSEPORT` on this kernel: listen here and inherit, as on other unixes.
+                configure(reservation.listen(LISTEN_BACKLOG))?;
+                Ok(Some(Bound {
+                    spec: spec.to_string(),
+                    holding: Holding::Inherited(reservation.into()),
+                }))
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let listener = TcpListener::bind(socket).map_err(|source| ServerError::Listener {
+                reason: format!("could not bind {what} listener {spec}: {source}"),
             })?;
-        Ok(Some(Bound {
-            spec: spec.to_string(),
-            listener,
-        }))
+            listener
+                .set_nonblocking(true)
+                .map_err(|source| ServerError::Listener {
+                    reason: format!("could not set {what} listener {spec} non-blocking: {source}"),
+                })?;
+            Ok(Some(Bound {
+                spec: spec.to_string(),
+                holding: Holding::Inherited(listener),
+            }))
+        }
     }
 
     fn same_addresses(&self, config: &Config) -> bool {
@@ -912,18 +1038,14 @@ fn worker_main(
         .with_resolved_sendfile(sendfile)
         .with_cache((*site_cache).clone(), Arc::clone(&cache_pools));
 
-    let https_port = sockets
-        .https
-        .as_ref()
-        .and_then(|bound| bound.listener.local_addr().ok())
-        .map(|address| address.port());
+    let https_port = sockets.https.as_ref().and_then(Bound::port);
 
     let http_inherited = match &sockets.http {
-        Some(bound) => Some((bound.address(), adopt_inherited(&bound.listener, "http")?)),
+        Some(bound) => Some((bound.address(), bound.worker_listener("http")?)),
         None => None,
     };
     let https_inherited = match &sockets.https {
-        Some(bound) => Some((bound.address(), adopt_inherited(&bound.listener, "https")?)),
+        Some(bound) => Some((bound.address(), bound.worker_listener("https")?)),
         None => None,
     };
 

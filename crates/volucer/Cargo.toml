@@ -87,6 +87,10 @@ http3 = ["volucer-http/http3", "volucer-core/http3"]
 # "SIGHUP reloads, SIGTERM stops" expressible at all.
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
+# The prefork supervisor's port reservation and each worker's own `SO_REUSEPORT` listening
+# socket. Already in the graph through tokio and hyper, and this crate only uses it here; `all`
+# is what exposes `set_reuse_port`, and it adds methods rather than dependencies.
+socket2 = { version = "0.6", features = ["all"] }
 # The global allocator.
 #
 # `tikv-jemallocator` builds jemalloc from source and needs a C toolchain, which this

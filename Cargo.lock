@@ -2204,6 +2204,7 @@ dependencies = [
  "rustls-acme",
  "serde_json",
  "signal-hook",
+ "socket2",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "tokio",
