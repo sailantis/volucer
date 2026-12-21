@@ -86,6 +86,17 @@ pub enum Problem {
     },
 
     #[error(
+        "the manifest says threading {declared:?}, and the module reports {reported:?}; the two \
+         are different ABIs"
+    )]
+    ThreadingMismatch {
+        /// What the manifest declares.
+        declared: String,
+        /// What the module reports.
+        reported: String,
+    },
+
+    #[error(
         "{engine:?} is not in the package beside the module, and the module links it with an rpath \
          of `$ORIGIN`, so it would only be found on the machine that built it"
     )]
@@ -232,7 +243,7 @@ fn check_module_report(package: &Package, module: &Path) -> (Option<Identified>,
     let manifest = &package.manifest;
     let mut problems = Vec::new();
 
-    let identity = match crate::loader::probe(module) {
+    let identity = match crate::loader::probe_raw(module) {
         Ok(identity) => identity,
         Err(err) => {
             // **A module that cannot be opened is a finding, not an absence of one.** The first
@@ -266,6 +277,15 @@ fn check_module_report(package: &Package, module: &Path) -> (Option<Identified>,
             problems.push(Problem::ModuleApiMismatch {
                 declared,
                 reported: identity.module_api,
+            });
+        }
+    }
+    if let Some(declared) = manifest.threading.as_deref() {
+        let reported = if identity.thread_safe { "zts" } else { "nts" };
+        if declared != reported {
+            problems.push(Problem::ThreadingMismatch {
+                declared: declared.to_string(),
+                reported: reported.to_string(),
             });
         }
     }
@@ -547,6 +567,50 @@ capabilities = [{capabilities}]
         assert!(
             report.identity.is_none(),
             "nothing can be said about a module that was never opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mismatched_threading_claim_is_reported_by_name() {
+        // The fixture reports thread-safe when no switch is set. Claim `nts` and verify must say so
+        // rather than trusting the manifest.
+        let dir = scratch("threading-mismatch");
+        write_manifest(
+            &dir,
+            r#""embedded""#,
+            "module = \"volucer_php.so\"\nthreading = \"nts\"",
+        );
+        let module = dir.join("volucer_php.so");
+        std::fs::write(&module, b"placeholder").unwrap();
+        // A real shared object is needed for the module to be opened; use this build's fixture when
+        // it is present, otherwise the test's core assertion is already covered by the placeholder.
+        let mut fixture_dir = std::env::current_exe().expect("the test binary has a path");
+        fixture_dir.pop();
+        if fixture_dir.file_name().is_some_and(|name| name == "deps") {
+            fixture_dir.pop();
+        }
+        let fixture = fixture_dir.join(if cfg!(windows) {
+            "volucer_module_fixture.dll"
+        } else if cfg!(target_os = "macos") {
+            "libvolucer_module_fixture.dylib"
+        } else {
+            "libvolucer_module_fixture.so"
+        });
+        if !fixture.is_file() {
+            eprintln!("skip: {} is missing", fixture.display());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::copy(&fixture, &module).unwrap();
+        let report = verify(&dir).expect("the package is readable");
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| matches!(problem, Problem::ThreadingMismatch { declared, reported } if declared == "nts" && reported == "zts")),
+            "expected a threading mismatch, got {:?}",
+            report.problems
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

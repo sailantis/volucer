@@ -46,6 +46,14 @@ pub struct Manifest {
     /// The target triple the package was built for, e.g. `x86_64-unknown-linux-gnu`.
     pub target: String,
 
+    /// Which threading model the package contains: `"zts"` or `"nts"`.
+    ///
+    /// Absent means "not stated", which is how packages written before the field existed keep
+    /// verifying. A package that states it is compared against what the module reports from
+    /// `vm_identity`, so a manifest cannot claim a thread-safe engine over an NTS binary.
+    #[serde(default)]
+    pub threading: Option<String>,
+
     /// The module this package provides, relative to the package directory.
     ///
     /// This is the `embedded_language` artifact: `volucer_php.so`, `.dll` or `.dylib`. Required
@@ -201,6 +209,9 @@ pub enum ManifestError {
         value: String,
     },
 
+    #[error("threading {0:?} is not \"zts\" or \"nts\"")]
+    BadThreading(String),
+
     #[error("the package names {field} {path:?}, which does not exist")]
     MissingFile {
         /// The resolved path.
@@ -291,6 +302,11 @@ impl Manifest {
         }
         if self.kind != "language" {
             return Err(ManifestError::BadKind(self.kind.clone()));
+        }
+        if let Some(threading) = &self.threading {
+            if !matches!(threading.as_str(), "zts" | "nts") {
+                return Err(ManifestError::BadThreading(threading.clone()));
+            }
         }
 
         // A PHP package's extensions are compiled against one module API. A version string cannot
@@ -522,6 +538,27 @@ capabilities = ["worker"]
             }
             other => panic!("expected an unclaimed artifact, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn threading_must_be_zts_or_nts_when_stated() {
+        for value in ["zts", "nts"] {
+            let text = manifest_text(&format!(
+                "module = \"volucer_php.so\"\n\
+                 threading = \"{value}\"\n\
+                 php_api = 20250925\n\
+                 zend_module_api = 20250925\n\
+                 capabilities = [\"embedded\"]\n"
+            ));
+            let manifest: Manifest = toml::from_str(&text).unwrap();
+            assert!(manifest.validate().is_ok(), "{value:?} should be accepted");
+        }
+        let text = module_manifest_text().replace("target =", "threading = \"both\"\ntarget =");
+        let manifest: Manifest = toml::from_str(&text).unwrap();
+        assert!(matches!(
+            manifest.validate(),
+            Err(ManifestError::BadThreading(_))
+        ));
     }
 
     #[test]

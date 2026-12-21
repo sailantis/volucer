@@ -142,6 +142,17 @@ fn every_refusal_a_module_can_make_is_reported_as_that_refusal() {
         );
     }
 
+    // 3c. The package verifier must inspect an NTS package too: `embedded_prefork` packages are NTS by
+    //     contract, so `verify` has to be able to report their identity without refusing them. This is
+    //     what `probe` (which calls `load`) could not do.
+    {
+        let _switch = Switch::set("VOLUCER_FIXTURE_UNSAFE", "1");
+        let identity = volucer_module::probe_raw(&path)
+            .expect("an NTS module must be inspectable by the package verifier");
+        assert!(!identity.thread_safe);
+        assert!(volucer_module::probe(&path).is_err());
+    }
+
     // 4. A module that is healthy but not the one the configuration asked for. Each expectation is
     //    checked separately, because each one catches a different deployment mistake and an operator
     //    needs the sentence to say which one they made.

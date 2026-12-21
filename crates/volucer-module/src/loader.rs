@@ -619,6 +619,21 @@ pub fn probe(path: &Path) -> Result<Identified, ModuleError> {
     Ok(module.identity().clone())
 }
 
+/// Report what a module says it is without refusing an NTS build.
+///
+/// [`probe`] calls [`load`], which refuses anything not thread safe because the embedded_language
+/// backend serves concurrent requests. A package verifier must be able to inspect an NTS package too:
+/// `embedded_prefork` packages are NTS by contract, and checking their manifest against the binary is
+/// exactly what `verify` is for.
+///
+/// # Errors
+///
+/// Every [`ModuleError`] [`load_raw`] can report.
+pub fn probe_raw(path: &Path) -> Result<Identified, ModuleError> {
+    let module = load_raw(path)?;
+    Ok(module.identity().clone())
+}
+
 /// The `ERR_NO_ENGINE` code, re-exported for a caller matching on return codes.
 pub const NO_ENGINE_CODE: i32 = ERR_NO_ENGINE;
 
