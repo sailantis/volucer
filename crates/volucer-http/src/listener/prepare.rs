@@ -307,11 +307,6 @@ pub(super) async fn prepare(
     // A gRPC call leaves this function twice as often as a plain request does, so the one answer is
     // decided here rather than at each of them.
     let is_grpc = volucer_upstream::is_grpc(&parts.headers);
-    // The request's `PathAndQuery` is cloned for the URI, so an unchanged client path never goes
-    // through a string parse; a rewritten target (`strip_prefix`) still does, because it was
-    // edited here and a malformed rewrite is a backend failure rather than a client's fault.
-    let original_path = parts.uri.path_and_query().cloned();
-
     // The header this server wants the backend to treat as its parent, or `None` when
     // `[server].trace_context` says not to write one. Computed here — before either request path
     // starts — and from the same `context` the span and the log use, so the exported span id and
@@ -336,6 +331,11 @@ pub(super) async fn prepare(
         // configured, and an unconditional clone was a map allocation and a refcount per header on
         // every request for a value that was then dropped unused.
         let cache_headers = cache_fill.is_some().then(|| parts.headers.clone());
+        // The request's `PathAndQuery` is cloned for the URI, so an unchanged client path never
+        // goes through a string parse; a rewritten target (`strip_prefix`) still does, because it
+        // was edited here and a malformed rewrite is a backend failure rather than a client's
+        // fault. Cloned only on this branch: the CGI path never reads it.
+        let original_path = parts.uri.path_and_query().cloned();
         let response = upstream(
             front_end,
             &backend,
@@ -449,33 +449,10 @@ pub(super) async fn prepare(
         volucer_core::config::skip_stat(route, interprets, &site.script_extensions)
     });
 
-    // Everything from here on blocks: routing stats the filesystem to resolve
-    // SCRIPT_FILENAME, and the backend reads and writes pipes. Both must happen
-    // off the runtime's threads.
-    // Taken before `parts` moves into the blocking task: the compression decision needs the
-    // request's own `Accept-Encoding`, and a header map is a cheap clone beside the body copy
-    // that already happens on this path.
-    let request_headers = parts.headers.clone();
-    // The three facts the sendfile branch needs, taken here because `parts` moves into the blocking
-    // task below and a static-file answer depends on the method, the raw path and the `Host` — the
-    // same three the static layer's own `Request` carries.
-    let static_method = parts.method.clone();
-    let static_path = parts.uri.path().to_string();
-    let static_host: Option<String> = request_host(&parts.headers, &parts.uri).map(str::to_string);
     // **How large a response this deployment is willing to buffer**, read once here rather than
     // inside the blocking task: it is a property of the configuration generation the request is
     // being served under, and a streamed response has to be started under the same one.
     let stream_threshold = front_end.limits.max_stream_bytes;
-    let answer = Answer {
-        front_end,
-        is_grpc,
-        statics,
-        request_headers: &request_headers,
-        static_method: &static_method,
-        static_path: &static_path,
-        static_host: static_host.as_deref(),
-        compression: site_compression,
-    };
     // **The request is prepared on a blocking thread and answered without parking one.**
     //
     // Both halves are load-bearing, and each is the fix for a different measured cost:
@@ -493,10 +470,23 @@ pub(super) async fn prepare(
     // rather than the server's throughput. So does a backend that cannot be awaited at all — see
     // `awaits_its_backend`, which is the gate the blocking path was always implicitly assuming.
     if pump.is_none() && awaits_its_backend {
+        // Borrowed from `parts`, which stays alive for the whole awaited dispatch: the header
+        // map, method, path and `Host` are read from the request in place rather than cloned
+        // before a hop that does not need ownership.
+        let answer = Answer {
+            front_end,
+            is_grpc,
+            statics,
+            request_headers: &parts.headers,
+            static_method: &parts.method,
+            static_path: parts.uri.path(),
+            static_host: request_host(&parts.headers, &parts.uri),
+            compression: site_compression,
+        };
         dispatch_awaited(
             front_end,
             resolved_peer,
-            parts,
+            &parts,
             body,
             routing,
             &site.routes,
@@ -510,6 +500,24 @@ pub(super) async fn prepare(
         )
         .await
     } else {
+        // The blocking path moves `parts` into a `spawn_blocking` closure, so the few facts the
+        // answer tail reads are cloned here. This branch is the streamed-body or non-awaited
+        // backend path; the awaited path above borrows them instead.
+        let request_headers = parts.headers.clone();
+        let static_method = parts.method.clone();
+        let static_path = parts.uri.path().to_string();
+        let static_host: Option<String> =
+            request_host(&parts.headers, &parts.uri).map(str::to_string);
+        let answer = Answer {
+            front_end,
+            is_grpc,
+            statics,
+            request_headers: &request_headers,
+            static_method: &static_method,
+            static_path: &static_path,
+            static_host: static_host.as_deref(),
+            compression: site_compression,
+        };
         dispatch_blocking(
             front_end,
             resolved_peer,
@@ -864,7 +872,7 @@ fn check_grpc_grant(
 async fn dispatch_awaited(
     front_end: &Arc<FrontEnd>,
     resolved_peer: Option<std::net::IpAddr>,
-    parts: hyper::http::request::Parts,
+    parts: &hyper::http::request::Parts,
     body: Option<Vec<u8>>,
     routing: &Routing,
     routes: &[volucer_core::config::RouteConfig],
@@ -900,7 +908,7 @@ async fn dispatch_awaited(
         // cannot resolve, so it goes straight to the front controller (see
         // `cgi::dispatch_fallback`, which reads no file), and the rest is encoding.
         prepare_request(
-            &parts,
+            parts,
             body,
             routing,
             routes,

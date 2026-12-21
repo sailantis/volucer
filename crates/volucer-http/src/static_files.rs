@@ -181,14 +181,13 @@ enum Plan {
     File(ServeFile),
 }
 
-/// The values the blocking closure needs, copied out of the request.
+/// The values the decision needs, borrowed from the request.
 ///
-/// Owned strings rather than a shared `HeaderMap`, because the closure must be
-/// `'static`. Only `Accept-Encoding` is read here: everything else a file's
-/// answer depends on is decided after the blocking half has found the file.
+/// Only `Accept-Encoding` is read here: everything else a file's answer depends on
+/// is decided after the file has been measured.
 #[derive(Debug, Default)]
-struct Wanted {
-    accept_encoding: Option<String>,
+struct Wanted<'a> {
+    accept_encoding: Option<&'a str>,
     /// Whether the client already holds a version, so the answer may be a `304`
     /// with no body.
     ///
@@ -202,10 +201,10 @@ struct Wanted {
     revalidating: bool,
 }
 
-impl Wanted {
-    fn from(request: &Request<'_>) -> Self {
+impl<'a> Wanted<'a> {
+    fn from(request: &Request<'a>) -> Self {
         Wanted {
-            accept_encoding: header(request.headers, ACCEPT_ENCODING).map(str::to_string),
+            accept_encoding: header(request.headers, ACCEPT_ENCODING),
             #[cfg(windows)]
             revalidating: request.headers.contains_key(IF_NONE_MATCH)
                 || request.headers.contains_key(IF_MODIFIED_SINCE),
@@ -235,8 +234,8 @@ async fn decide(
     route_root: Option<(&Path, &str)>,
 ) -> Plan {
     let owned = Owned {
-        path: request.path.to_string(),
-        host: request.host.map(str::to_string),
+        path: request.path,
+        host: request.host,
         wanted: Wanted::from(request),
     };
 
@@ -268,12 +267,12 @@ async fn decide(
     plan(&owned, files, route_root)
 }
 
-/// What `decide` carries across the thread boundary.
+/// What `decide` and its helpers read: the request's own path, host and headers.
 #[derive(Debug)]
-struct Owned {
-    path: String,
-    host: Option<String>,
-    wanted: Wanted,
+struct Owned<'a> {
+    path: &'a str,
+    host: Option<&'a str>,
+    wanted: Wanted<'a>,
 }
 
 /// The decision, made off the runtime thread.
@@ -287,7 +286,7 @@ struct Owned {
 /// `.php` under a route root is refused rather than executed — a route root is a mount, not a second
 /// application root.
 fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan {
-    let path = owned.path.as_str();
+    let path = owned.path;
     if path.contains('\0') {
         return Plan::BadRequest("the path contains a NUL byte".to_string());
     }
@@ -320,7 +319,7 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
     // Checked on the *request* path (`owned.path`), matching the guard: a route root strips its
     // prefix before joining, and what must be judged is the name the client asked for rather than
     // the one the mount happens to hold. A directory index is the exception — see below.
-    if files.extensions.decide(owned.path.as_str()) == ExtensionVerdict::Deny {
+    if files.extensions.decide(owned.path) == ExtensionVerdict::Deny {
         return Plan::Forbidden;
     }
 
@@ -339,7 +338,7 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
     // The script guard asks about the *request* path, not the stripped one: a route root may make the
     // two differ (the prefix is not inside the mount), and what must never be served is the path the
     // client asked for. `owned.path` is that, so this reads it rather than the local `path`.
-    if files.script_extensions.matches(owned.path.as_str()) {
+    if files.script_extensions.matches(owned.path) {
         return Plan::NotAFile;
     }
 
@@ -347,7 +346,7 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
     // the one exception and the reason this is not simply `return`: `/assets/` has no extension at
     // all, so an allowlist would hand every directory to the application and stop `index.html`
     // being served. The index is judged below, against its own name, as the file it is.
-    match files.extensions.decide(owned.path.as_str()) {
+    match files.extensions.decide(owned.path) {
         // `deny` already answered above, so this arm is unreachable — kept exhaustive rather than
         // wildcarded so a future variant cannot be silently treated as "serve it".
         ExtensionVerdict::Deny => return Plan::Forbidden,
@@ -459,7 +458,7 @@ fn describe(
     path: PathBuf,
     metadata: std::fs::Metadata,
     open: Option<File>,
-    owned: &Owned,
+    owned: &Owned<'_>,
     files: &StaticFiles,
 ) -> Plan {
     let (path, encoding, length, open) =
@@ -513,10 +512,10 @@ fn resolve_under_root(root: &Path, path: &str) -> Resolution {
 }
 
 /// The `Location` for a directory requested without its trailing slash.
-fn directory_location(owned: &Owned, server_port: Option<u16>) -> String {
+fn directory_location(owned: &Owned<'_>, server_port: Option<u16>) -> String {
     // `Host` is the client's own, and a client follows the redirect, so it is
     // used verbatim — it already carries a port when there is one to carry.
-    match &owned.host {
+    match owned.host {
         Some(host) if !host.is_empty() => format!("//{host}{}/", owned.path),
         _ => {
             // `None` on a listener with no port — a unix socket — and the redirect is then to
@@ -838,13 +837,13 @@ fn choose_encoding(
     path: &Path,
     length: u64,
     open: Option<File>,
-    wanted: &Wanted,
+    wanted: &Wanted<'_>,
     files: &StaticFiles,
 ) -> (PathBuf, Option<&'static str>, u64, Option<File>) {
     if !files.config.precompressed {
         return (path.to_path_buf(), None, length, open);
     }
-    let Some(accept) = wanted.accept_encoding.as_deref() else {
+    let Some(accept) = wanted.accept_encoding else {
         return (path.to_path_buf(), None, length, open);
     };
 
@@ -1443,10 +1442,10 @@ mod tests {
     ///
     /// Built through [`Wanted::from`] rather than by hand, so the tests cannot
     /// drift from the fields the platform actually has.
-    fn owned(path: &str, headers: &HeaderMap) -> Owned {
+    fn owned<'a>(path: &'a str, headers: &'a HeaderMap) -> Owned<'a> {
         Owned {
-            path: path.to_string(),
-            host: Some("example.test".to_string()),
+            path,
+            host: Some("example.test"),
             wanted: Wanted::from(&Request {
                 method: &Method::GET,
                 path,

@@ -7,6 +7,12 @@ use crate::calls::MethodRegistry;
 use crate::rpc::RpcGrants;
 
 use super::Dispatcher;
+
+/// The call-plane endpoint and token one request carries, borrowed from the dispatcher.
+pub struct RpcParams<'a> {
+    pub endpoint: &'a str,
+    pub token: &'a str,
+}
 impl Dispatcher {
     /// The call plane, when this deployment has one.
     ///
@@ -42,6 +48,19 @@ impl Dispatcher {
         ]
     }
 
+    /// The call plane's address and token for `backend`, borrowed rather than cloned.
+    ///
+    /// `None` when this deployment has no call plane or `backend` was granted nothing — the
+    /// same security rule as [`Self::rpc_params`], without the two `String`s per request.
+    pub fn rpc_params_ref(&self, backend: &str) -> Option<RpcParams<'_>> {
+        let rpc = self.rpc.as_ref()?;
+        let token = rpc.token_for(backend)?;
+        Some(RpcParams {
+            endpoint: self.rpc_address.as_str(),
+            token,
+        })
+    }
+
     /// Write the call plane's address and token into a request that is about to reach `backend`.
     ///
     /// **At the front-end, where the request is already `&mut`, rather than inside
@@ -54,14 +73,22 @@ impl Dispatcher {
     /// which backends have a grant, what their token is, and that a backend without one is handed
     /// nothing at all.
     pub fn inject_rpc_params(&self, backend: &str, request: &mut Request) {
-        for (key, value) in self.rpc_params(backend) {
+        let Some(params) = self.rpc_params_ref(backend) else {
+            return;
+        };
+        for (key, value) in [
+            (volucer_core::config::RPC_ENDPOINT_PARAM, params.endpoint),
+            (volucer_core::config::RPC_TOKEN_PARAM, params.token),
+        ] {
             // Replace rather than append: two `VOLUCER_RPC` entries is a request whose address is
             // chosen by whichever one the application reads first, which is the rule
             // `HTTP_TRACEPARENT` already follows for the same reason.
-            let key = key.as_bytes().to_vec();
-            match request.params.iter_mut().find(|(k, _)| *k == key) {
-                Some(pair) => pair.1 = value.into_bytes(),
-                None => request.params.push((key, value.into_bytes())),
+            let key = key.as_bytes();
+            match request.params.iter_mut().find(|(k, _)| k.as_slice() == key) {
+                Some(pair) => pair.1 = value.as_bytes().to_vec(),
+                None => request
+                    .params
+                    .push((key.to_vec(), value.as_bytes().to_vec())),
             }
         }
     }

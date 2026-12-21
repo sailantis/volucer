@@ -98,16 +98,14 @@ pub(super) async fn upstream(
     request_headers.remove(&RPC_ENDPOINT_HEADER);
     request_headers.remove(&RPC_TOKEN_HEADER);
     // Set before `prepare_request` filters the map, for the reason the traceparent above is.
-    for (name, value) in front_end.dispatcher.rpc_params(backend) {
-        let name = match name {
-            volucer_core::config::RPC_ENDPOINT_PARAM => &RPC_ENDPOINT_HEADER,
-            volucer_core::config::RPC_TOKEN_PARAM => &RPC_TOKEN_HEADER,
-            // Unreachable: `rpc_params` returns exactly those two. Skipped rather than panicked,
-            // because a header name this match does not know is not a reason to fail a request.
-            _ => continue,
-        };
-        if let Ok(value) = hyper::header::HeaderValue::from_str(&value) {
-            request_headers.insert(name, value);
+    if let Some(params) = front_end.dispatcher.rpc_params_ref(backend) {
+        for (value, name) in [
+            (params.endpoint, &RPC_ENDPOINT_HEADER),
+            (params.token, &RPC_TOKEN_HEADER),
+        ] {
+            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                request_headers.insert(name, value);
+            }
         }
     }
     let request = volucer_upstream::prepare_request(

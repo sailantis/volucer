@@ -168,25 +168,26 @@ pub(super) fn relayed_response(
 /// Returns the header's own name so a log line can say which spelling was used — an application
 /// migrating between servers needs to know which one it is relying on.
 fn sendfile_header(stdout: &[u8]) -> Option<(&'static str, String)> {
-    let (_, headers, _) = volucer_fcgi::parse_response(stdout);
-    for (name, value) in headers.iter() {
+    for line in stdout.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        let value = line[colon + 1..].trim_ascii();
+        if !name.is_ascii() || !value.is_ascii() {
+            continue;
+        }
         for candidate in volucer_core::SENDFILE_HEADERS {
-            if name.eq_ignore_ascii_case(candidate) {
-                return Some((candidate, value.trim().to_string()));
+            if name.eq_ignore_ascii_case(candidate.as_bytes()) {
+                return Some((candidate, String::from_utf8_lossy(value).trim().to_string()));
             }
         }
     }
     None
-}
-
-/// Where the body starts within a FastCGI `STDOUT` payload.
-///
-/// One subtraction rather than a second header scan: `split_response_body` already locates the
-/// terminator and returns the tail, so the offset is what the tail is not. Written as a helper
-/// because `from_cgi` needs the offset *and* the parsed headers, and computing them from one borrow
-/// would mean parsing twice.
-fn body_offset_of(stdout: &[u8]) -> usize {
-    stdout.len() - volucer_fcgi::split_response_body(stdout).len()
 }
 
 /// Turn a backend response into an HTTP response.
@@ -220,10 +221,9 @@ pub fn from_cgi(
     // allocation rather than two. The header block stays alive inside that `Bytes` for as long as
     // the body does, which is a few hundred bytes of retention against a full duplicate.
     let stdout = Bytes::from(response.stdout);
-    // Located on the `Bytes` rather than on a borrow of the `Vec`, so the split is one subtraction
-    // and no rescan.
-    let body_offset = body_offset_of(&stdout);
-    let (status, headers) = volucer_fcgi::parse_response_headers(&stdout);
+    // One parse, not three: the header block is located once and the body is the tail after it.
+    let (status, headers, body_slice) = volucer_fcgi::parse_response(&stdout);
+    let body_offset = stdout.len() - body_slice.len();
     let body = stdout.slice(body_offset..);
 
     // The application's headers, kept as an **ordered list of pairs** because repeats are
@@ -301,10 +301,7 @@ pub fn from_cgi(
     // The length of the body that is actually sent. An application-supplied `Content-Length`
     // was dropped above: the two cannot both be right, and declaring more than is sent
     // desynchronises the connection while declaring less is merely conservative.
-    outgoing.push((
-        CONTENT_LENGTH,
-        HeaderValue::from_str(&body.len().to_string()).expect("a decimal length"),
-    ));
+    outgoing.push((CONTENT_LENGTH, HeaderValue::from(body.len())));
 
     let mut builder = Response::builder().status(status);
     for (name, value) in outgoing {
