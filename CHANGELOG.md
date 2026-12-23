@@ -85,6 +85,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A refused status-listener request no longer loses its answer to a connection reset on Windows.** When
+  `read_json`'s 64 KiB bound refused an oversized cache-operation body, the answer was written and the socket
+  closed with the rest of the request still unread; Windows turns that close into an RST that can reach the
+  client before the `400`, so the client saw `ConnectionAborted` instead of the refusal. The status connection
+  is now taken back with `without_shutdown` and half-closed after draining what the client was still sending
+  (bounded to 1 MiB / 500 ms), so the answer is delivered and the close is orderly.
+
 - **A freshly started server no longer stalls when the descriptor table grows under a load burst.**
   A multi-threaded process crossing the initial 64-entry fd table grows it with `synchronize_rcu()`, and
   the accept that needed the descriptor waited out a full grace period (p99 78–244 ms in 8 of 8

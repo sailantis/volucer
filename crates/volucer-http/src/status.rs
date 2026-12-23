@@ -1300,13 +1300,18 @@ async fn serve(
                     // HTTP/1 only, and `hyper`'s auto builder is *not* used here. A scraper and an
                     // orchestrator both speak HTTP/1.1, so h2 would be a negotiation to maintain for
                     // no caller — and the request path's listener is where protocol support belongs.
-                    if let Err(err) = hyper::server::conn::http1::Builder::new()
+                    //
+                    // `without_shutdown` so the socket can be lingered on before it is closed: an
+                    // early answer (a body over `read_json`'s bound) leaves request bytes unread,
+                    // and closing with those still queued makes Windows send an RST that discards
+                    // the answer the client has not read yet.
+                    let connection = hyper::server::conn::http1::Builder::new()
                         .timer(hyper_util::rt::TokioTimer::new())
-                        .serve_connection(io, service)
-                        .await
-                    {
+                        .serve_connection(io, service);
+                    match connection.without_shutdown().await {
+                        Ok(parts) => lingering_close(parts.io.into_inner()).await,
                         // A scraper that disconnects mid-response is not an operational event.
-                        tracing::debug!(%err, "metrics connection ended");
+                        Err(err) => tracing::debug!(%err, "metrics connection ended"),
                     }
                 }));
             }
@@ -1318,6 +1323,32 @@ async fn serve(
         }
     }
     Ok(())
+}
+
+/// Close a connection after its answer has been written, without discarding that answer.
+///
+/// A connection that ends with request bytes still unread — an oversized cache body refused by
+/// `read_json`'s bound is the case here — is closed on Windows with an RST if the socket is
+/// dropped as-is, and the RST can arrive before the client has read the response. Half-closing
+/// sends the FIN after the response; reading whatever the client is still sending (bounded in
+/// both bytes and time, so a client that never stops cannot hold the task) lets it finish and
+/// close normally instead.
+async fn lingering_close(mut stream: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAX_DRAIN_BYTES: usize = 1024 * 1024;
+    const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+    let _ = stream.shutdown().await;
+    let deadline = tokio::time::Instant::now() + DRAIN_DEADLINE;
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BYTES {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(read)) => drained += read,
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
 }
 
 /// Build the answer for one request.
