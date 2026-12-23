@@ -184,6 +184,103 @@ fn a_site_that_widened_its_script_list_keeps_the_hop_for_those_paths() {
     );
 }
 
+/// A path naming the site's own front controller is provably the same script with or without
+/// a `stat`, so it may take the hop-less path.
+///
+/// `/per_request.php` with `front_controller = "per_request.php"` is the deployment where this
+/// matters: the path is script-shaped, so `routes_without_a_stat` refuses it, and the `stat`
+/// only confirmed the file the front controller already named.
+#[test]
+fn a_front_controller_path_is_named_without_a_stat() {
+    let routing = Routing {
+        document_root: PathBuf::from("a-directory-that-does-not-exist"),
+        front_controller: Some("per_request.php".to_string()),
+        ..Routing::default()
+    };
+
+    assert!(
+        !routes_without_a_stat(
+            "/per_request.php",
+            &routing,
+            &volucer_core::ScriptExtensions::default()
+        ),
+        "the path shape alone is script-shaped"
+    );
+    for path in ["/per_request.php", "/per_request.php?x=1"] {
+        assert!(names_the_front_controller(path, &routing), "{path}");
+    }
+    for path in [
+        "/",
+        "/items",
+        "/other.php",
+        "/per_request.php/extra",
+        "/%2e%2e/per_request.php",
+    ] {
+        assert!(
+            !names_the_front_controller(path, &routing),
+            "{path} is not the front controller's own path"
+        );
+    }
+
+    // And the stat-free route resolves it to that script without the file existing.
+    let request = to_cgi_routed(
+        &parts("GET", "/per_request.php", Some("example.test")),
+        Vec::new(),
+        &routing,
+        Some(80),
+        Some("127.0.0.1"),
+    )
+    .expect("the stat-free route resolves the script");
+    assert_eq!(param(&request, "SCRIPT_NAME"), b"/per_request.php");
+    assert_eq!(
+        param(&request, "SCRIPT_FILENAME"),
+        routing
+            .document_root
+            .join("per_request.php")
+            .display()
+            .to_string()
+            .as_bytes()
+    );
+}
+
+/// A stat-free route hands a script-shaped path to the backend without asking the disk,
+/// matching what `route` answers when the file is there.
+#[test]
+fn a_stat_free_route_resolves_a_script_by_extension_alone() {
+    let root =
+        std::env::temp_dir().join(format!("volucer-listener-statfree-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("fixture root");
+    std::fs::write(root.join("index.php"), b"<?php echo 1;").expect("script");
+
+    let routing = Routing {
+        document_root: root.clone(),
+        front_controller: Some("index.php".to_string()),
+        ..routing()
+    };
+    assert_eq!(
+        cgi::route_or_dispatch("/index.php/orders", &routing),
+        cgi::route("/index.php/orders", &routing),
+        "an existing script resolves the same way with and without the stat"
+    );
+
+    // Absent from disk, the script-shaped path still resolves to that script rather than to the
+    // front controller with the path as `PATH_INFO`: existence is the backend's check.
+    match cgi::route_or_dispatch("/missing.php", &routing) {
+        Route::Script {
+            script_filename,
+            script_name,
+            path_info,
+        } => {
+            assert_eq!(script_filename, root.join("missing.php"));
+            assert_eq!(script_name, "/missing.php");
+            assert!(path_info.is_empty());
+        }
+        other => panic!("expected the script-shaped path to resolve, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `Parts` as a front-end would produce them, with no `FrontEnd` involved:
 /// none of these tests should start a backend.
 fn parts(method: &str, target: &str, host: Option<&str>) -> hyper::http::request::Parts {

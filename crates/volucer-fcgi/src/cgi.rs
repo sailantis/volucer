@@ -260,7 +260,8 @@ pub fn climbs_out(path: &str) -> bool {
     false
 }
 
-/// Resolve a path for a backend that will be reached regardless of the outcome.
+/// Resolve a path for a backend that will be reached regardless of the outcome, without
+/// touching the filesystem.
 ///
 /// [`route`] answers `NotFound` when a path names no script and no front controller is
 /// configured, which is the right answer to "should this reach PHP at all". It is the
@@ -281,37 +282,88 @@ pub fn climbs_out(path: &str) -> bool {
 ///   not turn the document root into a file server; the path is application *input* and
 ///   belongs to whichever script the front controller names.
 ///
+/// **No `stat` is made.** Every caller reaches this function only when it has already proved
+/// the path can be a script — a route whose `path_suffix` pins a script extension, a backend
+/// that does not interpret the path, or a path naming the site's own front controller — and
+/// the whole reason this function exists is to keep that resolution off a runtime thread. The
+/// existence check is the backend's: `php-cgi` answers `No input file specified` for a script
+/// that is not there, and an embedded interpreter reports the missing file itself.
+///
 /// A path that [`climbs_out`] is refused before any of that, including with a front
 /// controller — the one case where this function does not answer what [`route`] would.
 pub fn route_or_dispatch(path: &str, routing: &Routing) -> Route {
-    match route(path, routing) {
-        Route::NotFound => dispatch_fallback(path, routing),
-        decided => decided,
-    }
-}
-
-/// [`route_or_dispatch`]'s fallback, with the *site's* script list.
-///
-/// Split from [`route_or_dispatch`] so the reason is visible: the answer here is "which script
-/// does this backend get", and for a widened list the script may be `/app.py` rather than
-/// `/index.php`.
-fn dispatch_fallback(path: &str, routing: &Routing) -> Route {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let decoded = percent_decode_cow(path);
 
     // The same refusal [`route`] makes, and it has to be made *again* here rather than
-    // inherited from it: every path that reaches this function is one `route` answered
-    // `NotFound` for, so its refusal is indistinguishable from "names no script" and
-    // arrives as the very cue to build a fallback answer. Without this, `/../secret.php`
+    // inherited from it: a traversal is never a fallback. Without this, `/../secret.php`
     // (or `/C:/Windows/Temp/evil.php`, which `Path::join` discards the root for) becomes a
-    // `SCRIPT_FILENAME` *outside* the document root, and php-cgi executes it. A traversal
-    // is never a fallback: there is no script outside the root that this site may run.
+    // `SCRIPT_FILENAME` *outside* the document root, and php-cgi executes it.
     if climbs_out(&decoded) {
         return Route::NotFound;
+    }
+    if routing.forbidden_extensions.iter().any(|ext| {
+        let ext = ext.as_bytes();
+        let bytes = decoded.as_bytes();
+        bytes.len() >= ext.len() && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    }) {
+        return Route::Forbidden;
     }
 
     let relative = decoded.trim_start_matches('/');
 
+    if routing.script_extensions.matches(relative) {
+        return Route::Script {
+            script_filename: routing.document_root.join(relative),
+            script_name: format!("/{relative}"),
+            path_info: String::new(),
+        };
+    }
+
+    if let Some((script_relative, rest)) = split_at_script_without_stat(relative, routing) {
+        return Route::Script {
+            script_filename: routing.document_root.join(&script_relative),
+            script_name: format!("/{script_relative}"),
+            path_info: format!("/{rest}"),
+        };
+    }
+
+    dispatch_fallback(relative, routing)
+}
+
+/// The extension-matching half of [`split_at_script`], without the `is_file` check.
+///
+/// Picks the first leading segment sequence that ends with a script extension, which is the
+/// script [`route`] would have resolved when that file exists.
+fn split_at_script_without_stat<'a>(
+    relative: &'a str,
+    routing: &Routing,
+) -> Option<(String, &'a str)> {
+    let bytes = relative.as_bytes();
+    for (boundary, _) in relative.match_indices('/') {
+        let head = &relative[..boundary];
+        if head.is_empty() {
+            continue;
+        }
+        if !routing.script_extensions.matches_bytes(&bytes[..boundary]) {
+            continue;
+        }
+        let rest = relative[boundary..].trim_start_matches('/');
+        return Some((head.to_string(), rest));
+    }
+
+    if !relative.is_empty() && routing.script_extensions.matches_bytes(bytes) {
+        return Some((relative.to_string(), ""));
+    }
+    None
+}
+
+/// [`route_or_dispatch`]'s front-controller fallback, with the *site's* script list.
+///
+/// Split from [`route_or_dispatch`] so the reason is visible: the answer here is "which script
+/// does this backend get", and for a widened list the script may be `/app.py` rather than
+/// `/index.php`.
+fn dispatch_fallback(relative: &str, routing: &Routing) -> Route {
     if let Some(front) = &routing.front_controller {
         // A dotfile must not be handled by the application either: handed `/.env` as
         // its `PATH_INFO`, PHP emits the file's contents as the response body.
@@ -322,14 +374,6 @@ fn dispatch_fallback(path: &str, routing: &Routing) -> Route {
             script_filename: routing.document_root.join(front),
             script_name: format!("/{front}"),
             path_info: format!("/{relative}"),
-        };
-    }
-
-    if routing.script_extensions.matches(relative) {
-        return Route::Script {
-            script_filename: routing.document_root.join(relative),
-            script_name: format!("/{relative}"),
-            path_info: String::new(),
         };
     }
 
@@ -1275,6 +1319,40 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_stat_free_route_answers_the_same_way_as_the_stat_ing_one() {
+        // With a front controller every script-shaped path that exists resolves to that
+        // script, and every other path falls back to the front controller. The stat-free
+        // route must produce that same answer for every path whose file is present — the
+        // difference is only for a script-shaped path whose file is absent, where the
+        // backends' own existence check replaces the one the router used to make.
+        let root = fixture(
+            "statfree-same",
+            &[("index.php", "<?php"), ("admin/index.php", "<?php")],
+        );
+        let routing = Routing {
+            document_root: root.clone(),
+            front_controller: Some("index.php".to_string()),
+            ..Routing::default()
+        };
+
+        for path in [
+            "/",
+            "/about",
+            "/index.php",
+            "/index.php/orders",
+            "/admin/index.php/settings",
+            "/admin/missing",
+        ] {
+            assert_eq!(
+                route_or_dispatch(path, &routing),
+                route(path, &routing),
+                "{path}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

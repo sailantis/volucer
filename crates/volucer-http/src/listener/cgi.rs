@@ -108,12 +108,13 @@ pub fn to_cgi(
     to_cgi_with(parts, body, routing, server_port, remote_addr, false)
 }
 
-/// Build the CGI request for a path a route has already claimed.
+/// Build the CGI request for a path that has already been proved not to need a `stat`.
 ///
-/// Identical to [`to_cgi`] except that a path naming no script is handed to the backend
-/// rather than answered 404 here — see [`cgi::route_or_dispatch`] for why that is safe.
-/// Called only when a route's `skip_stat` says so, because skipping the check
-/// unconditionally would send every unmatched path to a backend.
+/// Identical to [`to_cgi`] except that the routing is stat-free — see
+/// [`cgi::route_or_dispatch`] for why that is safe. Called only when a route's `skip_stat`
+/// says so or when the caller has checked the path itself (it cannot name a script, or it
+/// names the front controller), because doing it unconditionally would send every unmatched
+/// path to a backend.
 #[doc(hidden)]
 pub fn to_cgi_routed(
     parts: &hyper::http::request::Parts,
@@ -195,6 +196,29 @@ pub(crate) fn routes_without_a_stat(
         }
     }
     !statable
+}
+
+/// Whether this path names the site's front controller exactly, so resolving it cannot pick
+/// another script.
+///
+/// `/per_request.php` with `front_controller = "per_request.php"` is a script-shaped path, and
+/// [`routes_without_a_stat`] therefore refuses it: in general a script-shaped path needs a
+/// `stat` to decide whether the file exists, and without one the router falls back to the front
+/// controller with the path as `PATH_INFO`. For the front controller's own path that difference
+/// is empty — the script is the same file either way — so the stat only decides whether the
+/// backend reports the missing script. That is the backend's own check anyway (see
+/// [`cgi::route_or_dispatch`]), which is what lets a deployment whose application is addressed
+/// by its script's name skip the hop too.
+pub(crate) fn names_the_front_controller(path: &str, routing: &Routing) -> bool {
+    let Some(front) = &routing.front_controller else {
+        return false;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = cgi::percent_decode_cow(path);
+    // Equality with the configured controller is itself proof the path cannot climb out: the
+    // controller is validated as a relative path with no `..` or backslash component, so a
+    // decoded path that equals it has neither.
+    decoded.trim_start_matches('/') == front.trim_start_matches('/')
 }
 
 /// Build the CGI request for a **streamed** body, whose length is the client's own declaration.

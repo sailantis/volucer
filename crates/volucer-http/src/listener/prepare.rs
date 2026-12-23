@@ -447,7 +447,7 @@ pub(super) async fn prepare(
             .as_deref()
             .is_some_and(|name| front_end.dispatcher.interprets_path(name));
         volucer_core::config::skip_stat(route, interprets, &site.script_extensions)
-    });
+    }) || names_the_front_controller(parts.uri.path(), routing);
 
     // **How large a response this deployment is willing to buffer**, read once here rather than
     // inside the blocking task: it is a property of the configuration generation the request is
@@ -896,17 +896,24 @@ async fn dispatch_awaited(
     // `spawn_blocking` round trip — two thread wakeups — from every such request.
     //
     // The hop is kept for every path that really does have to be resolved on disk: a
-    // script-shaped path, a `..` traversal, a dotfile, and any deployment with no front
-    // controller. That is the conservative direction — paying a hand-off when unsure costs
-    // what it costs today, where moving a `stat` onto a runtime thread would be a correctness
-    // problem rather than a performance one.
+    // script-shaped path that may name another script, a `..` traversal, a dotfile, and any
+    // deployment with no front controller. That is the conservative direction — paying a
+    // hand-off when unsure costs what it costs today, where moving a `stat` onto a runtime
+    // thread would be a correctness problem rather than a performance one.
+    //
+    // **Three ways a path is known to need no `stat`.** It cannot name a script at all (the
+    // front-controller case, unchanged); the matched route proves the extension (see
+    // `volucer_core::config::skip_stat`, already true for a worker or an upstream); or it names
+    // the site's front controller, where a miss and a hit resolve to the same script and only
+    // the backend's own existence check differs. The last two are in `skips_stat`.
     let path_cannot_name_a_script =
         routes_without_a_stat(parts.uri.path(), routing, script_extensions);
+    let routable_without_a_stat = path_cannot_name_a_script || skips_stat;
 
-    let prepared = if path_cannot_name_a_script {
+    let prepared = if routable_without_a_stat {
         // Nothing in `prepare_request` blocks on this path: the router is given a path it
-        // cannot resolve, so it goes straight to the front controller (see
-        // `cgi::dispatch_fallback`, which reads no file), and the rest is encoding.
+        // cannot resolve or one that cannot be another script, so it reads no file (see
+        // `cgi::route_or_dispatch` and `cgi::dispatch_fallback`), and the rest is encoding.
         prepare_request(
             parts,
             body,
@@ -916,7 +923,7 @@ async fn dispatch_awaited(
             resolved_peer.map(|address| address.to_string()).as_deref(),
             outbound_traceparent.as_deref(),
             front_end,
-            skips_stat,
+            true,
             strip_prefix.as_deref(),
         )
     } else {
