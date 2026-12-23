@@ -236,6 +236,44 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             _ => None,
         };
 
+        // The split request lifecycle, resolved as a pair for the same reason worker mode is: a
+        // module that exports one half without the other cannot be driven safely, and a host that
+        // called `vm_execute_deferred` and then could not finish would strand a live request.
+        let deferred_execute =
+            library
+                .get::<unsafe extern "C" fn(
+                    *const crate::abi::AbiRequest,
+                    *mut crate::abi::AbiResponse,
+                ) -> i32>(b"vm_execute_deferred\0")
+                .ok()
+                .map(|function| *function);
+        let deferred_finish = library
+            .get::<unsafe extern "C" fn() -> i32>(b"vm_request_finish\0")
+            .ok()
+            .map(|function| *function);
+        let deferred = match (
+            capabilities.map(|bits| bits & crate::abi::capabilities::DEFERRED_FINISH != 0),
+            deferred_execute,
+            deferred_finish,
+        ) {
+            (Some(true), Some(execute), Some(finish)) => {
+                Some(crate::abi::LanguageDeferred { execute, finish })
+            }
+            (Some(true), None, _) => {
+                return Err(ModuleError::MissingSymbol {
+                    module: path.display().to_string(),
+                    symbol: "vm_execute_deferred",
+                })
+            }
+            (Some(true), _, None) => {
+                return Err(ModuleError::MissingSymbol {
+                    module: path.display().to_string(),
+                    symbol: "vm_request_finish",
+                })
+            }
+            _ => None,
+        };
+
         let adopt_after_fork = library
             .get::<unsafe extern "C" fn() -> i32>(b"vm_adopt_after_fork\0")
             .ok()
@@ -270,6 +308,7 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
                 unsafe extern "C" fn() -> *const std::ffi::c_char
             ),
             worker,
+            deferred,
             adopt_after_fork,
         }
     };

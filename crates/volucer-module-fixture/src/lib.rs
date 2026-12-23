@@ -403,16 +403,24 @@ pub extern "C" fn vm_thread_detach() {
 
 /// `VM_CAP_WORKER`. Mirrors the header.
 const VM_CAP_WORKER: std::ffi::c_uint = 1;
+/// `VM_CAP_DEFERRED_FINISH`. Mirrors the header.
+const VM_CAP_DEFERRED_FINISH: std::ffi::c_uint = 2;
 
 /// What this fixture can do. `VOLUCER_FIXTURE_NO_WORKER=1` reports none, which is how a test proves
 /// that a host asked for worker mode refuses a module that cannot run it.
+/// `VOLUCER_FIXTURE_NO_DEFERRED=1` withholds the split lifecycle, which is how a test proves the
+/// host falls back to the eager `vm_execute` for a module that predates it.
 #[no_mangle]
 pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
-    if env_flag("VOLUCER_FIXTURE_NO_WORKER") {
+    let mut bits = if env_flag("VOLUCER_FIXTURE_NO_DEFERRED") {
         0
     } else {
-        VM_CAP_WORKER
+        VM_CAP_DEFERRED_FINISH
+    };
+    if !env_flag("VOLUCER_FIXTURE_NO_WORKER") {
+        bits |= VM_CAP_WORKER;
     }
+    bits
 }
 
 /// Adopt an engine inherited through `fork()`.
@@ -600,6 +608,44 @@ pub unsafe extern "C" fn vm_worker_run(
         // SAFETY: `response` and the buffers it points at live for this call.
         unsafe { send(&response, ops.context) };
     }
+}
+
+/// Run one request and leave it open, for a host testing the split lifecycle.
+///
+/// The fixture has no destructors to run at teardown, so all this proves is the *contract*: a
+/// deferred request is counted as open on this thread, a second execute while one is open is
+/// refused rather than corrupting the first, and `vm_request_finish` reports whether it closed one.
+///
+/// # Safety
+///
+/// As [`vm_execute`].
+#[no_mangle]
+pub unsafe extern "C" fn vm_execute_deferred(
+    request: *const VmRequest,
+    out: *mut VmResponse,
+) -> c_int {
+    if OPEN_DEFERRED.with(std::cell::Cell::get) {
+        set_last_error("vm_execute_deferred: a deferred request is already open on this thread");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+    // SAFETY: the caller's contract is the same as for `vm_execute`.
+    let rc = unsafe { vm_execute(request, out) };
+    if rc == VM_OK {
+        OPEN_DEFERRED.with(|open| open.set(true));
+    }
+    rc
+}
+
+/// Tear down the deferred request on this thread; `1` if one was open, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn vm_request_finish() -> c_int {
+    i32::from(OPEN_DEFERRED.with(|open| open.replace(false)))
+}
+
+thread_local! {
+    /// Whether this thread has a deferred request the host has not finished. Mirrors the part of
+    /// the PHP shim's `g_request_active` the host can observe.
+    static OPEN_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// # Safety

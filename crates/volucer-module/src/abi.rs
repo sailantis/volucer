@@ -30,6 +30,9 @@ pub const ABI_VERSION: c_int = 1;
 pub mod capabilities {
     /// `vm_worker_run` is exported and the engine can keep one PHP request alive across many.
     pub const WORKER: u32 = 1;
+    /// `vm_execute_deferred` and `vm_request_finish` are exported: a per-request answer can be
+    /// delivered before the interpreter tears its request down.
+    pub const DEFERRED_FINISH: u32 = 2;
 }
 
 // The return codes, shared with the header. `OK` is zero and every failure is negative, so a caller
@@ -334,9 +337,43 @@ pub struct LanguageModule {
     /// The optional worker entry points. `None` on a module that predates them, which is why they
     /// are a separate struct rather than fields that would have to be defaulted to a stub.
     pub worker: Option<LanguageWorker>,
+    /// The optional split request lifecycle: run a request and hand back its answer while the
+    /// interpreter's request is still open, then tear it down once the answer has been delivered.
+    /// `None` on a module that predates it, which keeps the eager lifecycle.
+    pub deferred: Option<LanguageDeferred>,
     /// The optional fork-adoption entry point, for a module whose engine was started in a parent and
     /// inherited by a forked child. `None` on a module that predates prefork mode.
     pub adopt_after_fork: Option<unsafe extern "C" fn() -> c_int>,
+}
+
+/// The optional entry points pair that lets a host deliver an answer before teardown.
+///
+/// On a module that exports them, [`LanguageDeferred::execute`] runs a request and fills the
+/// response exactly as [`LanguageModule::execute`] does, but **leaves the interpreter's request
+/// active**. The host renders and sends the response, and then calls [`LanguageDeferred::finish`]
+/// on the same thread — destructors, shutdown functions, `RSHUTDOWN` and the INI restore run at that
+/// point, concurrent with the front-end writing the answer. That is the shape php-fpm's
+/// `fastcgi_finish_request()` gives, and it takes teardown off the client's critical path.
+///
+/// [`LanguageDeferred::finish`] is idempotent: it returns `1` when a request was finished and `0`
+/// when none was active. The host calls it exactly once for each successful `execute`, and before
+/// the thread attaches another request either way.
+///
+/// # Safety of the stored pointers
+///
+/// As [`LanguageModule`].
+#[derive(Clone, Copy)]
+pub struct LanguageDeferred {
+    /// Run one request, leaving it open; see the ABI header's `vm_execute_deferred`.
+    pub execute: unsafe extern "C" fn(*const AbiRequest, *mut AbiResponse) -> c_int,
+    /// Tear down the open request on this thread; see the ABI header's `vm_request_finish`.
+    pub finish: unsafe extern "C" fn() -> c_int,
+}
+
+impl std::fmt::Debug for LanguageDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LanguageDeferred { execute, finish }")
+    }
 }
 
 /// The optional entry points a worker-capable module exports.
@@ -364,7 +401,7 @@ impl std::fmt::Debug for LanguageWorker {
 
 impl std::fmt::Debug for LanguageModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LanguageModule { … nine entry points … }")
+        f.write_str("LanguageModule { … the entry points above … }")
     }
 }
 

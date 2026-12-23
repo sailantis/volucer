@@ -444,3 +444,46 @@ fn lanes_run_in_parallel_through_one_module() {
         "four lanes took {elapsed:?}, so they did not run in parallel"
     );
 }
+
+#[test]
+fn a_deferred_request_stays_open_until_finished() {
+    // The split lifecycle's contract: `vm_execute_deferred` returns the answer while the request is
+    // still open, `vm_request_finish` closes it exactly once, and the module advertises the entry
+    // points it exports. A host that replies before teardown relies on all three, and the fixture is
+    // the only module that can prove the host side without a PHP engine.
+    let module = started_module();
+    let _attached = attach(module);
+
+    let deferred = module
+        .functions()
+        .deferred
+        .expect("the fixture exports the split lifecycle");
+    let view = RequestView::builder()
+        .method("GET")
+        .uri("/srv/app/deferred.fixture")
+        .script("/srv/app/deferred.fixture")
+        .build()
+        .unwrap();
+
+    let mut raw = abi::AbiResponse::default();
+    // SAFETY: `view` outlives the call and `raw` is a zeroed response.
+    let rc = unsafe { (deferred.execute)(view.as_raw(), &mut raw) };
+    assert_eq!(rc, abi::OK, "{}", module.last_error());
+    let response = unsafe { ResponseView::take(module.functions(), &mut raw) };
+    assert_eq!(response.status, 200);
+
+    // While it is open, a second deferred request on the same thread is refused rather than
+    // corrupting the first.
+    let mut second = abi::AbiResponse::default();
+    let again = unsafe { (deferred.execute)(view.as_raw(), &mut second) };
+    assert_ne!(again, abi::OK, "an open request must not be re-entered");
+    unsafe { (module.functions().response_free)(&mut second) };
+
+    // SAFETY: the deferred request above is open on this thread.
+    assert_eq!(
+        unsafe { (deferred.finish)() },
+        1,
+        "finish closes the open request"
+    );
+    assert_eq!(unsafe { (deferred.finish)() }, 0, "finish is idempotent");
+}

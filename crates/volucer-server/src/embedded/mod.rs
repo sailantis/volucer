@@ -1057,13 +1057,28 @@ fn run_lane(
             break;
         };
 
-        let outcome = execute(&shared.name, &module, timeout, &job.request);
-        if outcome.is_err() {
+        let executed = execute(&shared.name, &module, timeout, &job.request, true);
+        if executed.response.is_err() {
             shared.refused.fetch_add(1, Ordering::Relaxed);
         }
         shared.in_flight.fetch_sub(1, Ordering::Relaxed);
         // A caller that gave up dropped its waiter, which is not worth logging once per request.
-        job.reply.send(outcome);
+        job.reply.send(executed.response);
+        // **The reply is on its way before the request is torn down.** A module with the split
+        // lifecycle leaves the PHP request open while the front-end writes the answer; the
+        // destructors, shutdown functions, RSHUTDOWNs and INI restore run here, overlapping that
+        // write instead of delaying it — the shape `fastcgi_finish_request()` gives php-fpm.
+        //
+        // A guard is armed first so a panic in the reply delivery — a waiter's `Drop`, say — still
+        // closes the request rather than leaving it live for whatever this lane runs next.
+        if executed.open {
+            let mut teardown = DeferredTeardown {
+                deferred: module.functions().deferred,
+                armed: true,
+            };
+            finish_request(module.functions());
+            teardown.armed = false;
+        }
     }
 
     // Detaching on the way out is not optional: a thread that exits while still registered leaves the
@@ -1072,21 +1087,75 @@ fn run_lane(
     unsafe { (module.functions().thread_detach)() };
 }
 
+/// Closes an open deferred request if the code delivering its reply unwinds.
+///
+/// The explicit [`finish_request`] is what runs on the normal path; this is the guard for a panic
+/// between the reply and that call, which would otherwise leave the interpreter with a live request
+/// on a thread that never closed it. `finish` is idempotent, so running both is harmless.
+struct DeferredTeardown {
+    /// The module's finish entry point, or `None` when there is nothing to close.
+    deferred: Option<volucer_module::abi::LanguageDeferred>,
+    /// Cleared once the explicit finish has run, so the normal path does not call it twice.
+    armed: bool,
+}
+
+impl Drop for DeferredTeardown {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(deferred) = self.deferred {
+            // SAFETY: this thread opened the request with the same module, and finish is idempotent.
+            unsafe { (deferred.finish)() };
+        }
+    }
+}
+
+/// What one module call produced, and whether the caller owes the interpreter a teardown.
+struct Executed {
+    /// The answer, or why the module refused the call.
+    response: Result<Response>,
+    /// Whether a deferred request is still open on this thread. When true, the caller **must** call
+    /// [`finish_request`] once — after the answer has been handed to whoever is waiting for it.
+    open: bool,
+}
+
+/// Tear down the open request on this thread, if the module supports the split lifecycle.
+///
+/// A module without the capability never opens a deferred request, so there is nothing to call.
+fn finish_request(functions: &volucer_module::abi::LanguageModule) {
+    if let Some(deferred) = functions.deferred {
+        // SAFETY: this thread opened the request with `deferred.execute`, and the ABI makes finish
+        // idempotent and safe when none is open.
+        unsafe { (deferred.finish)() };
+    }
+}
+
 /// Call the module for one request.
+///
+/// `defer` asks for the answer to be returned *before* the interpreter tears the request down, for a
+/// caller that will deliver it first and then call [`finish_request`] — see [`run_lane`]. A caller
+/// that answers and returns on the same thread (the inline prefork `per_request` path) passes
+/// `false`, because there is no write to overlap and eager teardown is the simpler contract.
 fn execute(
     name: &str,
     module: &LoadedModule,
     timeout: Duration,
     request: &volucer_fcgi::Request,
-) -> Result<Response> {
+    defer: bool,
+) -> Executed {
+    let refused = |response: Result<Response>| Executed {
+        response,
+        open: false,
+    };
     let Some(script) = params::script_filename(request) else {
-        return Err(ServerError::Misconfigured {
+        return refused(Err(ServerError::Misconfigured {
             backend: name.to_string(),
             reason:
                 "the request has no SCRIPT_FILENAME, so there is no script for the interpreter \
                      to execute"
                     .to_string(),
-        });
+        }));
     };
     let (uri, query) = params::uri_and_query(request);
     let (server, dropped) = params::pairs(&request.params);
@@ -1116,36 +1185,52 @@ fn execute(
     if !request.body.is_empty() {
         builder = builder.body(&request.body);
     }
-    let view = builder
-        .build()
-        .map_err(|field| ServerError::Misconfigured {
-            backend: name.to_string(),
-            reason: format!(
-                "the request's {field} contains a NUL and cannot cross into the interpreter"
-            ),
-        })?;
+    let view = match builder.build() {
+        Ok(view) => view,
+        Err(field) => {
+            return refused(Err(ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: format!(
+                    "the request's {field} contains a NUL and cannot cross into the interpreter"
+                ),
+            }))
+        }
+    };
+
+    let functions = module.functions();
+    // The split lifecycle when the caller can use it and the module offers it; otherwise the eager
+    // `execute`, which has already torn the request down when it returns.
+    let (run, deferred) = match (defer, functions.deferred) {
+        (true, Some(deferred)) => (deferred.execute, true),
+        _ => (functions.execute, false),
+    };
 
     let mut raw = abi::AbiResponse::default();
     // SAFETY: `view` is alive for the whole call, and `raw` is a valid, zeroed response.
-    let rc = unsafe { (module.functions().execute)(view.as_raw(), &mut raw) };
+    let rc = unsafe { run(view.as_raw(), &mut raw) };
     if rc != abi::OK {
-        // No response to free: the ABI says nothing inside it is valid on a `VM_ERR_*` return.
-        return Err(ServerError::Embedded {
+        // No response to free: the ABI says nothing inside it is valid on a `VM_ERR_*` return, and a
+        // deferred call that failed left no request open.
+        return refused(Err(ServerError::Embedded {
             backend: name.to_string(),
             reason: module.last_error(),
-        });
+        }));
     }
-    // SAFETY: `execute` filled `raw` and this is the only place it is freed.
-    let answer = unsafe { abi::ResponseView::take(module.functions(), &mut raw) };
+    // SAFETY: `run` filled `raw` and this is the only place it is freed. The response is rendered
+    // straight from the ABI buffers, with no owned `ResponseView` copied in between.
+    let rendered = unsafe { response::take(functions, &mut raw) };
 
-    if answer.had_fatal {
+    if rendered.had_fatal {
         tracing::warn!(
             backend = %name,
-            outcome = answer.outcome,
+            outcome = rendered.outcome,
             "the interpreter recorded a fatal error while serving a request"
         );
     }
-    Ok(response::render(&answer))
+    Executed {
+        response: Ok(rendered.response),
+        open: deferred,
+    }
 }
 
 #[cfg(test)]

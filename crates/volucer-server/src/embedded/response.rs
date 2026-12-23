@@ -25,10 +25,77 @@
 //! rendered buffer into a head and a body here only to reassemble it was a copy per response and a
 //! second scan of its header block; see [`finish`].
 
-#[cfg(test)]
-use volucer_fcgi::parse_response;
 use volucer_fcgi::{EndRequest, Response};
-use volucer_module::abi::{self, AbiWorkerPair, ResponseView};
+use volucer_module::abi::{self, AbiHeader, AbiResponse, AbiWorkerPair, ResponseView};
+use volucer_module::LanguageModule;
+
+/// Render one module response straight from the ABI buffers, then free them.
+///
+/// This is [`render`] without the intermediate [`ResponseView`]: that view copies the body into a
+/// fresh `Vec`, copies every header name and value into its own `String`, and copies the log
+/// string, which the caller never reads — and the body is then copied again into the rendered
+/// buffer. None of that is needed to produce the `Status:`-prefixed bytes the front-end parses,
+/// because the ABI's own header array already holds borrowed names and values.
+///
+/// The returned outcome and fatal flag are for the caller's log; the response is what every other
+/// backend answers with.
+pub struct Rendered {
+    /// The response, in the same `Status:`-block-plus-body shape [`render`] produces.
+    pub response: Response,
+    /// The module's `OUTCOME_*` value, for a warning line.
+    pub outcome: i32,
+    /// Whether the interpreter recorded a fatal error.
+    pub had_fatal: bool,
+}
+
+/// Render `raw` and free it, without an owned copy in between.
+///
+/// # Safety
+///
+/// `raw` must have been filled by `module`'s `execute` and not yet freed. The returned `Response`
+/// borrows nothing from it: the buffer is built before `response_free` runs.
+#[must_use]
+pub unsafe fn take(module: &LanguageModule, raw: &mut AbiResponse) -> Rendered {
+    let outcome = raw.outcome;
+    // SAFETY: the caller's contract — the pointers and lengths are valid until `response_free`.
+    let body = unsafe { super::bytes(raw.body, raw.body_len) };
+    let headers: &[AbiHeader] = if raw.headers.is_null() || raw.header_count == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller's contract — `header_count` valid entries at `headers`.
+        unsafe { std::slice::from_raw_parts(raw.headers, raw.header_count) }
+    };
+    let had_fatal = raw.had_fatal != 0;
+
+    let mut stdout = Vec::with_capacity(body.len() + 64 * (headers.len() + 1));
+    stdout.extend_from_slice(b"Status: ");
+    write_status(&mut stdout, raw.status);
+    stdout.extend_from_slice(b"\r\n");
+    for header in headers {
+        // SAFETY: the caller's contract — each pair is valid for its stated length.
+        let (name, value) = unsafe {
+            (
+                abi::text(header.name, header.name_len),
+                abi::text(header.value, header.value_len),
+            )
+        };
+        write_header(&mut stdout, name, value);
+    }
+    stdout.extend_from_slice(b"\r\n");
+    if outcome != abi::OUTCOME_BAILOUT {
+        stdout.extend_from_slice(body);
+    }
+
+    // SAFETY: filled by `execute` and not freed before now; everything read from it has been copied
+    // into `stdout`.
+    unsafe { (module.response_free)(raw) };
+
+    Rendered {
+        response: finish(stdout, outcome),
+        outcome,
+        had_fatal,
+    }
+}
 
 /// Render one module response into the bytes the FastCGI path produces.
 ///

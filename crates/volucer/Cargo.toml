@@ -99,7 +99,16 @@ socket2 = { version = "0.6", features = ["all"] }
 # `#[global_allocator]` is per binary and this crate owns the only `main`; a library must
 # not choose an allocator for whoever embeds it. The measurement is in the workspace
 # manifest and in `main.rs`.
-tikv-jemallocator.workspace = true
+#
+# `override_allocator_on_supported_platforms` exports jemalloc's `malloc`/`free`/… names
+# unprefixed so they interpose on the C allocator too — not only Rust's. The embedded
+# interpreter is a shared library that resolves `malloc` from the process's global scope,
+# so without this its C allocations (realpath, SQLite, extensions) stay on glibc while the
+# server's own are on jemalloc. `build.rs` is what makes the symbols visible to the
+# dynamic linker.
+tikv-jemallocator = { workspace = true, features = [
+    "override_allocator_on_supported_platforms",
+] }
 
 # Windows has no `SIGHUP`. `ctrlc` covers `CTRL_C_EVENT`, `CTRL_BREAK_EVENT` and the
 # `CTRL_CLOSE_EVENT` a console window sends on close, and its default feature set is enough:

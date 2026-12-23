@@ -57,6 +57,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **An embedded `per_request` answer is delivered before the interpreter tears its request down.** A
+  module that advertises `VM_CAP_DEFERRED_FINISH` (the PHP plugin does) is driven through
+  `vm_execute_deferred` and `vm_request_finish`: the lane hands the rendered response to the waiting
+  front-end task and only then runs `php_request_shutdown()` — destructors, shutdown functions,
+  `RSHUTDOWN` and the INI restore overlap the client write instead of delaying it, the shape php-fpm's
+  `fastcgi_finish_request()` gives. A module without the capability keeps the eager `vm_execute`
+  lifecycle. The embedded response is now rendered straight from the ABI buffers rather than through
+  an owned `ResponseView` copy. Together with the binary's jemalloc now exporting the unprefixed
+  `malloc`/`free`/… symbols (so the embedded interpreter's C allocations use it too, not only Rust's),
+  a matched A/B on `/echo` and `/items-fast` measured +1.3–2.5% on the embedded per-request arms
+  (`embedded_language` and `embedded_prefork`) with byte-identical responses.
+
 - **The `embedded_prefork` backend: an NTS interpreter started once in a PHP-free manager, forked into
   worker processes that each run the HTTP front-end in the same process.** The Swoole-BASE layout without
   the transport hop `embedded_language` removes. The supervisor loads no PHP, binds the TCP listeners once,
