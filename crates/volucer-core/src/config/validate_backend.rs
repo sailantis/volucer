@@ -429,7 +429,7 @@ impl Config {
             }
             BackendConfig::EmbeddedLanguage(e) => {
                 // The table's own rules, kept on the type so this file does not become the second
-                // place they live: an empty module path, a zero lane count, a zero deadline, an ini
+                // place they live: an empty module path, a zero lane count, a zero deadline, a config
                 // line that is not `key=value`, and a `services` list that promises a channel this
                 // backend does not have.
                 e.validate(name).map_err(Error::Config)?;

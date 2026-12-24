@@ -1,7 +1,7 @@
 //! Finding installed runtime packages.
 //!
 //! A plugin is a **directory**, not a tarball on a search path: the module, its engine dependencies,
-//! its extensions and its ini all have to be replaceable as one unit without disturbing another
+//! its extensions and its configuration all have to be replaceable as one unit without disturbing another
 //! version that is serving traffic. Discovery therefore resolves directories and reads the manifest
 //! in each — never a bare shared library.
 //!
@@ -97,10 +97,13 @@ impl Package {
         self.manifest.host_path(&self.dir)
     }
 
-    /// The php.ini this package declares, resolved against its directory.
+    /// The module configuration file this package declares, resolved against its directory.
     #[must_use]
-    pub fn ini(&self) -> Option<PathBuf> {
-        self.manifest.ini.as_ref().map(|ini| self.dir.join(ini))
+    pub fn config_file(&self) -> Option<PathBuf> {
+        self.manifest
+            .config_file
+            .as_ref()
+            .map(|config| self.dir.join(config))
     }
 
     /// The extension directory this package declares, resolved against its directory.

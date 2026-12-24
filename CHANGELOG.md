@@ -9,6 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`embedded_language` and `embedded_prefork` take module-owned `config` text, with `config_file` for a file.** The host no longer names or parses an ini: `config` is opaque text passed to the module unchanged (only a NUL byte is refused), and the PHP module validates its own `key=value` syntax at start. `ini` is accepted as a deprecated alias for `config`; `config_file` is resolved relative to the configuration file. The module ABI's `AbiConfig` fields are renamed to `config`/`config_len` (layout unchanged), and a package manifest's `ini` is now `config_file` with `ini` as an alias.
+
 - **Routing and upstream translation allocate fewer values per request.** The route backend name is
   borrowed instead of cloned, IPv4 peer addresses are rendered without a formatter, and header maps are
   filtered in place with `http` 1.6 `retain`.
@@ -56,6 +58,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer sizes the runtime.
 
 ### Added
+
+- **`volucer plugin` checksums, verifies and installs language packages.** `volucer plugin sums
+  <package-dir>` writes a sorted `SUMS` file in `sha256sum -c` format over every file in the package
+  including `plugin.toml`; `volucer plugin verify <package-dir>` checks that every listed file is
+  present and matches, refuses a present-but-unlisted file and a `SUMS` that lists itself; and
+  `volucer plugin install <package-dir> <root-dir>` verifies the package, refuses an occupied target,
+  copies into a sibling staging directory, verifies the staging copy and renames it into
+  `<root>/<language>-<runtime>` (for example `php-8.5.14`). The library lives in
+  `volucer-module::install`, beside the manifest and package verifier, because the package layout and
+  checksum contract are owned by the host; the plugin repository no longer ships its own installer
+  binary.
 
 - **`embedded_prefork` workers now drive HTTP and PHP on one thread by default, with
   `reactor = "threaded"` as the opt-in two-thread layout.** In `mode = "worker"` the worker's
@@ -604,6 +617,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The queue is also **bounded** now (4 queued jobs per lane, at least 256), so memory is a function of
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
+
+## [0.10.0-rc.5] - 2026-12-24
+
+Fifth release candidate for 0.10.0. It adds the host-owned package installer and the `volucer plugin`
+commands, with the checksum, verification and atomic install library in `volucer-module::install`.
+
+- **`volucer plugin` checksums, verifies and installs language packages.** `volucer plugin sums
+  <package-dir>` writes a sorted `SUMS` file in `sha256sum -c` format over every file in the package
+  including `plugin.toml`; `volucer plugin verify <package-dir>` checks that every listed file is
+  present and matches, refuses a present-but-unlisted file and a `SUMS` that lists itself; and
+  `volucer plugin install <package-dir> <root-dir>` verifies the package, refuses an occupied target,
+  copies into a sibling staging directory, verifies the staging copy and renames it into
+  `<root>/<language>-<runtime>` (for example `php-8.5.14`).
+- **The installer library moves into `volucer-module::install`.** The package layout and checksum
+  contract belong beside the manifest and package verifier, so the plugin repository no longer ships
+  its own installer binary or library copy.
 
 ## [0.10.0-rc.4] - 2026-12-24
 
@@ -1270,7 +1299,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.4...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.5...HEAD
+[0.10.0-rc.5]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.4...v0.10.0-rc.5
 [0.10.0-rc.4]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.3...v0.10.0-rc.4
 [0.10.0-rc.3]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.2...v0.10.0-rc.3
 [0.10.0-rc.2]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.1...v0.10.0-rc.2

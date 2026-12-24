@@ -140,8 +140,8 @@ pub struct VmIdentity {
 
 #[repr(C)]
 pub struct VmConfig {
-    ini: *const c_char,
-    ini_len: usize,
+    config: *const c_char,
+    config_len: usize,
     log: Option<extern "C" fn(*const c_char, usize)>,
 }
 
@@ -161,7 +161,7 @@ struct Engine {
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
-/// The ini the last successful start was given, so a test can prove `AbiConfig` crossed intact.
+/// The config text the last successful start was given, so a test can prove `AbiConfig` crossed intact.
 static INI: Mutex<String> = Mutex::new(String::new());
 
 fn env_flag(name: &str) -> bool {
@@ -272,7 +272,7 @@ pub unsafe extern "C" fn vm_identity(out: *mut VmIdentity) -> c_int {
 
 /// # Safety
 ///
-/// `config` must be null or point at a valid `vm_config` whose `ini` is valid for `ini_len` bytes.
+/// `config` must be null or point at a valid `vm_config` whose `config` is valid for `config_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn vm_start(config: *const VmConfig) -> c_int {
     let mut guard = match ENGINE.lock() {
@@ -287,13 +287,13 @@ pub unsafe extern "C" fn vm_start(config: *const VmConfig) -> c_int {
         return VM_ERR_ALREADY_STARTED;
     }
 
-    let mut ini = String::new();
+    let mut config_text = String::new();
     let mut sink = None;
     if !config.is_null() {
         // SAFETY: the caller promised a valid `vm_config`.
         let config = unsafe { &*config };
-        // SAFETY: the header says `ini` is valid for `ini_len` bytes.
-        ini = unsafe { text(config.ini, config.ini_len) }.to_string();
+        // SAFETY: the header says `config` is valid for `config_len` bytes.
+        config_text = unsafe { text(config.config, config.config_len) }.to_string();
         sink = config.log;
     }
 
@@ -305,12 +305,13 @@ pub unsafe extern "C" fn vm_start(config: *const VmConfig) -> c_int {
         }
     }
 
-    let refusal =
-        if env_flag("VOLUCER_FIXTURE_START_FAILS") || ini.contains("fixture.start_fails=1") {
-            Some("the fixture was told to refuse this start".to_string())
-        } else {
-            None
-        };
+    let refusal = if env_flag("VOLUCER_FIXTURE_START_FAILS")
+        || config_text.contains("fixture.start_fails=1")
+    {
+        Some("the fixture was told to refuse this start".to_string())
+    } else {
+        None
+    };
     if let Some(refusal) = refusal {
         // The engine is left unstarted, so a host that retries gets the same answer rather than a
         // second engine.
@@ -319,7 +320,7 @@ pub unsafe extern "C" fn vm_start(config: *const VmConfig) -> c_int {
     }
 
     if let Ok(mut stored) = INI.lock() {
-        *stored = ini;
+        *stored = config_text;
     }
     *guard = Some(Engine {
         owner: std::thread::current().id(),
@@ -853,11 +854,12 @@ struct Held {
     raw_headers: Vec<VmHeader>,
 }
 
-/// The ini the engine was started with, for a test that wants to prove `AbiConfig` crossed intact.
+/// The config text the engine was started with, for a test that wants to prove `AbiConfig` crossed intact.
 ///
 /// Not part of the ABI — nothing can call it through the loader — so it exists only for a test that
 /// links this crate directly rather than loading it.
 #[must_use]
-pub fn started_ini() -> String {
-    INI.lock().map_or_else(|_| String::new(), |ini| ini.clone())
+pub fn started_config() -> String {
+    INI.lock()
+        .map_or_else(|_| String::new(), |config| config.clone())
 }

@@ -730,10 +730,15 @@ fn manager_loop(
             return;
         }
     };
-    if let Err(err) = module.start(
-        language.ini.as_deref().unwrap_or(""),
-        Some(manager_log_sink),
-    ) {
+    let module_config = match language.resolved_config(config_dir) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("volucer prefork manager: {err}");
+            announce_failure(&mut ready);
+            return;
+        }
+    };
+    if let Err(err) = module.start(&module_config, Some(manager_log_sink)) {
         eprintln!("volucer prefork manager: PHP refused to start: {err}");
         announce_failure(&mut ready);
         return;

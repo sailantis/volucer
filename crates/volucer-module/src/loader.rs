@@ -385,14 +385,14 @@ impl LoadedModule {
     /// `ERR_ALREADY_STARTED`.
     pub fn start(
         &self,
-        ini: &str,
+        config_text: &str,
         log: Option<extern "C" fn(*const std::ffi::c_char, usize)>,
     ) -> Result<(), ModuleError> {
-        let ini_c = std::ffi::CString::new(ini)
-            .map_err(|_| ModuleError::Start("ini contains a NUL".to_string()))?;
+        let config_c = std::ffi::CString::new(config_text)
+            .map_err(|_| ModuleError::Start("config contains a NUL".to_string()))?;
         let config = crate::abi::AbiConfig {
-            ini: ini_c.as_ptr(),
-            ini_len: ini_c.as_bytes().len(),
+            config: config_c.as_ptr(),
+            config_len: config_c.as_bytes().len(),
             log,
         };
         // SAFETY: `config` and the `CString` it points at live for the call.

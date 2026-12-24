@@ -499,6 +499,23 @@ enum Command {
         action: ServiceAction,
     },
 
+    /// Install, verify or checksum a language plugin package.
+    ///
+    /// A package is a directory holding `plugin.toml`, the module it describes and a `SUMS` file
+    /// over the lot. These verbs are the packaging and deployment side of that contract, and they
+    /// live here because the manifest, the digests and the directory layout are promises the host
+    /// enforces — one definition rather than one per plugin repository.
+    ///
+    /// ```text
+    /// volucer plugin sums    out/php-8.5.13                          # write SUMS
+    /// volucer plugin verify  out/php-8.5.13                          # check before shipping
+    /// volucer plugin install out/php-8.5.13 /opt/volucer/plugins    # verify, then move in
+    /// ```
+    Plugin {
+        #[command(subcommand)]
+        action: commands::plugin::PluginAction,
+    },
+
     /// Print the version, the PHP floor, and the protocols this build speaks.
     Version,
 }
@@ -1090,6 +1107,8 @@ fn main() -> ExitCode {
             })
         }
         Command::Service { action } => service_command(action),
+
+        Command::Plugin { action } => commands::plugin::plugin(action),
 
         Command::Version => {
             version();

@@ -531,7 +531,7 @@ impl EmbeddedPool {
         let (started_tx, started_rx) = mpsc::channel::<std::result::Result<(), String>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (stopped_tx, stopped_rx) = mpsc::channel::<()>();
-        let ini = config.ini.clone().unwrap_or_default();
+        let ini = config.resolved_config(base_dir).map_err(bad)?;
         let owner = Arc::clone(&owner_module);
         let owner_name = name.to_string();
         std::thread::Builder::new()

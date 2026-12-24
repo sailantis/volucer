@@ -209,10 +209,13 @@ pub struct ModuleIdentity {
 /// What a host passes to start an engine. A NULL pointer means "all defaults".
 #[repr(C)]
 pub struct AbiConfig {
-    /// Extra interpreter configuration lines, `"key=value\n…"`.
-    pub ini: *const c_char,
+    /// Module-specific configuration text, passed through unchanged.
+    ///
+    /// The host treats this as opaque; the module decides its syntax. The PHP module reads it as
+    /// `"key=value\n…"` lines.
+    pub config: *const c_char,
     /// The configuration's byte length.
-    pub ini_len: usize,
+    pub config_len: usize,
     /// Receives the interpreter's log lines. Must not call back in and must not unwind.
     pub log: Option<extern "C" fn(*const c_char, usize)>,
 }

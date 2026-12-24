@@ -202,15 +202,15 @@ pub fn verify_package(package: &Package) -> Report {
         });
     }
 
-    // 3. The ini and the extension directory, when declared. Both are optional, and a declared one
+    // 3. The config file and the extension directory, when declared. Both are optional, and a declared one
     //    that is absent is a package that will fail at engine start with a PHP message rather than
     //    with one about the package.
-    if let Some(ini) = manifest.ini.as_deref() {
-        if !package.dir.join(ini).is_file() {
+    if let Some(config) = manifest.config_file.as_deref() {
+        if !package.dir.join(config).is_file() {
             problems.push(Problem::MissingArtifact {
-                capability: "ini".to_string(),
-                key: "ini",
-                expected: package.dir.join(ini).display().to_string(),
+                capability: "config_file".to_string(),
+                key: "config_file",
+                expected: package.dir.join(config).display().to_string(),
             });
         }
     }

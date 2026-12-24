@@ -1391,7 +1391,8 @@ and when not to use it.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `module` | path | **required** | The module: `volucer_php.so`, `.dll` or `.dylib`. Absolute, or relative to this configuration file. **Not a search** — nothing else is looked in. |
-| `ini` | string | empty | Newline-separated `key=value` lines applied before the engine starts, which is the only moment `PHP_INI_SYSTEM` directives (`extension_dir`, `opcache.*`) can be set. A NUL byte is refused. |
+| `config` | string | empty | Module-specific configuration text, passed to the module unchanged before the engine starts (for PHP, newline-separated `key=value` lines; `PHP_INI_SYSTEM` directives can only be set there). A NUL byte is refused; syntax is validated by the module. `ini` is accepted as a deprecated alias. |
+| `config_file` | path | absent | A file holding the same text, resolved against this configuration file (absolute paths are used as written). Mutually exclusive with `config`. |
 | `lanes` | integer | one per logical CPU | How many requests this interpreter runs at once. Each lane is a thread registered with the engine, so this is the concurrency ceiling: a request beyond it waits rather than opening another interpreter, which cannot be opened. `0` is refused. |
 | `request_timeout` | integer | **required** | Handed to the interpreter as its own `max_execution_time`, so the deadline unwinds *inside* PHP. `0` is refused: a wedged request would hold a lane for ever. |
 | `mode` | string | `"per_request"` | `"per_request"` runs PHP's whole request lifecycle per HTTP request; `"worker"` boots `entrypoint` once per lane and loops. |
@@ -1410,7 +1411,7 @@ expect_version = "8.5.13"
 expect_module_api = 20250925
 request_timeout = "30s"
 lanes = 6
-ini = """
+config = """
 opcache.enable=1
 opcache.validate_timestamps=0
 opcache.jit=function
@@ -1434,7 +1435,7 @@ not do yet.
 |---|---|---|---|
 | `module` | path | **required** | The **non-thread-safe** module. Absolute, or relative to this configuration file. A thread-safe module is refused at load, with that reason. |
 | `processes` | integer | **required** | How many worker processes to fork. There is no default: concurrency is a deployment decision here. `0` is refused. |
-| `ini` | string | empty | As for `embedded_language` |
+| `config`, `config_file` | string / path | empty | As for `embedded_language`; `ini` is a deprecated alias |
 | `request_timeout` | integer | **required** | As for `embedded_language`; `0` is refused |
 | `mode` | string | `"per_request"` | As for `embedded_language` |
 | `reactor` | string | `"inline"` | How HTTP and PHP share a worker process. `"inline"` runs both on the worker's one thread (`take_request` drives the HTTP runtime while PHP waits), removing the per-request wake and the second runnable thread. `"threaded"` keeps a separate HTTP runtime thread and interpreter lane, overlapping HTTP parsing and response draining with PHP at the cost of one handoff per request. See [Backends](02-BACKENDS.md#the-process-tree). |
@@ -1454,7 +1455,7 @@ expect_version = "8.5.13"
 expect_module_api = 20250925
 processes = 8
 request_timeout = "30s"
-ini = """
+config = """
 opcache.enable=1
 opcache.validate_timestamps=0
 opcache.jit=tracing

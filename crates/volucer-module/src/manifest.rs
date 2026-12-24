@@ -87,9 +87,9 @@ pub struct Manifest {
     /// from `vm_identity`, which is what makes the two comparable.
     #[serde(default)]
     pub zend_module_api: Option<u32>,
-    /// The php.ini the runtime loads, relative to the package directory.
-    #[serde(default)]
-    pub ini: Option<String>,
+    /// Optional module configuration file the runtime ships, relative to the package directory.
+    #[serde(default, alias = "ini")]
+    pub config_file: Option<String>,
     /// The extension directory, relative to the package directory.
     #[serde(default)]
     pub extension_dir: Option<String>,
@@ -358,7 +358,7 @@ impl Manifest {
         for (field, value) in [
             ("module", self.module.as_deref()),
             ("host", self.host.as_deref()),
-            ("ini", self.ini.as_deref()),
+            ("config_file", self.config_file.as_deref()),
             ("extension_dir", self.extension_dir.as_deref()),
         ] {
             if let Some(value) = value {

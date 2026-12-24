@@ -304,7 +304,7 @@ pub fn inspect_with_front_controller(
         ));
     }
 
-    inspect_programs(config, &mut warnings);
+    inspect_programs(config, config_path, &mut warnings);
     inspect_tls_with(config, config_path, &mut warnings);
     inspect_hsts(config, &mut warnings);
 
@@ -579,7 +579,48 @@ fn warn_about_socket_prefix(warnings: &mut Vec<Warning>, where_: &str, prefix: &
 /// and refusing to report anything else because one binary is not there yet
 /// would be the wrong trade. The value is that the mistake is reported once,
 /// here, instead of as a startup failure the operator has to go looking for.
-fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
+fn embedded_config_text(
+    name: &str,
+    inline: Option<&str>,
+    file: Option<&str>,
+    config_path: Option<&Path>,
+    warnings: &mut Vec<Warning>,
+) -> Option<String> {
+    if let Some(text) = inline {
+        return Some(text.to_string());
+    }
+    let file = file?;
+    let base = config_path.and_then(Path::parent);
+    let resolved = match base {
+        Some(dir) if !dir.as_os_str().is_empty() && Path::new(file).is_relative() => dir.join(file),
+        _ => PathBuf::from(file),
+    };
+    match std::fs::read_to_string(&resolved) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            warnings.push(Warning::with_hint(
+                format!(
+                    "backends.{name}: config_file {} cannot be read: {err}",
+                    resolved.display()
+                ),
+                "check the path, or name a file relative to this configuration file",
+            ));
+            None
+        }
+    }
+}
+
+fn has_opcache(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().replace(' ', "");
+        line.starts_with("opcache.enable=")
+            && !line.ends_with("=0")
+            && !line.ends_with("=off")
+            && !line.ends_with("=false")
+    })
+}
+
+fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut Vec<Warning>) {
     for (name, backend) in &config.backends {
         match backend {
             BackendConfig::Worker(worker) => {
@@ -1037,25 +1078,24 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                 //    33.8k — monotonic, and the same shape at c=32 and c=128. So a lane count above
                 //    the physical core count is worth saying out loud; it is never a correctness
                 //    problem, which is why it is a warning.
-                let opcache = embedded.ini.as_deref().is_some_and(|ini| {
-                    ini.lines().any(|line| {
-                        let line = line.trim().replace(' ', "");
-                        line.starts_with("opcache.enable=")
-                            && !line.ends_with("=0")
-                            && !line.ends_with("=off")
-                            && !line.ends_with("=false")
-                    })
-                });
+                let module_config = embedded_config_text(
+                    name,
+                    embedded.config.as_deref(),
+                    embedded.config_file.as_deref(),
+                    config_path,
+                    warnings,
+                );
+                let opcache = module_config.as_deref().is_some_and(has_opcache);
                 if !opcache {
                     warnings.push(Warning::with_hint(
                         format!(
                             "backends.{name}: OPcache is not enabled, so every request recompiles \
                              and re-executes its script from source"
                         ),
-                        "add an `ini` table with `opcache.enable=1`, \
-                         `opcache.validate_timestamps=0`, `opcache.jit=function` and \
-                         `opcache.jit_buffer_size=64M` — measured worth ~7% of throughput and the \
-                         difference between interpreting and running compiled code",
+                        "add `opcache.enable=1`, `opcache.validate_timestamps=0`, \
+                         `opcache.jit=function` and `opcache.jit_buffer_size=64M` to `config` \
+                         (or to the file named by `config_file`) — measured worth ~7% of throughput \
+                         and the difference between interpreting and running compiled code",
                     ));
                 }
 
@@ -1100,25 +1140,23 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                     embedded.mode.describe(),
                     embedded.reactor().describe()
                 )));
-                let as_language = embedded.as_language();
-                let opcache = as_language.ini.as_deref().is_some_and(|ini| {
-                    ini.lines().any(|line| {
-                        let line = line.trim().replace(' ', "");
-                        line.starts_with("opcache.enable=")
-                            && !line.ends_with("=0")
-                            && !line.ends_with("=off")
-                            && !line.ends_with("=false")
-                    })
-                });
+                let module_config = embedded_config_text(
+                    name,
+                    embedded.config.as_deref(),
+                    embedded.config_file.as_deref(),
+                    config_path,
+                    warnings,
+                );
+                let opcache = module_config.as_deref().is_some_and(has_opcache);
                 if !opcache {
                     warnings.push(Warning::with_hint(
                         format!(
                             "backends.{name}: OPcache is not enabled, so every request recompiles \
                              and re-executes its script from source"
                         ),
-                        "add an `ini` table with `opcache.enable=1`, \
-                         `opcache.validate_timestamps=0`, `opcache.jit=tracing` and \
-                         `opcache.jit_buffer_size=64M`",
+                        "add `opcache.enable=1`, `opcache.validate_timestamps=0`, \
+                         `opcache.jit=tracing` and `opcache.jit_buffer_size=64M` to `config` \
+                         (or to the file named by `config_file`)",
                     ));
                 }
                 let expectations = [
@@ -2331,7 +2369,7 @@ module = "module.so"
 request_timeout = "30s"
 lanes = 1
 {mode}
-ini = """
+config = """
 opcache.enable=1
 """
 "#
@@ -2380,7 +2418,7 @@ kind = "embedded_language"
 module = "module.so"
 request_timeout = "30s"
 lanes = 1
-ini = """
+config = """
 opcache.enable={enable}
 opcache.validate_timestamps=0
 opcache.jit=function

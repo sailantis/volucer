@@ -3,6 +3,7 @@
 pub(crate) mod cache;
 pub(crate) mod check;
 pub(crate) mod pairs;
+pub(crate) mod plugin;
 #[cfg(unix)]
 pub(crate) mod prefork;
 pub(crate) mod serve;

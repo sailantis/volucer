@@ -212,7 +212,7 @@ fn every_refusal_a_module_can_make_is_reported_as_that_refusal() {
         .spawn(move || {
             // 5. A start the engine refuses. The module's own explanation crosses, rather than a
             //    generic "could not start", because that explanation is the only thing that can name a
-            //    missing extension or a bad ini directive.
+            //    missing extension or a bad configuration line.
             let refused = module
                 .start("fixture.start_fails=1\n", None)
                 .map_err(|err| err.to_string());
@@ -225,7 +225,7 @@ fn every_refusal_a_module_can_make_is_reported_as_that_refusal() {
             //    is the module's rule, and a host that tries twice has to see it rather than quietly
             //    getting a second engine.
             let first = module
-                .start("fixture.ini=1\n", None)
+                .start("fixture.config=1\n", None)
                 .map_err(|err| err.to_string());
             let second = module.start("", None).map_err(|err| err.to_string());
 

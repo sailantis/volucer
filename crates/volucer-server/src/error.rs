@@ -148,6 +148,15 @@ pub enum ServerError {
     #[error("service command failed: {reason}")]
     Service { reason: String },
 
+    /// A `volucer plugin` verb failed — a package whose digests did not match, an unreadable
+    /// manifest, or a target directory that was already occupied.
+    ///
+    /// Its own variant rather than [`ServerError::Io`] because the reason is the installer's own
+    /// sentence, which names the file and what was wrong with it; wrapping it as an `io::Error`
+    /// would lose that text for the one-line message an operator reads.
+    #[error("package command failed: {reason}")]
+    Plugin { reason: String },
+
     /// A `volucer health` probe failed.
     ///
     /// Its own variant rather than [`ServerError::Listener`] because the failure is on the *client*

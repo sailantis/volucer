@@ -27,6 +27,7 @@
 
 pub mod abi;
 pub mod discovery;
+pub mod install;
 pub mod loader;
 pub mod manifest;
 pub mod package;
@@ -38,6 +39,7 @@ pub use abi::{
 pub use discovery::{
     discover, find, matches_version, DiscoveryError, Package, MANIFEST_NAME, SEARCH_PATH_ENV,
 };
+pub use install::{install, verify_sums, write_sums, InstallError, Installed, SUMS_NAME};
 pub use loader::{
     load, load_expecting, load_prefork, probe, probe_raw, Expected, LoadedModule, ModuleError,
 };

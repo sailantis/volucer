@@ -1410,7 +1410,7 @@ is handed to a shared library through a versioned C ABI and its answer comes bac
 [backends.app]
 kind = "embedded_language"
 module = "plugins/php-8.5/volucer_php.so"
-ini = '''
+config = '''
 extension_dir=plugins/php-8.5/ext
 opcache.enable=1
 '''
@@ -1421,7 +1421,8 @@ lanes = 16
 | Key | Meaning |
 |---|---|
 | `module` | The native module. Absolute, or relative to this configuration file |
-| `ini` | Interpreter configuration lines, applied **before** the engine starts |
+| `config` | Module-specific configuration text (for PHP, `key=value` lines), applied **before** the engine starts |
+| `config_file` | A file holding the same text, resolved relative to this configuration file |
 | `request_timeout` | The budget, handed to the interpreter as its own execution limit. Required, and `0` is refused |
 | `lanes` | How many requests may run at once. Absent means one per logical CPU |
 | `mode` | `per_request` (default) or `worker`. See [Worker mode](#worker-mode-one-boot-per-lane-instead-of-one-per-request) |
@@ -1429,7 +1430,7 @@ lanes = 16
 | `env` | Environment variables the interpreter sees, merged under `[server] env` |
 | `strip_headers` | Request headers this backend must never receive |
 
-**`ini` is applied at start, and that is the only moment it can be.** `extension_dir`,
+**`config` is applied at start, and that is the only moment it can be.** `extension_dir`,
 `opcache.*` and `error_log` are `PHP_INI_SYSTEM` directives: a module that accepted them later
 would be accepting them and ignoring them. Measured ? `ini_set('extension_dir', ?)` returns
 `false`, and a `dl()` afterwards fails with `Temporary module name should contain only filename`
@@ -1671,7 +1672,7 @@ warnings.
 
 Measured on a 6-core pin, same page, same module, one variable:
 
-| `ini` | rps @c=32 | rps @c=128 |
+| config | rps @c=32 | rps @c=128 |
 |---|---:|---:|
 | absent | 36,216 | 37,057 |
 | `opcache.enable=1`, `validate_timestamps=0`, `jit=function` | **37,981** | **38,513** |
@@ -1691,7 +1692,7 @@ kind = "embedded_language"
 module = "/opt/volucer/plugins/php-8.5/volucer_php.so"
 lanes = 4
 request_timeout = "30s"
-ini = """
+config = """
 opcache.enable=1
 opcache.memory_consumption=512
 opcache.interned_strings_buffer=32
@@ -1871,6 +1872,21 @@ A manifest can be internally consistent and still describe a different build. `v
 ```text
 cargo run -p volucer-module --example verify-package -- /opt/volucer/plugins/php-8.5.13
 ```
+
+`volucer plugin verify` checks the package's `SUMS` file (every file matches its digest, nothing is
+missing and nothing is unlisted) without loading the module. `volucer plugin sums <package-dir>`
+writes that file, and `volucer plugin install <package-dir> <root-dir>` verifies a package and
+installs it atomically as `<root>/<language>-<runtime>`:
+
+```text
+volucer plugin sums    out/php-8.5.14                          # write SUMS
+volucer plugin verify  out/php-8.5.14                          # check checksums
+volucer plugin install out/php-8.5.14 /opt/volucer/plugins    # verify, then move in
+```
+
+The installer refuses a package with a missing, corrupted or unlisted file, refuses a target
+directory that already exists rather than overwriting it in place, copies into a sibling staging
+directory, verifies the copy and only then renames it into place.
 
 `volucer check` runs the same code for every `embedded_language` backend whose directory contains a
 `plugin.toml`, and **fails** rather than warning. Every preflight warning above is a legitimate
@@ -2583,7 +2599,7 @@ kind = "embedded_prefork"
 module = "plugins/php-8.5/nts/volucer_php.so"
 processes = 8
 request_timeout = "30s"
-ini = '''
+config = '''
 opcache.enable=1
 opcache.validate_timestamps=0
 opcache.jit=tracing
@@ -2595,7 +2611,8 @@ opcache.jit_buffer_size=64M
 |---|---|
 | `module` | The **non-thread-safe** module. Absolute, or relative to this configuration file |
 | `processes` | How many worker processes to fork. Required, and `0` is refused |
-| `ini` | Interpreter lines applied before the engine starts, exactly as for `embedded_language` |
+| `config` | Module configuration text applied before the engine starts, exactly as for `embedded_language` |
+| `config_file` | As for `embedded_language` |
 | `request_timeout` | The budget, handed to the interpreter as its own execution limit |
 | `mode` | `per_request` (default) or `worker`, as for `embedded_language` |
 | `reactor` | `inline` (default) or `threaded`: whether HTTP and PHP share the worker's one thread or run on two |

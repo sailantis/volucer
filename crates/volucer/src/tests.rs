@@ -1561,3 +1561,82 @@ fn the_purge_parameter_is_appended_with_the_right_separator() {
         "?target=app"
     );
 }
+
+/// The `plugin` verbs parse, each with the arguments it needs and no others.
+///
+/// `install` is the one that takes two paths in one order — source then root — so a swap would be a
+/// package written into a package directory, which the verifier would then refuse as an unlisted
+/// file. The parse is asserted rather than only the help text because clap's positional order is the
+/// whole contract here.
+#[test]
+fn the_plugin_verbs_parse_their_paths() {
+    use crate::commands::plugin::PluginAction;
+
+    let Cli {
+        command: Command::Plugin { action },
+        ..
+    } = Cli::try_parse_from(["volucer", "plugin", "sums", "/tmp/php-8.5.13"]).expect("sums parses")
+    else {
+        panic!("`plugin sums` must parse as Command::Plugin");
+    };
+    assert!(
+        matches!(action, PluginAction::Sums { package_dir } if package_dir == Path::new("/tmp/php-8.5.13"))
+    );
+
+    let Cli {
+        command: Command::Plugin { action },
+        ..
+    } = Cli::try_parse_from(["volucer", "plugin", "verify", "/tmp/php-8.5.13"])
+        .expect("verify parses")
+    else {
+        panic!("`plugin verify` must parse as Command::Plugin");
+    };
+    assert!(
+        matches!(action, PluginAction::Verify { package_dir } if package_dir == Path::new("/tmp/php-8.5.13"))
+    );
+
+    let Cli {
+        command: Command::Plugin { action },
+        ..
+    } = Cli::try_parse_from([
+        "volucer",
+        "plugin",
+        "install",
+        "/tmp/php-8.5.13",
+        "/opt/volucer/plugins",
+    ])
+    .expect("install parses")
+    else {
+        panic!("`plugin install` must parse as Command::Plugin");
+    };
+    assert!(matches!(
+        action,
+        PluginAction::Install { package_dir, root_dir }
+            if package_dir == Path::new("/tmp/php-8.5.13")
+                && root_dir == Path::new("/opt/volucer/plugins")
+    ));
+}
+
+/// A missing path is a usage error rather than a package lookup in the working directory.
+#[test]
+fn a_plugin_verb_without_its_path_is_a_usage_error() {
+    for argv in [
+        vec!["volucer", "plugin"],
+        vec!["volucer", "plugin", "sums"],
+        vec!["volucer", "plugin", "verify"],
+        vec!["volucer", "plugin", "install", "/tmp/php-8.5.13"],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("a missing path must be refused");
+        assert!(
+            matches!(
+                error.kind(),
+                clap::error::ErrorKind::MissingSubcommand
+                    | clap::error::ErrorKind::MissingRequiredArgument
+                    | clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ),
+            "{argv:?}: {:?}",
+            error.kind()
+        );
+        assert_eq!(error.exit_code(), 2, "{argv:?}");
+    }
+}

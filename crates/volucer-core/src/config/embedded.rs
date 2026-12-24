@@ -34,8 +34,9 @@ use super::*;
 /// An interpreter loaded into this process as a native module.
 ///
 /// The module is named by a path to its shared library, and the configuration this server gives it is
-/// a `php.ini`-shaped list of lines. Everything else — which extensions exist, where the document root
-/// is — is per request, exactly as it is for the CGI kinds.
+/// module-owned text. Its syntax belongs to the module — the PHP module reads it as `php.ini`-shaped
+/// lines, another language module may read it as JSON or YAML. Everything else — which extensions
+/// exist, where the document root is — is per request, exactly as it is for the CGI kinds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedLanguageConfig {
@@ -44,23 +45,29 @@ pub struct EmbeddedLanguageConfig {
     /// An absolute path, or one relative to the configuration file's own directory. **Not a search**
     /// — a server that loaded whichever module happened to sit beside its executable would make
     /// which interpreter runs a question of the filesystem rather than of the configuration, which is
-    /// the same argument `volucer-plugin`'s discovery makes for naming a package directory.
+    /// the same argument `volucer-module`'s discovery makes for naming a package directory.
     pub module: String,
 
-    /// Interpreter configuration lines, applied before the engine starts.
+    /// Module-specific configuration text, passed to the module unchanged at start.
     ///
-    /// Newline-separated `key=value`, the same text a `php.ini` holds for the directives that matter
-    /// here. Applied *before* the engine starts because that is the only moment `PHP_INI_SYSTEM`
-    /// directives — `extension_dir`, `opcache.*`, `error_log` — can be set; a module that accepted
-    /// them later would be accepting them and ignoring them.
+    /// The host treats this as opaque bytes with one rule: no NUL byte, because it crosses a C string
+    /// boundary. Validating the syntax is the module's job — the PHP module reads `key=value` lines,
+    /// and a different language module may read it as JSON or YAML. Applied *before* the engine
+    /// starts because that is the only moment `PHP_INI_SYSTEM` directives can be set.
     ///
-    /// Deliberately not a path to an ini file. A file would have to be resolved against the
-    /// package, parsed by PHP, and would then disagree with what `config.describe` reports; a table
-    /// of lines is what the server can state exactly, and an operator with a `php.ini` can paste the
-    /// directives they mean. `ini = "…"` on a 200-line file is the wrong tool for that anyway —
-    /// `extension=` and five settings are the whole of what a deployment usually needs here.
+    /// `ini` remains accepted as a deprecated alias for this key, so existing configurations keep
+    /// working after the rename.
+    #[serde(default, alias = "ini")]
+    pub config: Option<String>,
+
+    /// A file holding module-specific configuration text, resolved relative to this configuration
+    /// file's directory (an absolute path is used as written).
+    ///
+    /// The file's contents are passed to the module exactly as [`config`](Self::config) would be.
+    /// Mutually exclusive with `config`: stating both would leave which one wins to an implicit
+    /// rule, so validation refuses the pair.
     #[serde(default)]
-    pub ini: Option<String>,
+    pub config_file: Option<String>,
 
     /// How many requests this interpreter may run at once.
     ///
@@ -160,7 +167,7 @@ pub struct EmbeddedLanguageConfig {
     /// - **The wrong package is installed.** `module` is a path, so a plugin directory replaced by a
     ///   different version loads cleanly and serves requests with an engine nobody chose.
     /// - **The right package is installed beside the wrong extensions.** `extension_dir` in
-    ///   [`ini`](Self::ini) names a directory of shared objects compiled against one module API. An
+    ///   [`config`](Self::config) names a directory of shared objects compiled against one module API. An
     ///   engine built against another will fail to load them, or — worse, for an extension that
     ///   resolves Zend symbols — load them against the wrong engine.
     ///
@@ -193,9 +200,16 @@ pub struct EmbeddedPreforkConfig {
     /// The embedded interpreter module (an NTS build).
     pub module: String,
 
-    /// Interpreter configuration lines, applied before the engine starts.
+    /// Module-specific configuration text, passed to the module unchanged at start.
+    ///
+    /// As for [`EmbeddedLanguageConfig::config`]. `ini` remains accepted as a deprecated alias.
+    #[serde(default, alias = "ini")]
+    pub config: Option<String>,
+
+    /// A file holding module-specific configuration text, resolved relative to this configuration
+    /// file's directory (an absolute path is used as written).
     #[serde(default)]
-    pub ini: Option<String>,
+    pub config_file: Option<String>,
 
     /// Number of forked worker processes.
     ///
@@ -263,7 +277,8 @@ impl EmbeddedPreforkConfig {
     pub fn as_language(&self) -> EmbeddedLanguageConfig {
         EmbeddedLanguageConfig {
             module: self.module.clone(),
-            ini: self.ini.clone(),
+            config: self.config.clone(),
+            config_file: self.config_file.clone(),
             lanes: Some(1),
             request_timeout: self.request_timeout,
             env: self.env.clone(),
@@ -299,6 +314,20 @@ impl EmbeddedPreforkConfig {
     #[must_use]
     pub fn module_path(&self, base_dir: &std::path::Path) -> std::path::PathBuf {
         self.as_language().module_path(base_dir)
+    }
+
+    /// The module configuration path, resolved against a directory.
+    #[must_use]
+    pub fn config_file_path(&self, base_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.as_language().config_file_path(base_dir)
+    }
+
+    /// The module configuration text: inline `config`, or the contents of `config_file`.
+    pub fn resolved_config(
+        &self,
+        base_dir: &std::path::Path,
+    ) -> std::result::Result<String, String> {
+        self.as_language().resolved_config(base_dir)
     }
 
     #[must_use]
@@ -413,28 +442,31 @@ impl EmbeddedLanguageConfig {
                  an application that needs `kv`, `lock`, `jobs` or `workers`"
             ));
         }
-        if let Some(ini) = &self.ini {
+        if self.config.is_some() && self.config_file.is_some() {
+            return Err(format!(
+                "{what} sets both `config` and `config_file`; state the module configuration once, \
+                 either inline or in a file"
+            ));
+        }
+        if let Some(config) = &self.config {
             // A `\0` cannot cross a C string, so it is refused here rather than truncated by the
             // module's own conversion and discovered as a directive that mysteriously did nothing.
-            if ini.contains('\0') {
+            // The syntax is the module's business; only the ABI boundary is checked here.
+            if config.contains('\0') {
                 return Err(format!(
-                    "{what}.ini contains a NUL byte, which cannot be passed to the interpreter"
+                    "{what}.config contains a NUL byte, which cannot be passed to the interpreter"
                 ));
             }
-            // A directive list with no `=` is a line PHP logs and ignores, which is the kind of
-            // configuration error that survives to production because nothing fails.
-            for (index, line) in ini.lines().enumerate() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with(';') {
-                    continue;
-                }
-                if !line.contains('=') {
-                    return Err(format!(
-                        "{what}.ini line {} is {line:?}, which is not key=value or a comment; the \
-                         interpreter would log it and ignore it",
-                        index + 1
-                    ));
-                }
+        }
+        if let Some(path) = &self.config_file {
+            if path.trim().is_empty() {
+                return Err(format!(
+                    "{what}.config_file is empty; remove the key or name the file holding the \
+                     module configuration"
+                ));
+            }
+            if path.contains('\0') {
+                return Err(format!("{what}.config_file contains a NUL byte"));
             }
         }
         crate::env::check_env_table(&format!("{what}.env"), &self.env)?;
@@ -579,6 +611,33 @@ impl EmbeddedLanguageConfig {
         }
         std::path::absolute(path).unwrap_or(beside_the_config)
     }
+
+    /// The module configuration path, resolved against a directory — usually the one holding the
+    /// configuration file.
+    #[must_use]
+    pub fn config_file_path(&self, base_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let path = self.config_file.as_deref()?;
+        let path = std::path::Path::new(path);
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            Some(base_dir.join(path))
+        }
+    }
+
+    /// The module configuration text: inline `config`, or the contents of `config_file`.
+    ///
+    /// Returns an error naming the file when it cannot be read.
+    pub fn resolved_config(
+        &self,
+        base_dir: &std::path::Path,
+    ) -> std::result::Result<String, String> {
+        if let Some(path) = self.config_file_path(base_dir) {
+            return std::fs::read_to_string(&path)
+                .map_err(|err| format!("{} could not be read: {err}", path.display()));
+        }
+        Ok(self.config.clone().unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
@@ -683,23 +742,73 @@ request_timeout = "30s"
     }
 
     #[test]
-    fn an_ini_line_without_an_equals_sign_is_refused() {
-        // The failure this prevents is silent: PHP logs a directive it cannot parse and serves the
-        // request anyway, so an operator's tuning quietly never applies.
-        let error = config("ini = \"opcache.enable=1\\nopcache.enabl\\n\"")
-            .validate("app")
-            .unwrap_err();
-        assert!(error.contains("not key=value"), "{error}");
-        assert!(
-            error.contains("line 2"),
-            "the refusal must name the line, got {error}"
+    fn config_accepts_module_owned_syntax() {
+        // `not a directive` is PHP's rule to enforce, not the host's: the host passes the text
+        // through and refuses only what cannot cross the C ABI boundary.
+        let table = config(r#"config = "not a directive""#);
+        assert!(table.validate("app").is_ok());
+        assert_eq!(table.config.as_deref(), Some("not a directive"));
+    }
+
+    #[test]
+    fn the_deprecated_ini_alias_still_populates_config() {
+        let table = config(r#"ini = "; a comment\n\nopcache.enable=1\n""#);
+        assert!(table.validate("app").is_ok());
+        assert_eq!(
+            table.config.as_deref(),
+            Some("; a comment\n\nopcache.enable=1\n")
         );
     }
 
     #[test]
-    fn ini_comments_and_blank_lines_are_allowed() {
-        let config = config("ini = \"; a comment\\n\\nopcache.enable=1\\n\"");
-        assert!(config.validate("app").is_ok());
+    fn config_refuses_a_nul_byte() {
+        let error = config(r#"config = "a\u0000b""#)
+            .validate("app")
+            .unwrap_err();
+        assert!(error.contains("NUL"), "{error}");
+    }
+
+    #[test]
+    fn config_and_config_file_are_mutually_exclusive() {
+        let error = config("config = \"a=1\"\nconfig_file = \"php.ini\"")
+            .validate("app")
+            .unwrap_err();
+        assert!(error.contains("both `config` and `config_file`"), "{error}");
+    }
+
+    #[test]
+    fn config_file_resolves_against_the_configuration_directory_and_is_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-embedded-config-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture");
+        std::fs::write(dir.join("php-embedded.ini"), "opcache.enable=1\n").expect("write ini");
+
+        let table = config(r#"config_file = "php-embedded.ini""#);
+        assert!(table.validate("app").is_ok());
+        assert_eq!(
+            table.config_file_path(&dir),
+            Some(dir.join("php-embedded.ini"))
+        );
+        assert_eq!(
+            table.resolved_config(&dir).expect("readable"),
+            "opcache.enable=1\n"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[test]
+    fn a_config_file_that_cannot_be_read_names_its_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-embedded-config-missing-{}",
+            std::process::id()
+        ));
+        let table = config(r#"config_file = "absent.ini""#);
+        let error = table.resolved_config(&dir).unwrap_err();
+        assert!(error.contains("absent.ini"), "{error}");
     }
 
     #[test]
@@ -739,14 +848,17 @@ request_timeout = "30s"
 
     #[test]
     fn prefork_reuses_the_embedded_validation_for_everything_else() {
-        // The shared rules still apply: no services, no zero timeout, key=value ini lines.
+        // The shared rules still apply: no services, no zero timeout, module-owned config.
         assert!(prefork("services = [\"kv\"]").validate("app").is_err());
+        assert!(prefork("config = \"opcache.enable=1\"")
+            .validate("app")
+            .is_ok());
         assert!(prefork("ini = \"opcache.enable=1\"")
             .validate("app")
             .is_ok());
-        assert!(prefork("ini = \"not a directive\"")
+        assert!(prefork("config = \"not a directive\"")
             .validate("app")
-            .is_err());
+            .is_ok());
         // `lanes` is not a prefork key, and `deny_unknown_fields` refuses it rather than
         // silently ignoring a knob that would otherwise look like it did something.
         let text = "module = \"m.so\"\nprocesses = 2\nrequest_timeout = \"30s\"\nlanes = 8\n";
