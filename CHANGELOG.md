@@ -605,6 +605,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
 
+## [0.10.0-rc.4] - 2026-12-24
+
+Fourth release candidate for 0.10.0. It adds `embedded_prefork`'s inline reactor, delivers an
+embedded `per_request` answer before the interpreter tears its request down, and moves the
+embedded response off an owned copy.
+
+- **`embedded_prefork` workers drive HTTP and PHP on one thread by default**, with
+  `reactor = "threaded"` as the opt-in two-thread layout; `volucer check` and preflight print the
+  resolved choice.
+- **An embedded `per_request` answer is delivered before `php_request_shutdown()`**, through a
+  module advertising `VM_CAP_DEFERRED_FINISH` (`vm_execute_deferred` / `vm_request_finish`), so
+  destructors, `RSHUTDOWN` and the INI restore overlap the client write.
+- **The embedded response is rendered straight from the ABI buffers**, and the binary's jemalloc
+  exports the unprefixed `malloc`/`free`/… symbols so the embedded interpreter's C allocations use
+  it too.
+- **A refused status-listener request no longer loses its answer to a Windows connection reset**,
+  and front-controller paths are resolved without a `stat`.
+- **The PHP engine is built with `-O3 -fno-plt -fno-semantic-interposition`** in
+  `scripts/build-php-sdk.sh`, which together with the deferred finish puts the embedded
+  per-request arms ahead of ePHPm on every endpoint of the 20-arm matrix.
+
 ## [0.10.0-rc.3] - 2026-12-21
 
 Third release candidate for 0.10.0. It adds the `embedded_prefork` backend, the `fdtable` widening
@@ -1249,7 +1270,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.3...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.4...HEAD
+[0.10.0-rc.4]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.3...v0.10.0-rc.4
 [0.10.0-rc.3]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.2...v0.10.0-rc.3
 [0.10.0-rc.2]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.1...v0.10.0-rc.2
 [0.10.0-rc.1]: https://github.com/sailantis/volucer/compare/v0.9.0...v0.10.0-rc.1
