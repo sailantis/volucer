@@ -57,6 +57,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **`embedded_prefork` workers now drive HTTP and PHP on one thread by default, with
+  `reactor = "threaded"` as the opt-in two-thread layout.** In `mode = "worker"` the worker's
+  main thread runs the resident PHP loop, and `take_request` drives the current-thread tokio
+  runtime (accept, parse, response write) while PHP waits, so there is no per-request wake and
+  no second runnable thread per worker; `mode = "per_request"` executes directly on the runtime
+  thread. `reactor = "threaded"` keeps a separate runtime thread and interpreter lane, which
+  overlaps HTTP parsing and response draining with PHP at the cost of one handoff per request.
+  `volucer check` and preflight now print the resolved reactor choice, and an unknown value is
+  refused by configuration parsing.
+
 - **An embedded `per_request` answer is delivered before the interpreter tears its request down.** A
   module that advertises `VM_CAP_DEFERRED_FINISH` (the PHP plugin does) is driven through
   `vm_execute_deferred` and `vm_request_finish`: the lane hands the rendered response to the waiting

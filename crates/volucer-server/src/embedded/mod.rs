@@ -33,6 +33,7 @@ pub mod response;
 pub(crate) mod ring;
 pub mod worker;
 
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -281,6 +282,52 @@ pub(crate) struct Shared {
     /// time the pool closes, so a replacement can never race a shutdown and start a lane for a backend
     /// that is already draining.
     replacements: std::sync::atomic::AtomicBool,
+    /// Set after `send_response` so the next `take_request` gives the runtime one pass to flush it.
+    needs_flush: AtomicBool,
+    /// The runtime an inline forked worker drives while PHP waits in `take_request`.
+    ///
+    /// `None` for every pool whose lanes own their own threads: an `embedded_language` pool has a
+    /// runtime elsewhere and a lane thread that parks on `pop`, and a `per_request` prefork worker
+    /// executes inline without a resident loop. Only a forked `mode = "worker"` pool installs one.
+    inline: std::sync::OnceLock<InlineReactor>,
+}
+
+/// The HTTP runtime a forked prefork worker drives from inside PHP's `take_request`.
+pub(crate) struct InlineReactor {
+    /// The single-threaded runtime running the listener and connection tasks.
+    ///
+    /// Kept as the `Arc` handle and driven with `block_on` in both places: here, and by `worker_main`
+    /// for the final drain. `block_on` must be the `Runtime`'s own, not a `Handle`'s: on a
+    /// single-threaded runtime only `Runtime::block_on` owns the scheduler core and polls the IO and
+    /// timer drivers, so a handle would accept a future and never make progress.
+    runtime: Arc<tokio::runtime::Runtime>,
+    /// The worker's stop flag, shared with the signal handler. Checked between tasks so a stop
+    /// signal is noticed even when no request arrives.
+    stop: Arc<AtomicBool>,
+}
+
+/// How long a `take_request` wait yields to the runtime before looking again when nothing happened.
+///
+/// A notification wakes the wait immediately, so this only bounds how often a worker with no work
+/// looks at its stop flag. It is a timeout, not a poll interval on requests.
+const INLINE_WAIT_TICK: Duration = Duration::from_millis(50);
+
+impl Shared {
+    /// The inline reactor this pool runs under, if any.
+    pub(crate) fn inline(&self) -> Option<&InlineReactor> {
+        self.inline.get()
+    }
+
+    /// Install the inline reactor before the worker loop starts.
+    ///
+    /// Returns `Err(reactor)` when one was already installed, which can only be a second prefork
+    /// worker in one process; a forked worker has exactly one.
+    pub(crate) fn install_inline(
+        &self,
+        reactor: InlineReactor,
+    ) -> std::result::Result<(), InlineReactor> {
+        self.inline.set(reactor)
+    }
 }
 
 /// A pool of interpreter lanes over one loaded module.
@@ -303,6 +350,13 @@ pub struct EmbeddedPool {
     /// Whether this pool adopted an engine inherited through fork(). Such a pool has no owner
     /// thread and no stop channel: the process ending is the engine's stop.
     forked: bool,
+    /// The resolved resident worker entrypoint, when the forked pool runs in `worker` mode.
+    entrypoint: Option<Arc<std::path::PathBuf>>,
+    /// How this forked pool drives HTTP alongside the interpreter.
+    ///
+    /// Always [`PreforkReactor::Inline`] for a non-forked pool: the choice only exists on
+    /// `embedded_prefork`, whose workers own a whole process and one NTS engine.
+    reactor: volucer_core::config::PreforkReactor,
 }
 
 impl std::fmt::Debug for EmbeddedPool {
@@ -536,6 +590,8 @@ impl EmbeddedPool {
             replacements: std::sync::atomic::AtomicBool::new(
                 config.mode == volucer_core::config::EmbeddedMode::Worker,
             ),
+            needs_flush: AtomicBool::new(false),
+            inline: std::sync::OnceLock::new(),
         });
 
         // A worker lane runs a fixed entrypoint, resolved once against the configuration's directory
@@ -609,14 +665,17 @@ impl EmbeddedPool {
             stopped: AtomicBool::new(false),
             timeout,
             forked: false,
+            entrypoint: None,
+            reactor: volucer_core::config::PreforkReactor::Inline,
         })
     }
 
     /// Start a single-lane pool over an NTS engine the manager started before forking this worker.
     ///
-    /// The engine is not started here: it is inherited from the manager, adopted in the lane
-    /// thread (`vm_adopt_after_fork`), then attached. There is no owner thread and no replacement:
-    /// the supervisor replaces a whole worker process.
+    /// The engine is not started here: it is inherited from the manager, adopted (`vm_adopt_after_fork`)
+    /// and attached on the thread that will run PHP — the worker's main thread for the default
+    /// inline reactor, or a lane thread for `reactor = "threaded"`. There is no owner thread and no
+    /// replacement: the supervisor replaces a whole worker process.
     pub fn start_prefork(
         name: &str,
         config: &volucer_core::config::EmbeddedPreforkConfig,
@@ -647,6 +706,8 @@ impl EmbeddedPool {
             lanes_lost: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             replacements: AtomicBool::new(false),
+            needs_flush: AtomicBool::new(false),
+            inline: std::sync::OnceLock::new(),
         });
         let entrypoint = match config.mode {
             volucer_core::config::EmbeddedMode::Worker => {
@@ -655,37 +716,68 @@ impl EmbeddedPool {
             }
             volucer_core::config::EmbeddedMode::PerRequest => None,
         };
-        let ready_rx = spawn_lane(
-            0,
-            &owner_module,
-            &shared,
-            config.mode,
-            entrypoint,
-            timeout,
-            true,
-        )
-        .map_err(bad)?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => {
-                shared.live.fetch_add(1, Ordering::AcqRel);
+
+        match config.reactor() {
+            // **The default: one thread per worker process.** Adopt and attach on the calling
+            // thread, which in a prefork worker is the main thread. There is no lane thread: one
+            // process has one interpreter thread, and that thread is the one that also drives the
+            // HTTP runtime. A resident `worker` loop later calls `vm_worker_run` from this same
+            // thread, inside `run_prefork_worker`; `per_request` executes directly on it.
+            volucer_core::config::PreforkReactor::Inline => {
+                adopt_prefork(&owner_module, &shared).map_err(bad)?;
+                tracing::info!(
+                    backend = %name,
+                    language = %owner_module.identity().language,
+                    version = %owner_module.identity().version,
+                    "embedded prefork interpreter adopted (inline reactor)"
+                );
             }
-            Ok(Err(reason)) => {
-                close(&shared);
-                return Err(bad(reason));
-            }
-            Err(_) => {
-                close(&shared);
-                return Err(bad(
-                    "the interpreter lane died before it reported its registration".to_string(),
-                ));
+            // **The opt-in two-thread layout.** The interpreter is adopted and attached in a lane
+            // thread of its own, leaving the worker's main thread free for the current-thread HTTP
+            // runtime. This is the shape that overlaps HTTP parsing with PHP at the cost of one
+            // handoff per request (and one extra runnable thread per worker).
+            volucer_core::config::PreforkReactor::Threaded => {
+                let entrypoint_for_lane = match (config.mode, entrypoint.as_ref()) {
+                    (volucer_core::config::EmbeddedMode::Worker, Some(path)) => {
+                        Some((**path).clone())
+                    }
+                    _ => None,
+                };
+                let ready_rx = spawn_lane(
+                    0,
+                    &owner_module,
+                    &shared,
+                    config.mode,
+                    entrypoint_for_lane.map(Arc::new),
+                    timeout,
+                    true,
+                )
+                .map_err(bad)?;
+                match ready_rx.recv() {
+                    Ok(Ok(())) => {
+                        shared.live.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Ok(Err(reason)) => {
+                        close(&shared);
+                        return Err(bad(reason));
+                    }
+                    Err(_) => {
+                        close(&shared);
+                        return Err(bad(
+                            "the interpreter lane died before it reported its registration"
+                                .to_string(),
+                        ));
+                    }
+                }
+                tracing::info!(
+                    backend = %name,
+                    language = %owner_module.identity().language,
+                    version = %owner_module.identity().version,
+                    "embedded prefork interpreter adopted (threaded reactor)"
+                );
             }
         }
-        tracing::info!(
-            backend = %name,
-            language = %owner_module.identity().language,
-            version = %owner_module.identity().version,
-            "embedded prefork interpreter adopted"
-        );
+
         Ok(Self {
             module: owner_module,
             shared,
@@ -695,6 +787,8 @@ impl EmbeddedPool {
             stopped: AtomicBool::new(false),
             timeout,
             forked: true,
+            entrypoint,
+            reactor: config.reactor(),
         })
     }
 
@@ -780,9 +874,167 @@ impl EmbeddedPool {
     /// [`ServerError::Misconfigured`] when the request carries no script or the pool is shutting down, and
     /// [`ServerError::Embedded`] when the module refused the call.
     pub fn request(&self, request: volucer_fcgi::Request) -> Result<Response> {
+        if self.is_inline_per_request() {
+            return self.execute_inline(&request);
+        }
         submit(&self.shared, self.timeout, request)?
             .wait()
             .unwrap_or_else(|| Err(self.stopped_error()))
+    }
+
+    /// Whether this pool runs `per_request` on the calling thread with no lane.
+    fn is_inline_per_request(&self) -> bool {
+        self.forked
+            && self.mode == volucer_core::config::EmbeddedMode::PerRequest
+            && self.reactor == volucer_core::config::PreforkReactor::Inline
+    }
+
+    /// Execute one request directly on this thread, for a forked `per_request` worker.
+    ///
+    /// The adopted NTS engine belongs to this thread, so this is the only thread that may touch it:
+    /// no queue, no wake, no handoff. The accounting mirrors what `run_lane` does around `execute`.
+    fn execute_inline(&self, request: &volucer_fcgi::Request) -> Result<Response> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(self.stopped_error());
+        }
+        self.shared.in_flight.fetch_add(1, Ordering::Relaxed);
+        // Eager teardown: this thread answers and returns into the same runtime that writes the
+        // response, so there is no client write for teardown to overlap.
+        let executed = execute(
+            &self.shared.name,
+            &self.module,
+            self.timeout,
+            request,
+            false,
+        );
+        if executed.response.is_err() {
+            self.shared.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        self.shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+        executed.response
+    }
+
+    /// Install the runtime a forked `worker` pool drives from inside `take_request`.
+    ///
+    /// Called by the prefork worker once its listener is built and before the ready byte is written,
+    /// so the first request PHP asks for finds a reactor already installed.
+    pub fn install_inline_reactor(
+        &self,
+        runtime: Arc<tokio::runtime::Runtime>,
+        stop: Arc<AtomicBool>,
+    ) -> std::result::Result<(), String> {
+        // Only a forked resident worker has a PHP loop to drive. A `per_request` prefork worker
+        // executes inline on the runtime thread and never enters `take_request`, and a `threaded`
+        // worker keeps the lane thread that already owns `take_request` from its own loop.
+        if !self.forked
+            || self.reactor != volucer_core::config::PreforkReactor::Inline
+            || self.mode != volucer_core::config::EmbeddedMode::Worker
+        {
+            return Ok(());
+        }
+        self.shared
+            .install_inline(InlineReactor { runtime, stop })
+            .map_err(|_| {
+                format!(
+                    "backend {:?} already has an inline reactor installed",
+                    self.shared.name
+                )
+            })
+    }
+
+    /// Run the resident PHP worker loop on this thread, for a forked `worker` pool.
+    ///
+    /// This is the replacement for the lane thread: `vm_worker_run` blocks here on the worker's main
+    /// thread while `take_request` drives the HTTP runtime on the same thread. Returns when the PHP
+    /// loop ends — cleanly, by `exit()`, or by a bailout — and the caller then drains the listeners.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Misconfigured`] when this pool is not a forked worker with an entrypoint, or the
+    /// module does not export a worker entry point.
+    pub fn run_prefork_worker(&self) -> Result<()> {
+        if self.reactor != volucer_core::config::PreforkReactor::Inline {
+            return Err(ServerError::Misconfigured {
+                backend: self.shared.name.clone(),
+                reason: "embedded_prefork reactor = \"threaded\" runs the interpreter in its lane \
+                         thread; the worker's main thread must drive the HTTP runtime instead"
+                    .to_string(),
+            });
+        }
+        let Some(entrypoint) = &self.entrypoint else {
+            return Err(ServerError::Misconfigured {
+                backend: self.shared.name.clone(),
+                reason:
+                    "embedded_prefork has no worker entrypoint to run; this pool is not a forked \
+                     worker in mode = \"worker\""
+                        .to_string(),
+            });
+        };
+        let Some(worker) = self.module.worker().copied() else {
+            return Err(ServerError::Misconfigured {
+                backend: self.shared.name.clone(),
+                reason: format!(
+                    "{} was asked for mode = \"worker\" but does not export vm_worker_run; build \
+                     it with worker support, or set mode = \"per_request\"",
+                    self.module.path().display()
+                ),
+            });
+        };
+        let path = CString::new(entrypoint.to_string_lossy().as_bytes()).map_err(|_| {
+            ServerError::Misconfigured {
+                backend: self.shared.name.clone(),
+                reason: format!(
+                    "the worker entrypoint {} contains a NUL byte",
+                    entrypoint.display()
+                ),
+            }
+        })?;
+
+        let lane = Box::new(worker::Lane::new(Arc::clone(&self.shared)));
+        let ops = volucer_module::abi::AbiWorkerOps {
+            take_request: worker::take_request,
+            send_response: worker::send_response,
+            context: (&*lane as *const worker::Lane)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+        };
+
+        // SAFETY: `path` and `ops` outlive the call, and `ops.context` points at `lane`, which does
+        // too — exactly what the ABI requires of a host.
+        let code = unsafe { (worker.run)(path.as_ptr(), &ops) };
+
+        match code {
+            abi::OK => tracing::debug!(
+                backend = %self.shared.name,
+                "prefork worker loop ended"
+            ),
+            abi::OUTCOME_EXIT => tracing::warn!(
+                backend = %self.shared.name,
+                "the prefork worker entrypoint called exit(); the process is ending and the manager \
+                 will replace it"
+            ),
+            abi::OUTCOME_BAILOUT | abi::OUTCOME_TIMEOUT => tracing::error!(
+                backend = %self.shared.name,
+                "the prefork worker entrypoint bailed out; the resident request cannot be repaired, \
+                 so the worker process is ending"
+            ),
+            other => tracing::error!(
+                backend = %self.shared.name,
+                code = other,
+                "the prefork worker entrypoint could not run: {}",
+                self.module.last_error()
+            ),
+        }
+
+        // Any request still published was never answered: tell its caller rather than leave it
+        // waiting for a deadline that would report the wrong cause. Closing the queue refuses any
+        // request a connection task submits in the window between the PHP loop ending and the
+        // listener stopping, rather than queueing it for a lane that no longer exists.
+        lane.release_previous();
+        close(&self.shared);
+        self.shared.lanes_lost.fetch_add(1, Ordering::Relaxed);
+        self.shared.live.fetch_sub(1, Ordering::AcqRel);
+        Ok(())
     }
 
     fn stopped_error(&self) -> ServerError {
@@ -811,6 +1063,9 @@ impl EmbeddedPool {
     /// Takes the request by value for the reason given there: the job queue owns it, and the caller has
     /// already finished with it.
     pub async fn request_async(&self, request: volucer_fcgi::Request) -> Result<Response> {
+        if self.is_inline_per_request() {
+            return self.execute_inline(&request);
+        }
         let waiter = submit(&self.shared, self.timeout, request)?;
         waiter.await.unwrap_or_else(|| Err(self.stopped_error()))
     }
@@ -926,6 +1181,89 @@ pub(crate) fn pop(shared: &Shared) -> Option<Job> {
         // until one arrives.
         futures::executor::block_on(notified);
     }
+}
+
+/// Adopt an inherited engine and attach the current thread, for an inline prefork worker.
+///
+/// This is the prologue `run_lane` performs for an `embedded_language` lane, lifted out because an
+/// inline prefork worker has no lane thread: adopt and attach happen on the worker's main thread,
+/// which is the only thread that will ever touch the NTS engine. The `threaded` reactor reaches the
+/// same two calls through `spawn_lane` instead.
+fn adopt_prefork(module: &LoadedModule, shared: &Shared) -> std::result::Result<(), String> {
+    let Some(adopt) = module.functions().adopt_after_fork else {
+        return Err(
+            "the module does not export vm_adopt_after_fork, which embedded_prefork requires"
+                .to_string(),
+        );
+    };
+    // SAFETY: this is a forked child, and this is the first thing the worker does before attaching
+    // or serving.
+    let rc = unsafe { adopt() };
+    if rc != abi::OK {
+        return Err(format!(
+            "the prefork worker could not adopt the inherited engine: {}",
+            module.last_error()
+        ));
+    }
+    // SAFETY: registering before the first request on this thread, as the ABI requires.
+    let rc = unsafe { (module.functions().thread_attach)() };
+    if rc != abi::OK {
+        return Err(format!(
+            "the prefork worker could not register with the engine: {}",
+            module.last_error()
+        ));
+    }
+    shared.live.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+}
+
+/// Take the next job inside an inline prefork worker: drive the HTTP runtime until one is queued.
+///
+/// PHP is blocked in `take_request` on this thread, so there is no other thread to run the listener
+/// and connections. `Runtime::block_on` is what drives them — it owns the single-threaded scheduler
+/// core and polls the IO/timer driver, where `Handle::block_on` would only park. The wait polls one
+/// pending task when there is one and then parks; a submission wakes it through `Notify` directly,
+/// and when idle the runtime waits in `epoll` with a bounded timeout so the worker checks its stop
+/// flag. `None` means the pool closed or the worker was asked to stop, and the PHP loop should end.
+///
+/// Before waiting, a completed response from the previous iteration is flushed with a single runtime
+/// poll: `send_response` marked `needs_flush`, and if a job is already queued the response task is
+/// sitting ready on this thread's local queue — without the poll it would not be written until PHP
+/// blocked. One `yield_now` lets the scheduler run that task and return, which is the synchronous
+/// equivalent of writing the response non-blocking.
+pub(crate) fn pop_inline(shared: &Shared, reactor: &InlineReactor) -> Option<Job> {
+    let mut flush = shared.needs_flush.swap(false, Ordering::AcqRel);
+    reactor.runtime.block_on(async {
+        loop {
+            if flush {
+                flush = false;
+                tokio::task::yield_now().await;
+            }
+            if let Some(job) = shared.queue.pop() {
+                return Some(job);
+            }
+            if reactor.stop.load(Ordering::Acquire) {
+                // The worker was asked to stop. Closing the queue refuses anything a connection task
+                // that slips in during the listener's shutdown window might submit; work already
+                // queued was taken above, so this ends PHP's loop only after the backlog is served.
+                shared.queue.close();
+            }
+            if shared.queue.is_closed() {
+                return None;
+            }
+            shared.waiter.store(true, Ordering::Release);
+            if let Some(job) = shared.queue.pop() {
+                shared.waiter.store(false, Ordering::Release);
+                return Some(job);
+            }
+            let notified = shared.ready.notified();
+            shared.waiter.store(false, Ordering::Release);
+            // Wait for a wakeup or a bounded tick. The wakeup path from `submit` stores a permit
+            // before this future is first polled, so a job pushed between the check above and the
+            // park resolves the select immediately instead of sleeping.
+            let _ = tokio::time::timeout(INLINE_WAIT_TICK, notified).await;
+        }
+    })
 }
 
 /// A `(ptr, len)` string a module owns, for the duration of a call.
@@ -1255,6 +1593,8 @@ mod tests {
             lanes_lost: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             replacements: AtomicBool::new(true),
+            needs_flush: AtomicBool::new(false),
+            inline: std::sync::OnceLock::new(),
         })
     }
 

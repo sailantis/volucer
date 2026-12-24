@@ -1437,6 +1437,7 @@ not do yet.
 | `ini` | string | empty | As for `embedded_language` |
 | `request_timeout` | integer | **required** | As for `embedded_language`; `0` is refused |
 | `mode` | string | `"per_request"` | As for `embedded_language` |
+| `reactor` | string | `"inline"` | How HTTP and PHP share a worker process. `"inline"` runs both on the worker's one thread (`take_request` drives the HTTP runtime while PHP waits), removing the per-request wake and the second runnable thread. `"threaded"` keeps a separate HTTP runtime thread and interpreter lane, overlapping HTTP parsing and response draining with PHP at the cost of one handoff per request. See [Backends](02-BACKENDS.md#the-process-tree). |
 | `entrypoint` | path | required by `worker` | As for `embedded_language` |
 | `expect_version`, `expect_module_api` | string / integer | absent | Checked against the module before the engine starts |
 | `env`, `strip_headers` | table / array | empty | As for `embedded_language` |

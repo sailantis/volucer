@@ -1094,10 +1094,11 @@ fn inspect_programs(config: &Config, warnings: &mut Vec<Warning>) {
                 warnings.push(Warning::plain(format!(
                     "backends.{name}: runs one NTS interpreter per forked worker process ({} \
                      process(es)); a crashed worker is replaced by its manager instead of taking \
-                     the listener with it; {} ms per request, {}",
+                     the listener with it; {} ms per request, {}, {}",
                     embedded.processes,
                     embedded.request_timeout,
-                    embedded.mode.describe()
+                    embedded.mode.describe(),
+                    embedded.reactor().describe()
                 )));
                 let as_language = embedded.as_language();
                 let opcache = as_language.ini.as_deref().is_some_and(|ini| {
