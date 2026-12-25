@@ -70,26 +70,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checksum contract are owned by the host; the plugin repository no longer ships its own installer
   binary.
 
-- **`embedded_prefork`'s inline reactor is back, with a per-mode default.** `mode = "per_request"`
-  again executes each request directly on the worker's runtime thread — no lane, no queue, no
-  handoff — which measured +13–16% on `/echo`, +10–11% on `/`, +1.7–6.1% on `/api/items-fast` and
-  +3.8–6.2% on `/items-fast` against rc.6's lane layout, restoring the pre-rc.6 numbers.
-  `mode = "worker"` defaults to the two-thread layout (a current-thread tokio runtime plus an
-  interpreter lane), which measured faster than the inline layout once workers are saturated. The
-  `reactor` key accepts `"inline"` or `"threaded"` as an undocumented override; it is not printed
-  by `volucer check` or preflight, and an unknown value is refused by configuration parsing.
-
-- **A threaded lane's reply no longer notifies a condvar nobody waits on.** A `Completion` is only
-  ever awaited (`request_async`) by an `embedded_prefork` worker — the synchronous `Waiter::wait`
-  shape serves other callers — yet every reply called `Condvar::notify_all`. Measured on the rig
-  that idle call costs 157 ns per request, against 15 ns for a mutex acquisition and ~27 ns for the
-  `Arc` allocation this primitive also does. A `parked` flag, published under the same lock `send`
-  takes, now gates the notify, and the async poll skips re-cloning the waker when it is already the
-  same task. Both wait forms are kept: `Waiter::wait` still parks, and two tests cover the ordering
-  `send`-before-park and the dropped-unanswered-job path. A 3M-iteration micro-benchmark of the
-  poll/send/take cycle measured 245 ns → 89 ns per completion. In the full-grid quick run this is
-  below the noise floor: the lane-backed arms are flat within ±2%.
-
 - **An embedded `per_request` answer is delivered before the interpreter tears its request down.** A
   module that advertises `VM_CAP_DEFERRED_FINISH` (the PHP plugin does) is driven through
   `vm_execute_deferred` and `vm_request_finish`: the lane hands the rendered response to the waiting
@@ -627,6 +607,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The queue is also **bounded** now (4 queued jobs per lane, at least 256), so memory is a function of
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
+
+## [0.10.0-rc.7] - 2026-12-25
+
+Seventh release candidate for 0.10.0. It restores `embedded_prefork`'s inline reactor with a
+per-mode default and stops a threaded lane's reply from waking an idle condvar.
+
+- **`embedded_prefork`'s inline reactor is back, with a per-mode default.** `mode = "per_request"`
+  again executes each request directly on the worker's runtime thread — no lane, no queue, no
+  handoff — which measured +13–16% on `/echo`, +10–11% on `/`, +3.8–6.2% on `/items-fast` and
+  +1.7–6.1% on `/api/items-fast` against rc.6's lane layout, restoring the pre-rc.6 numbers.
+  `mode = "worker"` defaults to the two-thread layout (a current-thread tokio runtime plus an
+  interpreter lane), which measured faster than the inline layout once workers are saturated. The
+  `reactor` key accepts `"inline"` or `"threaded"` as an undocumented override; it is not printed
+  by `volucer check` or preflight, and an unknown value is refused by configuration parsing.
+- **A threaded lane's reply no longer notifies a condvar nobody waits on.** A `Completion` is only
+  ever awaited (`request_async`) by an `embedded_prefork` worker — the synchronous `Waiter::wait`
+  shape serves other callers — yet every reply called `Condvar::notify_all`. Measured on the rig
+  that idle call costs 157 ns per request, against 15 ns for a mutex acquisition and ~27 ns for the
+  `Arc` allocation this primitive also does. A `parked` flag, published under the same lock `send`
+  takes, now gates the notify, and the async poll skips re-cloning the waker when it is already the
+  same task. Both wait forms are kept: `Waiter::wait` still parks, and two tests cover the ordering
+  `send`-before-park and the dropped-unanswered-job path. A 3M-iteration micro-benchmark of the
+  poll/send/take cycle measured 245 ns → 89 ns per completion.
 
 ## [0.10.0-rc.6] - 2026-12-25
 
@@ -1327,7 +1330,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.6...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.7...HEAD
+[0.10.0-rc.7]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.6...v0.10.0-rc.7
 [0.10.0-rc.6]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.5...v0.10.0-rc.6
 [0.10.0-rc.5]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.4...v0.10.0-rc.5
 [0.10.0-rc.4]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.3...v0.10.0-rc.4
