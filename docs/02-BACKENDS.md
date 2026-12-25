@@ -2641,9 +2641,12 @@ volucer serve (prefork)
   the warm image rather than a fresh PHP boot, and the workers share those pages copy-on-write.
 - **The manager never serves.** It opens no request, accepts no connection and creates no runtime
   thread — that is what makes the `fork()` safe.
-- **Each worker adopts the inherited engine** (`vm_adopt_after_fork`) on its main thread and then
-  creates its own current-thread tokio runtime, adopting the sockets the supervisor bound. The
-  request crosses only an in-process wake between the runtime thread and the PHP thread.
+- **Each worker adopts the inherited engine** (`vm_adopt_after_fork`) and creates its own
+  current-thread tokio runtime, adopting the sockets the supervisor bound. In `per_request` the
+  engine is adopted on the worker's main thread and each request executes directly on the runtime
+  thread, with no lane handoff. In `worker` the interpreter runs in its own lane thread and is
+  woken from the runtime thread per request, so HTTP parsing and response draining overlap PHP
+  execution.
 - **The engine must be NTS.** A thread-safe module is refused at load, with that reason: a forked
   thread-safe child inherits TSRM's thread table and cannot be adopted. This is also the point —
   NTS extensions are what distribution packages ship.

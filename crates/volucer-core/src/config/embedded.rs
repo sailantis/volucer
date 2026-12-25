@@ -193,7 +193,8 @@ pub struct EmbeddedLanguageConfig {
 ///
 /// The configuration is the same as [`EmbeddedLanguageConfig`] with one process-level difference:
 /// the interpreter is non-thread-safe, the manager boots it once and forks `processes` workers,
-/// and each worker serves through one interpreter on its main thread. There are no lanes.
+/// and each worker serves through one interpreter. There are no lanes; the [`reactor`](Self::reactor)
+/// chooses whether that interpreter shares the worker's thread with HTTP or runs in a lane thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedPreforkConfig {
@@ -235,6 +236,15 @@ pub struct EmbeddedPreforkConfig {
     /// How the interpreter is driven: one resident worker loop or one request at a time.
     #[serde(default)]
     pub mode: EmbeddedMode,
+
+    /// How a forked worker drives HTTP alongside the interpreter.
+    ///
+    /// Absent means [`PreforkReactor::default_for`] applies: `worker` runs the two-thread layout
+    /// (`threaded`), which overlaps HTTP parsing and response draining with PHP execution and
+    /// measured faster once workers are saturated; `per_request` executes directly on the worker's
+    /// thread (`inline`), with no lane handoff per request.
+    #[serde(default)]
+    pub reactor: Option<PreforkReactor>,
 
     /// The worker entrypoint, required by and only meaningful in `mode = "worker"`.
     #[serde(default)]
@@ -293,6 +303,12 @@ impl EmbeddedPreforkConfig {
     }
 
     #[must_use]
+    pub fn reactor(&self) -> PreforkReactor {
+        self.reactor
+            .unwrap_or_else(|| PreforkReactor::default_for(self.mode))
+    }
+
+    #[must_use]
     pub fn is_application_scoped(&self) -> bool {
         self.mode().is_application_scoped()
     }
@@ -323,6 +339,47 @@ impl EmbeddedPreforkConfig {
         entrypoint: &str,
     ) -> std::path::PathBuf {
         self.as_language().resolve_entrypoint(base_dir, entrypoint)
+    }
+}
+
+/// How a forked `embedded_prefork` worker drives the HTTP runtime alongside the interpreter.
+///
+/// This choice exists only on `embedded_prefork`: `embedded_language` always keeps its HTTP
+/// runtime and interpreter lanes on separate threads, because its lanes are independent per-core
+/// execution units. A prefork worker is a whole process with one NTS engine, so it can either
+/// share that one engine's thread with the HTTP runtime (`inline`) or keep the two-thread layout
+/// (`threaded`).
+///
+/// The key is deliberately undocumented and no default is fixed on the enum: the mode decides.
+/// `worker` uses `threaded`, which overlaps HTTP parsing and response draining with PHP
+/// execution; `per_request` uses `inline`, which runs the request on the runtime thread with no
+/// lane handoff. See [`PreforkReactor::default_for`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreforkReactor {
+    /// One thread per worker: the HTTP runtime is driven from inside `take_request` while PHP
+    /// waits for the next request, and `per_request` executes directly on the runtime thread.
+    Inline,
+    /// Two threads per worker: a current-thread HTTP runtime and a separate interpreter lane.
+    ///
+    /// It keeps HTTP parsing and response draining running while PHP executes a request, which
+    /// helps mixed static/PHP traffic or slow responses, and pays one thread handoff per request.
+    Threaded,
+}
+
+impl PreforkReactor {
+    /// The reactor a mode runs when the configuration does not name one.
+    ///
+    /// `worker` runs the two-thread layout: interleaved measurements put it ahead at `c=256` and
+    /// `c=384` on every published endpoint once workers are saturated. `per_request` runs inline:
+    /// the interpreter is entered on the runtime thread itself, with no lane and no handoff, which
+    /// measured ahead of the two-thread layout on every route.
+    #[must_use]
+    pub fn default_for(mode: EmbeddedMode) -> Self {
+        match mode {
+            EmbeddedMode::Worker => PreforkReactor::Threaded,
+            EmbeddedMode::PerRequest => PreforkReactor::Inline,
+        }
     }
 }
 
@@ -821,5 +878,36 @@ request_timeout = "30s"
         assert_eq!(config.processes, 4);
         assert_eq!(config.as_language().lanes, Some(1));
         assert_eq!(config.request_timeout(), std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn prefork_reactor_defaults_by_mode_and_accepts_both_values() {
+        // `per_request` (the default mode) runs inline: no lane, no handoff.
+        assert_eq!(prefork("").reactor(), PreforkReactor::Inline);
+        // `worker` runs the two-thread layout unless the configuration says otherwise.
+        let worker = prefork("mode = \"worker\"");
+        assert_eq!(worker.reactor(), PreforkReactor::Threaded);
+
+        // Either key can override either mode's default.
+        assert_eq!(
+            prefork("mode = \"worker\"\nreactor = \"inline\"").reactor(),
+            PreforkReactor::Inline
+        );
+        assert_eq!(
+            prefork("mode = \"per_request\"\nreactor = \"threaded\"").reactor(),
+            PreforkReactor::Threaded
+        );
+        let threaded = prefork("reactor = \"threaded\"");
+        assert_eq!(threaded.reactor(), PreforkReactor::Threaded);
+        assert!(threaded.validate("app").is_ok());
+
+        // `as_language` deliberately drops the prefork-only reactor knob: an
+        // `embedded_language` pool never has a prefork worker's choice to make.
+        assert_eq!(threaded.as_language().lanes, Some(1));
+
+        // A typo must be refused rather than silently falling back to a default.
+        let text =
+            "module = \"m.so\"\nprocesses = 2\nrequest_timeout = \"30s\"\nreactor = \"epoll\"\n";
+        assert!(toml::from_str::<EmbeddedPreforkConfig>(text).is_err());
     }
 }

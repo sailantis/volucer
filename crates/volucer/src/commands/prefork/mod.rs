@@ -1061,17 +1061,22 @@ fn worker_main(
     };
     let shutdown_timeout = config.server.shutdown_timeout();
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| ServerError::Listener {
-            reason: format!("no runtime for the prefork worker: {err}"),
-        })?;
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| ServerError::Listener {
+                reason: format!("no runtime for the prefork worker: {err}"),
+            })?,
+    );
 
     let mut ready = ready;
-    runtime.block_on(async move {
-        let mut tasks = Vec::new();
+    let (shutdowns, tasks) = {
+        // Listeners are built inside the runtime's context: a tokio listener registers with the
+        // runtime that created it, and `from_std_listener` calls `TcpListener::from_std`.
+        let _guard = runtime.enter();
         let mut shutdowns = Vec::new();
+        let mut tasks = Vec::new();
 
         if let Some((address, listener)) = http_inherited {
             let speaks_tls = tls_on_http;
@@ -1139,23 +1144,59 @@ fn worker_main(
                 }
             }));
         }
+        (shutdowns, tasks)
+    };
 
-        let _ = ready.write_all(b"1");
-        let _ = ready.flush();
-        drop(ready);
-        tracing::info!(worker = index, "prefork worker listening");
+    // Hand the runtime to the pool for an inline `worker` deployment: PHP blocks in `take_request`
+    // on this thread and drives the listeners from there. In `per_request` there is no resident
+    // loop, and a `threaded` worker keeps serving from its own lane thread, so in both those cases
+    // the runtime is driven below by the ordinary loop instead.
+    if prefork_backend(config)
+        .map(|(_, embedded)| {
+            embedded.mode == volucer_core::config::EmbeddedMode::Worker
+                && embedded.reactor() == volucer_core::config::PreforkReactor::Inline
+        })
+        .unwrap_or(false)
+    {
+        dispatcher
+            .install_inline_reactor(Arc::clone(&runtime), Arc::clone(&stop))
+            .map_err(|reason| ServerError::Listener { reason })?;
+    }
 
-        while !stop.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        for shutdown in &shutdowns {
-            shutdown.shutdown();
-        }
+    let _ = ready.write_all(b"1");
+    let _ = ready.flush();
+    drop(ready);
+    tracing::info!(worker = index, "prefork worker listening");
+
+    // Whether this deployment has a resident inline worker loop. If it does, `run_prefork_worker`
+    // blocks here while `take_request` drives the runtime on this same thread, replacing the lane
+    // thread and the per-request wake entirely. If it does not (`per_request`, or a `threaded`
+    // worker whose lane serves independently), the runtime is driven by the loop below until the
+    // stop flag is set.
+    let resident = prefork_backend(config)
+        .map(|(_, embedded)| {
+            embedded.mode == volucer_core::config::EmbeddedMode::Worker
+                && embedded.reactor() == volucer_core::config::PreforkReactor::Inline
+        })
+        .unwrap_or(false);
+    if resident {
+        dispatcher.run_prefork_worker()?;
+    } else {
+        runtime.block_on(async {
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
+
+    for shutdown in &shutdowns {
+        shutdown.shutdown();
+    }
+    runtime.block_on(async move {
         for task in tasks {
             let _ = task.await;
         }
-        Ok::<(), ServerError>(())
-    })?;
+    });
 
     telemetry.stop();
     Ok(())
