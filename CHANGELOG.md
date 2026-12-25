@@ -608,6 +608,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
 
+## [0.10.0-rc.6] - 2026-12-25
+
+Sixth release candidate for 0.10.0. It removes `embedded_prefork`'s inline reactor and returns
+every forked worker to the two-thread layout (an HTTP runtime thread plus an interpreter lane).
+
+- **`embedded_prefork` no longer has a `reactor` key.** A worker always runs the separate
+  runtime thread and interpreter lane, as it did before 0.10.0-rc.4 and as the `0.10.0-rc.3`
+  grid measured; the inline layout that 0.10.0-rc.4 made the default is gone together with
+  `volucer check`'s reactor line and the `reactor = "threaded"` opt-in. A configuration that
+  still writes `reactor` is refused as an unknown field.
+- **Why.** Interleaved five-round measurements of the two layouts from one 0.10.0-rc.5 binary,
+  on the four published endpoints with `processes = 10` and opcache/JIT on, put the inline
+  layout ahead only at `c=64` on `/echo` (+12%) and `/` (+10%), level at `c=128`, and behind
+  at `c=256`/`c=384` by 13-18% on `/echo`, 11-15% on `/`, and 14-16% on `/api/items-fast`; on
+  `/items-fast` the two-thread layout won at every concurrency (8-10%). Inline also costs the
+  overlap of HTTP parsing and response draining with PHP execution, which is worth more than
+  the per-request handoff once workers are saturated.
+
 ## [0.10.0-rc.5] - 2026-12-24
 
 Fifth release candidate for 0.10.0. It adds the host-owned package installer and the `volucer plugin`
@@ -1289,7 +1307,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.5...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.6...HEAD
+[0.10.0-rc.6]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.5...v0.10.0-rc.6
 [0.10.0-rc.5]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.4...v0.10.0-rc.5
 [0.10.0-rc.4]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.3...v0.10.0-rc.4
 [0.10.0-rc.3]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.2...v0.10.0-rc.3
