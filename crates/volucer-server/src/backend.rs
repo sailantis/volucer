@@ -859,32 +859,6 @@ impl Backend {
         })
     }
 
-    /// Install the runtime a prefork `worker` pool drives while PHP waits in `take_request`.
-    ///
-    /// A no-op for every other backend: only a forked worker pool has an inline reactor, and it is
-    /// the worker's own main thread that will drive it.
-    pub fn install_inline_reactor(
-        &self,
-        runtime: Arc<tokio::runtime::Runtime>,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-    ) -> std::result::Result<(), String> {
-        match self {
-            Backend::EmbeddedPrefork { pool, .. } => pool.install_inline_reactor(runtime, stop),
-            _ => Ok(()),
-        }
-    }
-
-    /// Run a prefork backend's resident worker loop on this thread.
-    ///
-    /// `Ok(())` for a backend that is not a prefork pool, which is what lets the caller use one
-    /// method for the whole configuration rather than probing for one.
-    pub fn run_prefork_worker(&self) -> Result<()> {
-        match self {
-            Backend::EmbeddedPrefork { pool, .. } => pool.run_prefork_worker(),
-            _ => Ok(()),
-        }
-    }
-
     pub fn name(&self) -> &str {
         match self {
             Backend::External { name, .. }

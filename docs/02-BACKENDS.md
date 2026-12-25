@@ -2615,7 +2615,6 @@ opcache.jit_buffer_size=64M
 | `config_file` | As for `embedded_language` |
 | `request_timeout` | The budget, handed to the interpreter as its own execution limit |
 | `mode` | `per_request` (default) or `worker`, as for `embedded_language` |
-| `reactor` | `inline` (default) or `threaded`: whether HTTP and PHP share the worker's one thread or run on two |
 | `entrypoint` | The worker script. Required by `mode = "worker"`, refused otherwise |
 | `env`, `strip_headers` | As for `embedded_language` |
 | `expect_version`, `expect_module_api` | Checked against the module before the engine starts |
@@ -2636,28 +2635,15 @@ volucer serve (prefork)
         └── worker N
 ```
 
-With the default `reactor = "inline"`, each worker is one thread. In `mode = "worker"` that
-thread blocks in `take_request` while PHP waits and drives the HTTP runtime from there, so accept,
-parse, response write and PHP all happen on the same core with no handoff; in `mode = "per_request"`
-the runtime thread calls the interpreter directly for each request. `reactor = "threaded"` keeps
-the original two-thread shape: a current-thread runtime thread and a separate PHP lane, with a
-wake between them per request. That overlap helps when HTTP parsing or response draining should
-run while PHP executes, but it adds one handoff and one extra runnable thread per worker. Use
-`embedded_language` for that overlap when a ZTS engine is available.
-
 - **Two fork levels, on purpose.** The supervisor never loads PHP, so a bad extension or engine
   problem cannot take the thing that restarts it down. The manager is the warm template: it boots
   the engine (and OPcache/JIT, and any preload) once, so a replacement worker is a `fork()` from
   the warm image rather than a fresh PHP boot, and the workers share those pages copy-on-write.
 - **The manager never serves.** It opens no request, accepts no connection and creates no runtime
   thread — that is what makes the `fork()` safe.
-- **Each worker adopts the inherited engine** (`vm_adopt_after_fork`) on the thread that will run
-  PHP — its main thread with the default `reactor = "inline"`, or its lane thread with
-  `reactor = "threaded"` — and creates its own current-thread tokio runtime, adopting the sockets
-  the supervisor bound. Inline, that main thread drives HTTP while PHP waits in `take_request`,
-  so a request never leaves the thread it arrived on and never crosses a process boundary.
-  Threaded, the interpreter sits in a lane thread and is woken from the runtime thread per
-  request.
+- **Each worker adopts the inherited engine** (`vm_adopt_after_fork`) on its main thread and then
+  creates its own current-thread tokio runtime, adopting the sockets the supervisor bound. The
+  request crosses only an in-process wake between the runtime thread and the PHP thread.
 - **The engine must be NTS.** A thread-safe module is refused at load, with that reason: a forked
   thread-safe child inherits TSRM's thread table and cannot be adopted. This is also the point —
   NTS extensions are what distribution packages ship.

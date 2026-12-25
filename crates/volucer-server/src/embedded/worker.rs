@@ -303,7 +303,7 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    pub(super) fn new(shared: Arc<Shared>) -> Self {
+    fn new(shared: Arc<Shared>) -> Self {
         Self {
             shared,
             current: Mutex::new(None),
@@ -317,7 +317,7 @@ impl Lane {
     /// returned, which is the ABI's own boundary: after that, PHP's shutdown functions may still run, and
     /// they may read the body — which is precisely why this waits until the next iteration rather than
     /// clearing at `send_response` time.
-    pub(super) fn release_previous(&self) {
+    fn release_previous(&self) {
         let previous = lock(&self.current).take();
         if let Some(previous) = previous {
             // A request that was published but never answered. The lane is about to ask for the next one,
@@ -344,13 +344,11 @@ impl Lane {
 
 /// The host's `take_request` callback: pop the queue, publish the request, return.
 ///
-/// # Why this blocks, and what it drives
+/// # Why this blocks
 ///
-/// The module calls this from inside PHP on the lane's own thread. In an `embedded_language` pool that
-/// thread has nothing else to do, so parking on the pool's condvar is both correct and free while idle.
-/// In a forked prefork worker there is **no other thread**: this is the only one, and it must run the
-/// HTTP runtime while PHP waits — see [`super::pop_inline`]. Either way, `0` ends PHP's loop when the
-/// pool closes or the worker is asked to stop.
+/// The module calls this from inside PHP on the lane's own thread. There is no runtime to yield to and
+/// nothing else for the thread to do, so parking on the pool's condvar is both correct and free while idle
+/// — the same wait a per-request lane does, seen from the other side.
 ///
 /// # Safety
 ///
@@ -367,13 +365,7 @@ pub(super) unsafe extern "C" fn take_request(
 
     lane.release_previous();
 
-    let job = match lane.shared.inline() {
-        // A forked prefork worker has no second thread to wait on: PHP is the main thread, and the
-        // runtime that accepts, parses and answers is driven here while PHP waits for work.
-        Some(reactor) => super::pop_inline(&lane.shared, reactor),
-        None => super::pop(&lane.shared),
-    };
-    let Some(job) = job else {
+    let Some(job) = super::pop(&lane.shared) else {
         // The pool closed. `0` is the documented "end your loop", which is a clean drain.
         return 0;
     };
@@ -448,14 +440,6 @@ pub(super) unsafe extern "C" fn send_response(
     };
 
     reply.send(Ok(response::render_abi(status, headers, body)));
-    // In an inline prefork worker the waiter's task was scheduled on the thread that is about to
-    // return to PHP. The next `take_request` gives the runtime one scheduling pass so the response is
-    // written before PHP begins the next request; without this a burst of queued jobs would delay
-    // every response until the queue drained. A lane pool with its own runtime thread has nothing to
-    // flush here.
-    if lane.shared.inline().is_some() {
-        lane.shared.needs_flush.store(true, Ordering::Release);
-    }
 }
 
 /// Serve one lane until its loop ends.

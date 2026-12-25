@@ -763,7 +763,6 @@ pub(crate) fn check(
                 "      workers:           the HTTP front-end runs inside each worker; there is no \
                  transport hop"
             );
-            println!("      reactor:           {}", embedded.reactor().describe());
             println!(
                 "      cache:             {}",
                 if config.server.cache.is_enabled() {

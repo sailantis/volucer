@@ -236,15 +236,6 @@ pub struct EmbeddedPreforkConfig {
     #[serde(default)]
     pub mode: EmbeddedMode,
 
-    /// How a forked worker drives HTTP alongside the interpreter.
-    ///
-    /// [`PreforkReactor::Inline`] is the default: the worker has one thread, and while PHP waits
-    /// in `take_request` that thread drives the HTTP runtime. [`PreforkReactor::Threaded`] keeps a
-    /// separate runtime thread and interpreter lane, which can overlap HTTP parsing with PHP at
-    /// the cost of an inter-thread handoff per request and a second runnable thread per worker.
-    #[serde(default)]
-    pub reactor: PreforkReactor,
-
     /// The worker entrypoint, required by and only meaningful in `mode = "worker"`.
     #[serde(default)]
     pub entrypoint: Option<String>,
@@ -302,11 +293,6 @@ impl EmbeddedPreforkConfig {
     }
 
     #[must_use]
-    pub fn reactor(&self) -> PreforkReactor {
-        self.reactor
-    }
-
-    #[must_use]
     pub fn is_application_scoped(&self) -> bool {
         self.mode().is_application_scoped()
     }
@@ -337,42 +323,6 @@ impl EmbeddedPreforkConfig {
         entrypoint: &str,
     ) -> std::path::PathBuf {
         self.as_language().resolve_entrypoint(base_dir, entrypoint)
-    }
-}
-
-/// How a forked `embedded_prefork` worker drives the HTTP runtime alongside the interpreter.
-///
-/// This choice exists only on `embedded_prefork`: `embedded_language` always keeps its HTTP
-/// runtime and interpreter lanes on separate threads, because its lanes are independent per-core
-/// execution units. A prefork worker is a whole process with one NTS engine, so it can either
-/// share that one engine's thread with the HTTP runtime (`inline`, the default) or keep the
-/// original two-thread layout (`threaded`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreforkReactor {
-    /// One thread per worker: the HTTP runtime is driven from inside `take_request` while PHP
-    /// waits for the next request.
-    #[default]
-    Inline,
-    /// Two threads per worker: a current-thread HTTP runtime and a separate interpreter lane.
-    ///
-    /// This is the pre-inline shape. It keeps HTTP parsing and response draining running while
-    /// PHP executes a request, which helps mixed static/PHP traffic or slow responses, and pays
-    /// one thread handoff per request. Prefer `embedded_language` when that overlap is the goal
-    /// and a ZTS engine is available.
-    Threaded,
-}
-
-impl PreforkReactor {
-    /// The phrase `volucer check` prints for this choice.
-    #[must_use]
-    pub fn describe(self) -> &'static str {
-        match self {
-            PreforkReactor::Inline => {
-                "inline (HTTP runtime driven from take_request while PHP waits)"
-            }
-            PreforkReactor::Threaded => "threaded (separate HTTP runtime and interpreter threads)",
-        }
     }
 }
 
@@ -871,24 +821,5 @@ request_timeout = "30s"
         assert_eq!(config.processes, 4);
         assert_eq!(config.as_language().lanes, Some(1));
         assert_eq!(config.request_timeout(), std::time::Duration::from_secs(30));
-    }
-
-    #[test]
-    fn prefork_defaults_to_the_inline_reactor_and_accepts_threaded() {
-        let default = prefork("");
-        assert_eq!(default.reactor(), PreforkReactor::Inline);
-
-        let threaded = prefork("reactor = \"threaded\"");
-        assert_eq!(threaded.reactor(), PreforkReactor::Threaded);
-        assert!(threaded.validate("app").is_ok());
-
-        // `as_language` deliberately drops the prefork-only reactor knob: an
-        // `embedded_language` pool never has a prefork worker's choice to make.
-        assert_eq!(threaded.as_language().lanes, Some(1));
-
-        // A typo must be refused rather than silently falling back to inline.
-        let text =
-            "module = \"m.so\"\nprocesses = 2\nrequest_timeout = \"30s\"\nreactor = \"epoll\"\n";
-        assert!(toml::from_str::<EmbeddedPreforkConfig>(text).is_err());
     }
 }

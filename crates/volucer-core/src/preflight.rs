@@ -1134,11 +1134,10 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 warnings.push(Warning::plain(format!(
                     "backends.{name}: runs one NTS interpreter per forked worker process ({} \
                      process(es)); a crashed worker is replaced by its manager instead of taking \
-                     the listener with it; {} ms per request, {}, {}",
+                     the listener with it; {} ms per request, {}",
                     embedded.processes,
                     embedded.request_timeout,
-                    embedded.mode.describe(),
-                    embedded.reactor().describe()
+                    embedded.mode.describe()
                 )));
                 let module_config = embedded_config_text(
                     name,

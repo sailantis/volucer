@@ -1,7 +1,4 @@
-use std::sync::Arc;
-
 use crate::backend::Backend;
-use crate::error::Result;
 
 use super::Dispatcher;
 /// Register the application metrics a deployment declared in `[metrics.collect]`.
@@ -155,31 +152,5 @@ impl Dispatcher {
         for backend in self.backends.values_mut() {
             backend.shutdown();
         }
-    }
-
-    /// Install the HTTP runtime that a prefork `worker` pool drives from inside `take_request`.
-    ///
-    /// Called by the prefork worker after its listener exists and before it reports ready. A
-    /// dispatcher with no `embedded_prefork` backend ignores it.
-    pub fn install_inline_reactor(
-        &self,
-        runtime: Arc<tokio::runtime::Runtime>,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-    ) -> std::result::Result<(), String> {
-        for backend in self.backends.values() {
-            backend.install_inline_reactor(Arc::clone(&runtime), Arc::clone(&stop))?;
-        }
-        Ok(())
-    }
-
-    /// Run the resident PHP worker loop of a prefork deployment on the calling thread.
-    ///
-    /// Blocks until the loop ends (the pool closed, `exit()`, or a bailout). A dispatcher without an
-    /// `embedded_prefork` backend returns immediately.
-    pub fn run_prefork_worker(&self) -> Result<()> {
-        for backend in self.backends.values() {
-            backend.run_prefork_worker()?;
-        }
-        Ok(())
     }
 }
