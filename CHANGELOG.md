@@ -7,55 +7,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Changed
+## [0.10.0-rc.7] - 2026-12-25
 
-- **`embedded_language` and `embedded_prefork` take module-owned `config` text, with `config_file` for a file.** The host no longer names or parses an ini: `config` is opaque text passed to the module unchanged (only a NUL byte is refused), and the PHP module validates its own `key=value` syntax at start. `ini` is accepted as a deprecated alias for `config`; `config_file` is resolved relative to the configuration file. The module ABI's `AbiConfig` fields are renamed to `config`/`config_len` (layout unchanged), and a package manifest's `ini` is now `config_file` with `ini` as an alias.
+Seventh release candidate for 0.10.0. It restores `embedded_prefork`'s inline reactor with a
+per-mode default and stops a threaded lane's reply from waking an idle condvar.
+- **`embedded_prefork`'s inline reactor is back, with a per-mode default.** `mode = "per_request"`
+  again executes each request directly on the worker's runtime thread — no lane, no queue, no
+  handoff — which measured +13–16% on `/echo`, +10–11% on `/`, +3.8–6.2% on `/items-fast` and
+  +1.7–6.1% on `/api/items-fast` against rc.6's lane layout, restoring the pre-rc.6 numbers.
+  `mode = "worker"` defaults to the two-thread layout (a current-thread tokio runtime plus an
+  interpreter lane), which measured faster than the inline layout once workers are saturated. The
+  `reactor` key accepts `"inline"` or `"threaded"` as an undocumented override; it is not printed
+  by `volucer check` or preflight, and an unknown value is refused by configuration parsing.
+- **A threaded lane's reply no longer notifies a condvar nobody waits on.** A `Completion` is only
+  ever awaited (`request_async`) by an `embedded_prefork` worker — the synchronous `Waiter::wait`
+  shape serves other callers — yet every reply called `Condvar::notify_all`. Measured on the rig
+  that idle call costs 157 ns per request, against 15 ns for a mutex acquisition and ~27 ns for the
+  `Arc` allocation this primitive also does. A `parked` flag, published under the same lock `send`
+  takes, now gates the notify, and the async poll skips re-cloning the waker when it is already the
+  same task. Both wait forms are kept: `Waiter::wait` still parks, and two tests cover the ordering
+  `send`-before-park and the dropped-unanswered-job path. A 3M-iteration micro-benchmark of the
+  poll/send/take cycle measured 245 ns → 89 ns per completion.
 
-- **Routing and upstream translation allocate fewer values per request.** The route backend name is
-  borrowed instead of cloned, IPv4 peer addresses are rendered without a formatter, and header maps are
-  filtered in place with `http` 1.6 `retain`.
+## [0.10.0-rc.6] - 2026-12-25
 
-- **Prefork workers each accept through their own `SO_REUSEPORT` socket on Linux**, so the kernel spreads
-  connections across workers instead of all of them pulling from one queue (per-worker request share went
-  from 34k–321k to 106k–166k, p99 on `/items-fast` from 18 ms to 13 ms); elsewhere one listening socket is
-  still bound once and inherited. The embedded response path no longer parses its own rendered CGI block
-  back, and `Handoff::build` packs every request string into one arena, one allocation instead of seven.
+Sixth release candidate for 0.10.0. It removes `embedded_prefork`'s inline reactor and returns
+every forked worker to the two-thread layout (an HTTP runtime thread plus an interpreter lane).
+- **`embedded_prefork` no longer has a `reactor` key.** A worker always runs the separate
+  runtime thread and interpreter lane, as it did before 0.10.0-rc.4 and as the `0.10.0-rc.3`
+  grid measured; the inline layout that 0.10.0-rc.4 made the default is gone together with
+  `volucer check`'s reactor line and the `reactor = "threaded"` opt-in. A configuration that
+  still writes `reactor` is refused as an unknown field.
+- **Why.** Interleaved five-round measurements of the two layouts from one 0.10.0-rc.5 binary,
+  on the four published endpoints with `processes = 10` and opcache/JIT on, put the inline
+  layout ahead only at `c=64` on `/echo` (+12%) and `/` (+10%), level at `c=128`, and behind
+  at `c=256`/`c=384` by 13-18% on `/echo`, 11-15% on `/`, and 14-16% on `/api/items-fast`; on
+  `/items-fast` the two-thread layout won at every concurrency (8-10%). Inline also costs the
+  overlap of HTTP parsing and response draining with PHP execution, which is worth more than
+  the per-request handoff once workers are saturated.
 
-- **The awaited request path no longer clones request metadata it already owns.** `prepare` borrows the request's header map, method, path and `Host` from `parts` on the awaited dispatch path (the clone is kept only for the `spawn_blocking` path and the upstream branch's `PathAndQuery`), the static file decision borrows its path, host and `Accept-Encoding` instead of copying three `String`s, the `X-Sendfile` check scans the header block once without allocating a `ParsedHeaders` vector, `from_cgi` locates the header block once instead of twice and writes `Content-Length` from the integer, and the call plane's endpoint and token are borrowed by `rpc_params_ref` instead of cloned into two `String`s per request. No behaviour changes; these are the per-request allocations the `upstream` and `attach` profiles put in the front-end's own `volucer_http` bucket.
+## [0.10.0-rc.5] - 2026-12-24
 
-- **On Unix TCP listeners the HTTP front-end runs one single-threaded runtime per thread, each accepting on its own `SO_REUSEPORT` socket.** The client task and its pooled upstream connection task live on the same thread, so the cross-thread futex wake per request is gone, and the front-end shares one `FrontEnd` (stats, connection registry, shutdown, reload state) across the sockets exactly as before. Non-Unix platforms, unix-socket listeners and a single thread keep the multi-threaded runtime. A cached once-a-second `Date` header and a cached-clock, lazy-sleep `hyper::rt::Timer` take the per-request and per-poll clock reads off the header-read timeout and upstream pool timer, and a handful of per-request allocations and formatting work were removed. At `c=128` against the same 12-worker origin, the upstream arm rose from ~95k rps to ~140–145k (best noisy-VM run 169–173k), against nginx's ~146k on the same origin.
-
-- **The cache hit path no longer clones per request.** `with_vary_fields` borrows the stored `Vary` list under the index read lock, `VariantKey::build_bytes` plus `lookup_key` build the variant key bytes straight from the already-held primary key, `peek` gives the collapse path an uncounted lookup, an empty purge list skips the ban-list write lock, `touch` takes no lock when the entry is already stamped, `age_value` clones pre-rendered `Age` headers for 0–255 s, and `answer` builds a pre-sized `HeaderMap` with `Content-Length` from the integer. `refresh_epoch` no longer reads the clock unless a shared-epoch reader exists, and `offer` shares one `SystemTime::now()` with the entry timing and skips `Vary` merging when no `vary_headers` are configured.
-
-- **Cache storage and invalidation sharing are now separate axes.** `[server.cache] driver` selects where
-  entries live (`memory` or the new `disk`), and `[server.cache.epoch]` selects whether the invalidation
-  counter is local or shared through Redis (`driver = "local" | "redis"`, `refresh`, `url`, `pool_size`,
-  `read_timeout`, `key_prefix`). `driver = "redis"`, `[server.cache.purge] epoch/epoch_refresh`, and the flat
-  Redis keys on `[server.cache]` and pools are refused with migration errors naming `[server.cache.epoch]`.
-
-- **The HTTP cache gained a disk driver.** `driver = "disk"` writes one file per variant under `path` (a named
-  pool without one gets `<path>/<pool name>`), keeps parsed metadata and a read-only mapping in memory, and
-  slices the body out of the mapping on a hit with no decode or copy. `max_bytes` bounds stored file bytes and
-  `eviction` still chooses LRU or soonest-expiry. A directory is exclusively locked for one process. Entries
-  reload lazily in the background after a restart; a policy fingerprint discards files stored under another
-  configuration, and hard/soft purges, bans, clears and `on_roll` survive restart through a small journal that
-  also resumes the invalidation epoch. Disk fills write through `spawn_blocking` so the runtime thread never
-  blocks on filesystem I/O.
-
-- **An absent `[server] threads` is now half the cores for every deployment, not only one with
-  embedded interpreter lanes.** The half-cores rule was introduced for `embedded_language` lanes
-  (p99 2.06 ms at twelve threads against 1.44 ms at six). Re-measured on the sibling-VM rig with
-  12-core `attach`, the same rule wins there too, and for the same reason: a backend process is as
-  much an extra runnable thread as an interpreted lane is, and `tokio`'s one-per-core default
-  oversubscribes the box. With 12 attach workers and `/echo`, 6 threads answered 71–74k rps
-  against 58k at the default, and at 8, 16, 24, 32, 48 and 64 workers `cores / 2` was best or
-  within noise (w=64: 90.1k against 88.6k; w=48: 89.4k against 85.5k; w=32: 89.2k against 82.2k).
-  Two threads collapses `attach` (~45k), so the rule stays a midpoint on the plateau rather than
-  a fitted formula. A written `threads` is still used as written, `TOKIO_WORKER_THREADS` is still
-  honoured when the key is absent, and `volucer check` now prints the resolved number and where
-  it came from. `volucer-core`'s `ServerSettings::threads_for()` no longer takes a lane count;
-  `volucer-server`'s `Dispatcher::lane_threads()` remains for status readers and tests but no
-  longer sizes the runtime.
+Fifth release candidate for 0.10.0. It adds the host-owned package installer and the `volucer plugin`
+commands, with the checksum, verification and atomic install library in `volucer-module::install`.
 
 ### Added
 
@@ -69,7 +63,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `volucer-module::install`, beside the manifest and package verifier, because the package layout and
   checksum contract are owned by the host; the plugin repository no longer ships its own installer
   binary.
+- **The installer library moves into `volucer-module::install`.** The package layout and checksum
+  contract belong beside the manifest and package verifier, so the plugin repository no longer ships
+  its own installer binary or library copy.
 
+### Changed
+
+- **`embedded_language` and `embedded_prefork` take module-owned `config` text, with `config_file` for a file.** The host no longer names or parses an ini: `config` is opaque text passed to the module unchanged (only a NUL byte is refused), and the PHP module validates its own `key=value` syntax at start. `ini` is accepted as a deprecated alias for `config`; `config_file` is resolved relative to the configuration file. The module ABI's `AbiConfig` fields are renamed to `config`/`config_len` (layout unchanged), and a package manifest's `ini` is now `config_file` with `ini` as an alias.
+
+## [0.10.0-rc.4] - 2026-12-24
+
+Fourth release candidate for 0.10.0. It adds `embedded_prefork`'s inline reactor, delivers an
+embedded `per_request` answer before the interpreter tears its request down, and moves the
+embedded response off an owned copy.
+
+### Added
+
+- **`embedded_prefork` workers drive HTTP and PHP on one thread by default**, with
+  `reactor = "threaded"` as the opt-in two-thread layout; `volucer check` and preflight print the
+  resolved choice.
 - **An embedded `per_request` answer is delivered before the interpreter tears its request down.** A
   module that advertises `VM_CAP_DEFERRED_FINISH` (the PHP plugin does) is driven through
   `vm_execute_deferred` and `vm_request_finish`: the lane hands the rendered response to the waiting
@@ -81,32 +93,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `malloc`/`free`/… symbols (so the embedded interpreter's C allocations use it too, not only Rust's),
   a matched A/B on `/echo` and `/items-fast` measured +1.3–2.5% on the embedded per-request arms
   (`embedded_language` and `embedded_prefork`) with byte-identical responses.
+- **The embedded response is rendered straight from the ABI buffers**, and the binary's jemalloc
+  exports the unprefixed `malloc`/`free`/… symbols so the embedded interpreter's C allocations use
+  it too.
 
-- **The `embedded_prefork` backend: an NTS interpreter started once in a PHP-free manager, forked into
-  worker processes that each run the HTTP front-end in the same process.** The Swoole-BASE layout without
-  the transport hop `embedded_language` removes. The supervisor loads no PHP, binds the TCP listeners once,
-  forks a manager, respawns it with backoff and replaces generations on reload; the manager starts the
-  engine once, forks `processes` workers and respawns any that die; each worker adopts the inherited engine
-  (`vm_adopt_after_fork`) and serves over the inherited sockets in its own current-thread runtime. Unix-only
-  and requires a non-thread-safe module; `processes` is required and `lanes` refused. FastCGI, HTTP/3, ACME,
-  status, kv/lock/rpc, job consumers, WebSockets and reload watchers are refused at startup, and cache pools
-  must be memory with a local epoch because each worker has its own.
+### Changed
 
-- **A cache purge can reach every instance, not only the one that answered.** `[server.cache.purge] epoch = "shared"`
-  makes the invalidation counter one key in the pool's Redis, so a purge in one process is seen by the others within
-  `epoch_refresh` (default `"1s"`). **Entries stay in memory** — this shares the counter, not the cache — so a hit
-  still never touches the network. Two consequences are deliberate rather than gaps: the window is not zero, and a
-  purge in another instance over-invalidates, because a process has no record of which URLs a peer purged. Needs the
-  `redis` cargo feature; a build without it refuses `epoch = "shared"` by name, and `"0s"` is refused because it
-  would put a round trip on every hit. `volucer check` prints which one is in force.
-
-- **A completed roll can invalidate the cache it made stale.** `[server.cache.purge] on_roll` is `none` (default),
-  `stale` (mark every entry for revalidation, so a warm cache stays warm at one origin request per URL) or `clear`
-  (empty every pool). Applies to `SIGUSR2`, `workers restart` and a `[reload]` watcher set to `roll`. **A partial
-  sweep never invalidates** — it has not deployed everything, and the sweep that finishes the roll would invalidate
-  again, so the cost would be paid twice. `volucer workers restart --purge-cache[=stale|clear]` does the same for one
-  deploy without editing the file, and can only strengthen the configured mode, never weaken it. Before this a
-  zero-loss roll left pre-deploy pages served until `max_ttl`, which with the default is a year.
+- **Front-controller paths are resolved without a `stat`, and skip the blocking hop.** A script-shaped URL
+  (for example `/per_request.php`) always failed the stat-free gate, because any segment matching a script
+  extension sent preparation through `tokio::spawn_blocking`. For a site with a front controller that path
+  is the common case, and the hop cost ~35-45 us/request on the front end. Two things let a path skip the
+  stat: a route whose backend does not interpret the path, or whose `path_suffix` pins a script extension,
+  already proves the script; and a request path equal to the configured front controller names its script.
+  With either, preparation runs inline and dispatch is awaited. `route_or_dispatch` is now genuinely
+  stat-free: it resolves by extension, applies traversal, forbidden-extension and dotfile refusals, and
+  leaves existence to the backend. On the benchmark VM, embedded per_request at `/per_request.php` went
+  from 0.70-0.78x to 0.96-1.07x ePHPm, matching its own `/text` control arm; embedded_prefork went from
+  ~35k to ~44k rps (+28%).
+- **The PHP engine is built with `-O3 -fno-plt -fno-semantic-interposition`** in
+  `scripts/build-php-sdk.sh`, which together with the deferred finish puts the embedded
+  per-request arms ahead of ePHPm on every endpoint of the 20-arm matrix.
 
 ### Fixed
 
@@ -117,6 +123,58 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is now taken back with `without_shutdown` and half-closed after draining what the client was still sending
   (bounded to 1 MiB / 500 ms), so the answer is delivered and the close is orderly.
 
+## [0.10.0-rc.3] - 2026-12-21
+
+Third release candidate for 0.10.0. It adds the `embedded_prefork` backend, the `fdtable` widening
+fix for the first-burst accept stall, the per-worker `SO_REUSEPORT` accept queue on Linux, the
+allocation cuts in routing and on the awaited request path, and `threading` verification on
+package manifests plus `volucer-module::probe_raw` for inspecting NTS packages.
+
+### Added
+
+- **The `embedded_prefork` backend: an NTS interpreter started once in a PHP-free manager, forked into
+  worker processes that each run the HTTP front-end in the same process.** The Swoole-BASE layout without
+  the transport hop `embedded_language` removes. The supervisor loads no PHP, binds the TCP listeners once,
+  forks a manager, respawns it with backoff and replaces generations on reload; the manager starts the
+  engine once, forks `processes` workers and respawns any that die; each worker adopts the inherited engine
+  (`vm_adopt_after_fork`) and serves over the inherited sockets in its own current-thread runtime. Unix-only
+  and requires a non-thread-safe module; `processes` is required and `lanes` refused. FastCGI, HTTP/3, ACME,
+  status, kv/lock/rpc, job consumers, WebSockets and reload watchers are refused at startup, and cache pools
+  must be memory with a local epoch because each worker has its own.
+- **`threading` on a package manifest, compared against the module rather than trusted.**
+  `threading = "zts"` or `"nts"` states which engine a package contains, and `verify` compares it with
+  the `thread_safe` answer from `vm_identity`, reporting `Problem::ThreadingMismatch` when they
+  disagree. The field exists because the two are different ABIs and the difference is silent: a
+  loadable module **must** be ZTS — it serves several lanes in this server's address space, and an NTS
+  engine has one interpreter, one output buffer and one set of SAPI globals for the whole process, so
+  lanes would share them and a response would occasionally be another request's body. An isolated host
+  process may be either, and NTS is the useful choice there: it is what distributions ship, so it is
+  the build that can load their extensions, and a host is single-threaded by construction.
+
+  Absent is "not stated" rather than a guess, so a package written before the field existed keeps
+  verifying. This is the manifest half of a rule the loader already enforced from the binary's own
+  report, added because a package claiming the wrong model would otherwise install cleanly and fail
+  only as intermittent corruption — the shape that survives a green suite.
+
+  `verify` inspects the module through `probe_raw`, which reports an NTS module's identity
+  without refusing it, so NTS packages can be checked too.
+
+### Changed
+
+- **Routing and upstream translation allocate fewer values per request.** The route backend name is
+  borrowed instead of cloned, IPv4 peer addresses are rendered without a formatter, and header maps are
+  filtered in place with `http` 1.6 `retain`.
+- **Prefork workers each accept through their own `SO_REUSEPORT` socket on Linux**, so the kernel spreads
+  connections across workers instead of all of them pulling from one queue (per-worker request share went
+  from 34k–321k to 106k–166k, p99 on `/items-fast` from 18 ms to 13 ms); elsewhere one listening socket is
+  still bound once and inherited. The embedded response path no longer parses its own rendered CGI block
+  back, and `Handoff::build` packs every request string into one arena, one allocation instead of seven.
+  Together with the plugin's borrowed worker path, bare `/echo` on `embedded_prefork` went from
+  255k to 320k rps.
+- **The awaited request path no longer clones request metadata it already owns.** `prepare` borrows the request's header map, method, path and `Host` from `parts` on the awaited dispatch path (the clone is kept only for the `spawn_blocking` path and the upstream branch's `PathAndQuery`), the static file decision borrows its path, host and `Accept-Encoding` instead of copying three `String`s, the `X-Sendfile` check scans the header block once without allocating a `ParsedHeaders` vector, `from_cgi` locates the header block once instead of twice and writes `Content-Length` from the integer, and the call plane's endpoint and token are borrowed by `rpc_params_ref` instead of cloned into two `String`s per request. No behaviour changes; these are the per-request allocations the `upstream` and `attach` profiles put in the front-end's own `volucer_http` bucket.
+
+### Fixed
+
 - **A freshly started server no longer stalls when the descriptor table grows under a load burst.**
   A multi-threaded process crossing the initial 64-entry fd table grows it with `synchronize_rcu()`, and
   the accept that needed the descriptor waited out a full grace period (p99 78–244 ms in 8 of 8
@@ -126,87 +184,62 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `embedded_prefork` worker right after the fork, since a forked child's table is sized from open
   descriptors. With the table widened first the same tail is 11–18 ms in 8 of 8 rounds.
 
-- **`epoch = "shared"` could not start a server at all.** `serve` dialled the shared epoch with
-  `futures::executor::block_on`, and an `EpochReader` owns a `redis::aio::ConnectionManager` whose connect calls
-  `tokio::spawn` — which panics with *"there is no reactor running, must be called from the context of a Tokio 1.x
-  runtime"* under a future executor with no reactor. The panic happened before any listener bound, so every
-  deployment that asked for a shared epoch died at startup. It is now dialled on a current-thread runtime of its
-  own, on a thread that stays parked for the life of the process: the reader spawns its disconnection listener on
-  whichever runtime was current when it connected, and a task only advances while its runtime is driven, so a
-  runtime that were merely kept alive would have left reconnection lazy. **No unit test could have caught this** —
-  the store suite drives a store, and `tests/epoch.rs` builds its readers inside `#[tokio::test]`, which supplies
-  the reactor the real server did not. It was found by running two real `volucer serve` processes.
+## [0.10.0-rc.2] - 2026-12-18
 
-- **A purge and a clear never told the fleet, so a shared epoch only ever propagated bans.**
-  `POST /cache/purge` returned `200 {"matched":1,"generation":1}` and `POST /cache/clear` returned its count, but
-  neither called `CacheControl::publish` — only the ban route did. So with `epoch = "shared"` the counter never
-  moved on a purge: the instance that answered removed the entry, every other instance kept serving it, and the
-  answer was indistinguishable from success. `publish`'s default is a *no-op*, which is right for a local epoch and
-  is why nothing noticed: a route that forgets the call and a deployment with nothing to publish look identical.
-  Both routes now publish before answering, and a publish that fails is a `502` saying the invalidation reached
-  *this process only* rather than a `200` implying the fleet is consistent.
+Second release candidate for 0.10.0. It adds the disk cache driver and the storage/epoch configuration
+split to the cache first shipped in `v0.10.0-rc.1`, together with the runtime and cache-hit changes below.
 
-- **A shared cache epoch could be published *downwards*, so a fleet forgot a purge.** `EpochReader::publish`
-  wrote with a plain `SET`, which is last-write-wins, while every epoch is produced from its own process's
-  `AtomicU64` — and those counters are per-process and unrelated. Two instances that have each purged once
-  both produce `1`, a third that has been running produces `7`, and whichever publishes last decides. So a
-  *slower* instance could overwrite a *higher* value: the shared counter moved from `7` to `1`, every entry
-  stamped `2..=6` compared as fresh against it, and a process that started afterwards read the lower number
-  and stamped its entries with it, so the next purge could not catch them. `observe_epoch` being monotonic
-  did not help — it stops a *reader* walking back, never a *writer* publishing a smaller number. Publishing
-  is now a compare-and-set, so the counter can only rise. `SET ... GT` is the one-command form and is
-  unavailable on Redis 7.0.15 (`HELP SET` lists neither `GT` nor `LT`; `SET k v GT` is a syntax error), so it
-  is a four-line script — the only Lua in the cache, and on the invalidate path rather than the hit path.
-  The regression test fails with the old `SET` and passes with the script.
+### Changed
 
-- **The `redis` cargo feature has not compiled since the unit-value migration.** `52f8d7b` turned
-  every `read_timeout` from a millisecond integer into a `TimeSpan` and updated the default and the
-  accessor, but left five `#[cfg(feature = "redis")]` sites comparing it to `0`
-  (`config/validate.rs` twice, `volucer-server/src/dispatch.rs` twice) and two test assertions
-  comparing it to `5000`. Because the feature is off by default, `cargo test` never saw it — so
-  `cargo build --features redis`, which is what `cargo install volucer --features redis` runs, was
-  broken while the default build stayed green. Fixed, and the same four `&Request` calls in
-  `worker_pool.rs`'s Redis-lock test were corrected to the by-value signature `dispatch` has had.
-  `cargo clippy --workspace --all-targets --features redis -D warnings` is now part of what this
-  change was verified against, which is the check that would have caught it.
+- **On Unix TCP listeners the HTTP front-end runs one single-threaded runtime per thread, each accepting on its own `SO_REUSEPORT` socket.** The client task and its pooled upstream connection task live on the same thread, so the cross-thread futex wake per request is gone, and the front-end shares one `FrontEnd` (stats, connection registry, shutdown, reload state) across the sockets exactly as before. Non-Unix platforms, unix-socket listeners and a single thread keep the multi-threaded runtime. A cached once-a-second `Date` header and a cached-clock, lazy-sleep `hyper::rt::Timer` take the per-request and per-poll clock reads off the header-read timeout and upstream pool timer, and a handful of per-request allocations and formatting work were removed. At `c=128` against the same 12-worker origin, the upstream arm rose from ~95k rps to ~140–145k (best noisy-VM run 169–173k), against nginx's ~146k on the same origin.
+- **The cache hit path no longer clones per request.** `with_vary_fields` borrows the stored `Vary` list under the index read lock, `VariantKey::build_bytes` plus `lookup_key` build the variant key bytes straight from the already-held primary key, `peek` gives the collapse path an uncounted lookup, an empty purge list skips the ban-list write lock, `touch` takes no lock when the entry is already stamped, `age_value` clones pre-rendered `Age` headers for 0–255 s, and `answer` builds a pre-sized `HeaderMap` with `Content-Length` from the integer. `refresh_epoch` no longer reads the clock unless a shared-epoch reader exists, and `offer` shares one `SystemTime::now()` with the entry timing and skips `Vary` merging when no `vary_headers` are configured.
+- **Cache storage and invalidation sharing are now separate axes.** `[server.cache] driver` selects where
+  entries live (`memory` or the new `disk`), and `[server.cache.epoch]` selects whether the invalidation
+  counter is local or shared through Redis (`driver = "local" | "redis"`, `refresh`, `url`, `pool_size`,
+  `read_timeout`, `key_prefix`). `driver = "redis"`, `[server.cache.purge] epoch/epoch_refresh`, and the flat
+  Redis keys on `[server.cache]` and pools are refused with migration errors naming `[server.cache.epoch]`.
+- **The HTTP cache gained a disk driver.** `driver = "disk"` writes one file per variant under `path` (a named
+  pool without one gets `<path>/<pool name>`), keeps parsed metadata and a read-only mapping in memory, and
+  slices the body out of the mapping on a hit with no decode or copy. `max_bytes` bounds stored file bytes and
+  `eviction` still chooses LRU or soonest-expiry. A directory is exclusively locked for one process. Entries
+  reload lazily in the background after a restart; a policy fingerprint discards files stored under another
+  configuration, and hard/soft purges, bans, clears and `on_roll` survive restart through a small journal that
+  also resumes the invalidation epoch. Disk fills write through `spawn_blocking` so the runtime thread never
+  blocks on filesystem I/O. Disk hits measured the same as memory hits for static files: a 4,976-byte file
+  at `c=128` took server CPU 21.1 µs before, 16.9 µs with memory and 17.3 µs with disk per request; a
+  100,000-byte file 132.7 µs before, 32.2 µs with memory and 32.5 µs with disk.
+- **The listener, dispatcher, call registry, FastCGI pool and worker pool were split into submodules** with
+  no behaviour change, and a reload poller test no longer races an in-place write.
 
-- **A `url-prefix` ban of `""` or `"/"` emptied every pool while skipping the confirmation
-  `/cache/clear` requires for the same effect.** Both are prefixes of every path, so the route whose
-  example bodies all look harmless was the cheapest way to trigger the thundering herd the clear rail
-  exists to prevent. It is not a privilege escalation — both routes need `cache.ban` — but it now costs
-  the same word.
-- **`Surrogate-Key` and `Cache-Tag` were stripped from the stored copy and the cache's own answers but
-  not from a bypassed response**, so a logged-in user's page still carried an origin's invalidation
-  handles. The strip moved to where every response is settled, which is the one point a bypass, a `304`
-  and an error page all pass through.
-- **`volucer check` printed `waits up to 30s ms`** for a supervised origin, because `ready_timeout`
-  became a duration carrying its own unit while the format string kept the old suffix.
-- **The hop's cost was misquoted in `02-BACKENDS.md`, and the corrected figure is roughly half the
-  throughput rather than 2.4%.** The section compared 151,735 against 155,468 and labelled them
-  "`worker` mode (the hop, over a pipe)" against "`embedded_language` (no hop)". Both are real, and
-  neither is either thing: `394b7e6` introduced 151,735 as **ePHPm's** `worker` arm beside this
-  project's at 150,882, and `b3f3556` introduced 155,468 as this project's `worker` arm after the lane
-  queue became a lock-free ring. The conflation is between `mode = "worker"` — an
-  `embedded_language` memory model with no transport — and `kind = "worker"` — a separate process per
-  slot reached over a pipe or socket, which *is* the hop. Re-measured on the rig with one client VM,
-  medians of three rotated rounds, 48 slots for the process arms and 8 lanes for
-  `embedded_language`: at `c=192`/`c=384` — ePHPm direct 149,085/155,278, `kind = "worker"` (pipe)
-  83,888/87,913, `kind = "attach"` 94,525/93,249, `embedded_language` **156,518/152,710**. The hop is
-  **about half the throughput** — 0.536/0.576 of the same server without a transport — where the
-  earlier figure claimed 2.4%. The `embedded_language` result now supports the claim the section was
-  making (level with ePHPm, 1.050×/0.983×) instead of asserting it from two numbers that both stayed
-  inside one process. A null entrypoint isolates the rest: 50,661 rps against 47,525 for the real
-  application, so the `worker` arm is capped by its frame round trip and not by its application.
+### Fixed
 
-- **The recommended `worker` transport was host-specific, and this rig reverses it.** `arms.sh`
-  records the socket winning on front-end CPU (45.6 µs against a pipe's 56.4 µs, at 96 workers) on
-  the strength of a pipe slot parking an exchange thread. At 48 workers and `c=384` here, two
-  interleaved pairs each: `pipe` 82,160/82,128 rps at 5.51/5.52 front-end cores against `socket`
-  75,221/75,835 at 4.49/4.47. The socket does deliver its promised core saving and still loses 9%,
-  so the advice is "measure both at your own slot count" rather than a default in either direction.
+- **The archive smoke test falls back to `7z` or `bsdtar` when `unzip` is absent** on Windows.
+
+## [0.10.0-rc.1] - 2026-12-16
+
+Release candidate for 0.10.0: the first tag that carries `[server.cache]` serving traffic, with
+the store, read-through path, purge/ban control plane, shared epoch and roll invalidation listed
+below. It is a pre-release, so it does not move `latest` or the install one-liner.
+
+It also carries the `[server] threads` default change below — an absent value is now half the
+cores, rounded up, for every deployment rather than only one with embedded interpreter lanes.
 
 ### Added
 
+- **A cache purge can reach every instance, not only the one that answered.** `[server.cache.purge] epoch = "shared"`
+  makes the invalidation counter one key in the pool's Redis, so a purge in one process is seen by the others within
+  `epoch_refresh` (default `"1s"`). **Entries stay in memory** — this shares the counter, not the cache — so a hit
+  still never touches the network. Two consequences are deliberate rather than gaps: the window is not zero, and a
+  purge in another instance over-invalidates, because a process has no record of which URLs a peer purged. Needs the
+  `redis` cargo feature; a build without it refuses `epoch = "shared"` by name, and `"0s"` is refused because it
+  would put a round trip on every hit. `volucer check` prints which one is in force.
+- **A completed roll can invalidate the cache it made stale.** `[server.cache.purge] on_roll` is `none` (default),
+  `stale` (mark every entry for revalidation, so a warm cache stays warm at one origin request per URL) or `clear`
+  (empty every pool). Applies to `SIGUSR2`, `workers restart` and a `[reload]` watcher set to `roll`. **A partial
+  sweep never invalidates** — it has not deployed everything, and the sweep that finishes the roll would invalidate
+  again, so the cost would be paid twice. `volucer workers restart --purge-cache[=stale|clear]` does the same for one
+  deploy without editing the file, and can only strengthen the configured mode, never weaken it. Before this a
+  zero-loss roll left pre-deploy pages served until `max_ttl`, which with the default is a year.
 - **`driver = "redis"` for the HTTP cache, so several Volucer instances share one working set and
   one invalidation.** Behind the `redis` cargo feature, like every other driver in this tree: without
   it `driver = "redis"` is a parse error naming the driver it does not have, rather than a table whose
@@ -225,7 +258,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   `check` also prints the address with the userinfo removed and the resolved key prefix, which is what
   an operator needs to find the keys.
-
 - **Blue/green for an `external` backend, and a `reload` per side.** Two `php-fpm` pools on two
   sockets — `[backends.<n>.blue]` and `[backends.<n>.green]`, each with a `socket` and an optional
   `reload` — for the one deploy a reload cannot do: **a PHP major-version upgrade**, because
@@ -244,13 +276,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `max_connections` and the parked-connection budget are each **one across both sides**, and a pair
   whose two sides name the same socket is refused: a switch between an address and itself reports
   success and moves nothing.
-
 - **One pair surface for two kinds, rather than two copies.** `PairSide`, `PairKind` and `PairState`
   live in `volucer-core`/`volucer-server` instead of being `Upstream*`, and one `pair_route` serves
   both paths — so `/upstream` and `/external` cannot answer two subtly different documents, and
   `/upstream` cannot answer for an `external` backend. **No wire change for `upstream`**: it still
   publishes under the `upstreams` key.
-
 - **`reload` on a plain `upstream`, with no blue/green pair.** The key was per-side, so an origin
   could only hand over in place if you paid for a second address and a second process — which
   conflated two things: blue/green is what makes a deploy *reversible*, and a reload is what makes it
@@ -258,7 +288,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `command` (there would be no pid to name) and refused beside a pair (whose two sides are two
   processes and state it per side). A backend-level `reload` beside a pair used to be a parse error
   and is now a refusal that names the per-side spelling.
-
 - **Blue/green for an `upstream` backend, and a `reload` command for each side.** One backend can now
   own two addresses — `[backends.<n>.blue]` and `[backends.<n>.green]`, each with its own `origin` and
   optional `command` — so a deploy moves traffic between two live processes instead of restarting one.
@@ -309,12 +338,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration file, so a restart after a switch comes back on the side the file or the environment
   names. That is documented rather than solved with a state file, because one instance's state file
   cannot answer for a second instance while a unit definition answers for every process it starts.
-
 - **`ExternalReload` moved to `reload_command`, shared by `external` and `upstream`.** Both kinds now
   run an operator-written hand-over command, and two copies of the drain-both-pipes, bound-it,
   kill-it-by-group discipline would be two places for the drain to be forgotten — the failure it
   prevents is a reload that hangs because nobody read its stderr.
-
 - **An HTTP cache, configured under `[server.cache]` and independent of the route table.** A bounded,
   sharded, in-memory store answers `GET` and `HEAD` without reaching the origin, with cache keys built
   from the URL and the response's own `Vary`, freshness from `s-maxage`/`max-age`/`Expires` or from an
@@ -328,7 +355,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   denials, ordered `[[server.cache.rules]]`, `.key` and `.purge`; a site names a pool with
   `[sites.<name>.cache]`. Cache policy does not live in the route table and may overlap it, so a route
   and a rule can match the same path and answer different questions.
-
 - **Purge and ban, on a private listener that a grant has to open.** `POST /cache/purge` invalidates
   one URL across every pool and variant, `POST /cache/ban` invalidates by cache tag (`Surrogate-Key` /
   `Cache-Tag`, accepted only when `[server.cache.purge] enable_tags` is on) or by literal path prefix,
@@ -343,22 +369,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   *after* taking its shard lock, so it either sees the new generation and refuses or wrote before the
   purge reached that shard. The window is exercised deterministically by a `cfg(test)` barrier rather
   than by racing threads.
-
 - **`volucer cache` convenience commands**, following the HTTP contract above rather than inventing a
   second one.
-
 - **The benchmark gate the plan asked for, measured in two places.** `volucer-competition`'s hop
   harness gained `attach-cache` and `upstream-cache` — the arm each one is a variant of, with a cache in
   front of it — so origin offload is measured against a real application on a real rig. In-repo,
   `a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow` asserts a hit is at most two-thirds of
   a miss and, in a release build, under 500 µs, which is what makes a regression fail a build instead
   of waiting for someone to run the rig.
-
 - **`volucer check` reports the cache as resolved**, not as written: each pool's byte bound, shard
   count and assigned sites, any pool no site selects, each rule's effective lifetime (naming the
   parent when inherited), its `respect_origin_headers` override, the collapse wait and the purge mode,
   and any rule an earlier one makes unreachable.
-
 - **The hop's cost is per *request*, not per *process* — a control measured on Swoole's server, and
   it refuted a claim this page was about to make.** Every other arm in `02-BACKENDS.md` is this
   project's code, so the tables could show that *these* multi-process designs are slower but could not
@@ -385,7 +407,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that otherwise does 151k. Swoole is a control, not a candidate backend: its server owns the
   listening socket, so the volucer shape is `kind = "upstream"` and pays the hop. Method, raw TSV and
   `meta.txt` in `volucer-competition/benchmarks/languages/hop/RESULTS-swoole.md`.
-
 - **`SWOOLE_COROUTINE=1` in the hop harness: turning Swoole's coroutines on breaks this
   application, and the benchmark's own gate cannot see it.** The follow-up question to the Swoole
   arms was whether coroutines buy anything. They do not, but the reason is correctness rather than
@@ -403,7 +424,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   process-scoped state is only safe while nothing yields inside a request** — so "runs on a persistent
   server" and "is safe on a coroutine runtime" are different claims. The flag exists to reproduce the
   failure, not as a tuning knob.
-
 - **`--serve` now has a `resident` mode, and it is the default: one PHP request per child instead of
   one per HTTP request.** The per-request mode ran `php_request_startup()` → script →
   `php_request_shutdown()` for every request, so an application's bootstrap — autoload, framework
@@ -428,7 +448,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   This **corrects the entry below**, which recorded per-request `--serve` as a property of the design.
   It was a property of the mode.
-
 - **`benchmarks/languages/hop/` in `volucer-competition`: the missing arms and the measurement.**
   The language grid had `php-attach` and `php-upstream` but no `worker` backend arm and no
   `embedded_language` arm at all, which is why the numbers above could not be re-derived from this
@@ -441,7 +460,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (90,433 rps both), and three settings are argued in the README rather than defaulted: `lanes` is not
   `workers`, the `worker` transport is host-specific so it is parameterised and printed, and the
   null-entrypoint isolation that separates an arm's application cost from its transport cost.
-
 - **A fifth arm, `serve`, answers the question `attach`'s own documentation kept deferring: does an
   embedded NTS engine that forks beat a plain CLI PHP that forks?** The first measurement said no —
   **54,147 rps at `c=384` against `attach`'s 89,604** — and locating the cause produced the fix in the
@@ -455,7 +473,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   boot placement changed moves 68%. Reproducing any of it needs an NTS SDK
   (`build-php-sdk.sh … shared nts`) and `--features host,serve`; the arm is opt-in via `SERVE_HOST` so
   a missing prerequisite cannot silently become a missing row.
-
 - **Memory was added to the same harness, as summed PSS rather than RSS, and it settles the ordering
   question that throughput alone gets backwards.** At `c=384`: `worker` 934 MB, `attach` 111 MB
   (**8.4× less**), `serve` per-request 81 MB, `serve` resident 82 MB, `embedded_language` 66 MB.
@@ -463,7 +480,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rather than quoted; against `embedded_language` it is 1.7× more, which is the price of crash
   isolation and a real SAPI. RSS would have inverted the first two rows, because summing resident
   pages over a tree of forks counts the interpreter and the OPcache segment once per child.
-
 - **An `attach` backend can serve a booted PHP engine from a `fork()`ed child per connection, with no
   new backend kind.** `volucer-php-host --serve` (in `volucer-php-plugin`) boots the engine once, binds
   the relay and forks a child per accepted connection, speaking the **worker protocol** so that this
@@ -482,17 +498,118 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still the right choice for crash isolation and a real SAPI — that ordering is unchanged — but a
   deployment that assumes it inherits an application boot will find it paying one per request.
 
-- **An `attach` backend can serve a booted PHP engine from a `fork()`ed child per connection, with no
-  new backend kind.** `volucer-php-host --serve` (in `volucer-php-plugin`) boots the engine once, binds
-  the relay and forks a child per accepted connection, speaking the **worker protocol** so that this
-  project's existing supervisor — the one that already spawns a `command`, gates on `HELLO_ACK`, dials
-  `workers` slots and rolls a successor — drives it unchanged. Against `worker` it keeps a real SAPI, so
-  uploads and `$_FILES` work; against `embedded_language` it trades the removed hop for crash isolation
-  and one boot shared by every child. Memory is the reason to choose it (89% less resident memory for
-  the same worker count, this project's own `attach` figure); throughput is **not**, and is measured
-  identical. `tests/attach_host.rs` configures a real `AttachConfig`, lets the pool start the master and
-  asserts that each connection is its own child, that an idle pool keeps its slots, and that a recycled
-  child is replaced without restarting the master. Unix only, because it needs `fork()`.
+### Changed
+
+- **An absent `[server] threads` is now half the cores for every deployment, not only one with
+  embedded interpreter lanes.** The half-cores rule was introduced for `embedded_language` lanes
+  (p99 2.06 ms at twelve threads against 1.44 ms at six). Re-measured on the sibling-VM rig with
+  12-core `attach`, the same rule wins there too, and for the same reason: a backend process is as
+  much an extra runnable thread as an interpreted lane is, and `tokio`'s one-per-core default
+  oversubscribes the box. With 12 attach workers and `/echo`, 6 threads answered 71–74k rps
+  against 58k at the default, and at 8, 16, 24, 32, 48 and 64 workers `cores / 2` was best or
+  within noise (w=64: 90.1k against 88.6k; w=48: 89.4k against 85.5k; w=32: 89.2k against 82.2k).
+  Two threads collapses `attach` (~45k), so the rule stays a midpoint on the plateau rather than
+  a fitted formula. A written `threads` is still used as written, `TOKIO_WORKER_THREADS` is still
+  honoured when the key is absent, and `volucer check` now prints the resolved number and where
+  it came from. `volucer-core`'s `ServerSettings::threads_for()` no longer takes a lane count;
+  `volucer-server`'s `Dispatcher::lane_threads()` remains for status readers and tests but no
+  longer sizes the runtime.
+
+### Fixed
+
+- **`epoch = "shared"` could not start a server at all.** `serve` dialled the shared epoch with
+  `futures::executor::block_on`, and an `EpochReader` owns a `redis::aio::ConnectionManager` whose connect calls
+  `tokio::spawn` — which panics with *"there is no reactor running, must be called from the context of a Tokio 1.x
+  runtime"* under a future executor with no reactor. The panic happened before any listener bound, so every
+  deployment that asked for a shared epoch died at startup. It is now dialled on a current-thread runtime of its
+  own, on a thread that stays parked for the life of the process: the reader spawns its disconnection listener on
+  whichever runtime was current when it connected, and a task only advances while its runtime is driven, so a
+  runtime that were merely kept alive would have left reconnection lazy. **No unit test could have caught this** —
+  the store suite drives a store, and `tests/epoch.rs` builds its readers inside `#[tokio::test]`, which supplies
+  the reactor the real server did not. It was found by running two real `volucer serve` processes.
+- **A purge and a clear never told the fleet, so a shared epoch only ever propagated bans.**
+  `POST /cache/purge` returned `200 {"matched":1,"generation":1}` and `POST /cache/clear` returned its count, but
+  neither called `CacheControl::publish` — only the ban route did. So with `epoch = "shared"` the counter never
+  moved on a purge: the instance that answered removed the entry, every other instance kept serving it, and the
+  answer was indistinguishable from success. `publish`'s default is a *no-op*, which is right for a local epoch and
+  is why nothing noticed: a route that forgets the call and a deployment with nothing to publish look identical.
+  Both routes now publish before answering, and a publish that fails is a `502` saying the invalidation reached
+  *this process only* rather than a `200` implying the fleet is consistent.
+- **A shared cache epoch could be published *downwards*, so a fleet forgot a purge.** `EpochReader::publish`
+  wrote with a plain `SET`, which is last-write-wins, while every epoch is produced from its own process's
+  `AtomicU64` — and those counters are per-process and unrelated. Two instances that have each purged once
+  both produce `1`, a third that has been running produces `7`, and whichever publishes last decides. So a
+  *slower* instance could overwrite a *higher* value: the shared counter moved from `7` to `1`, every entry
+  stamped `2..=6` compared as fresh against it, and a process that started afterwards read the lower number
+  and stamped its entries with it, so the next purge could not catch them. `observe_epoch` being monotonic
+  did not help — it stops a *reader* walking back, never a *writer* publishing a smaller number. Publishing
+  is now a compare-and-set, so the counter can only rise. `SET ... GT` is the one-command form and is
+  unavailable on Redis 7.0.15 (`HELP SET` lists neither `GT` nor `LT`; `SET k v GT` is a syntax error), so it
+  is a four-line script — the only Lua in the cache, and on the invalidate path rather than the hit path.
+  The regression test fails with the old `SET` and passes with the script.
+- **The `redis` cargo feature has not compiled since the unit-value migration.** `52f8d7b` turned
+  every `read_timeout` from a millisecond integer into a `TimeSpan` and updated the default and the
+  accessor, but left five `#[cfg(feature = "redis")]` sites comparing it to `0`
+  (`config/validate.rs` twice, `volucer-server/src/dispatch.rs` twice) and two test assertions
+  comparing it to `5000`. Because the feature is off by default, `cargo test` never saw it — so
+  `cargo build --features redis`, which is what `cargo install volucer --features redis` runs, was
+  broken while the default build stayed green. Fixed, and the same four `&Request` calls in
+  `worker_pool.rs`'s Redis-lock test were corrected to the by-value signature `dispatch` has had.
+  `cargo clippy --workspace --all-targets --features redis -D warnings` is now part of what this
+  change was verified against, which is the check that would have caught it.
+- **A `url-prefix` ban of `""` or `"/"` emptied every pool while skipping the confirmation
+  `/cache/clear` requires for the same effect.** Both are prefixes of every path, so the route whose
+  example bodies all look harmless was the cheapest way to trigger the thundering herd the clear rail
+  exists to prevent. It is not a privilege escalation — both routes need `cache.ban` — but it now costs
+  the same word.
+- **`Surrogate-Key` and `Cache-Tag` were stripped from the stored copy and the cache's own answers but
+  not from a bypassed response**, so a logged-in user's page still carried an origin's invalidation
+  handles. The strip moved to where every response is settled, which is the one point a bypass, a `304`
+  and an error page all pass through.
+- **`volucer check` printed `waits up to 30s ms`** for a supervised origin, because `ready_timeout`
+  became a duration carrying its own unit while the format string kept the old suffix.
+- **The hop's cost was misquoted in `02-BACKENDS.md`, and the corrected figure is roughly half the
+  throughput rather than 2.4%.** The section compared 151,735 against 155,468 and labelled them
+  "`worker` mode (the hop, over a pipe)" against "`embedded_language` (no hop)". Both are real, and
+  neither is either thing: `394b7e6` introduced 151,735 as **ePHPm's** `worker` arm beside this
+  project's at 150,882, and `b3f3556` introduced 155,468 as this project's `worker` arm after the lane
+  queue became a lock-free ring. The conflation is between `mode = "worker"` — an
+  `embedded_language` memory model with no transport — and `kind = "worker"` — a separate process per
+  slot reached over a pipe or socket, which *is* the hop. Re-measured on the rig with one client VM,
+  medians of three rotated rounds, 48 slots for the process arms and 8 lanes for
+  `embedded_language`: at `c=192`/`c=384` — ePHPm direct 149,085/155,278, `kind = "worker"` (pipe)
+  83,888/87,913, `kind = "attach"` 94,525/93,249, `embedded_language` **156,518/152,710**. The hop is
+  **about half the throughput** — 0.536/0.576 of the same server without a transport — where the
+  earlier figure claimed 2.4%. The `embedded_language` result now supports the claim the section was
+  making (level with ePHPm, 1.050×/0.983×) instead of asserting it from two numbers that both stayed
+  inside one process. A null entrypoint isolates the rest: 50,661 rps against 47,525 for the real
+  application, so the `worker` arm is capped by its frame round trip and not by its application.
+- **The recommended `worker` transport was host-specific, and this rig reverses it.** `arms.sh`
+  records the socket winning on front-end CPU (45.6 µs against a pipe's 56.4 µs, at 96 workers) on
+  the strength of a pipe slot parking an exchange thread. At 48 workers and `c=384` here, two
+  interleaved pairs each: `pipe` 82,160/82,128 rps at 5.51/5.52 front-end cores against `socket`
+  75,221/75,835 at 4.49/4.47. The socket does deliver its promised core saving and still loses 9%,
+  so the advice is "measure both at your own slot count" rather than a default in either direction.
+- **`02-BACKENDS.md` said prefork was "not worth building" and described `volucer-php-host` as "the
+  planned version of it".** It is built and measured now, so that section states what the mode buys
+  (memory, crash isolation, a real SAPI) and what it costs (the hop this backend exists to remove)
+  instead of predicting. The recommendation for `embedded_language` is unchanged — still ZTS — but it
+  now rests on measurements rather than on an estimate, and it points at `attach` with `--serve` for
+  anyone who wants process isolation *and* a real SAPI.
+
+## [0.9.0] - 2026-12-13
+
+`volucer-module` is published at a tagged version for the first time, so a host outside this
+repository can depend on the ABI instead of a path inside it. The crate moved here earlier because a
+manifest and an ABI are promises the **host** enforces, but no tag followed the move and the plugin
+could only pin it by path — a pin that resolved from a stale lock and failed on a clean checkout.
+`v0.9.0` is that tag.
+
+This release carries the `embedded_language`, package-manifest and identity-metric work listed below,
+plus the thread-default correction under `Changed`. Nothing in it changes the wire protocol or the
+configuration format.
+
+### Added
 
 - **`expect_version` and `expect_module_api` on an `embedded_language` backend, so a deployment says
   which interpreter it meant.** `module` is a path, so by itself it accepts any build placed there: a
@@ -505,7 +622,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `8.5.13` alike. `volucer check` reports whether either is armed, and warns when neither is.
   Verified end to end: a mismatched module exits 1 with
   `reports version "1.0.0", and the configuration expects "9.9.9"`, and a matching one starts.
-
 - **A test for the crash this backend trades away.** A native extension that crashes takes the
   listener with it — documented in the config module, in `volucer check` and in the backend docs, and
   until now asserted by nothing, so a `catch_unwind` added at the ABI boundary would have made every
@@ -513,11 +629,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `volucer serve`, proves a normal request answers first, then drives a fixture script that calls
   `process::abort()` and requires the process to exit by signal. Verified by sabotage both ways:
   disabling the crash fails it, and containing it as a bailout fails it too.
-
 - **The module's identity is exported as a metric.** `rr_http_embedded_module_api`, labelled with the
   language and version the module itself reports, so a swapped package is visible in a scrape rather
   than only in the startup log line.
-
 - **A package manifest, owned by the host, and a check that a package matches it.** `Manifest`,
   `Package`/`discover` and `SUPPORTED_ABI` now live in `volucer-module` beside the ABI, because a
   manifest is a promise the **host** enforces — the numbers in it are compared against what the module
@@ -543,44 +657,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   state and a package that disagrees with its own binary is not. Verified against a real PHP 8.5.13
   build: a package missing its engine, and one whose manifest claimed `8.4.24`/`20240924`, were both
   refused by name; the matching one reported `php 8.5.13 (module API 20250925)`.
-
-- **`threading` on a package manifest, compared against the module rather than trusted.**
-  `threading = "zts"` or `"nts"` states which engine a package contains, and `verify` compares it with
-  the `thread_safe` answer from `vm_identity`, reporting `Problem::ThreadingMismatch` when they
-  disagree. The field exists because the two are different ABIs and the difference is silent: a
-  loadable module **must** be ZTS — it serves several lanes in this server's address space, and an NTS
-  engine has one interpreter, one output buffer and one set of SAPI globals for the whole process, so
-  lanes would share them and a response would occasionally be another request's body. An isolated host
-  process may be either, and NTS is the useful choice there: it is what distributions ship, so it is
-  the build that can load their extensions, and a host is single-threaded by construction.
-
-  Absent is "not stated" rather than a guess, so a package written before the field existed keeps
-  verifying. This is the manifest half of a rule the loader already enforced from the binary's own
-  report, added because a package claiming the wrong model would otherwise install cleanly and fail
-  only as intermittent corruption — the shape that survives a green suite.
-
-### Fixed
-
-- **`02-BACKENDS.md` said prefork was "not worth building" and described `volucer-php-host` as "the
-  planned version of it".** It is built and measured now, so that section states what the mode buys
-  (memory, crash isolation, a real SAPI) and what it costs (the hop this backend exists to remove)
-  instead of predicting. The recommendation for `embedded_language` is unchanged — still ZTS — but it
-  now rests on measurements rather than on an estimate, and it points at `attach` with `--serve` for
-  anyone who wants process isolation *and* a real SAPI.
-
-- **A module loaded from a package outside `PATH` failed on Windows with `ERROR_MOD_NOT_FOUND`.**
-  `LoadLibraryExW(path, NULL, 0)` resolves a module's dependencies against the **process** search
-  order, not against the module's own directory, so the engine beside the module was only found on the
-  machine that built it — where the SDK also put it on `PATH`. The loader now passes
-  `LOAD_WITH_ALTERED_SEARCH_PATH`. Measured both ways: the engine loaded fine from the same directory
-  and the module did not, and with the flag the module loads on its own. The suite now passes with
-  **no PHP directory on `PATH`**, which was impossible before. This crate's own comment asserted the
-  opposite ("no flag is required here") and is corrected.
-
-- **`verify` called a package "consistent" when its module could not be loaded at all.** The load
-  failure returned early with only the engine-presence check, so a module that failed for any other
-  reason — a missing transitive dependency, a wrong architecture, a truncated file — produced an empty
-  problem list. Found by verifying a real package. A failed load is now its own finding.
 
 ### Changed
 
@@ -608,145 +684,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration rather than of load; a full queue applies backpressure at submission instead of
   failing or dropping the request.
 
-## [0.10.0-rc.7] - 2026-12-25
+### Fixed
 
-Seventh release candidate for 0.10.0. It restores `embedded_prefork`'s inline reactor with a
-per-mode default and stops a threaded lane's reply from waking an idle condvar.
-
-- **`embedded_prefork`'s inline reactor is back, with a per-mode default.** `mode = "per_request"`
-  again executes each request directly on the worker's runtime thread — no lane, no queue, no
-  handoff — which measured +13–16% on `/echo`, +10–11% on `/`, +3.8–6.2% on `/items-fast` and
-  +1.7–6.1% on `/api/items-fast` against rc.6's lane layout, restoring the pre-rc.6 numbers.
-  `mode = "worker"` defaults to the two-thread layout (a current-thread tokio runtime plus an
-  interpreter lane), which measured faster than the inline layout once workers are saturated. The
-  `reactor` key accepts `"inline"` or `"threaded"` as an undocumented override; it is not printed
-  by `volucer check` or preflight, and an unknown value is refused by configuration parsing.
-- **A threaded lane's reply no longer notifies a condvar nobody waits on.** A `Completion` is only
-  ever awaited (`request_async`) by an `embedded_prefork` worker — the synchronous `Waiter::wait`
-  shape serves other callers — yet every reply called `Condvar::notify_all`. Measured on the rig
-  that idle call costs 157 ns per request, against 15 ns for a mutex acquisition and ~27 ns for the
-  `Arc` allocation this primitive also does. A `parked` flag, published under the same lock `send`
-  takes, now gates the notify, and the async poll skips re-cloning the waker when it is already the
-  same task. Both wait forms are kept: `Waiter::wait` still parks, and two tests cover the ordering
-  `send`-before-park and the dropped-unanswered-job path. A 3M-iteration micro-benchmark of the
-  poll/send/take cycle measured 245 ns → 89 ns per completion.
-
-## [0.10.0-rc.6] - 2026-12-25
-
-Sixth release candidate for 0.10.0. It removes `embedded_prefork`'s inline reactor and returns
-every forked worker to the two-thread layout (an HTTP runtime thread plus an interpreter lane).
-
-- **`embedded_prefork` no longer has a `reactor` key.** A worker always runs the separate
-  runtime thread and interpreter lane, as it did before 0.10.0-rc.4 and as the `0.10.0-rc.3`
-  grid measured; the inline layout that 0.10.0-rc.4 made the default is gone together with
-  `volucer check`'s reactor line and the `reactor = "threaded"` opt-in. A configuration that
-  still writes `reactor` is refused as an unknown field.
-- **Why.** Interleaved five-round measurements of the two layouts from one 0.10.0-rc.5 binary,
-  on the four published endpoints with `processes = 10` and opcache/JIT on, put the inline
-  layout ahead only at `c=64` on `/echo` (+12%) and `/` (+10%), level at `c=128`, and behind
-  at `c=256`/`c=384` by 13-18% on `/echo`, 11-15% on `/`, and 14-16% on `/api/items-fast`; on
-  `/items-fast` the two-thread layout won at every concurrency (8-10%). Inline also costs the
-  overlap of HTTP parsing and response draining with PHP execution, which is worth more than
-  the per-request handoff once workers are saturated.
-
-## [0.10.0-rc.5] - 2026-12-24
-
-Fifth release candidate for 0.10.0. It adds the host-owned package installer and the `volucer plugin`
-commands, with the checksum, verification and atomic install library in `volucer-module::install`.
-
-- **`volucer plugin` checksums, verifies and installs language packages.** `volucer plugin sums
-  <package-dir>` writes a sorted `SUMS` file in `sha256sum -c` format over every file in the package
-  including `plugin.toml`; `volucer plugin verify <package-dir>` checks that every listed file is
-  present and matches, refuses a present-but-unlisted file and a `SUMS` that lists itself; and
-  `volucer plugin install <package-dir> <root-dir>` verifies the package, refuses an occupied target,
-  copies into a sibling staging directory, verifies the staging copy and renames it into
-  `<root>/<language>-<runtime>` (for example `php-8.5.14`).
-- **The installer library moves into `volucer-module::install`.** The package layout and checksum
-  contract belong beside the manifest and package verifier, so the plugin repository no longer ships
-  its own installer binary or library copy.
-
-## [0.10.0-rc.4] - 2026-12-24
-
-Fourth release candidate for 0.10.0. It adds `embedded_prefork`'s inline reactor, delivers an
-embedded `per_request` answer before the interpreter tears its request down, and moves the
-embedded response off an owned copy.
-
-- **`embedded_prefork` workers drive HTTP and PHP on one thread by default**, with
-  `reactor = "threaded"` as the opt-in two-thread layout; `volucer check` and preflight print the
-  resolved choice.
-- **An embedded `per_request` answer is delivered before `php_request_shutdown()`**, through a
-  module advertising `VM_CAP_DEFERRED_FINISH` (`vm_execute_deferred` / `vm_request_finish`), so
-  destructors, `RSHUTDOWN` and the INI restore overlap the client write.
-- **The embedded response is rendered straight from the ABI buffers**, and the binary's jemalloc
-  exports the unprefixed `malloc`/`free`/… symbols so the embedded interpreter's C allocations use
-  it too.
-- **A refused status-listener request no longer loses its answer to a Windows connection reset**,
-  and front-controller paths are resolved without a `stat`.
-- **The PHP engine is built with `-O3 -fno-plt -fno-semantic-interposition`** in
-  `scripts/build-php-sdk.sh`, which together with the deferred finish puts the embedded
-  per-request arms ahead of ePHPm on every endpoint of the 20-arm matrix.
-
-## [0.10.0-rc.3] - 2026-12-21
-
-Third release candidate for 0.10.0. It adds the `embedded_prefork` backend, the `fdtable` widening
-fix for the first-burst accept stall, the per-worker `SO_REUSEPORT` accept queue on Linux, the
-allocation cuts in routing and on the awaited request path, and `threading` verification on
-package manifests plus `volucer-module::probe_raw` for inspecting NTS packages.
-
-- **`embedded_prefork` backend** for an NTS interpreter forked into worker processes that each run the
-  HTTP front-end themselves; requires a non-thread-safe module and refuses the features a forked worker
-  cannot carry.
-- **The fd table is widened before threads exist**, removing the `synchronize_rcu()` stall on the first
-  load burst (p99 78–244 ms → 11–18 ms at `c=384`).
-- **Prefork workers bind their own `SO_REUSEPORT` sockets on Linux** and the embedded response path
-  packs request strings into one arena; together with the plugin's borrowed worker path bare `/echo`
-  on `embedded_prefork` went from 255k to 320k rps.
-- **`threading` on a package manifest is compared against the module rather than trusted**, reporting
-  `Problem::ThreadingMismatch`; `probe_raw` reports an NTS module's identity without refusing it, which
-  is what `verify` uses so NTS packages can be checked too.
-- **Routing and upstream translation, and the awaited request path, clone less per request.**
-
-## [0.10.0-rc.2] - 2026-12-18
-
-Second release candidate for 0.10.0. It adds the disk cache driver and the storage/epoch configuration
-split to the cache first shipped in `v0.10.0-rc.1`, together with the runtime and cache-hit changes below.
-
-- **The HTTP cache gained a disk driver**, with `[server.cache] driver = "disk"` and `path`. Storage and
-  invalidation sharing are now separate axes: `[server.cache.epoch]` carries `driver = "local" | "redis"`,
-  `refresh`, `url`, `pool_size`, `read_timeout` and `key_prefix`. The old `driver = "redis"` spelling,
-  `[server.cache.purge] epoch`/`epoch_refresh` and the flat Redis keys are refused with migration messages
-  naming `[server.cache.epoch]`. Disk hits slice the body out of a read-only mapping with no decode or copy,
-  and measured the same as memory hits for static files (a 4,976-byte file at `c=128`: server CPU 21.1 µs →
-  16.9 µs memory / 17.3 µs disk per request; 100,000 bytes: 132.7 µs → 32.2 µs / 32.5 µs).
-- **On Unix TCP listeners the HTTP front-end runs one single-threaded runtime per thread over `SO_REUSEPORT`
-  sockets**, with cached `Date`/clock helpers and per-request allocations removed; the upstream arm closed
-  the gap to nginx (from ~95k to ~140–145k rps against the same 12-worker origin).
-- **The cache hit path stopped cloning per request** (`Vary` borrowing, key bytes straight from the primary
-  key, no ban-list write lock when empty, pre-rendered `Age` values).
-- **The listener, dispatcher, call registry, FastCGI pool and worker pool were split into submodules** with
-  no behaviour change, and a reload poller test no longer races an in-place write.
-- **The archive smoke test falls back to `7z` or `bsdtar` when `unzip` is absent** on Windows.
-
-## [0.10.0-rc.1] - 2026-12-16
-
-Release candidate for 0.10.0: the first tag that carries `[server.cache]` serving traffic, with
-the store, read-through path, purge/ban control plane, shared epoch and roll invalidation listed
-under `Unreleased`. It is a pre-release, so it does not move `latest` or the install one-liner.
-
-It also carries the `[server] threads` default change above — an absent value is now half the
-cores, rounded up, for every deployment rather than only one with embedded interpreter lanes.
-
-## [0.9.0] - 2026-12-13
-
-`volucer-module` is published at a tagged version for the first time, so a host outside this
-repository can depend on the ABI instead of a path inside it. The crate moved here earlier because a
-manifest and an ABI are promises the **host** enforces, but no tag followed the move and the plugin
-could only pin it by path — a pin that resolved from a stale lock and failed on a clean checkout.
-`v0.9.0` is that tag.
-
-This release carries the `embedded_language`, package-manifest and identity-metric work listed under
-`Unreleased`, plus the thread-default correction above. Nothing in it changes the wire protocol or the
-configuration format.
+- **A module loaded from a package outside `PATH` failed on Windows with `ERROR_MOD_NOT_FOUND`.**
+  `LoadLibraryExW(path, NULL, 0)` resolves a module's dependencies against the **process** search
+  order, not against the module's own directory, so the engine beside the module was only found on the
+  machine that built it — where the SDK also put it on `PATH`. The loader now passes
+  `LOAD_WITH_ALTERED_SEARCH_PATH`. Measured both ways: the engine loaded fine from the same directory
+  and the module did not, and with the flag the module loads on its own. The suite now passes with
+  **no PHP directory on `PATH`**, which was impossible before. This crate's own comment asserted the
+  opposite ("no flag is required here") and is corrected.
+- **`verify` called a package "consistent" when its module could not be loaded at all.** The load
+  failure returned early with only the engine-presence check, so a module that failed for any other
+  reason — a missing transitive dependency, a wrong architecture, a truncated file — produced an empty
+  problem list. Found by verifying a real package. A failed load is now its own finding.
 
 ## [0.8.0] - 2026-12-02
 
@@ -783,7 +734,6 @@ serving is now explicit: `[server.static_files.extensions]` decides what `deny`,
   path components. Polling needs no filesystem-event dependencies and works on network
   filesystems. `volucer check` reports each site's watcher and selected backends. See the
   [operations guide](docs/11-OPERATIONS.md#reloading-on-file-changes).
-
 - **Server-owned WebSockets.** The `volucer-websocket` crate adds endpoints for `worker`
   and `attach` backends without reserving a worker slot per idle connection. `open`,
   `message`, and `close` events are delivered as worker requests; handler replies become
@@ -984,7 +934,6 @@ typed by its own extension.
   the opposite conclusion holds — shrinking the runtime there costs throughput rather than buying
   it. That is also the stated reason the default is unchanged: no single clamp is right for both
   a front-end waiting on a process pool and one that is CPU-bound itself.
-
 - **The old recipe could not run `composer install`.** Composer unpacks `dist` archives with
   `ext-zip` or an `unzip` binary, and the documented Dockerfile installed neither, so it failed
   with "The zip extension and unzip/7z commands are both missing" on any real application. Both
@@ -1173,7 +1122,6 @@ COMMAND` a resident worker, and `--fcgi COMMAND` any FastCGI server with `{addre
   found directly above a warning that it does not exist. A value with a separator is still used
   as a path, so every existing configuration is unchanged. `check` and the pool share one
   resolver, and `check` prints the path that will actually run.
-
 - **`redirect_to_https` is configurable per site** and inherits `[server]` by default. Internal
   HTTP-only sites can disable redirects; enabling the setting when the site's protocols exclude
   `http` or `https` is rejected.
