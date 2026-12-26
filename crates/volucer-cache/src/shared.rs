@@ -758,6 +758,26 @@ impl Drop for Held {
 ///
 /// `ptr` must point to an initialised process-shared mutex inside a live mapping.
 unsafe fn lock_mutex(ptr: *mut libc::pthread_mutex_t) -> Option<(Held, bool)> {
+    // A prefork worker is single-threaded, so a shard lock is only ever contended across processes
+    // on different cores — and the critical section is a few hundred nanoseconds. Blocking in the
+    // kernel (`pthread_mutex_lock` sleeping on a futex) costs microseconds to wake, so a worker
+    // that would wait a moment spins first and only blocks if the lock stays taken. The spin
+    // budget is small enough that a genuinely long critical section (a repair, a sweep) still
+    // sleeps rather than burning a core.
+    for _ in 0..256 {
+        let rc = libc::pthread_mutex_trylock(ptr);
+        if rc == 0 {
+            return Some((Held { ptr }, false));
+        }
+        if rc == libc::EOWNERDEAD {
+            pthread_mutex_consistent(ptr);
+            return Some((Held { ptr }, true));
+        }
+        if rc != libc::EBUSY {
+            return None;
+        }
+        std::hint::spin_loop();
+    }
     let rc = libc::pthread_mutex_lock(ptr);
     if rc == 0 {
         return Some((Held { ptr }, false));
@@ -1475,12 +1495,14 @@ impl SharedStore {
         let (buckets, count) = unsafe { self.vary_buckets(shard) };
         // SAFETY: the shard lock is held.
         let found = unsafe { self.vary_find(buckets, count, &arena, hash, key) };
-        let result = found.and_then(|(offset, fields_len)| unsafe {
-            self.vary_decode(&arena, offset, key.len(), fields_len)
-                .map(|fields| body(&fields))
+        // Copy the field list's bytes out under the lock and decode them after releasing it, so
+        // the variant-key build the caller does with them does not hold the shard.
+        let copied = found.and_then(|(offset, fields_len)| unsafe {
+            self.vary_copy(&arena, offset, key.len(), fields_len)
         });
         drop(guard);
-        result
+        let fields = copied.map(|bytes| decode_fields(&bytes));
+        fields.as_deref().map(body)
     }
 
     /// Find the `Vary` bucket naming `primary`, comparing the stored primary bytes.
@@ -1533,18 +1555,19 @@ impl SharedStore {
         bytes == primary
     }
 
-    /// Decode one `Vary` block's field list.
+    /// Copy one `Vary` block's field-list bytes out of the mapping, to be decoded after the lock
+    /// is released.
     ///
     /// # Safety
     ///
     /// The caller holds the shard lock and `offset` names a block in `arena`.
-    unsafe fn vary_decode(
+    unsafe fn vary_copy(
         &self,
         arena: &Arena,
         offset: u64,
         primary_len: usize,
         fields_len: usize,
-    ) -> Option<Vec<String>> {
+    ) -> Option<Vec<u8>> {
         if !arena.valid(offset) || !arena.block_intact(offset) {
             return None;
         }
@@ -1554,7 +1577,7 @@ impl SharedStore {
             return None;
         }
         let bytes = std::slice::from_raw_parts(arena.raw(offset).add(start), fields_len);
-        Some(decode_fields(bytes))
+        Some(bytes.to_vec())
     }
 
     /// Record removals and one addition in the `Vary` index.
@@ -2094,45 +2117,14 @@ impl SharedStore {
             self.adjust_vary(&removed_primary, None);
             return crate::Lookup::Miss;
         }
-        // SAFETY: the shard lock is held and the block was intact a moment ago; the blob is copied
-        // out into owned memory before the lock is released.
-        let blob = unsafe { std::slice::from_raw_parts(blob_ptr, blob_len) };
-        let built = self.build_entry(&meta, blob, now);
-        let Some(mut entry) = built else {
-            // An undecodable blob: drop the entry and report a miss.
-            let accounted = meta.accounted;
-            unsafe {
-                self.bucket_remove(buckets, count, bucket_index);
-                arena.free(offset, &(*shard).entry_free_head);
-                (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
-                (*shard).entries.fetch_sub(1, Ordering::Relaxed);
-            }
-            drop(guard);
-            self.counters()
-                .used_bytes
-                .fetch_sub(accounted, Ordering::Relaxed);
-            self.counters().entries.fetch_sub(1, Ordering::Relaxed);
-            self.stats().misses.fetch_add(1, Ordering::Relaxed);
-            let removed_primary = vec![Self::primary_prefix(key).to_vec()];
-            self.adjust_vary(&removed_primary, None);
-            return crate::Lookup::Miss;
-        };
-        // The purge check: a record naming this URL (from a purge or ban any worker ran), and — for
-        // a fleet-wide epoch — the global counter, the coarse catch for a fill that raced a purge.
-        let purged = self.purge_epoch_for(url, now_mono, true).max(
-            self.plan
-                .shared_epoch
-                .then(|| self.invalidation())
-                .filter(|epoch| *epoch > 0),
-        );
-        if let Some(epoch) = purged {
-            if entry.epoch < epoch {
-                entry.lifetime = Duration::ZERO;
-                drop(guard);
-                self.stats().revalidations.fetch_add(1, Ordering::Relaxed);
-                return crate::Lookup::Hit(Arc::new(entry));
-            }
-        }
+        // Copy the blob out while the lock is held — one memcpy, and the only work the critical
+        // section does on a hit besides the recency stamp. Everything that allocates (the header
+        // decode, the `Arc`, the clock reads) happens after the lock is released, so the time a
+        // shard is held for a hit is a copy rather than a decode.
+        // SAFETY: the shard lock is held and the block was intact a moment ago.
+        let blob = bytes::Bytes::copy_from_slice(unsafe {
+            std::slice::from_raw_parts(blob_ptr, blob_len)
+        });
         // Stamp recency: the write is one store under the lock already held, and the shard's tick
         // moves only on a write, so a burst of hits on an already-stamped entry changes nothing.
         // SAFETY: the shard lock is held and the block is intact.
@@ -2144,6 +2136,69 @@ impl SharedStore {
             }
         }
         drop(guard);
+        let built = self.build_entry(&meta, &blob, now);
+        let Some(mut entry) = built else {
+            // An undecodable blob: drop the entry and report a miss.
+            //
+            // The decode happened outside the lock, so the entry may have been removed or replaced
+            // by another worker in between. Re-find it under the lock and only take the accounting
+            // out when *this* worker removed it, so the totals are not decremented twice.
+            let accounted = meta.accounted;
+            let mut removed = false;
+            // SAFETY: process-shared mutex; guard unlocks on drop.
+            if let Some((guard, recovered)) =
+                unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) }
+            {
+                if recovered {
+                    unsafe { self.repair(shard) };
+                }
+                // SAFETY: the shard lock is held; re-find the bucket.
+                unsafe {
+                    if let Some((bucket_index, offset)) =
+                        self.bucket_find(buckets, count, &arena, hash, key)
+                    {
+                        if self
+                            .entry_at(&arena, offset)
+                            .is_some_and(|(m, _, _)| m.accounted == accounted && m.hash == hash)
+                        {
+                            self.bucket_remove(buckets, count, bucket_index);
+                            arena.free(offset, &(*shard).entry_free_head);
+                            (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
+                            (*shard).entries.fetch_sub(1, Ordering::Relaxed);
+                            removed = true;
+                        }
+                    }
+                }
+                drop(guard);
+            }
+            if removed {
+                self.counters()
+                    .used_bytes
+                    .fetch_sub(accounted, Ordering::Relaxed);
+                self.counters().entries.fetch_sub(1, Ordering::Relaxed);
+                let removed_primary = vec![Self::primary_prefix(key).to_vec()];
+                self.adjust_vary(&removed_primary, None);
+            }
+            self.stats().misses.fetch_add(1, Ordering::Relaxed);
+            return crate::Lookup::Miss;
+        };
+        // The purge check: a record naming this URL (from a purge or ban any worker ran), and — for
+        // a fleet-wide epoch — the global counter, the coarse catch for a fill that raced a purge.
+        // Read outside the shard lock: the purge table is plain data whose records are written
+        // whole and never freed, so a torn read can only make a record count or not count.
+        let purged = self.purge_epoch_for(url, now_mono, true).max(
+            self.plan
+                .shared_epoch
+                .then(|| self.invalidation())
+                .filter(|epoch| *epoch > 0),
+        );
+        if let Some(epoch) = purged {
+            if entry.epoch < epoch {
+                entry.lifetime = Duration::ZERO;
+                self.stats().revalidations.fetch_add(1, Ordering::Relaxed);
+                return crate::Lookup::Hit(Arc::new(entry));
+            }
+        }
         self.stats().hits.fetch_add(1, Ordering::Relaxed);
         crate::Lookup::Hit(Arc::new(entry))
     }
@@ -2154,11 +2209,11 @@ impl SharedStore {
     /// `now`, and `age_offset` carries whatever wall-clock time the entry had already spent in the
     /// cache, so `Age` and freshness survive crossing a process boundary without an `Instant` that
     /// cannot be written into shared memory.
-    fn build_entry(&self, meta: &EntryMeta, blob: &[u8], now: Instant) -> Option<Entry> {
+    fn build_entry(&self, meta: &EntryMeta, blob: &bytes::Bytes, now: Instant) -> Option<Entry> {
         let decoded = crate::disk::decode_blob(blob, self.plan.fingerprint)?;
-        let body = bytes::Bytes::copy_from_slice(
-            &blob[decoded.body_offset..decoded.body_offset + decoded.body_len],
-        );
+        // The body is a slice of the bytes copied out of the mapping: one copy in total per hit,
+        // made under the shard lock rather than two (one under it, one after).
+        let body = blob.slice(decoded.body_offset..decoded.body_offset + decoded.body_len);
         let stored_wall = decoded.stored_wall;
         let age_offset = SystemTime::now()
             .duration_since(stored_wall)
@@ -2201,15 +2256,16 @@ impl SharedStore {
         let arena = unsafe { self.entry_arena(shard) };
         let (buckets, count) = unsafe { self.buckets(shard) };
         let found = unsafe { self.bucket_find(buckets, count, &arena, hash, key) };
-        let result = found.and_then(|(_, offset)| unsafe {
+        // Copy out under the lock as a hit does, and decode after releasing it.
+        let copied = found.and_then(|(_, offset)| unsafe {
             let (meta, _, blob) = self.entry_at(&arena, offset)?;
             if meta.dead_at as i128 <= now_mono {
                 return None;
             }
-            self.build_entry(meta, blob, now).map(Arc::new)
+            Some((*meta, bytes::Bytes::copy_from_slice(blob)))
         });
         drop(guard);
-        result
+        copied.and_then(|(meta, blob)| self.build_entry(&meta, &blob, now).map(Arc::new))
     }
 
     // --- insert -------------------------------------------------------------------------------
