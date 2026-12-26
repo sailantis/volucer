@@ -166,6 +166,30 @@ impl Pools {
         Ok((cache, pools))
     }
 
+    /// Resolve a configuration's cache for one `embedded_prefork` worker.
+    ///
+    /// A disk pool's directory is private to one process — the driver holds an exclusive lock for
+    /// the life of the process — so each worker gets its own `worker-<index>` subdirectory under
+    /// the configured path. Memory pools are unaffected: each worker already has its own.
+    pub fn from_config_prefork(
+        config: &volucer_core::config::Config,
+        config_dir: &std::path::Path,
+        worker_index: usize,
+    ) -> std::result::Result<(volucer_core::cache::SiteCache, Arc<Self>), String> {
+        let cache = volucer_core::cache::SiteCache::from_config(config)?;
+        let mut plan = cache.pools().clone();
+        plan.assign_worker_directories(worker_index);
+        let pools = Pools::build_in(
+            &plan,
+            cache
+                .iter()
+                .filter(|(_, policy)| policy.enabled)
+                .map(|(name, policy)| (name.clone(), policy.pool.clone())),
+            config_dir,
+        )?;
+        Ok((cache, pools))
+    }
+
     /// Dial every shared epoch this deployment asked for, and install the readers.
     ///
     /// **A separate pass because dialling is asynchronous and `from_config` is not.** `serve` calls this once at

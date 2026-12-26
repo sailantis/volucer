@@ -218,9 +218,12 @@ impl Config {
                     // non-empty list by name, so reaching this arm means the configuration was built
                     // by hand rather than loaded — and the honest answer is still "nothing granted"
                     // rather than a grant that could never be used.
-                    BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => {
-                        return None
-                    }
+                    //
+                    // `embedded_prefork` is the exception: its grants reach the call plane over
+                    // `[rpc]` from a worker, whose `services` list is validated by the prefork
+                    // kind's own rules and whose token is injected into the request environment.
+                    BackendConfig::EmbeddedPrefork(embedded) => &embedded.services,
+                    BackendConfig::EmbeddedLanguage(_) => return None,
                 };
                 (!services.is_empty()).then(|| (name.clone(), services.clone()))
             })

@@ -55,6 +55,13 @@ pub struct CacheConfig {
     #[serde(default)]
     pub driver: CacheDriver,
 
+    /// Whether this cache's pools live per worker or are shared by the deployment.
+    ///
+    /// Absent means [`CacheScope::Worker`]. See [`CacheScope`] for what each value means and why
+    /// `"shared"` is reserved rather than implemented today.
+    #[serde(default)]
+    pub scope: Option<CacheScope>,
+
     /// The directory a `driver = "disk"` pool stores its files in, relative to the configuration file.
     ///
     /// A named pool that states no `path` gets its own subdirectory of this one, so two pools can never
@@ -201,6 +208,17 @@ impl CacheConfig {
         self.enabled
     }
 
+    /// Which lifetime this cache's pools have within a deployment.
+    ///
+    /// The knob for a multi-process deployment: under `embedded_prefork` the default `"worker"`
+    /// gives every worker its own pools, and `"shared"` — one pool for the deployment — is
+    /// reserved and refused at startup until it has been measured and implemented. A
+    /// single-process deployment has one process either way, so the key is refused there rather
+    /// than silently ignored.
+    pub fn scope(&self) -> CacheScope {
+        self.scope.unwrap_or_default()
+    }
+
     /// The pool a site's `pool` key selects, with inheritance applied.
     ///
     /// `None` when the name was never declared, which validation refuses; a caller that skipped
@@ -235,6 +253,42 @@ fn default_cache_read_timeout() -> TimeSpan {
 /// The default key prefix for a shared pool.
 fn default_cache_key_prefix() -> String {
     DEFAULT_CACHE_KEY_PREFIX.to_string()
+}
+
+/// Which lifetime a cache's pools have within a deployment.
+///
+/// A single-process deployment has one process, so the question does not arise there and the key
+/// is refused. Under `embedded_prefork` there are `processes` workers and the answer matters:
+///
+/// - `Worker` (the default) — every worker process builds and owns its own pools. That is today's
+///   behaviour and the only one implemented.
+/// - `Shared` — one pool for the whole deployment, so a fill in one worker is a hit in every
+///   other and a purge reaches all of them at once. **Reserved, not implemented**: it is refused
+///   at startup today, and will be offered only once a shared implementation has been measured
+///   against the per-worker one on the same harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheScope {
+    /// Each worker process owns its own pool (the default).
+    #[default]
+    Worker,
+    /// One pool shared by the whole deployment (reserved; refused until measured/implemented).
+    Shared,
+}
+
+impl CacheScope {
+    /// The scope's name, as it is written in configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheScope::Worker => "worker",
+            CacheScope::Shared => "shared",
+        }
+    }
+
+    /// Whether this scope promises one pool for the whole deployment.
+    pub fn is_shared(self) -> bool {
+        matches!(self, CacheScope::Shared)
+    }
 }
 
 /// Which storage driver holds cache entries.

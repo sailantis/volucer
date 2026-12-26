@@ -15,6 +15,22 @@ use super::pools::{ManagedPool, PoolDirectory};
 use super::registry::worker_registry;
 use super::storage::{build_locks, build_stores};
 use super::Dispatcher;
+
+/// Which process of a prefork deployment is building this dispatcher.
+///
+/// The single-process server has one role and the default path is untouched; the two prefork
+/// roles exist because the services and the engine live in different processes there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreforkRole {
+    /// Not a prefork deployment.
+    Single,
+    /// A forked worker: adopts the inherited `embedded_prefork` engine and owns no stateful
+    /// service of its own (the sidecar serves those over `[rpc]`).
+    Worker,
+    /// The sidecar: owns `[status]`, `[rpc]`/`[kv]`/`[lock]` and `[jobs]` consumers, and has no
+    /// interpreter backend of its own.
+    Sidecar,
+}
 impl Dispatcher {
     /// Build every configured backend and prepare dispatch.
     ///
@@ -53,18 +69,75 @@ impl Dispatcher {
         config_dir: &Path,
         connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
     ) -> Result<Self> {
-        Self::build(config, routing, config_dir, connections, false)
+        Self::build(
+            config,
+            routing,
+            config_dir,
+            connections,
+            PreforkRole::Single,
+            None,
+        )
     }
 
     /// [`Dispatcher::from_config_with_connections`], for a forked prefork worker whose engine was
     /// started by the manager. The embedded backend is adopted rather than started fresh.
+    ///
+    /// `rpc_token` is the token the sidecar minted for this backend, when one has a call plane —
+    /// the worker only injects it into its request environment, so its own dispatcher carries the
+    /// address and token a PHP application reads but no stores or listeners of its own.
     pub fn from_config_prefork(
         config: &Config,
         routing: cgi::Routing,
         config_dir: &Path,
         connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
     ) -> Result<Self> {
-        Self::build(config, routing, config_dir, connections, true)
+        Self::from_config_prefork_with_secret(config, routing, config_dir, connections, None)
+    }
+
+    /// [`Dispatcher::from_config_prefork`] with the call-plane secret the sidecar minted.
+    ///
+    /// The sidecar derives each backend's token from this secret, and the worker needs the same
+    /// secret to hand its application the matching token in its CGI environment. A worker given
+    /// `None` when the deployment has a call plane cannot be handed a token and its application
+    /// would be refused by the sidecar — so the caller passes the value it minted once.
+    pub fn from_config_prefork_with_secret(
+        config: &Config,
+        routing: cgi::Routing,
+        config_dir: &Path,
+        connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
+        rpc_secret: Option<&str>,
+    ) -> Result<Self> {
+        Self::build(
+            config,
+            routing,
+            config_dir,
+            connections,
+            PreforkRole::Worker,
+            rpc_secret,
+        )
+    }
+
+    /// The dispatcher for the prefork sidecar: the process-wide services and call plane, with no
+    /// PHP backend of its own.
+    ///
+    /// The sidecar owns `[status]`, `[rpc]`/`[kv]`/`[lock]`, `[jobs]` consumers and the call-plane
+    /// registries, and it runs the same `Dispatcher` the single-process server would for those. The
+    /// `embedded_prefork` backend is skipped rather than built: the engine lives in the manager and
+    /// its workers, not here.
+    pub fn from_config_prefork_sidecar(
+        config: &Config,
+        routing: cgi::Routing,
+        config_dir: &Path,
+        rpc_secret: Option<&str>,
+    ) -> Result<Self> {
+        Self::build(
+            config,
+            routing,
+            config_dir,
+            None,
+            PreforkRole::Sidecar,
+            rpc_secret,
+        )
     }
 
     fn build(
@@ -72,7 +145,8 @@ impl Dispatcher {
         routing: cgi::Routing,
         config_dir: &Path,
         connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
-        prefork: bool,
+        role: PreforkRole,
+        rpc_secret: Option<&str>,
     ) -> Result<Self> {
         // The directory is built first and installed on every worker channel as its pool boots, because
         // a channel needs its handler before the handshake and the handshake is inside
@@ -87,13 +161,30 @@ impl Dispatcher {
         // granted `kv.sessions` has to find the store already there. Built once and shared, so two
         // backends granted the same storage share one map rather than getting a private copy that
         // silently diverges — which would be the worst possible bug in a cache, since both would work.
-        let stores = build_stores(config, config_dir)?;
+        let stores = if role == PreforkRole::Worker {
+            BTreeMap::new()
+        } else {
+            build_stores(config, config_dir)?
+        };
         // And the lock backend, for the same reason: a worker granted `lock` has to find it already
         // there, and the registry is built per backend while the backend itself is built once.
-        let locks = build_locks(config)?;
+        let locks = if role == PreforkRole::Worker {
+            None
+        } else {
+            build_locks(config)?
+        };
         // And the queues, for the same reason again: the registry is built per backend and the pipelines
         // are built once, so a worker granted `jobs` finds the drivers already there.
-        let jobs = build_queues(config)?;
+        //
+        // A prefork **worker** builds none of the three: they live in the sidecar process, and a
+        // worker that built its own would diverge from it (a memory map would never see another
+        // worker's write) or open a second connection to the same Redis. The worker only needs the
+        // call plane's address and token, which the shared secret derives.
+        let jobs = if role == PreforkRole::Worker {
+            None
+        } else {
+            build_queues(config)?
+        };
 
         let directory = Arc::new(PoolDirectory::default());
         let mut backends = BTreeMap::new();
@@ -122,50 +213,45 @@ impl Dispatcher {
                 BackendConfig::External(external) => external.services.as_slice(),
                 BackendConfig::SpawnCgi(cgi) => cgi.services.as_slice(),
                 BackendConfig::Upstream(upstream) => upstream.services.as_slice(),
+                // A prefork application reaches the call plane over `[rpc]` — the listener lives in
+                // the sidecar, and the worker's environment carries the address and token. So it is
+                // the one embedded kind that can grant a service.
+                BackendConfig::EmbeddedPrefork(embedded) => embedded.services.as_slice(),
                 // No channel, so no registry: `EmbeddedLanguageConfig::validate` refuses a non-empty
                 // list by name, and this arm states the same fact for a configuration built by hand.
-                BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => &[],
+                BackendConfig::EmbeddedLanguage(_) => &[],
             };
             let registry = (!services.is_empty()).then(|| {
-                let registry = Arc::new(worker_registry(
-                    services,
-                    config,
-                    &directory,
-                    &stores,
-                    &locks,
-                    &jobs,
-                    &connections,
-                ));
+                // A prefork worker builds no namespaces of its own: the stores and the listener
+                // live in the sidecar, and a worker's own map would never see a sibling's write.
+                // It still needs an entry under its name so `RpcGrants` derives the token it
+                // hands its application in the request environment.
+                let registry = if role == PreforkRole::Worker {
+                    Arc::new(MethodRegistry::new())
+                } else {
+                    Arc::new(worker_registry(
+                        services,
+                        config,
+                        &directory,
+                        &stores,
+                        &locks,
+                        &jobs,
+                        &connections,
+                    ))
+                };
                 registries.insert(name.clone(), Arc::clone(&registry));
                 registry
             });
             // A registry is *offered* to a kind that has no channel to install it on; `Backend`
             // ignores it for those, which is the same contract `from_config_with` already had.
-            let backend = if prefork {
-                match backend_config {
+            let backend = match role {
+                PreforkRole::Worker => match backend_config {
                     BackendConfig::EmbeddedPrefork(embedded) => {
                         if connections.is_some() {
                             return Err(ServerError::Misconfigured {
                                 backend: name.clone(),
                                 reason: "WebSocket endpoints cannot be used with embedded_prefork"
                                     .to_string(),
-                            });
-                        }
-                        if config.status.is_some()
-                            || !config.kv.is_empty()
-                            || config.lock.is_some()
-                            || config
-                                .jobs
-                                .as_ref()
-                                .is_some_and(|jobs| !jobs.consume.is_empty())
-                            || config.rpc.is_some()
-                        {
-                            return Err(ServerError::Misconfigured {
-                                backend: name.clone(),
-                                reason:
-                                    "embedded_prefork does not support [status], [kv], [lock], \
-                                         [jobs], or [rpc] in its forked workers yet"
-                                        .to_string(),
                             });
                         }
                         Backend::from_prefork_in(name, embedded, config_dir)?
@@ -180,16 +266,32 @@ impl Dispatcher {
                             ),
                         })
                     }
+                },
+                PreforkRole::Sidecar => match backend_config {
+                    // The sidecar owns the services and call plane; the interpreter stays in the
+                    // manager and its workers, so this backend is not built here.
+                    BackendConfig::EmbeddedPrefork(_) => continue,
+                    other => {
+                        return Err(ServerError::Misconfigured {
+                            backend: name.clone(),
+                            reason: format!(
+                                "embedded_prefork deployments cannot combine a {} backend in the \
+                                 same configuration yet",
+                                other.kind()
+                            ),
+                        })
+                    }
+                },
+                PreforkRole::Single => {
+                    if matches!(backend_config, BackendConfig::EmbeddedPrefork(_)) {
+                        return Err(ServerError::Misconfigured {
+                            backend: name.clone(),
+                            reason: "embedded_prefork requires the forked prefork serve path"
+                                .to_string(),
+                        });
+                    }
+                    Backend::from_config_full(name, backend_config, registry, config_dir)?
                 }
-            } else {
-                if matches!(backend_config, BackendConfig::EmbeddedPrefork(_)) {
-                    return Err(ServerError::Misconfigured {
-                        backend: name.clone(),
-                        reason: "embedded_prefork requires the forked prefork serve path"
-                            .to_string(),
-                    });
-                }
-                Backend::from_config_full(name, backend_config, registry, config_dir)?
             };
             backends.insert(name.clone(), backend);
         }
@@ -262,8 +364,15 @@ impl Dispatcher {
             // `Config::validate` refuses that combination, so this is the test-and-`check` path — and
             // `None` also means no application is handed a token, which is the honest answer rather
             // than a socket that refuses everything.
+            //
+            // In a prefork deployment the secret is minted once by the supervisor and passed to both
+            // the sidecar (which derives the tokens it accepts) and each worker (which hands its
+            // application the token it was given) so the two agree.
             rpc: match (&config.rpc, registries.is_empty()) {
-                (Some(_), false) => match crate::rpc::new_secret() {
+                (Some(_), false) => match rpc_secret
+                    .map(str::to_string)
+                    .or_else(crate::rpc::new_secret)
+                {
                     Some(secret) => Some(Arc::new(RpcGrants::new(registries.clone(), &secret))),
                     None => {
                         // No entropy, so no token: the listener is not started either, and the

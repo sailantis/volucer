@@ -1778,3 +1778,209 @@ fn base64_decode(input: &str) -> Vec<u8> {
     }
     out
 }
+
+/// Start a TLS listener whose validation handshakes are relayed to `relay`.
+///
+/// The worker-side switch only: the listener itself has no challenge source and would fail an
+/// `acme-tls/1` handshake, so anything that succeeds with the challenge certificate got there
+/// through the relay.
+#[cfg(unix)]
+async fn start_with_relay(config: Config, config_dir: &Path, relay: PathBuf) -> SocketAddr {
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let resolver =
+        Arc::new(volucer_http::SniResolver::from_config(&config, config_dir).expect("resolver"));
+    let registry = Arc::new(volucer_http::Registry::new(volucer_http::SharedState::new(
+        Sites::from_config(&config, config_dir),
+    )));
+    let listener = HttpListener::bind_with_resolver(
+        "127.0.0.1:0",
+        dispatcher,
+        volucer_http::ReloadHandles::new(registry)
+            .with_tls(resolver)
+            .with_acme_relay(relay),
+        HttpLimits::default(),
+        ListenerSettings {
+            tls: Some(TlsSettings {
+                config: &config,
+                config_dir,
+            }),
+            https_port: None,
+            alt_svc_port: None,
+            shutdown_timeout: std::time::Duration::from_secs(30),
+            threads: None,
+        },
+    )
+    .await
+    .expect("bind with a resolver and relay");
+
+    let addr = listener.local_addr().expect("bound address");
+    tokio::spawn(listener.run());
+    addr
+}
+
+/// A challenge source that answers one name with one certificate.
+#[cfg(unix)]
+#[derive(Debug)]
+struct FixedChallenge {
+    cert: volucer_http::tls::LoadedCert,
+}
+
+#[cfg(unix)]
+impl volucer_acme::ChallengeSource for FixedChallenge {
+    fn is_challenge(&self, hello: &rustls::server::ClientHello<'_>) -> bool {
+        rustls_acme::is_tls_alpn_challenge(hello)
+    }
+
+    fn challenge_cert(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<volucer_acme::ChallengeCert> {
+        if !self.is_challenge(&hello) {
+            return None;
+        }
+        match hello.server_name() {
+            Some("example.test") => Some(Arc::clone(&self.cert)),
+            _ => None,
+        }
+    }
+}
+
+/// A fake sidecar relay on `path`: a challenge-only TLS listener, plus a connection counter.
+#[cfg(unix)]
+async fn start_fake_relay(
+    path: PathBuf,
+    source: Arc<FixedChallenge>,
+) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    let _ = std::fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).expect("bind the relay socket");
+    let acceptor =
+        tokio_rustls::TlsAcceptor::from(volucer_acme::ChallengeServerConfig::new(source).config());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acceptor.accept(stream).await;
+            });
+        }
+    });
+    (task, accepted)
+}
+
+/// An `acme-tls/1` validation handshake reaches the sidecar, and a normal one does not.
+///
+/// Two failures this pins. Without the relay the worker's own serving table answers the
+/// validation with the site certificate, the CA sees a name mismatch and the order never
+/// completes. With a relay that forwarded *every* handshake, an ordinary browser connection would
+/// be sent to a listener that offers nothing but `acme-tls/1` and fail. So both branches are
+/// asserted, and a combined offer is the middle case: `is_tls_alpn_challenge` is an exact match, so
+/// `h2` plus `acme-tls/1` must stay on the normal path.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_acme_challenge_is_relayed_and_a_normal_handshake_is_not() {
+    let cert = Cert::new("relay", "example.test");
+    let config = write_config(&cert, "");
+    let site_der = der_of(&cert.dir().join("certs/server.crt"));
+
+    // The challenge certificate the sidecar holds while an order is in flight. Different from the
+    // site's, so "which certificate arrived" says which process answered.
+    let challenge = rcgen::generate_simple_self_signed(vec!["example.test".to_string()])
+        .expect("generate the challenge certificate");
+    let challenge_der = challenge.cert.der().to_vec();
+    assert_ne!(site_der, challenge_der, "the fixture must differ");
+    let challenge_cert = volucer_http::tls::load_from_pem(
+        challenge.cert.pem().as_bytes(),
+        challenge.key_pair.serialize_pem().as_bytes(),
+        "challenge",
+    )
+    .expect("the challenge pair loads");
+
+    let relay_path = cert.dir().join("relay.sock");
+    let (_relay, relayed) = start_fake_relay(
+        relay_path.clone(),
+        Arc::new(FixedChallenge {
+            cert: challenge_cert,
+        }),
+    )
+    .await;
+
+    let addr = start_with_relay(config, cert.dir(), relay_path).await;
+
+    // A validation handshake: exactly `acme-tls/1`, so it goes to the sidecar and gets the
+    // challenge certificate.
+    let challenge_client = challenge_handshake(addr, "example.test").await;
+    assert_eq!(
+        challenge_client, challenge_der,
+        "an acme-tls/1 handshake must be answered with the sidecar's challenge certificate, not \
+         the site certificate — the CA would reject the latter as a name mismatch"
+    );
+    assert_eq!(
+        relayed.load(Ordering::SeqCst),
+        1,
+        "exactly the validation handshake must reach the relay"
+    );
+
+    // A normal handshake is served in the worker, with the site certificate and an HTTP answer.
+    let plain = fetch(addr, "example.test", &["http/1.1"]).await;
+    assert_eq!(
+        plain.certificate, site_der,
+        "a normal handshake must still be answered by the worker's own certificate table"
+    );
+    assert!(
+        plain.response.starts_with(b"HTTP/1.1"),
+        "and must go on to serve a request: {:?}",
+        String::from_utf8_lossy(&plain.response)
+    );
+    assert_eq!(
+        relayed.load(Ordering::SeqCst),
+        1,
+        "a normal handshake must not be relayed"
+    );
+
+    // `h2` **and** `acme-tls/1` is not a validation, by the exact-match rule.
+    let mixed = fetch(addr, "example.test", &["h2", "acme-tls/1"]).await;
+    assert_eq!(
+        mixed.certificate, site_der,
+        "a client offering the challenge protocol alongside a real one must take the normal path"
+    );
+    assert_eq!(
+        relayed.load(Ordering::SeqCst),
+        1,
+        "a combined offer must not reach the relay"
+    );
+
+    let _ = std::fs::remove_dir_all(cert.dir());
+}
+
+/// Perform an `acme-tls/1` handshake and report the leaf certificate the server presented.
+#[cfg(unix)]
+async fn challenge_handshake(addr: SocketAddr, server_name: &str) -> Vec<u8> {
+    use rustls::pki_types::ServerName;
+
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let name = ServerName::try_from(server_name.to_string()).expect("server name");
+    let tls = connector
+        .connect(name, stream)
+        .await
+        .expect("the validation handshake must complete through the relay");
+    let (_, session) = tls.get_ref();
+    session
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.as_ref().to_vec())
+        .expect("the challenge listener presents a certificate")
+}

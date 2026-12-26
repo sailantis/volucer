@@ -2628,6 +2628,9 @@ Every other `embedded_language` key applies unchanged; `lanes` does not exist he
 volucer serve (prefork)
 └── supervisor: single-threaded, no PHP, no tokio; binds the listeners once,
                 forks the manager, restarts it if it dies, replaces generations on reload
+    ├── sidecar: forked before the manager when the deployment configures [status], [rpc],
+    │            [kv], [lock], [jobs] consumers or ACME; owns those process-wide services,
+    │            the call plane and the ACME engines (no PHP, never serves a request)
     └── manager: single-threaded; loads the NTS module, starts the engine once,
     │            forks `processes` workers, reaps and respawns them
         ├── worker 1: adopts the inherited engine, own current-thread runtime,
@@ -2641,6 +2644,17 @@ volucer serve (prefork)
   the warm image rather than a fresh PHP boot, and the workers share those pages copy-on-write.
 - **The manager never serves.** It opens no request, accepts no connection and creates no runtime
   thread — that is what makes the `fork()` safe.
+- **The sidecar owns the process-wide services.** The services a worker cannot carry — a status
+  listener, an `[rpc]` call plane over `[kv]`/`[lock]`, `[jobs]` consumers — live in one
+  supervisor-forked process, so the single-process `serve` wiring for them runs unchanged and the
+  workers keep their single NTS thread. A prefork application reaches the call plane over `[rpc]`:
+  the supervisor mints one secret per generation and the worker injects the address and token into
+  its request environment. A reload generation replaces the sidecar alongside the manager.
+- **ACME lives in the sidecar and is reached over a challenge relay.** The sidecar runs the ACME
+  engines (one per table) and binds a challenge-only TLS listener on a private unix socket; each
+  worker loads the cached certificates from the shared cache before serving and relays an
+  `acme-tls/1` validation handshake to that socket byte for byte. A normal handshake is served
+  locally as always, and the sidecar's listener offers nothing but `acme-tls/1`.
 - **Each worker adopts the inherited engine** (`vm_adopt_after_fork`) and creates its own
   current-thread tokio runtime, adopting the sockets the supervisor bound. In `per_request` the
   engine is adopted on the worker's main thread and each request executes directly on the runtime
@@ -2662,12 +2676,22 @@ stops the old one.
 ### What it does not do yet
 
 `embedded_prefork` refuses, at startup and by name, what the forked worker cannot carry yet: a
-FastCGI listener, `[server.http3]`, ACME, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]` consumers,
-WebSocket endpoints, and `[reload]` watchers. **Cache pools must be `memory`**, and per-worker:
-there is no disk lock that is multi-process safe and no shared epoch, so each worker has its own
-cache (expect at most `processes` misses on a cold entry). Only one backend may be
-`embedded_prefork` in a configuration, and it cannot be combined with another backend in the same
-configuration yet.
+FastCGI listener, WebSocket endpoints, and combining with another backend or a second prefork
+backend. (`[reload]` watchers, `[server.http3]`, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]`
+consumers and ACME are supported: the supervisor drives the watchers inline so it stays thread-free
+for the next fork, each worker binds its own `SO_REUSEPORT` UDP socket for HTTP/3, a **sidecar**
+process forked by the supervisor owns `[status]`, the `[rpc]` call plane and `[jobs]` consumers —
+a prefork application reaches them over `[rpc]`, with the sidecar minting the token the worker
+injects into its request environment — and the same sidecar runs the ACME engines, answering
+TLS-ALPN-01 validation handshakes through a private challenge relay that every worker forwards
+`acme-tls/1` handshakes to. The issued certificate reaches each worker through the shared ACME
+cache.)
+
+**Cache pools are per worker.** `driver = "memory"` and `driver = "disk"` both work: a disk pool
+gives each worker its own `worker-<index>` subdirectory so the driver's exclusive directory lock is
+uncontended, and a shared cache epoch is dialled per worker after the fork. Each worker has its own
+cache, so expect at most `processes` misses on a cold entry; `[server.cache] scope = "shared"` is
+reserved for a single shared cache and is refused until it has been measured and implemented.
 
 Unlike `embedded_language`, a crash here costs one worker rather than the listener — which is the
 reason to choose this kind over `embedded_language` when extensions are not trustworthy or when

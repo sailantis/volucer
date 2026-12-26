@@ -443,6 +443,12 @@ impl Config {
                     );
                 }
                 e.validate(name).map_err(Error::Config)?;
+                // A prefork backend reaches the call plane over `[rpc]` from a worker, so a grant
+                // it names has to be a real one — the same check every other kind gets. It is
+                // asked here rather than in the type's own `validate` because naming a storage or
+                // a namespace is a question about the whole configuration, which only this layer
+                // can see.
+                validate_services(self, name, "embedded_prefork", &e.services)?;
             }
         }
         Ok(())

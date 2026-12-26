@@ -12,6 +12,7 @@
 #![cfg(unix)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::harness::*;
@@ -471,6 +472,358 @@ fn a_prefork_deployment_refuses_the_combination_it_cannot_serve() {
         "the refusal must name the unsupported listener, got {stderr:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_prefork_deployment_accepts_a_reload_watcher_and_a_per_worker_disk_cache() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    // Both were refused at startup before the sidecar work. A `[reload]` watcher is now driven by
+    // the supervisor loop (which must stay thread-free for the next fork), and a `driver = "disk"`
+    // pool gives each worker its own subdirectory so the exclusive directory lock is uncontended.
+    let root = scratch("reload-disk");
+    let watched = root.join("app");
+    std::fs::create_dir_all(&watched).expect("create the watched directory");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.reload]\n\
+         dirs = [\"app\"]\n\
+         interval = \"100ms\"\n\
+         on_change = \"log\"\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         driver = \"disk\"\n\
+         path = \"var/cache\"\n\
+         max_bytes = \"8MiB\"\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!(
+            "the prefork server with a reload watcher and disk cache did not start from {}",
+            config_path.display()
+        );
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2)
+        .unwrap_or_else(|| panic!("expected a supervisor, manager and two workers for {address}"));
+    let response = http_get(&address, "/hello");
+    assert_eq!(response.status, 200, "the worker serves the request");
+
+    // Each worker bound its own directory; the driver's exclusive lock is therefore uncontended.
+    // Give the background scan a moment to create the subdirectories.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_both = false;
+    while Instant::now() < deadline {
+        let zero = root.join("var/cache/worker-0").is_dir();
+        let one = root.join("var/cache/worker-1").is_dir();
+        if zero && one {
+            saw_both = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_both,
+        "each worker must open its own disk cache subdirectory under var/cache"
+    );
+
+    let mut server = server;
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The cached certificate written through `rustls-acme`'s own cache, in the **key-first** shape
+/// the crate really stores.
+///
+/// `rustls_acme::AcmeState::order` writes `key_pair.serialize_pem()` followed by the certificate
+/// chain, and the earlier `split_pem_pair` assumed the opposite order in every test it had. If the
+/// worker cannot split the real shape, a prefork deployment serves the placeholder for ever — which
+/// is why this goes through the real `CertCache` and the real order rather than a convenient file.
+#[cfg(unix)]
+#[test]
+fn a_prefork_deployment_serves_its_cached_acme_certificate_to_every_worker() {
+    use rustls_acme::CertCache;
+
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch("acme-cache");
+    let certs = root.join("certs");
+    std::fs::create_dir_all(&certs).expect("create the certificate directory");
+    std::fs::write(root.join("whoami.txt"), "cached").expect("write the marker");
+
+    // The fallback the configuration names, self-signed and deliberately not what the handshake
+    // should present.
+    let fallback = rcgen::generate_simple_self_signed(vec!["example.test".to_string()])
+        .expect("generate the fallback certificate");
+    std::fs::write(certs.join("fallback.crt"), fallback.cert.pem()).expect("write the cert");
+    std::fs::write(
+        certs.join("fallback.key"),
+        fallback.key_pair.serialize_pem(),
+    )
+    .expect("write the key");
+    let fallback_der = fallback.cert.der().to_vec();
+
+    // The issued certificate, in the shape `rustls-acme` stores: key first, then the chain.
+    let issued = rcgen::generate_simple_self_signed(vec!["example.test".to_string()])
+        .expect("generate the issued certificate");
+    let issued_blob = format!("{}{}", issued.key_pair.serialize_pem(), issued.cert.pem());
+    let issued_der = issued.cert.der().to_vec();
+    assert_ne!(fallback_der, issued_der, "the fixture must differ");
+
+    let directory = volucer_acme::Authority::Staging.directory();
+    let cache_dir = root.join("acme-cache");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the cache write");
+    runtime.block_on(async {
+        rustls_acme::caches::DirCache::new(&cache_dir)
+            .store_cert(
+                &["example.test".to_string()],
+                directory,
+                issued_blob.as_bytes(),
+            )
+            .await
+            .expect("the cache is writable");
+    });
+
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.tls]\n\
+         certificate = \"certs/fallback.crt\"\n\
+         key = \"certs/fallback.key\"\n\
+         \n\
+         [server.acme]\n\
+         domains = [\"example.test\"]\n\
+         contact = [\"mailto:ops@example.test\"]\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!(
+            "the prefork server with ACME did not start from {}",
+            config_path.display()
+        );
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+
+    // One supervisor, one manager, two workers and the sidecar that owns the ACME engine.
+    wait_for_tree(&config_path, 3).unwrap_or_else(|| {
+        panic!("expected a supervisor, manager, two workers and a sidecar for {address}")
+    });
+
+    let seen = tls_get_der(&address, "example.test");
+    assert_eq!(
+        seen.0, issued_der,
+        "every prefork worker must serve the cached ACME certificate rather than the fallback the \
+         configuration names"
+    );
+    assert!(
+        seen.1.contains("cached"),
+        "the request must still be served out of the document root: {:?}",
+        seen.1
+    );
+
+    // The sidecar owns the ACME engine and binds a private relay socket the workers forward
+    // validation handshakes to. Find it by the supervisor's pid, the way the supervisor names it,
+    // and assert it is challenge-only: an ordinary `http/1.1` handshake must be refused there, so
+    // the relay cannot act as a second serving port even though it answers TLS.
+    let processes = processes_naming(&config_path);
+    let supervisor = supervisor_of(&processes, &config_path).expect("the tree has a root");
+    let relay_socket = std::env::temp_dir()
+        .join(format!("volucer-acme-{supervisor}"))
+        .join("relay.sock");
+    assert!(
+        relay_socket.exists(),
+        "a prefork deployment with ACME must bind the challenge relay socket at {}",
+        relay_socket.display()
+    );
+    assert!(
+        normal_handshake_refused_at(&relay_socket),
+        "the challenge relay must refuse a handshake that does not offer exactly acme-tls/1"
+    );
+
+    let mut server = server;
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One TLS exchange against `address`, returning the leaf certificate's DER and the response body.
+///
+/// Raw sockets and `rustls` directly, so the assertion is about the bytes the server presented.
+#[cfg(unix)]
+fn tls_get_der(address: &str, host: &str) -> (Vec<u8>, String) {
+    use rustls::pki_types::ServerName;
+    use std::io::{Read as _, Write as _};
+
+    volucer_http::tls::install_crypto_provider();
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let name = ServerName::try_from(host.to_string()).expect("a server name");
+    let connection =
+        rustls::ClientConnection::new(Arc::new(config), name).expect("a client connection");
+    let socket = std::net::TcpStream::connect(address).expect("connect to the TLS listener");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("a read timeout");
+    let mut stream = rustls::StreamOwned::new(connection, socket);
+    stream
+        .write_all(
+            format!("GET /whoami.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .expect("write the request");
+    stream.flush().expect("flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read the response");
+    let certificate = stream
+        .conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.as_ref().to_vec())
+        .expect("the server must present a certificate");
+    let body = match raw.windows(4).position(|window| window == b"\r\n\r\n") {
+        Some(split) => String::from_utf8_lossy(&raw[split + 4..]).into_owned(),
+        None => String::new(),
+    };
+    (certificate, body)
+}
+
+/// Whether an ordinary `http/1.1` handshake at the relay socket is refused.
+///
+/// The relay's configuration offers nothing but `acme-tls/1`, so rustls must answer with
+/// `NoApplicationProtocol` instead of a challenge or a site certificate. A relay that accepted
+/// this would be a TLS endpoint reachable by every browser on the loopback socket.
+#[cfg(unix)]
+fn normal_handshake_refused_at(relay_socket: &std::path::Path) -> bool {
+    use rustls::pki_types::ServerName;
+
+    volucer_http::tls::install_crypto_provider();
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let name = ServerName::try_from("example.test".to_string()).expect("a server name");
+    let connection =
+        rustls::ClientConnection::new(Arc::new(config), name).expect("a client connection");
+    let socket =
+        std::os::unix::net::UnixStream::connect(relay_socket).expect("connect to the relay socket");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a read timeout");
+    let mut stream = rustls::StreamOwned::new(connection, socket);
+    stream.conn.complete_io(&mut stream.sock).is_err()
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct AcceptAnyCertificate;
+
+#[cfg(unix)]
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ED25519,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+        ]
+    }
 }
 
 extern "C" {

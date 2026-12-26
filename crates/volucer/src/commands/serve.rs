@@ -12,9 +12,9 @@ use crate::runtime::{
 };
 
 use crate::resolution::{
-    absolute_document_root, acme_authority, acme_cache, contention_line, endpoint, report_tls,
+    absolute_document_root, acme_authority, acme_scopes, contention_line, endpoint, report_tls,
     report_websockets, resolve_document_root, resolve_error_pages, resolve_reloads,
-    resolve_sendfile,
+    resolve_sendfile, AcmeScope,
 };
 use crate::*;
 
@@ -469,44 +469,7 @@ pub(crate) fn serve(
     // another. So all the cells are collected first and filled once the composed resolver exists;
     // and the composition happens once, at the end, because building it per site would drop the
     // earlier sites' challenge sources.
-    let mut scopes: Vec<AcmeScope> = Vec::new();
-    if let Some(acme) = &config.server.acme {
-        if acme.enabled {
-            let contact_missing = acme.contact.is_empty();
-            scopes.push(AcmeScope {
-                label: "server.acme".to_string(),
-                domains: acme.domains.clone(),
-                authority: acme.authority,
-                cache: acme_cache(config_dir, &acme.cache),
-                site: None,
-                contact: acme.contact.clone(),
-                contact_missing,
-            });
-        }
-    }
-    for (name, site) in &config.sites {
-        let Some(site_acme) = &site.acme else {
-            continue;
-        };
-        // A table that is turned off, or that sits beside a certificate the site names itself,
-        // orders nothing — and must not, because either one means the site is served by the
-        // deployment's certificate or by the pair it named. Building an engine anyway would start
-        // an order nobody asked for, against a per-week rate limit.
-        if !site_acme.issues() {
-            continue;
-        }
-        let (names, _dropped) = site_acme.resolve_domains(&site.hosts);
-        let contact = site_acme.resolved_contact(&config.server.acme).to_vec();
-        scopes.push(AcmeScope {
-            label: name.to_string(),
-            domains: names,
-            authority: site_acme.resolved_authority(&config.server.acme),
-            cache: acme_cache(config_dir, &site_acme.resolved_cache(&config.server.acme)),
-            site: Some(name.clone()),
-            contact_missing: contact.is_empty(),
-            contact,
-        });
-    }
+    let scopes: Vec<AcmeScope> = acme_scopes(&config, config_dir);
 
     let mut cells: Vec<Arc<std::sync::OnceLock<Arc<volucer_http::SniResolver>>>> = Vec::new();
     let mut acme: Vec<volucer_acme::Engine> = Vec::new();

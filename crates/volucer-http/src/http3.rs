@@ -208,6 +208,28 @@ impl Http3Listener {
         limits: HttpLimits,
         settings: ListenerSettings<'_>,
     ) -> Result<Self> {
+        let socket =
+            std::net::UdpSocket::bind(parse_udp(address)?).map_err(|source| HttpError::Bind {
+                address: address.to_string(),
+                source,
+            })?;
+        Self::bind_socket(socket, address, dispatcher, handles, limits, settings)
+    }
+
+    /// Bind an already-constructed UDP socket, for a worker that inherits or reserves one.
+    ///
+    /// The same listener as [`Http3Listener::bind`] except that it does not create the socket:
+    /// a prefork worker binds its own `SO_REUSEPORT` socket (or adopts an inherited one) on an
+    /// address the supervisor reserved, so the port is owned once and the kernel spreads
+    /// connections across the workers.
+    pub fn bind_socket(
+        socket: std::net::UdpSocket,
+        address: &str,
+        dispatcher: Arc<Dispatcher>,
+        handles: ReloadHandles,
+        limits: HttpLimits,
+        settings: ListenerSettings<'_>,
+    ) -> Result<Self> {
         let Some(http3) = settings.tls.and_then(|tls| tls.config.server.http3.clone()) else {
             return Err(HttpError::Tls {
                 reason: "no [server.http3] table was supplied, so there is nothing to bind"
@@ -239,13 +261,16 @@ impl Http3Listener {
         let mut quic_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         quic_config.transport_config(transport);
 
-        let endpoint =
-            quinn::Endpoint::server(quic_config, parse_udp(address)?).map_err(|source| {
-                HttpError::Bind {
-                    address: address.to_string(),
-                    source,
-                }
-            })?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(quic_config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|source| HttpError::Bind {
+            address: address.to_string(),
+            source,
+        })?;
         let bound = endpoint.local_addr().map_err(|source| HttpError::Bind {
             address: address.to_string(),
             source,
@@ -461,6 +486,30 @@ impl RunningHttp3 {
             .map_err(HttpError::Runtime)?;
 
         let listener = Http3Listener::bind(address, dispatcher, handles, limits, settings)?;
+        Self::from_listener(runtime, listener)
+    }
+
+    /// Start on a UDP socket the caller already holds, for a prefork worker whose `SO_REUSEPORT`
+    /// socket (or inherited reservation) the supervisor arranged.
+    pub fn start_with_socket(
+        socket: std::net::UdpSocket,
+        address: &str,
+        dispatcher: Arc<Dispatcher>,
+        handles: ReloadHandles,
+        limits: HttpLimits,
+        settings: ListenerSettings<'_>,
+    ) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(HttpError::Runtime)?;
+
+        let listener =
+            Http3Listener::bind_socket(socket, address, dispatcher, handles, limits, settings)?;
+        Self::from_listener(runtime, listener)
+    }
+
+    fn from_listener(runtime: tokio::runtime::Runtime, listener: Http3Listener) -> Result<Self> {
         let bound = listener.local_addr()?;
         let shutdown = listener.shutdown_handle();
         let stats = listener.stats();

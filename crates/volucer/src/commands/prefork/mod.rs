@@ -8,13 +8,18 @@
 //! - each **worker** adopts the inherited engine, builds a single-threaded HTTP runtime, adopts the
 //!   inherited listening sockets and serves.
 //!
+//! A deployment that configures `[status]`, `[rpc]`/`[kv]`/`[lock]` or `[jobs]` consumers also gets
+//! a **sidecar**, forked by the supervisor before the manager: it owns those process-wide services
+//! with the single-process `serve` wiring, and the workers reach the call plane over `[rpc]`.
+//!
 //! On Linux the supervisor holds each listener as a **bound-but-not-listening** reservation socket
 //! and every worker binds its own listening socket on the same address with `SO_REUSEPORT`, so the
 //! kernel distributes incoming connections across the workers instead of one shared accept queue
 //! being pulled by all of them. Elsewhere one listening socket is bound once and inherited.
 //!
-//! The supervisor and the manager never create a tokio runtime; the worker is the only process that
-//! does, after the fork.
+//! The supervisor and the manager never create a thread (the supervisor forks a new manager on
+//! every reload, so it must stay single-threaded); the worker and the sidecar are the processes
+//! that do, after the fork.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -25,12 +30,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use volucer_core::config::{BackendConfig, CacheDriver, Config, EmbeddedPreforkConfig};
+use volucer_core::config::{BackendConfig, Config, EmbeddedPreforkConfig};
 use volucer_core::sites::Sites;
 use volucer_http::{HttpLimits, HttpListener, ListenerSettings, ReloadHandles};
 use volucer_server::Dispatcher;
 
-use crate::resolution::{resolve_document_root, resolve_error_pages, resolve_sendfile};
+use crate::resolution::{
+    acme_authority, acme_issues, acme_scopes, resolve_document_root, resolve_error_pages,
+    resolve_reloads, resolve_sendfile, split_pem_pair, AcmeScope,
+};
 use crate::runtime::build_observability_with_exporter;
 use crate::*;
 
@@ -116,7 +124,10 @@ pub(crate) fn serve(
     println!("  processes:        {}", embedded.processes);
     println!("  mode:             {}", embedded.mode.describe());
     if config.server.cache.is_enabled() {
-        println!("  cache:            enabled (memory driver, one cache per worker process)");
+        println!(
+            "  cache:            enabled ({} driver, one cache per worker process)",
+            config.server.cache.driver.as_str()
+        );
     }
     // The same `http:`/`https:` lines `serve` prints, so a tool that reads a deployment's
     // listeners does not have to know which process layout produced them.
@@ -141,6 +152,32 @@ pub(crate) fn serve(
     let roll = Arc::new(AtomicBool::new(false));
     install_supervisor_signals(&stop, &reload, &roll);
 
+    let mut watchers = reload_watchers(
+        &config,
+        &source.dir(),
+        &document_root,
+        front_controller.as_deref(),
+    )?;
+
+    // One call-plane secret for this generation, minted once so the sidecar (which derives the
+    // tokens it accepts) and each worker (which hands its application the matching token) agree.
+    // `None` for a deployment with no `[rpc]` grants, which is the ordinary case.
+    let mut rpc_secret = prefork_rpc_secret(&config);
+    // The relay's directory is created once by the supervisor, before any fork, and removed when
+    // the supervisor stops. Its path stays the same across reload generations, so a worker of the
+    // new generation reaches the new sidecar without a restart.
+    let mut acme_relay = acme_relay_path(&config, None)?;
+
+    let mut sidecar = spawn_sidecar(
+        &config,
+        &sockets,
+        &source.dir(),
+        &document_root,
+        front_controller.as_deref(),
+        rpc_secret.as_deref(),
+        acme_relay.as_deref(),
+    )?;
+
     let mut manager = spawn_manager(
         &config,
         &sockets,
@@ -148,6 +185,8 @@ pub(crate) fn serve(
         &document_root,
         front_controller.as_deref(),
         max_connections,
+        rpc_secret.as_deref(),
+        acme_relay.as_deref(),
     )?;
 
     let mut stopping = false;
@@ -156,6 +195,7 @@ pub(crate) fn serve(
     let mut failures: u32 = 0;
 
     loop {
+        tick_reload_watchers(&mut watchers, &reload, &roll);
         if (reload.swap(false, Ordering::SeqCst) || roll.swap(false, Ordering::SeqCst)) && !stopping
         {
             match source.load() {
@@ -170,20 +210,68 @@ pub(crate) fn serve(
                             let new_controller = new_config
                                 .server
                                 .resolve_front_controller(front_controller_flag);
-                            match spawn_manager(
+                            let new_secret = prefork_rpc_secret(&new_config);
+                            let new_relay =
+                                match acme_relay_path(&new_config, acme_relay.as_deref()) {
+                                    Ok(path) => path,
+                                    Err(err) => {
+                                        tracing::error!("prefork reload refused: {err}");
+                                        continue;
+                                    }
+                                };
+                            let old_relay = acme_relay.clone();
+                            // The sidecar binds its own status/RPC addresses, so a new one cannot
+                            // start while the old one still holds them: stop and reap the old
+                            // generation first, then spawn the new sidecar and manager. A failure
+                            // to spawn either leaves no sidecar until the next reload, which is the
+                            // same direction the manager's replacement takes.
+                            let old_sidecar = sidecar;
+                            if old_sidecar > 0 {
+                                terminate(old_sidecar, SIGTERM);
+                                wait_for_exit(old_sidecar, Duration::from_secs(5));
+                            }
+                            sidecar = 0;
+                            match spawn_sidecar(
                                 &new_config,
                                 &sockets,
                                 &source.dir(),
                                 &document_root,
                                 new_controller.as_deref(),
-                                max_connections,
+                                new_secret.as_deref(),
+                                new_relay.as_deref(),
                             ) {
-                                Ok(new_manager) => {
-                                    tracing::info!("prefork: a new manager generation is serving");
-                                    let old = manager;
-                                    terminate(old, SIGTERM);
-                                    manager = new_manager;
-                                    config = new_config;
+                                Ok(new_sidecar) => {
+                                    match spawn_manager(
+                                        &new_config,
+                                        &sockets,
+                                        &source.dir(),
+                                        &document_root,
+                                        new_controller.as_deref(),
+                                        max_connections,
+                                        new_secret.as_deref(),
+                                        new_relay.as_deref(),
+                                    ) {
+                                        Ok(new_manager) => {
+                                            tracing::info!(
+                                                "prefork: a new manager generation is serving"
+                                            );
+                                            let old = manager;
+                                            terminate(old, SIGTERM);
+                                            manager = new_manager;
+                                            sidecar = new_sidecar;
+                                            config = new_config;
+                                            rpc_secret = new_secret;
+                                            if old_relay != new_relay {
+                                                cleanup_acme_relay(old_relay.as_deref());
+                                            }
+                                            acme_relay = new_relay;
+                                        }
+                                        Err(err) => {
+                                            terminate(new_sidecar, SIGTERM);
+                                            wait_for_exit(new_sidecar, Duration::from_secs(5));
+                                            tracing::error!("prefork reload refused: {err}");
+                                        }
+                                    }
                                 }
                                 Err(err) => tracing::error!("prefork reload refused: {err}"),
                             }
@@ -196,6 +284,18 @@ pub(crate) fn serve(
         }
 
         while let Some((pid, normal)) = reap_nonblocking() {
+            if pid == sidecar {
+                // The sidecar is the services process, not a worker generation: its death is
+                // reported but it is not restarted here, because a replacement would bind the
+                // call-plane and status addresses again against the sockets this generation
+                // already holds. A reload generation replaces it, the same way it replaces the
+                // manager.
+                sidecar = 0;
+                if !stopping {
+                    tracing::error!(pid, "the prefork sidecar exited");
+                }
+                continue;
+            }
             if pid != manager {
                 continue;
             }
@@ -221,6 +321,8 @@ pub(crate) fn serve(
                 &document_root,
                 front_controller.as_deref(),
                 max_connections,
+                rpc_secret.as_deref(),
+                acme_relay.as_deref(),
             ) {
                 Ok(pid) => {
                     tracing::info!(pid, "a replacement prefork manager is serving");
@@ -240,18 +342,25 @@ pub(crate) fn serve(
             stopping = true;
             tracing::info!("stopping prefork; draining workers");
             terminate(manager, SIGTERM);
+            terminate(sidecar, SIGTERM);
             stop_deadline =
                 Some(Instant::now() + config.server.shutdown_timeout() + Duration::from_secs(10));
         }
         if stopping {
-            if manager <= 0 {
+            if manager <= 0 && sidecar <= 0 {
+                cleanup_acme_relay(acme_relay.as_deref());
                 println!("stopped");
                 return Ok(());
             }
             if stop_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 tracing::error!("prefork drain deadline reached; killing the manager");
                 terminate(manager, SIGKILL);
+                terminate(sidecar, SIGKILL);
                 reap_blocking(manager);
+                if sidecar > 0 {
+                    reap_blocking(sidecar);
+                }
+                cleanup_acme_relay(acme_relay.as_deref());
                 println!("stopped");
                 return Ok(());
             }
@@ -265,6 +374,32 @@ fn terminate(pid: i32, signal: i32) {
     if pid > 0 {
         // SAFETY: kill(2) with a pid this process created.
         let _ = unsafe { kill(pid, signal) };
+    }
+}
+
+/// Wait up to `deadline` for a child to exit, reaping it once it has, and force-kill it otherwise.
+///
+/// Used before replacing a process that owns a listening address (the sidecar's status and `[rpc]`
+/// sockets): the replacement binds the same addresses, so it cannot start until the old one has
+/// released them.
+fn wait_for_exit(pid: i32, deadline: Duration) {
+    if pid <= 0 {
+        return;
+    }
+    let until = Instant::now() + deadline;
+    loop {
+        let mut status = 0;
+        // SAFETY: waitpid(2) with a child pid this process created and a valid status pointer.
+        let reaped = unsafe { waitpid(pid, &mut status, 1) };
+        if reaped == pid || reaped < 0 {
+            return;
+        }
+        if Instant::now() >= until {
+            terminate(pid, SIGKILL);
+            reap_blocking(pid);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -329,59 +464,14 @@ fn validate_shape(config: &Config) -> Result<()> {
     if config.server.fastcgi.is_some() {
         return bad("embedded_prefork does not support a FastCGI listener yet");
     }
-    if config.server.http3.is_some() {
-        return bad("embedded_prefork does not support [server.http3] yet");
-    }
-    if config.server.acme.is_some()
-        || config
-            .sites
-            .values()
-            .any(|site| site.acme.as_ref().is_some_and(|acme| acme.issues()))
-    {
-        return bad("embedded_prefork does not support ACME in its forked workers yet");
-    }
-    if config.status.is_some() {
-        return bad("embedded_prefork does not support [status] yet");
-    }
-    if !config.kv.is_empty() || config.lock.is_some() || config.rpc.is_some() {
-        return bad("embedded_prefork does not support [kv], [lock] or [rpc] yet");
-    }
-    if config
-        .jobs
-        .as_ref()
-        .is_some_and(|jobs| !jobs.consume.is_empty())
-    {
-        return bad("embedded_prefork does not support [jobs] consumers yet");
-    }
     if config.sites.values().any(|site| site.websockets.is_some()) {
         return bad("embedded_prefork does not support WebSocket endpoints yet");
     }
-    if !config.server.reload.is_empty()
-        || config.sites.values().any(|site| {
-            site.reload
-                .as_ref()
-                .is_some_and(|reload| !reload.is_empty())
-        })
-    {
-        return bad("embedded_prefork does not support [reload] watchers yet");
-    }
-    if config.server.cache.is_enabled() {
-        if config.server.cache.driver == CacheDriver::Disk
-            || config
-                .server
-                .cache
-                .pools
-                .values()
-                .any(|pool| pool.driver == Some(CacheDriver::Disk))
-        {
-            return bad(
-                "embedded_prefork cache pools must use driver = \"memory\" until the disk lock is \
-                 multi-process safe; each worker has its own memory cache",
-            );
-        }
-        if config.server.cache.epoch.driver.is_shared() {
-            return bad("embedded_prefork does not support a shared cache epoch yet");
-        }
+    if config.server.cache.is_enabled() && config.server.cache.scope().is_shared() {
+        return bad(
+            "server.cache.scope = \"shared\" is reserved and not implemented yet: embedded_prefork \
+             workers currently own one cache each",
+        );
     }
     Ok(())
 }
@@ -472,21 +562,106 @@ impl Bound {
     }
 }
 
+/// The UDP address the supervisor reserved for `[server.http3]`, if one is configured.
+struct Http3Reservation {
+    spec: String,
+    address: std::net::SocketAddr,
+}
+
+#[allow(dead_code)]
+impl Http3Reservation {
+    fn address(&self) -> String {
+        self.address.to_string()
+    }
+
+    fn port(&self) -> u16 {
+        self.address.port()
+    }
+
+    /// A fresh UDP socket bound to the reserved address, with `SO_REUSEPORT` so siblings share it.
+    fn worker_socket(&self) -> Result<std::net::UdpSocket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let domain = if self.address.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).map_err(|err| {
+            ServerError::Listener {
+                reason: format!("could not create the http3 socket: {err}"),
+            }
+        })?;
+        let configure = |result: std::io::Result<()>| {
+            result.map_err(|err| ServerError::Listener {
+                reason: format!("could not configure the http3 socket: {err}"),
+            })
+        };
+        configure(socket.set_reuse_address(true))?;
+        // `SO_REUSEPORT` lets every worker bind the same UDP address and the kernel distribute
+        // datagrams to them; without it only one worker could bind.
+        let reuse_port = socket.set_reuse_port(true).is_ok();
+        if !reuse_port {
+            return Err(ServerError::Listener {
+                reason: format!(
+                    "embedded_prefork needs SO_REUSEPORT for [server.http3] ({}) and this kernel \
+                     does not provide it",
+                    self.spec
+                ),
+            });
+        }
+        configure(socket.bind(&self.address.into()))?;
+        Ok(socket.into())
+    }
+}
+
 /// What the supervisor holds for each configured endpoint, for its own lifetime and the
 /// generations it forks.
 struct Sockets {
     http: Option<Bound>,
     https: Option<Bound>,
+    http3: Option<Http3Reservation>,
 }
 
 impl Sockets {
     fn bind(config: &Config) -> Result<Self> {
         let http = Self::bind_one(config.server.http.as_deref(), "http")?;
         let https = Self::bind_one(config.server.https.as_deref(), "https")?;
+        let http3 = Self::bind_http3(config.server.http3.as_ref().map(|h3| h3.listen.as_str()))?;
         if http.is_none() && https.is_none() {
             return Err(ServerError::NoListener);
         }
-        Ok(Self { http, https })
+        Ok(Self { http, https, http3 })
+    }
+
+    /// Reserve the UDP address for `[server.http3]` with `SO_REUSEPORT`, so each worker can bind
+    /// its own socket on it.
+    ///
+    /// Unlike a TCP reservation — held bound-but-not-listening — a bound UDP socket would receive
+    /// a share of the datagrams and drop them, so the supervisor does not hold one. The port is
+    /// stated (a port of `0` is refused in prefork, since every worker would otherwise pick a
+    /// different one) and each worker binds it with `SO_REUSEPORT`.
+    fn bind_http3(listen: Option<&str>) -> Result<Option<Http3Reservation>> {
+        let Some(spec) = listen else {
+            return Ok(None);
+        };
+        let address =
+            spec.parse::<std::net::SocketAddr>()
+                .map_err(|err| ServerError::Listener {
+                    reason: format!("[server.http3].listen {spec:?} is not a UDP host:port: {err}"),
+                })?;
+        if address.port() == 0 {
+            return Err(ServerError::Listener {
+                reason:
+                    "embedded_prefork cannot use port 0 for [server.http3]: every worker binds \
+                         the address with SO_REUSEPORT and a kernel-chosen port would differ per \
+                         worker; write the port explicitly"
+                        .to_string(),
+            });
+        }
+        Ok(Some(Http3Reservation {
+            spec: spec.to_string(),
+            address,
+        }))
     }
 
     fn bind_one(spec: Option<&str>, what: &str) -> Result<Option<Bound>> {
@@ -572,8 +747,10 @@ impl Sockets {
 
     fn same_addresses(&self, config: &Config) -> bool {
         let configured = |bound: &Option<Bound>| bound.as_ref().map(|bound| bound.spec.clone());
+        let http3 = self.http3.as_ref().map(|h3| h3.spec.clone());
         configured(&self.http) == config.server.http
             && configured(&self.https) == config.server.https
+            && http3 == config.server.http3.as_ref().map(|h3| h3.listen.clone())
     }
 }
 
@@ -590,12 +767,546 @@ fn install_supervisor_signals(
     let _ = flag::register(SIGUSR2, Arc::clone(roll));
 }
 
+/// One resolved `[reload]` watcher, driven inline by the supervisor loop.
+///
+/// A thread would be the single-process shape, and the supervisor cannot have one: it `fork()`s a
+/// new manager on every reload generation, and a forked child must not inherit a process that
+/// other threads are touching. So the poller's two halves — a [`volucer_reload::Snapshot`] and the
+/// deadline of the next walk — live in the loop itself, and `tick_reload_watchers` does one walk
+/// when the deadline has passed.
+///
+/// The supervisor already owns the two verbs a change produces: `SIGHUP` for a configuration reload
+/// and `SIGUSR2` for a roll. A watcher only sets the same flags those signals set — there is no
+/// second mechanism and no code in the workers, which must keep their single NTS thread and have
+/// no shared dispatcher.
+struct ReloadWatcher {
+    site: String,
+    plan: volucer_reload::Plan,
+    interval: Duration,
+    on_change: volucer_core::config::OnChange,
+    snapshot: volucer_reload::Snapshot,
+    next_at: Instant,
+}
+
+/// Resolve the `[reload]` plans into the inline watchers the supervisor loop ticks.
+fn reload_watchers(
+    config: &Config,
+    config_dir: &Path,
+    document_root: &Path,
+    front_controller: Option<&str>,
+) -> Result<Vec<ReloadWatcher>> {
+    let sites = Sites::from_config_with(config, document_root, front_controller);
+    let known_backends: Vec<&str> = config.backends.keys().map(String::as_str).collect();
+    let plans = resolve_reloads(&sites, config_dir, &known_backends)
+        .map_err(|reason| ServerError::Listener { reason })?;
+    let mut watchers = Vec::with_capacity(plans.len());
+    for resolved in plans {
+        println!(
+            "  reload:           {} ({} dir(s), {}ms, {}, backends: {})",
+            resolved.site,
+            resolved.plan.dirs.len(),
+            resolved.interval.as_millis(),
+            resolved.on_change.as_str(),
+            resolved.backends.join(", ")
+        );
+        tracing::info!(site = %resolved.site, "watching for changes");
+        let snapshot = volucer_reload::Snapshot::of(&resolved.plan);
+        watchers.push(ReloadWatcher {
+            site: resolved.site,
+            plan: resolved.plan,
+            interval: resolved.interval,
+            on_change: resolved.on_change,
+            snapshot,
+            next_at: Instant::now() + resolved.interval,
+        });
+    }
+    Ok(watchers)
+}
+
+/// Walk every watcher whose interval has elapsed and set the flags a change asks for.
+fn tick_reload_watchers(
+    watchers: &mut [ReloadWatcher],
+    reload: &Arc<AtomicBool>,
+    roll: &Arc<AtomicBool>,
+) {
+    let now = Instant::now();
+    for watcher in watchers.iter_mut() {
+        if now < watcher.next_at {
+            continue;
+        }
+        watcher.next_at = now + watcher.interval;
+        let current = volucer_reload::Snapshot::of(&watcher.plan);
+        let changes = current.changes_from(&watcher.snapshot);
+        if !changes.any() {
+            continue;
+        }
+        if let Some(summary) = changes.describe() {
+            tracing::info!(
+                site = %watcher.site,
+                on_change = watcher.on_change.as_str(),
+                "{}",
+                summary
+            );
+        }
+        if watcher.on_change.reloads() {
+            reload.store(true, Ordering::SeqCst);
+        }
+        if watcher.on_change.rolls() {
+            roll.store(true, Ordering::SeqCst);
+        }
+        watcher.snapshot = current;
+    }
+}
+
+/// The shared call-plane secret for a prefork generation, when the deployment has one.
+///
+/// `None` for a deployment with no `[rpc]` table or nothing granted, which is the ordinary case.
+/// Minted once by the supervisor so the sidecar (which derives the tokens it accepts) and each
+/// worker (which hands its application the matching token) agree. `None` also means a deployment
+/// whose `[rpc]` was configured without any grant — refused by validation, but a file built by
+/// hand can still reach here, and refusing to mint is the safe direction.
+fn prefork_rpc_secret(config: &Config) -> Option<String> {
+    (config.rpc.is_some() && config.serves_rpc())
+        .then(volucer_server::new_secret)
+        .flatten()
+}
+
+/// The private socket path the sidecar's ACME challenge relay answers on.
+///
+/// Created by the supervisor before either child is forked, inside a directory only this account
+/// can traverse, so no other local user can connect to or replace the relay. `None` when this
+/// configuration issues no certificate, which is the ordinary case and forks nothing extra for it.
+fn acme_relay_path(config: &Config, existing: Option<&Path>) -> Result<Option<PathBuf>> {
+    if !acme_issues(config) {
+        return Ok(None);
+    }
+    if let Some(path) = existing {
+        return Ok(Some(path.to_path_buf()));
+    }
+    // SAFETY: getpid(2) has no preconditions.
+    let pid = unsafe { getpid() };
+    let dir = std::env::temp_dir().join(format!("volucer-acme-{pid}"));
+    std::fs::create_dir_all(&dir).map_err(|err| ServerError::Listener {
+        reason: format!("could not create the private ACME relay directory: {err}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            ServerError::Listener {
+                reason: format!("could not secure the private ACME relay directory: {err}"),
+            }
+        })?;
+    }
+    Ok(Some(dir.join("relay.sock")))
+}
+
+/// Remove the relay directory once no generation needs it.
+fn cleanup_acme_relay(path: Option<&Path>) {
+    if let Some(path) = path {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// A sink for the sidecar's ACME engines: the cache is the handoff to the workers.
+///
+/// The sidecar serves no TLS, so there is no serving table to install into. Every worker reads the
+/// same cache directory, which is what makes the sidecar's `install_cached`/renewal write visible to
+/// all of them without a second IPC channel.
+#[derive(Debug)]
+struct CacheOnlySink;
+
+impl volucer_acme::CertificateSink for CacheOnlySink {
+    fn install(
+        &self,
+        _pem: &[u8],
+        _domains: &[String],
+    ) -> std::result::Result<(), volucer_acme::AcmeError> {
+        Ok(())
+    }
+}
+
+/// Build the sidecar's ACME engines and the challenge relay that answers validation handshakes.
+///
+/// One engine per scope, each on its own thread exactly as the single-process `serve` runs them. The
+/// relay is started **before** this returns, so the supervisor's ready byte cannot reach the workers
+/// before the socket exists.
+fn start_sidecar_acme(
+    config: &Config,
+    config_dir: &Path,
+    relay_path: Option<&Path>,
+) -> Result<Option<volucer_acme::ChallengeRelay>> {
+    if !acme_issues(config) {
+        return Ok(None);
+    }
+    let Some(relay_path) = relay_path else {
+        return Err(ServerError::Listener {
+            reason: "ACME is configured but the prefork sidecar was given no relay socket path"
+                .to_string(),
+        });
+    };
+    // The challenge-only listener signs with rustls' process provider, the same one the certificate
+    // loader uses; install it before any engine or certificate is touched.
+    volucer_http::tls::install_crypto_provider();
+    let scopes = acme_scopes(config, config_dir);
+    let mut engines = Vec::with_capacity(scopes.len());
+    let mut composite = volucer_acme::CompositeChallengeSource::new();
+    for scope in &scopes {
+        let engine = volucer_acme::Engine::new(
+            scope.domains.clone(),
+            acme_authority(scope.authority),
+            scope.cache.clone(),
+            scope.contact.clone(),
+            Arc::new(CacheOnlySink),
+        )
+        .map_err(|err| ServerError::Listener {
+            reason: err.to_string(),
+        })?;
+        composite = match &scope.site {
+            None => composite.with_unscoped(Arc::new(engine.challenge_source())),
+            Some(site) => {
+                composite.with_site(site.clone(), Arc::new(engine.site_challenge_source(site)))
+            }
+        };
+        println!(
+            "  acme:             ({}) {}",
+            scope.label,
+            scope.domains.join(", ")
+        );
+        println!("    authority:      {}", scope.authority.as_str());
+        engines.push(engine);
+    }
+
+    let relay = volucer_acme::ChallengeRelay::start(relay_path.to_path_buf(), composite).map_err(
+        |err| ServerError::Listener {
+            reason: format!("the ACME challenge relay could not bind: {err}"),
+        },
+    )?;
+
+    for engine in engines {
+        std::thread::Builder::new()
+            .name("acme".to_string())
+            .spawn(move || match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(engine.run()),
+                Err(err) => tracing::error!(
+                    %err,
+                    "no runtime for ACME issuance in the prefork sidecar; certificates will not \
+                     be renewed"
+                ),
+            })
+            .map_err(|err| ServerError::Listener {
+                reason: format!("the ACME task could not be started: {err}"),
+            })?;
+    }
+    Ok(Some(relay))
+}
+
+/// Fork the sidecar — the one process of a prefork deployment that owns the process-wide services.
+///
+/// The supervisor forks it **before** the manager, while the supervisor is still single-threaded:
+/// the sidecar is the process that starts threads (the status listener, the `[rpc]` accept loop,
+/// the consumer poller), and a process that has already spawned threads must not fork a child that
+/// then touches the same allocator or locks. The sidecar never forks, so it can.
+fn spawn_sidecar(
+    config: &Config,
+    sockets: &Sockets,
+    config_dir: &Path,
+    document_root: &Path,
+    front_controller: Option<&str>,
+    rpc_secret: Option<&str>,
+    acme_relay: Option<&Path>,
+) -> Result<i32> {
+    // Nothing the sidecar owns is configured: no `[status]`, no `[rpc]`/`[kv]`/`[lock]`, no
+    // `[jobs]` consumers. Forking it anyway would be a whole extra process for no surface, so the
+    // supervisor skips it and the workers simply have no sidecar to reach.
+    if !sidecar_needed(config) {
+        return Ok(0);
+    }
+    let (ready_rx, ready_tx) = UnixStream::pair().map_err(|err| ServerError::Listener {
+        reason: format!("could not create the prefork sidecar readiness socket: {err}"),
+    })?;
+    // SAFETY: getpid(2) has no preconditions.
+    let expected_parent = unsafe { getpid() };
+    // SAFETY: fork(2) while the supervisor is still single-threaded (no manager or worker has been
+    // forked yet, and the sidecar is the first child that starts threads).
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return Err(ServerError::Listener {
+            reason: format!(
+                "could not fork the prefork sidecar: {}",
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    if pid == 0 {
+        drop(ready_rx);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sidecar_main(
+                config,
+                config_dir,
+                document_root,
+                front_controller,
+                rpc_secret,
+                acme_relay,
+                ready_tx,
+                expected_parent,
+            )
+        }));
+        // SAFETY: the child must not run the parent's destructors or return into the supervisor.
+        unsafe { _exit(if outcome.is_ok() { 0 } else { 1 }) };
+    }
+    drop(ready_tx);
+    // The supervisor keeps `sockets` for its own use and to fork the manager; the sidecar does not
+    // need the HTTP listeners, so nothing is inherited by hand here.
+    let _ = sockets;
+
+    let mut ready = ready_rx;
+    let _ = ready.set_read_timeout(Some(MANAGER_READY_TIMEOUT));
+    let mut byte = [0u8; 1];
+    match ready.read(&mut byte) {
+        Ok(1) if byte[0] == b'R' => Ok(pid),
+        _ => {
+            terminate(pid, SIGKILL);
+            reap_blocking(pid);
+            Err(ServerError::Listener {
+                reason: "the embedded_prefork sidecar did not start; see the messages above for \
+                         the reason"
+                    .to_string(),
+            })
+        }
+    }
+}
+
+/// Whether a prefork deployment needs a sidecar for the process-wide services.
+fn sidecar_needed(config: &Config) -> bool {
+    config.status.is_some()
+        || !config.kv.is_empty()
+        || config.lock.is_some()
+        || config.rpc.is_some()
+        || config
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| !jobs.consume.is_empty())
+        || acme_issues(config)
+}
+
+/// The sidecar process: the process-wide services with no PHP of its own.
+///
+/// It owns `[status]`, `[rpc]`/`[kv]`/`[lock]`, `[jobs]` consumers and the call plane's method
+/// registries, and it never accepts an application request: the interpreter stays in the manager
+/// and its workers, which reach these services over `[rpc]`. A reload generation replaces it the
+/// same way it replaces the manager.
+#[allow(clippy::too_many_arguments)]
+fn sidecar_main(
+    config: &Config,
+    config_dir: &Path,
+    document_root: &Path,
+    front_controller: Option<&str>,
+    rpc_secret: Option<&str>,
+    acme_relay: Option<&Path>,
+    mut ready: UnixStream,
+    expected_parent: i32,
+) {
+    // SAFETY: set in the freshly forked sidecar, before it opens anything.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        die_with_parent(SIGTERM);
+    }
+    if unsafe { getppid() } != expected_parent {
+        return;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        use signal_hook::consts::signal::{SIGINT, SIGTERM};
+        let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&stop));
+        let _ = signal_hook::flag::register(SIGINT, Arc::clone(&stop));
+    }
+
+    let announce_failure = |ready: &mut UnixStream| {
+        let _ = ready.write_all(b"F");
+        let _ = ready.flush();
+    };
+
+    let sites = Arc::new(Sites::from_config_with(
+        config,
+        document_root,
+        front_controller,
+    ));
+    let routing = crate::routing_of(sites.default_site());
+    let dispatcher =
+        match Dispatcher::from_config_prefork_sidecar(config, routing, config_dir, rpc_secret) {
+            Ok(dispatcher) => Arc::new(dispatcher),
+            Err(err) => {
+                eprintln!("volucer prefork sidecar: {err}");
+                announce_failure(&mut ready);
+                return;
+            }
+        };
+    // The workers own the cache; the sidecar has no stores to describe, so the status routes
+    // report no cache surface rather than a second, empty one.
+    let cache_pools = Arc::new(volucer_cache::Pools::default());
+
+    let reset_gate = Arc::new(match &config.status {
+        Some(status) => volucer_http::WorkerResetGate::open(worker_grant(status)),
+        None => volucer_http::WorkerResetGate::closed(),
+    });
+    let cache_gate = Arc::new(volucer_http::CacheControlGate::open(cache_settings(config)));
+    let pair_gates = crate::runtime::PairGates::new(config.status.as_ref());
+
+    let status = match crate::runtime::build_status(
+        config,
+        &dispatcher,
+        &reset_gate,
+        &cache_gate,
+        &pair_gates,
+        &cache_pools,
+    ) {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("volucer prefork sidecar: {err}");
+            announce_failure(&mut ready);
+            return;
+        }
+    };
+    if let Some(status) = &status {
+        println!("  status:           {}", status.local_addr());
+    }
+
+    let consumers = match crate::runtime::start_consumers(config, &dispatcher) {
+        Ok(consumers) => consumers,
+        Err(err) => {
+            eprintln!("volucer prefork sidecar: {err}");
+            announce_failure(&mut ready);
+            if let Some(status) = status {
+                status.stop();
+            }
+            return;
+        }
+    };
+    if let Some(consumers) = &consumers {
+        println!(
+            "  consumers:        {} consumer(s) on {:?}",
+            consumers.len(),
+            consumers.pipelines()
+        );
+    }
+    let poller = consumers.as_ref().map(|consumers| {
+        let running = Arc::clone(consumers);
+        let stopper = running.stopper();
+        (stopper, std::thread::spawn(move || running.run()))
+    });
+
+    let rpc_thread = match (&config.rpc, dispatcher.rpc()) {
+        (Some(rpc_config), Some(grants)) => {
+            match volucer_server::RpcListener::bind(rpc_config, Arc::clone(grants)) {
+                Ok(listener) => {
+                    let listener = Arc::new(listener);
+                    let stop_rpc = listener.stop_handle();
+                    match std::thread::Builder::new()
+                        .name("rpc".to_string())
+                        .spawn(move || {
+                            if let Err(err) = listener.run() {
+                                tracing::warn!(%err, "the prefork rpc listener stopped");
+                            }
+                        }) {
+                        Ok(thread) => Some((stop_rpc, thread)),
+                        Err(err) => {
+                            eprintln!(
+                                "volucer prefork sidecar: the rpc listener could not start: {err}"
+                            );
+                            announce_failure(&mut ready);
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("volucer prefork sidecar: {err}");
+                    announce_failure(&mut ready);
+                    return;
+                }
+            }
+        }
+        (Some(_), None) => {
+            eprintln!(
+                "volucer prefork sidecar: [rpc] is configured but the call plane could not be \
+                 built; see the messages above, which name the reason"
+            );
+            announce_failure(&mut ready);
+            return;
+        }
+        (None, _) => None,
+    };
+    if let Some((_, _)) = &rpc_thread {
+        if let Some(rpc) = &config.rpc {
+            println!("  rpc:              {} (call plane)", rpc.listen);
+        }
+    }
+
+    // ACME last: its engine spawns threads and its relay binds a socket a worker may already be
+    // allowed to connect to once the supervisor sees the ready byte below.
+    let acme_relay = match start_sidecar_acme(config, config_dir, acme_relay) {
+        Ok(relay) => relay,
+        Err(err) => {
+            eprintln!("volucer prefork sidecar: {err}");
+            announce_failure(&mut ready);
+            if let Some((stop_rpc, thread)) = rpc_thread {
+                stop_rpc.stop();
+                let _ = thread.join();
+            }
+            if let Some((stopper, poller)) = poller {
+                stopper.store(true, Ordering::Relaxed);
+                let _ = poller.join();
+            }
+            if let Some(status) = status {
+                status.stop();
+            }
+            return;
+        }
+    };
+
+    let _ = ready.write_all(b"R");
+    let _ = ready.flush();
+    drop(ready);
+    tracing::info!("prefork sidecar serving the process-wide services");
+
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    tracing::info!("prefork sidecar stopping");
+    if let Some(relay) = acme_relay {
+        relay.stop();
+    }
+    if let Some((stop_rpc, thread)) = rpc_thread {
+        stop_rpc.stop();
+        let _ = thread.join();
+    }
+    if let Some((stopper, poller)) = poller {
+        stopper.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+    }
+    if let Some(status) = status {
+        status.stop();
+    }
+    drop(consumers);
+    tracing::info!("prefork sidecar stopped");
+}
+
 /// Fork a manager and wait until it reports that all of its workers are serving.
 ///
 /// # Errors
 ///
 /// When the manager cannot start, or reports a failure of its own. The manager's own message has
 /// already been written to stderr by the time this returns.
+#[allow(clippy::too_many_arguments)]
 fn spawn_manager(
     config: &Config,
     sockets: &Sockets,
@@ -603,6 +1314,8 @@ fn spawn_manager(
     document_root: &Path,
     front_controller: Option<&str>,
     max_connections: usize,
+    rpc_secret: Option<&str>,
+    acme_relay: Option<&Path>,
 ) -> Result<i32> {
     let (ready_rx, ready_tx) = UnixStream::pair().map_err(|err| ServerError::Listener {
         reason: format!("could not create the prefork readiness socket: {err}"),
@@ -630,6 +1343,8 @@ fn spawn_manager(
                 document_root,
                 front_controller,
                 max_connections,
+                rpc_secret,
+                acme_relay,
                 ready_tx,
                 expected_parent,
             )
@@ -680,6 +1395,8 @@ fn manager_loop(
     document_root: &Path,
     front_controller: Option<&str>,
     max_connections: usize,
+    rpc_secret: Option<&str>,
+    acme_relay: Option<&Path>,
     mut ready: UnixStream,
     expected_parent: i32,
 ) {
@@ -771,6 +1488,8 @@ fn manager_loop(
             document_root,
             front_controller,
             max_connections,
+            rpc_secret,
+            acme_relay,
             index,
         ) {
             Ok(pid) => *slot = Some(pid),
@@ -847,6 +1566,8 @@ fn manager_loop(
                     document_root,
                     front_controller,
                     max_connections,
+                    rpc_secret,
+                    acme_relay,
                     index,
                 ) {
                     Ok(pid) => {
@@ -885,6 +1606,8 @@ fn fork_and_wait(
     document_root: &Path,
     front_controller: Option<&str>,
     max_connections: usize,
+    rpc_secret: Option<&str>,
+    acme_relay: Option<&Path>,
     index: usize,
 ) -> std::result::Result<i32, String> {
     let (ready_rx, ready_tx) = UnixStream::pair().map_err(|err| err.to_string())?;
@@ -907,6 +1630,9 @@ fn fork_and_wait(
                 document_root,
                 front_controller,
                 max_connections,
+                rpc_secret,
+                #[cfg(unix)]
+                acme_relay,
                 index,
                 ready_tx,
                 expected_parent,
@@ -946,6 +1672,8 @@ fn worker_main(
     document_root: &Path,
     front_controller: Option<&str>,
     max_connections: usize,
+    rpc_secret: Option<&str>,
+    #[cfg(unix)] acme_relay: Option<&Path>,
     index: usize,
     ready: UnixStream,
     expected_parent: i32,
@@ -981,31 +1709,84 @@ fn worker_main(
         front_controller,
     ));
     let routing = crate::routing_of(sites.default_site());
-    let dispatcher = Arc::new(Dispatcher::from_config_prefork(
-        config, routing, config_dir, None,
+    let dispatcher = Arc::new(Dispatcher::from_config_prefork_with_secret(
+        config, routing, config_dir, None, rpc_secret,
     )?);
 
     let (observe, telemetry) = build_observability_with_exporter(config, config_dir);
     let observe = Arc::new(observe);
 
-    let (site_cache, cache_pools) = volucer_cache::Pools::from_config_in(config, config_dir)
-        .map_err(|reason| ServerError::Misconfigured {
-            backend: "<server.cache>".to_string(),
-            reason,
+    let (site_cache, cache_pools) =
+        volucer_cache::Pools::from_config_prefork(config, config_dir, index).map_err(|reason| {
+            ServerError::Misconfigured {
+                backend: "<server.cache>".to_string(),
+                reason,
+            }
         })?;
     let site_cache = Arc::new(site_cache);
-    let cache_pools = Arc::new(cache_pools);
+    let cache_pools: Arc<volucer_cache::Pools> = cache_pools;
+
+    // The worker's single-threaded runtime is also what keeps a shared cache epoch's connection
+    // manager alive: a `ConnectionManager` spawns its reconnect listener onto the runtime current
+    // at connect time, and that listener advances only while the runtime is driven. In
+    // `per_request` (inline) the runtime drives each request, and in `worker` mode it drives the
+    // resident PHP loop — so the runtime is never merely parked and the reader reconnects.
+    //
+    // **Dialled here, after the fork**, and never in the manager: a connected socket inherited
+    // across `fork()` is shared by two processes and the stream desynchronises the moment both
+    // use it. Every worker therefore owns one reader of its own against the fleet's counter.
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| ServerError::Listener {
+                reason: format!("no runtime for the prefork worker: {err}"),
+            })?,
+    );
+    #[cfg(feature = "redis")]
+    let cache_pools = if site_cache.pools().iter().any(|pool| pool.shared_epoch) {
+        runtime
+            .block_on(volucer_cache::Pools::dial_epochs(
+                Arc::clone(&cache_pools),
+                site_cache.pools(),
+            ))
+            .map_err(|reason| ServerError::Misconfigured {
+                backend: "<server.cache.epoch>".to_string(),
+                reason,
+            })?
+    } else {
+        cache_pools
+    };
 
     let tls_active = config.server.tls.is_some();
     let tls_on_http = tls_active && config.server.https.is_none();
     let tls_resolver = if tls_active {
-        Some(Arc::new(
+        let resolver = Arc::new(
             volucer_http::SniResolver::from_config(config, config_dir).map_err(|err| {
                 ServerError::Listener {
                     reason: err.to_string(),
                 }
             })?,
-        ))
+        );
+        // The cached certificates the sidecar's ACME engines have stored are installed here,
+        // before any port is served: a worker that waited for its first poll would answer the
+        // first handshakes with the placeholder the configuration names. Each scope is a partial
+        // update for its own names, exactly as `serve` installs them.
+        let scopes = acme_scopes(config, config_dir);
+        let mut seen: Vec<Option<Vec<u8>>> = vec![None; scopes.len()];
+        for (scope, last_seen) in scopes.iter().zip(seen.iter_mut()) {
+            if install_cached_certificate(&resolver, scope, last_seen) {
+                tracing::info!(
+                    domains = ?scope.domains,
+                    site = ?scope.site,
+                    "the cached ACME certificate is serving before any port was bound"
+                );
+            }
+        }
+        if !scopes.is_empty() {
+            spawn_acme_cache_poll(Arc::clone(&resolver), scopes, seen, Arc::clone(&stop))?;
+        }
+        Some(resolver)
     } else {
         None
     };
@@ -1042,6 +1823,13 @@ fn worker_main(
         .with_access(Arc::clone(&access))
         .with_resolved_sendfile(sendfile)
         .with_cache((*site_cache).clone(), Arc::clone(&cache_pools));
+    // A worker never owns the ACME state, so an `acme-tls/1` validation handshake is relayed to
+    // the sidecar that does — on every TLS listener here, including the one `http` doubles as.
+    #[cfg(unix)]
+    let base_handles = match acme_relay {
+        Some(path) if acme_issues(config) => base_handles.with_acme_relay(path.to_path_buf()),
+        _ => base_handles,
+    };
 
     let https_port = sockets.https.as_ref().and_then(Bound::port);
 
@@ -1061,14 +1849,11 @@ fn worker_main(
     };
     let shutdown_timeout = config.server.shutdown_timeout();
 
-    let runtime = Arc::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| ServerError::Listener {
-                reason: format!("no runtime for the prefork worker: {err}"),
-            })?,
-    );
+    // `[server.http3]` advertises itself through the TCP listeners' `Alt-Svc` header, so the port
+    // has to be known before those listeners are built. Each worker binds its own `SO_REUSEPORT`
+    // UDP socket on the address the supervisor reserved, and one listener serves it.
+    #[cfg(feature = "http3")]
+    let alt_svc_port = sockets.http3.as_ref().map(Http3Reservation::port);
 
     let mut ready = ready;
     let (shutdowns, tasks) = {
@@ -1091,6 +1876,9 @@ fn worker_main(
                     None
                 },
                 https_port,
+                #[cfg(feature = "http3")]
+                alt_svc_port,
+                #[cfg(not(feature = "http3"))]
                 alt_svc_port: None,
                 shutdown_timeout,
                 threads: Some(1),
@@ -1122,6 +1910,9 @@ fn worker_main(
             let settings = ListenerSettings {
                 tls: Some(volucer_http::TlsSettings { config, config_dir }),
                 https_port,
+                #[cfg(feature = "http3")]
+                alt_svc_port,
+                #[cfg(not(feature = "http3"))]
                 alt_svc_port: None,
                 shutdown_timeout,
                 threads: Some(1),
@@ -1145,6 +1936,41 @@ fn worker_main(
             }));
         }
         (shutdowns, tasks)
+    };
+
+    // On Linux (and any unix with SO_REUSEPORT) each worker owns its own UDP socket on the reserved
+    // HTTP/3 address, so the kernel spreads QUIC connections across workers. Its listener runs on a
+    // thread of its own, so the runtime and the PHP loop below stay unaffected.
+    #[cfg(feature = "http3")]
+    let http3 = match &sockets.http3 {
+        Some(reservation) => {
+            let resolver = tls_resolver.as_ref().ok_or_else(|| ServerError::Listener {
+                reason: "[server.http3] needs [server.tls]: QUIC is TLS 1.3 with no cleartext mode"
+                    .to_string(),
+            })?;
+            let handles = base_handles.clone().with_tls(Arc::clone(resolver));
+            let socket = reservation.worker_socket()?;
+            Some(
+                volucer_http::RunningHttp3::start_with_socket(
+                    socket,
+                    &reservation.address(),
+                    Arc::clone(&dispatcher),
+                    handles,
+                    limits,
+                    ListenerSettings {
+                        tls: Some(volucer_http::TlsSettings { config, config_dir }),
+                        https_port: None,
+                        alt_svc_port: None,
+                        shutdown_timeout,
+                        threads: Some(1),
+                    },
+                )
+                .map_err(|err| ServerError::Listener {
+                    reason: err.to_string(),
+                })?,
+            )
+        }
+        None => None,
     };
 
     // Hand the runtime to the pool for an inline `worker` deployment: PHP blocks in `take_request`
@@ -1192,6 +2018,10 @@ fn worker_main(
     for shutdown in &shutdowns {
         shutdown.shutdown();
     }
+    #[cfg(feature = "http3")]
+    if let Some(http3) = http3 {
+        http3.stop();
+    }
     runtime.block_on(async move {
         for task in tasks {
             let _ = task.await;
@@ -1200,6 +2030,86 @@ fn worker_main(
 
     telemetry.stop();
     Ok(())
+}
+
+/// Read one scope's cached certificate and install it, unless it is the one already installed.
+///
+/// The PEM is read through `volucer_acme::load_cached_pem`, the same `CertCache` lookup the sidecar
+/// engine uses — so the file name's hash of `(domains, directory_url)` lives in one place — and
+/// split by label, because `rustls-acme` stores the private key first. `last_seen` is updated only
+/// when the pair parsed and installed, so a cache file caught mid-write is retried on the next poll
+/// rather than being taken for a new certificate or an error.
+///
+/// Returns whether this call installed a certificate that was not already serving.
+fn install_cached_certificate(
+    resolver: &volucer_http::SniResolver,
+    scope: &AcmeScope,
+    last_seen: &mut Option<Vec<u8>>,
+) -> bool {
+    let pem = match futures::executor::block_on(volucer_acme::load_cached_pem(
+        &scope.cache,
+        &scope.domains,
+        acme_authority(scope.authority),
+    )) {
+        Ok(Some(pem)) => pem,
+        Ok(None) => return false,
+        Err(err) => {
+            tracing::debug!(%err, domains = ?scope.domains, "the ACME certificate cache could not be read");
+            return false;
+        }
+    };
+    if last_seen.as_deref() == Some(pem.as_slice()) {
+        return false;
+    }
+    let (cert_pem, key_pem) = split_pem_pair(&pem);
+    match resolver.install_issued(&cert_pem, &key_pem, &scope.domains, scope.site.is_none()) {
+        Ok(_) => {
+            *last_seen = Some(pem);
+            true
+        }
+        Err(err) => {
+            tracing::debug!(
+                %err,
+                domains = ?scope.domains,
+                "the cached ACME certificate is not usable yet; the previous one keeps serving"
+            );
+            false
+        }
+    }
+}
+
+/// Watch the shared ACME cache for renewals and install them into this worker's table.
+///
+/// A thread rather than a task on the worker's own runtime because the worker's runtime may be
+/// driven inside the resident PHP loop, where nothing else would poll; a thread is what the ACME
+/// engine itself uses. The thread ends when the worker's stop flag is set, and the process ending
+/// takes it with it.
+fn spawn_acme_cache_poll(
+    resolver: Arc<volucer_http::SniResolver>,
+    scopes: Vec<AcmeScope>,
+    mut seen: Vec<Option<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("acme-cache".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(30));
+                for (scope, last_seen) in scopes.iter().zip(seen.iter_mut()) {
+                    if install_cached_certificate(&resolver, scope, last_seen) {
+                        tracing::info!(
+                            domains = ?scope.domains,
+                            site = ?scope.site,
+                            "a renewed ACME certificate is now being served"
+                        );
+                    }
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|err| ServerError::Listener {
+            reason: format!("the ACME cache poll could not be started: {err}"),
+        })
 }
 
 fn adopt_inherited(listener: &TcpListener, what: &str) -> Result<TcpListener> {

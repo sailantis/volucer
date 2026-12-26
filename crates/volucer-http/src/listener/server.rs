@@ -22,6 +22,11 @@ pub struct HttpListener {
     /// connection takes, which is what nginx's `ssl_preread` does — a TLS record always begins
     /// `0x16`, a plaintext request begins an ASCII method letter.
     accept_plain: bool,
+    /// Where an `acme-tls/1` validation handshake is relayed, when this listener cannot answer it.
+    ///
+    /// `None` for every ordinary listener, which then hands the connection to rustls as before.
+    #[cfg(unix)]
+    acme_relay: Option<Arc<std::path::PathBuf>>,
 }
 
 /// What a listener's own socket says about the requests arriving on it.
@@ -443,6 +448,7 @@ impl HttpListener {
         }
         let (acceptor, resolver, accept_plain) = match (settings.tls, resolver) {
             (Some(tls), Some(resolver)) => {
+                crate::tls::install_crypto_provider();
                 let server =
                     crate::tls::server_config(tls.config, tls.config_dir, Arc::clone(&resolver))
                         .map_err(|source| HttpError::Tls {
@@ -530,6 +536,8 @@ impl HttpListener {
             )),
             tls: acceptor,
             accept_plain,
+            #[cfg(unix)]
+            acme_relay: handles.acme_relay.clone(),
         })
     }
 
@@ -574,6 +582,8 @@ impl HttpListener {
             front_end: Arc::clone(&self.front_end),
             tls: self.tls.clone(),
             accept_plain: self.accept_plain,
+            #[cfg(unix)]
+            acme_relay: self.acme_relay.clone(),
         })
     }
 
@@ -640,6 +650,8 @@ impl HttpListener {
             front_end,
             tls,
             accept_plain,
+            #[cfg(unix)]
+            acme_relay,
             ..
         } = self;
 
@@ -718,11 +730,15 @@ impl HttpListener {
                     let (connection_id, token) =
                         front_end.connections.register(&front_end.shutdown);
                     let tls = tls.clone();
+                    #[cfg(unix)]
+                    let acme_relay = acme_relay.clone();
                     tokio::spawn(async move {
                         serve_accepted(
                             stream,
                             tls,
                             accept_plain,
+                            #[cfg(unix)]
+                            acme_relay,
                             Arc::clone(&front_end_run),
                             local,
                             token,

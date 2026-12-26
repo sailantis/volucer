@@ -2179,7 +2179,10 @@ fn services_of(backend: &volucer_core::config::BackendConfig) -> &[String] {
         // An embedded interpreter has no channel to this server, so it can be granted nothing — and
         // `EmbeddedLanguageConfig::validate` refuses a non-empty list by name. This arm exists so that
         // `check` prints "none" for a configuration built by hand rather than panicking on it.
-        BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => &[],
+        BackendConfig::EmbeddedLanguage(_) => &[],
+        // A prefork application reaches the call plane over `[rpc]`, so its grants are printed like
+        // any other backend's.
+        BackendConfig::EmbeddedPrefork(embedded) => &embedded.services,
     }
 }
 

@@ -1684,36 +1684,6 @@ fn routing_of(site: &volucer_core::ResolvedSite) -> Routing {
     }
 }
 
-/// One ACME table: the deployment's, or a site's.
-///
-/// Collected before any engine is built, because the engines and the resolver that carries their
-/// challenge sources are mutually dependent: every engine needs the cell the composed resolver will
-/// be installed into, and the composed resolver needs every engine's challenge source. Gathering the
-/// scopes first is what breaks that cycle without a lock on any path that matters.
-#[derive(Debug, Clone)]
-struct AcmeScope {
-    /// How this table is named in logs — `server.acme`, or the site name.
-    label: String,
-    /// The names to issue for, already resolved.
-    domains: Vec<String>,
-    /// Which authority.
-    authority: volucer_core::config::Authority,
-    /// The cache directory, already absolute.
-    cache: PathBuf,
-    /// `Some(site)` when this is a site's own table. The site name is what scopes its challenge
-    /// source, since a validation handshake carries only an SNI name.
-    site: Option<String>,
-    /// The contact list this scope registers, already resolved against the deployment's.
-    ///
-    /// Empty is allowed and reported: a CA with no contact has no way to warn that this account's
-    /// renewals are failing, which is the failure this feature is most prone to. What it is *not* is
-    /// invisible — it is also what the account file is named after, so two scopes that share it
-    /// share an account and two that differ do not.
-    contact: Vec<String>,
-    /// Whether the deployment's contact list is empty, for the one warning worth emitting.
-    contact_missing: bool,
-}
-
 /// Resolved certificate and key paths.
 struct TlsPaths {
     certificate: PathBuf,
@@ -1799,7 +1769,7 @@ impl volucer_acme::CertificateSink for ResolverSink {
         // number of certificates followed by exactly one key, and "first is the cert, second is
         // the key" would break the moment a chain had an intermediate.
         let (cert_pem, key_pem) = split_pem_pair(pem);
-        match resolver.install_issued(cert_pem, key_pem, domains, self.takes_default) {
+        match resolver.install_issued(&cert_pem, &key_pem, domains, self.takes_default) {
             Ok(replaced) => {
                 tracing::info!(
                     domains = ?domains,

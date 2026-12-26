@@ -1318,6 +1318,22 @@ impl CachePools {
     pub fn total_shards(&self) -> usize {
         self.pools.iter().map(|pool| pool.shards).sum()
     }
+
+    /// Give every disk pool a private subdirectory for one forked worker.
+    ///
+    /// A disk pool takes an exclusive lock on its directory for the life of the process, and a
+    /// forked worker is its own process; the same directory cannot be held by both. So each worker
+    /// gets `worker-<index>` beneath the configured path, which keeps the single-process
+    /// invariant the disk driver is written for while letting one deployment use the disk driver.
+    pub fn assign_worker_directories(&mut self, worker_index: usize) {
+        for pool in &mut self.pools {
+            if pool.driver.is_disk() {
+                if let Some(path) = &mut pool.path {
+                    *path = path.join(format!("worker-{worker_index}"));
+                }
+            }
+        }
+    }
 }
 
 /// A stable fingerprint of the policy that decides what an entry means.

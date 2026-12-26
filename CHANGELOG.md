@@ -7,6 +7,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`embedded_prefork` gains a sidecar process and lifts several startup restrictions.** A prefork
+  deployment that configures `[status]`, `[rpc]`/`[kv]`/`[lock]` or `[jobs]` consumers now forks a
+  sidecar from the supervisor before the manager: the one process that owns those process-wide
+  services, so the single-process `serve` wiring runs unchanged while each worker keeps its single
+  NTS thread. A prefork backend may name `services` and reaches the call plane over `[rpc]` with a
+  token the supervisor mints once and the worker injects into its request environment.
+- **`[reload]` watchers work under `embedded_prefork`.** The supervisor drives the pollers inline
+  from its own loop, setting the same reload/roll flags `SIGHUP`/`SIGUSR2` set, so it stays
+  thread-free for the next fork.
+- **`driver = "disk"` cache pools and a shared cache epoch work under `embedded_prefork`.** Each
+  worker gets its own `worker-<index>` subdirectory (so the exclusive directory lock is uncontended)
+  and dials the shared epoch after the fork (a connection is not fork-safe).
+- **`[server.http3]` works under `embedded_prefork`.** Each worker binds its own `SO_REUSEPORT` UDP
+  socket on the reserved address and advertises the port in the TCP listeners' `Alt-Svc`.
+- **`[server.cache] scope` reserves per-worker vs shared caching.** `scope = "worker"` (the default)
+  is today's per-worker cache; `scope = "shared"` is reserved and refused until a shared
+  implementation has been measured against the per-worker one. The key is refused outside prefork.
+- **ACME works under `embedded_prefork` through a sidecar challenge relay.** The sidecar forked by
+  the supervisor owns the ACME engines (one per table) and binds a challenge-only TLS listener on a
+  private unix socket. A worker that receives an `acme-tls/1` validation handshake forwards the
+  ClientHello and the rest of the connection there, so the challenge key never leaves the sidecar;
+  every other handshake is served locally as before. Each worker loads the cached issued
+  certificates from the shared cache before serving and polls it for renewals. The PEM splitter now
+  handles the key-first order `rustls-acme` actually stores, which the earlier fixture-based tests
+  missed.
+- Refused under `embedded_prefork` still, and by name: FastCGI, WebSocket endpoints, and combining
+  with another backend or a second prefork backend.
+
 ## [0.10.0-rc.7] - 2026-12-25
 
 Seventh release candidate for 0.10.0. It restores `embedded_prefork`'s inline reactor with a

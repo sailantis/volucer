@@ -98,6 +98,7 @@ pub(super) async fn serve_accepted(
     stream: Accepted,
     tls: Option<Arc<tokio_rustls::TlsAcceptor>>,
     accept_plain: bool,
+    #[cfg(unix)] acme_relay: Option<Arc<std::path::PathBuf>>,
     front_end: Arc<FrontEnd>,
     local: Option<std::net::IpAddr>,
     stop: tokio_util::sync::CancellationToken,
@@ -121,6 +122,17 @@ pub(super) async fn serve_accepted(
         return;
     }
 
+    // A forked prefork worker does not own the ACME state that holds the challenge key, so an
+    // `acme-tls/1` validation handshake is forwarded, byte for byte, to the challenge listener in
+    // the process that does. The ClientHello is read once here — which also decides the branch —
+    // and a normal connection then completes its handshake from the same accepted bytes, so a client
+    // that is not a validation sees no difference.
+    #[cfg(unix)]
+    if let Some(relay) = acme_relay {
+        serve_tls_with_relay(acceptor, stream, relay, front_end, peer, local, stop).await;
+        return;
+    }
+
     match acceptor.accept(stream).await {
         Ok(tls_stream) => {
             front_end.stats.handshakes.fetch_add(1, Ordering::Relaxed);
@@ -141,6 +153,187 @@ pub(super) async fn serve_accepted(
                 .fetch_add(1, Ordering::Relaxed);
             tracing::debug!(peer = ?peer, %err, "tls handshake failed");
         }
+    }
+}
+
+/// How much of a ClientHello the relay branch may buffer before it gives up.
+///
+/// A TLS record carrying a ClientHello is bounded by the protocol (2^14 bytes) and, even with a
+/// large post-quantum key share, well under this. The cap exists so a client cannot make the worker
+/// hold memory by promising a record it never finishes.
+#[cfg(unix)]
+const MAX_CLIENT_HELLO_BYTES: usize = 64 * 1024;
+
+/// Accept a TLS connection, forwarding an `acme-tls/1` validation handshake to the sidecar relay.
+///
+/// The ClientHello is read through [`RecordingStream`], which keeps the bytes as they are consumed
+/// by rustls' `Acceptor`. That serves two purposes at once: the `Accepted` holds the parsed hello,
+/// so a normal connection continues from it with no second read, and the recorded bytes are exactly
+/// what the relay must forward when the hello turns out to be a validation. Neither branch can
+/// disturb the other: a non-challenge connection is a plain `StartHandshake::into_stream`, which is
+/// the same handshake `TlsAcceptor::accept` performs.
+#[cfg(unix)]
+async fn serve_tls_with_relay(
+    acceptor: Arc<tokio_rustls::TlsAcceptor>,
+    stream: Accepted,
+    relay: Arc<std::path::PathBuf>,
+    front_end: Arc<FrontEnd>,
+    peer: Option<SocketAddr>,
+    local: Option<std::net::IpAddr>,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let stream = RecordingStream::new(stream);
+    let handshake =
+        match tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+            .await
+        {
+            Ok(handshake) => handshake,
+            Err(err) => {
+                front_end
+                    .stats
+                    .handshake_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(peer = ?peer, %err, "tls handshake failed");
+                return;
+            }
+        };
+
+    if rustls_acme::is_tls_alpn_challenge(&handshake.client_hello()) {
+        let hello = handshake.io.recorded().to_vec();
+        let mut client = handshake.io.into_inner();
+        if let Err(err) = relay_challenge(&relay, &mut client, &hello, peer).await {
+            tracing::debug!(peer = ?peer, %err, "an ACME challenge handshake could not be relayed");
+        }
+        return;
+    }
+
+    // Unwrap the recorder before handing the stream back to rustls: the handshake's second half
+    // runs on `Accepted` directly, exactly like a listener with no relay.
+    let io = handshake.io.into_inner();
+    let handshake = tokio_rustls::StartHandshake::from_parts(handshake.accepted, io);
+    match handshake.into_stream(Arc::clone(acceptor.config())).await {
+        Ok(tls_stream) => {
+            front_end.stats.handshakes.fetch_add(1, Ordering::Relaxed);
+            // `false`: this connection is already encrypted, so a redirect would loop it.
+            if let Err(err) =
+                serve_connection(tls_stream, front_end, peer, local, false, stop).await
+            {
+                tracing::debug!(peer = ?peer, %err, "https connection ended");
+            }
+        }
+        Err(err) => {
+            front_end
+                .stats
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(peer = ?peer, %err, "tls handshake failed");
+        }
+    }
+}
+
+/// Forward a validation handshake to the sidecar, then splice the two sockets together.
+///
+/// The sidecar answers the challenge and closes; `copy_bidirectional` carries only the remaining
+/// handshake bytes and the sidecar's answer. The worker never interprets them, which is what makes
+/// the challenge key never leave the process that owns it.
+#[cfg(unix)]
+async fn relay_challenge(
+    relay: &std::path::Path,
+    client: &mut Accepted,
+    hello: &[u8],
+    peer: Option<SocketAddr>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut sidecar = tokio::net::UnixStream::connect(relay).await?;
+    sidecar.write_all(hello).await?;
+    sidecar.flush().await?;
+    tracing::debug!(peer = ?peer, "relaying an ACME TLS-ALPN-01 challenge handshake");
+    tokio::io::copy_bidirectional(client, &mut sidecar).await?;
+    Ok(())
+}
+
+/// A transport that records every byte it hands out, up to a cap.
+///
+/// Used only for the ClientHello read: the handshake future reads the record through this wrapper,
+/// and the recorded prefix is what a relay needs to reproduce the exchange in another process.
+#[cfg(unix)]
+struct RecordingStream<S> {
+    inner: S,
+    recorded: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl<S> RecordingStream<S> {
+    fn new(inner: S) -> Self {
+        RecordingStream {
+            inner,
+            recorded: Vec::new(),
+        }
+    }
+
+    fn recorded(&self) -> Vec<u8> {
+        self.recorded.clone()
+    }
+
+    fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+#[cfg(unix)]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RecordingStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let filled = buf.filled().len();
+        let state = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &state {
+            let just_read = &buf.filled()[filled..];
+            let room = MAX_CLIENT_HELLO_BYTES.saturating_sub(self.recorded.len());
+            self.recorded
+                .extend_from_slice(&just_read[..just_read.len().min(room)]);
+        }
+        state
+    }
+}
+
+#[cfg(unix)]
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for RecordingStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 }
 

@@ -268,7 +268,14 @@ impl EmbeddedPreforkConfig {
                 "{what}.processes is 0, so no request could ever be served; write at least 1"
             ));
         }
-        let as_language = self.as_language();
+        let mut as_language = self.as_language();
+        // A prefork backend may name `services` — its application reaches the call plane over
+        // `[rpc]` from a worker, where the listeners and stores live in the sidecar process. The
+        // shared `EmbeddedLanguageConfig::validate` refuses a non-empty list because an
+        // `embedded_language` backend has no such path, so it is cleared for that call and the
+        // names are judged against the whole configuration by `validate_services` in
+        // `validate_backend`, the single place a grant is checked.
+        as_language.services.clear();
         as_language.validate(backend)?;
         Ok(())
     }
@@ -855,11 +862,14 @@ request_timeout = "30s"
 
     #[test]
     fn prefork_reuses_the_embedded_validation_for_everything_else() {
-        // The shared rules still apply: no services, no zero timeout, module-owned config.
-        assert!(prefork("services = [\"kv\"]").validate("app").is_err());
+        // The shared rules still apply: no zero timeout, module-owned config.
         assert!(prefork("config = \"opcache.enable=1\"")
             .validate("app")
             .is_ok());
+        // `services` is the one exception: a prefork application reaches the call plane over `[rpc]`
+        // from its worker, so the names are judged by `validate_services` in `validate_backend`
+        // instead of being refused outright here.
+        assert!(prefork("services = [\"kv\"]").validate("app").is_ok());
         assert!(prefork("ini = \"opcache.enable=1\"")
             .validate("app")
             .is_ok());

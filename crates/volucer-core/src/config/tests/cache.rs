@@ -1355,3 +1355,92 @@ on_roll = "purge"
         "Serde's message lists the variants it does have, which is what an operator needs: {message}"
     );
 }
+
+#[test]
+fn the_cache_scope_knob_defaults_to_worker_and_refuses_shared_until_measured() {
+    // Outside prefork the key has nothing to decide, so it is refused rather than ignored.
+    let single = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+scope = "worker"
+"#;
+    let error = refuse(single);
+    assert!(
+        error.contains("server.cache.scope") && error.contains("embedded_prefork"),
+        "the refusal names the key and the deployment it needs: {error}"
+    );
+
+    // Under prefork `"worker"` is the implemented default and validates.
+    let prefork = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "embedded_prefork"
+module = "m.so"
+processes = 2
+request_timeout = "30s"
+
+[server.cache]
+enabled = true
+scope = "worker"
+"#;
+    let config = Config::from_toml(prefork).expect("parses");
+    config
+        .validate()
+        .expect("worker scope validates under prefork");
+
+    // `"shared"` is reserved and refused with the reason named.
+    let shared_error = refuse(&prefork.replace("scope = \"worker\"", "scope = \"shared\""));
+    assert!(
+        shared_error.contains("reserved") && shared_error.contains("not implemented"),
+        "the refusal says the mode is reserved: {shared_error}"
+    );
+
+    // Absent is `worker`, so a prefork deployment that never wrote the key validates the same way.
+    let config = Config::from_toml(&prefork.replace("scope = \"worker\"\n", "")).expect("parses");
+    config.validate().expect("absent scope is worker");
+}
+
+#[test]
+fn each_prefork_worker_gets_its_own_disk_cache_directory() {
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+driver = "disk"
+path = "var/cache"
+max_bytes = "1GiB"
+"#,
+    )
+    .expect("parses");
+    config.validate().expect("valid");
+    let cache = SiteCache::from_config(&config).expect("resolves");
+
+    let mut first = cache.pools().clone();
+    let mut second = cache.pools().clone();
+    first.assign_worker_directories(0);
+    second.assign_worker_directories(1);
+
+    let first_path = first.get("default").expect("default").path.clone();
+    let second_path = second.get("default").expect("default").path.clone();
+    assert_eq!(
+        first_path.as_deref(),
+        Some(std::path::Path::new("var/cache/worker-0")),
+        "worker 0 gets its own subdirectory"
+    );
+    assert_eq!(
+        second_path.as_deref(),
+        Some(std::path::Path::new("var/cache/worker-1"))
+    );
+    assert_ne!(
+        first_path, second_path,
+        "two workers must not take the same exclusive disk lock"
+    );
+}

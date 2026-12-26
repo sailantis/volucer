@@ -41,6 +41,7 @@ mod websocket;
 #[cfg(test)]
 mod tests;
 
+pub use build::PreforkRole;
 pub use call_plane::RpcParams;
 pub use capabilities::{answers_asynchronously, answers_asynchronously_kind, is_upstream_kind};
 pub use jobs::JobsPlane;

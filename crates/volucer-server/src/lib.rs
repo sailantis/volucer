@@ -35,6 +35,7 @@ pub use calls::{
 pub use dispatch::Dispatcher;
 pub use dispatch::ManagedPool;
 pub use dispatch::PoolDirectory;
+pub use dispatch::PreforkRole;
 // For `serve` to declare a deployment's `[metrics.collect]` names in the process registry before the
 // listener exists, and for the pool tests to call the same function rather than copy it.
 pub use dispatch::describe_collected;

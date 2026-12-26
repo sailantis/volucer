@@ -1143,8 +1143,8 @@ fn a_pem_blob_splits_at_the_key_not_at_the_second_block() {
                           -----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----\n";
     let (cert, key) = split_pem_pair(chain_then_key.as_bytes());
 
-    let cert = String::from_utf8_lossy(cert);
-    let key = String::from_utf8_lossy(key);
+    let cert = String::from_utf8_lossy(&cert);
+    let key = String::from_utf8_lossy(&key);
     assert!(
         cert.contains("leaf") && cert.contains("intermediate"),
         "the certificate half must be the whole chain, intermediates included: {cert}"
@@ -1173,12 +1173,12 @@ fn a_pem_blob_splits_at_the_key_not_at_the_second_block() {
             format!("-----BEGIN CERTIFICATE-----\nonly\n-----END CERTIFICATE-----\n{marker}\nk\n");
         let (cert, key) = split_pem_pair(blob.as_bytes());
         assert_eq!(
-            String::from_utf8_lossy(cert).trim_end(),
+            String::from_utf8_lossy(&cert).trim_end(),
             "-----BEGIN CERTIFICATE-----\nonly\n-----END CERTIFICATE-----",
             "one certificate must be the whole chain half ({marker})"
         );
         assert!(
-            String::from_utf8_lossy(key).starts_with(marker),
+            String::from_utf8_lossy(&key).starts_with(marker),
             "the key half must begin at {marker}"
         );
     }
@@ -1190,6 +1190,33 @@ fn a_pem_blob_splits_at_the_key_not_at_the_second_block() {
     assert!(
         key.is_empty(),
         "a blob with no key must give an empty key half, not a truncated chain"
+    );
+
+    // **Key first**, which is the order `rustls-acme` really stores: `AcmeState::order` concatenates
+    // `key_pair.serialize_pem()` *then* the certificate chain. Splitting at the first key marker
+    // returned an empty certificate half for every real cache file, which no existing test caught
+    // because every fixture had the chain first.
+    let key_then_chain = "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----\n\
+                          -----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----\n\
+                          -----BEGIN CERTIFICATE-----\nintermediate\n-----END CERTIFICATE-----\n";
+    let (cert, key) = split_pem_pair(key_then_chain.as_bytes());
+    let cert = String::from_utf8_lossy(&cert);
+    let key = String::from_utf8_lossy(&key);
+    assert!(
+        cert.contains("leaf") && cert.contains("intermediate"),
+        "the chain must be the whole certificate half in key-first order: {cert}"
+    );
+    assert!(
+        !cert.contains("PRIVATE KEY"),
+        "the certificate half must not carry the key: {cert}"
+    );
+    assert!(
+        key.starts_with("-----BEGIN PRIVATE KEY-----") && key.contains("key"),
+        "the key half must be the private key block: {key}"
+    );
+    assert!(
+        !key.contains("CERTIFICATE"),
+        "the key half must not carry a certificate: {key}"
     );
 }
 /// **A completed sweep renders as replaced slots, not as "nothing replaced".**

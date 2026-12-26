@@ -103,6 +103,13 @@ pub struct ReloadHandles {
     /// and a reload that emptied the cache would be a stampede nobody asked for. `[server.cache.pools]` is
     /// restart-only, which is what this split expresses.
     pub cache: Option<(volucer_core::cache::SiteCache, Arc<volucer_cache::Pools>)>,
+    /// The unix socket a TLS listener relays an `acme-tls/1` validation handshake to.
+    ///
+    /// Only set in a forked prefork worker, where the ACME state that holds the challenge key lives
+    /// in the sidecar rather than in this process. A listener with `None` answers a challenge from
+    /// its own resolver as it always has, so the single-process path is untouched.
+    #[cfg(unix)]
+    pub acme_relay: Option<Arc<std::path::PathBuf>>,
 }
 
 impl ReloadHandles {
@@ -120,6 +127,8 @@ impl ReloadHandles {
             error_pages: std::collections::BTreeMap::new(),
             sendfile: None,
             cache: None,
+            #[cfg(unix)]
+            acme_relay: None,
         }
     }
 
@@ -240,6 +249,17 @@ impl ReloadHandles {
     #[must_use]
     pub fn with_tls(mut self, resolver: Arc<crate::tls::SniResolver>) -> Self {
         self.tls = Some(resolver);
+        self
+    }
+
+    /// Relay `acme-tls/1` validation handshakes to a challenge listener on this unix socket.
+    ///
+    /// Only meaningful with TLS, and only used by a forked prefork worker whose ACME state lives in
+    /// the sidecar. Every other handshake is served exactly as before.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_acme_relay(mut self, path: std::path::PathBuf) -> Self {
+        self.acme_relay = Some(Arc::new(path));
         self
     }
 }

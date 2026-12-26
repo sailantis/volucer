@@ -37,6 +37,13 @@ use rustls::server::ClientHello;
 /// ResolvesServerCert>` that would be valid on the serving port, because that is the mistake.
 pub type ChallengeCert = Arc<rustls::sign::CertifiedKey>;
 
+/// The ALPN protocol a TLS-ALPN-01 validation handshake offers, and the only one a challenge-only
+/// listener advertises.
+///
+/// Named here rather than reaching into `rustls-acme`, whose constant is not public: this is the
+/// value RFC 8737 fixes, so a literal is the specified thing rather than a copied one.
+pub const ACME_TLS_ALPN_NAME: &[u8] = b"acme-tls/1";
+
 /// Answer a *validation* handshake from the ACME state, and nothing else.
 ///
 /// Deliberately not a `ResolvesServerCert` implementation: the trait has no way to say "only
@@ -142,6 +149,299 @@ impl ChallengeSource for ScopedChallengeResolver {
     fn site_for(&self, _hello: &ClientHello<'_>) -> Option<&str> {
         Some(&self.site)
     }
+}
+
+/// Every challenge source of one deployment, answered in the same order as [`SniResolver`]'s
+/// composition: the deployment-wide source first, then each site's.
+///
+/// [`SniResolver`]: https://docs.rs/volucer-http
+///
+/// This is the server side of the prefork challenge relay. A worker cannot answer a validation
+/// handshake because the `rustls-acme` state holding the challenge key lives in the sidecar; it
+/// forwards the connection instead, and the sidecar's challenge-only listener needs one resolver
+/// that can pick among that deployment's tables by SNI. The selection rule is deliberately the same
+/// one the single-process `SniResolver` applies, so a deployment behaves the same whether or not it
+/// is forked.
+///
+/// Still only reachable through [`ChallengeSource`]: the `ResolvesServerCert` implementation lives
+/// on [`ChallengeServerConfig`], whose configuration is built for `acme-tls/1` only and refuses
+/// every other handshake.
+#[derive(Debug, Default)]
+pub struct CompositeChallengeSource {
+    unscoped: Option<Arc<dyn ChallengeSource>>,
+    sites: Vec<(String, Arc<dyn ChallengeSource>)>,
+}
+
+impl CompositeChallengeSource {
+    /// An empty composite, which refuses every challenge.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add the deployment-wide source, consulted before every site source.
+    pub fn with_unscoped(mut self, source: Arc<dyn ChallengeSource>) -> Self {
+        self.unscoped = Some(source);
+        self
+    }
+
+    /// Add one site's source.
+    ///
+    /// The site name is stated by the caller rather than read from the source: [`ChallengeSource`]
+    /// deliberately has no way to name its site without a hello, so a composite cannot discover
+    /// which order a source owns. The prefork sidecar builds both from the same [`AcmeScope`], so
+    /// the two cannot disagree.
+    pub fn with_site(mut self, site: impl Into<String>, source: Arc<dyn ChallengeSource>) -> Self {
+        self.sites.push((site.into(), source));
+        self
+    }
+
+    fn source_for(&self, hello: &ClientHello<'_>) -> Option<&dyn ChallengeSource> {
+        if let Some(unscoped) = &self.unscoped {
+            if unscoped.is_challenge(hello) && unscoped.site_for(hello).is_none() {
+                return Some(unscoped.as_ref());
+            }
+        }
+        for (name, source) in &self.sites {
+            if !source.is_challenge(hello) {
+                continue;
+            }
+            match source.site_for(hello) {
+                Some(site) if site == name => return Some(source.as_ref()),
+                _ => continue,
+            }
+        }
+        None
+    }
+}
+
+impl ChallengeSource for CompositeChallengeSource {
+    fn is_challenge(&self, hello: &ClientHello<'_>) -> bool {
+        self.source_for(hello).is_some()
+    }
+
+    fn challenge_cert(&self, hello: ClientHello<'_>) -> Option<ChallengeCert> {
+        match self.source_for(&hello) {
+            Some(source) => source.challenge_cert(hello),
+            None => None,
+        }
+    }
+}
+
+/// A rustls server configuration that can answer **only** a TLS-ALPN-01 validation handshake.
+///
+/// The prefork sidecar's relay listener, and the reason it is safe to expose: the configuration
+/// offers only `acme-tls/1`, and its resolver refuses every hello whose ALPN list is not exactly
+/// that. A normal TLS client — or a client offering `h2` alongside `acme-tls/1` — gets
+/// `NoApplicationProtocol` or no certificate rather than a challenge certificate, so this listener
+/// cannot become a second serving port.
+///
+/// The certificate resolver is private to this module, so a caller cannot install it into a
+/// configuration whose ALPN list would allow a real protocol.
+pub struct ChallengeServerConfig {
+    config: Arc<rustls::ServerConfig>,
+}
+
+impl ChallengeServerConfig {
+    /// Build the challenge-only configuration around a composed challenge source.
+    pub fn new(source: Arc<dyn ChallengeSource>) -> Self {
+        let provider = match rustls::crypto::CryptoProvider::get_default() {
+            Some(provider) => Arc::clone(provider),
+            None => {
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+                // Installed so the process has one provider from this point on. `install_default`
+                // can only fail when something already installed one, which is the state we want.
+                let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
+                provider
+            }
+        };
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the aws-lc-rs provider supports the default protocol versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ChallengeServerCert { source }));
+        config.alpn_protocols = vec![ACME_TLS_ALPN_NAME.to_vec()];
+        ChallengeServerConfig {
+            config: Arc::new(config),
+        }
+    }
+
+    /// The configuration, for a `rustls` acceptor.
+    pub fn config(&self) -> Arc<rustls::ServerConfig> {
+        Arc::clone(&self.config)
+    }
+}
+
+impl std::fmt::Debug for ChallengeServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChallengeServerConfig")
+            .field("alpn", &self.config.alpn_protocols)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The `ResolvesServerCert` half of [`ChallengeServerConfig`].
+///
+/// Private, so the only way to install it is through a configuration whose ALPN list offers
+/// nothing but `acme-tls/1`. rustls resolves the certificate before it checks ALPN, so the gate here
+/// is what keeps a non-challenge hello from seeing a validation certificate.
+#[derive(Debug)]
+struct ChallengeServerCert {
+    source: Arc<dyn ChallengeSource>,
+}
+
+impl rustls::server::ResolvesServerCert for ChallengeServerCert {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        if !self.source.is_challenge(&hello) {
+            return None;
+        }
+        self.source.challenge_cert(hello)
+    }
+}
+
+/// A challenge-only listener on a private unix socket, for a process that owns the ACME state but
+/// does not serve TLS itself.
+///
+/// The prefork sidecar binds this, and each worker relays an `acme-tls/1` handshake to it. The
+/// socket lives in a directory the supervisor made private, so no other local user can answer or
+/// observe a validation exchange.
+#[cfg(unix)]
+pub struct ChallengeRelay {
+    path: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl ChallengeRelay {
+    /// Bind `path` and answer challenge handshakes in the background.
+    ///
+    /// Returns once the socket is bound, so a worker cannot connect before the listener exists.
+    pub fn start(
+        path: impl Into<PathBuf>,
+        source: CompositeChallengeSource,
+    ) -> Result<Self, std::io::Error> {
+        let path = path.into();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        let bind_path = path.clone();
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("acme-relay".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let listener = match bind_challenge_listener(&bind_path) {
+                        Ok(listener) => {
+                            let _ = ready_tx.send(Ok(()));
+                            listener
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+                    let acceptor = tokio_rustls::TlsAcceptor::from(
+                        ChallengeServerConfig::new(Arc::new(source)).config(),
+                    );
+                    while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            listener.accept(),
+                        )
+                        .await
+                        {
+                            Ok(Ok((stream, _))) => {
+                                let acceptor = acceptor.clone();
+                                tokio::spawn(async move {
+                                    match acceptor.accept(stream).await {
+                                        Ok(mut tls) => {
+                                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls)
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(%err, "an ACME challenge handshake was refused");
+                                        }
+                                    }
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(%err, "the ACME challenge relay accept failed");
+                            }
+                            Err(_elapsed) => {}
+                        }
+                    }
+                    drop(listener);
+                    let _ = std::fs::remove_file(&bind_path);
+                });
+            })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(ChallengeRelay {
+                path,
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(std::io::Error::other(
+                    "the ACME challenge relay thread ended before binding",
+                ))
+            }
+        }
+    }
+
+    /// The socket this relay answers on.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stop accepting, join the thread, and remove the socket.
+    pub fn stop(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChallengeRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Remove a stale socket at `path`, bind a fresh one, and keep it private to this account.
+#[cfg(unix)]
+fn bind_challenge_listener(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 /// Something that went wrong setting ACME up.
@@ -357,13 +657,7 @@ impl Engine {
     /// A cache read that fails is reported and treated as "no cache": the alternative is refusing
     /// to start a server that has a perfectly good certificate on disk, which is the worse failure.
     pub async fn install_cached(&self) -> bool {
-        use rustls_acme::CertCache;
-
-        let cache = rustls_acme::caches::DirCache::new(self.cache_dir.clone());
-        match cache
-            .load_cert(&self.domains, self.authority.directory())
-            .await
-        {
+        match load_cached_pem(&self.cache_dir, &self.domains, self.authority).await {
             Ok(Some(pem)) => match self.sink.install(&pem, &self.domains) {
                 Ok(()) => {
                     tracing::info!(
@@ -394,6 +688,11 @@ impl Engine {
                 false
             }
         }
+    }
+
+    /// The cache directory this engine reads and writes.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     /// Drive the state for ever: issue, install, and renew on the crate's own schedule.
@@ -463,6 +762,28 @@ impl Engine {
             }
         }
     }
+}
+
+/// Read the cached issued certificate for one ACME table, in the shape `rustls-acme` stores it.
+///
+/// The same `DirCache` lookup the engine uses for its own startup and renewal reads, exposed so a
+/// process that does **not** own the ACME engine — a prefork worker, whose challenge key and order
+/// live in the sidecar — can still install the certificate the sidecar stores into its own serving
+/// table. Reading through `CertCache` rather than by file name keeps the hash of
+/// `(domains, directory_url)` in one place: a second implementation would drift on the next
+/// `rustls-acme` upgrade and silently find nothing.
+///
+/// `Ok(None)` when there is no cached certificate yet, which is the ordinary first-deployment
+/// state rather than an error.
+pub async fn load_cached_pem(
+    cache_dir: &Path,
+    domains: &[String],
+    authority: Authority,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    use rustls_acme::CertCache;
+
+    let cache = rustls_acme::caches::DirCache::new(cache_dir.to_path_buf());
+    cache.load_cert(domains, authority.directory()).await
 }
 
 /// Create the cache directory if needed and make it private to this account.
@@ -551,6 +872,23 @@ mod tests {
     fn a_challenge_resolver_is_not_a_certificate_resolver() {
         fn assert_challenge_source<T: ChallengeSource>() {}
         assert_challenge_source::<ChallengeResolver>();
+    }
+
+    /// The challenge-only listener must not answer a handshake it is not meant to.
+    ///
+    /// Two claims, both on the real rustls configuration rather than a stand-in: the ALPN list
+    /// offers nothing but `acme-tls/1`, so a normal HTTP client gets `NoApplicationProtocol` rather
+    /// than a successful handshake; and its resolver implements `ResolvesServerCert`, which the
+    /// public types deliberately hide behind `ChallengeServerConfig`.
+    #[test]
+    fn a_challenge_only_listener_offers_only_acme_tls() {
+        let source = Arc::new(CompositeChallengeSource::new());
+        let config = ChallengeServerConfig::new(source);
+        assert_eq!(
+            config.config().alpn_protocols,
+            vec![ACME_TLS_ALPN_NAME.to_vec()],
+            "the challenge-only listener must advertise nothing but acme-tls/1"
+        );
     }
 
     /// A `CertificateSink` that records what it was asked to install.

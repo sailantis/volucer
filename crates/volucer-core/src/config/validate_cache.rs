@@ -22,6 +22,9 @@ impl Config {
     /// stores cannot disagree.
     pub(super) fn validate_cache(&self) -> Result<()> {
         let cache = &self.server.cache;
+        if cache.scope.is_some() {
+            self.validate_cache_scope()?;
+        }
         if !cache.enabled {
             // A table that is switched off still has to be *readable* as the deployment's intentions,
             // but nothing in it can hurt: nothing is allocated and nothing is stored. Reporting a
@@ -104,6 +107,30 @@ impl Config {
         SiteCache::from_config(self).map_err(Error::Config)?;
 
         Ok(())
+    }
+
+    /// The scope rules: a reserved `"shared"` is refused under prefork, and the key itself is
+    /// refused outside a multi-process deployment where it would have nothing to decide.
+    fn validate_cache_scope(&self) -> Result<()> {
+        let cache = &self.server.cache;
+        let prefork = self
+            .backends
+            .values()
+            .any(|backend| matches!(backend, BackendConfig::EmbeddedPrefork(_)));
+        match (cache.scope(), prefork) {
+            (CacheScope::Worker, true) => Ok(()),
+            (CacheScope::Shared, true) => Err(Error::Config(
+                "server.cache.scope = \"shared\" is reserved and not implemented yet: \
+                 embedded_prefork workers currently own one cache each. Leave it as \"worker\" (the \
+                 default) until the shared cache has been measured against the per-worker one"
+                    .to_string(),
+            )),
+            (_, false) => Err(Error::Config(
+                "server.cache.scope is only meaningful beside an embedded_prefork backend, where \
+                 there is more than one process to share or not share a cache with; remove the key"
+                    .to_string(),
+            )),
+        }
     }
 
     /// The shared-epoch rules: what it needs, and why a zero refresh would defeat the point.

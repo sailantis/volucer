@@ -390,6 +390,13 @@ Volucer uses the `tls-alpn-01` challenge. The `http-01` challenge requires servi
 with a dot. TLS-ALPN-01 uses the TLS handshake on the port the site already serves and
 does not require port 80 or a dotfile policy change.
 
+Under `embedded_prefork` the challenge is answered by the same ACME engine, but that engine runs in
+the sidecar process rather than in a worker. The sidecar listens on a private unix socket for
+challenge handshakes, and a worker that sees a handshake offering exactly `acme-tls/1` forwards the
+connection to it. Every other handshake stays in the worker, so the listening port, the certificates
+and the configuration are unchanged; the only difference is which process holds the in-flight
+challenge key.
+
 The TLS port must be publicly reachable, and each name must resolve to this machine.
 Volucer does not support DNS-01 validation, which is commonly used for hosts behind NAT
 and requires DNS API credentials on the server.

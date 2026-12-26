@@ -88,6 +88,100 @@ pub(crate) fn acme_authority(
     }
 }
 
+/// Whether any ACME table in this configuration issues certificates.
+///
+/// The single question the prefork layout needs before it decides whether a sidecar and a
+/// challenge relay exist: a disabled `[server.acme]` stages defaults only and orders nothing, so it
+/// must not fork a sidecar for an engine that does not exist.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn acme_issues(config: &Config) -> bool {
+    config.server.acme.as_ref().is_some_and(|acme| acme.enabled)
+        || config
+            .sites
+            .values()
+            .any(|site| site.acme.as_ref().is_some_and(|acme| acme.issues()))
+}
+
+/// One ACME table: the deployment's, or a site's.
+///
+/// Collected before any engine is built, because the engines and the resolver that carries their
+/// challenge sources are mutually dependent: every engine needs the cell the composed resolver will
+/// be installed into, and the composed resolver needs every engine's challenge source. Gathering the
+/// scopes first is what breaks that cycle without a lock on any path that matters.
+///
+/// Resolved once here and shared by `serve`, the prefork sidecar, and each prefork worker, so the
+/// cache directory, names, authority and contact of a scope cannot differ between the process that
+/// owns the ACME engine and the processes that serve the certificate.
+#[derive(Debug, Clone)]
+pub(crate) struct AcmeScope {
+    /// How this table is named in logs — `server.acme`, or the site name.
+    pub(crate) label: String,
+    /// The names to issue for, already resolved.
+    pub(crate) domains: Vec<String>,
+    /// Which authority.
+    pub(crate) authority: volucer_core::config::Authority,
+    /// The cache directory, already absolute.
+    pub(crate) cache: PathBuf,
+    /// `Some(site)` when this is a site's own table. The site name is what scopes its challenge
+    /// source, since a validation handshake carries only an SNI name.
+    pub(crate) site: Option<String>,
+    /// The contact list this scope registers, already resolved against the deployment's.
+    ///
+    /// Empty is allowed and reported: a CA with no contact has no way to warn that this account's
+    /// renewals are failing, which is the failure this feature is most prone to. What it is *not* is
+    /// invisible — it is also what the account file is named after, so two scopes that share it
+    /// share an account and two that differ do not.
+    pub(crate) contact: Vec<String>,
+    /// Whether the deployment's contact list is empty, for the one warning worth emitting.
+    pub(crate) contact_missing: bool,
+}
+
+/// Every ACME table that issues certificates, in the order engines are built.
+///
+/// One entry per table rather than one for the deployment with several domain sets, because each
+/// table has its **own order and its own account** — and because `rustls-acme` keeps one challenge
+/// at a time per state, so one state for two orders would have the second challenge overwrite the
+/// first. A table that is turned off, or a site table beside a certificate the site names itself,
+/// orders nothing and is skipped: building an engine anyway would start an order nobody asked for,
+/// against a per-week rate limit.
+pub(crate) fn acme_scopes(config: &Config, config_dir: &Path) -> Vec<AcmeScope> {
+    let mut scopes = Vec::new();
+    if let Some(acme) = &config.server.acme {
+        if acme.enabled {
+            let contact_missing = acme.contact.is_empty();
+            scopes.push(AcmeScope {
+                label: "server.acme".to_string(),
+                domains: acme.domains.clone(),
+                authority: acme.authority,
+                cache: acme_cache(config_dir, &acme.cache),
+                site: None,
+                contact: acme.contact.clone(),
+                contact_missing,
+            });
+        }
+    }
+    for (name, site) in &config.sites {
+        let Some(site_acme) = &site.acme else {
+            continue;
+        };
+        if !site_acme.issues() {
+            continue;
+        }
+        let (names, _dropped) = site_acme.resolve_domains(&site.hosts);
+        let contact = site_acme.resolved_contact(&config.server.acme).to_vec();
+        scopes.push(AcmeScope {
+            label: name.clone(),
+            domains: names,
+            authority: site_acme.resolved_authority(&config.server.acme),
+            cache: acme_cache(config_dir, &site_acme.resolved_cache(&config.server.acme)),
+            site: Some(name.clone()),
+            contact_missing: contact.is_empty(),
+            contact,
+        });
+    }
+    scopes
+}
+
 /// Absolute certificate and key for the server's own TLS settings.
 ///
 /// `None` when the pair is stated only partly, which `Config::validate` refuses, or when it is left
@@ -194,31 +288,67 @@ pub(crate) fn certificate_lifetime(path: &Path) -> Option<CertificateLifetime> {
 
 /// Split one PEM blob into its certificate chain and its private key.
 ///
-/// By PEM *label* rather than by position, because that is what the two actually are and a chain is
-/// not a fixed length: the blob is the chain (leaf, then any intermediates) followed by the key, so
-/// a reader that took "the second block" would hand an intermediate over as the key.
+/// By PEM *label* rather than by position, and independent of which block comes first. A chain is
+/// not a fixed length, and the two orderings are both real: an operator's bundle usually puts the
+/// chain first, while `rustls-acme` writes the key first (`key_pair.serialize_pem()` followed by
+/// the certificate chain). Splitting at the first key marker therefore dropped the entire
+/// certificate half of every certificate the cache stores.
 ///
+/// Blocks are collected whole, so a chain keeps every intermediate and the key keeps its block.
 /// A blob with no key yields an empty key half rather than a guess: it cannot be installed either
 /// way, and the loader names the reason (`KeyError::Empty`) instead of a parser failing on an
 /// intermediate.
-pub(crate) fn split_pem_pair(pem: &[u8]) -> (&[u8], &[u8]) {
-    const KEY_MARKERS: [&str; 4] = [
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
-    ];
+pub(crate) fn split_pem_pair(pem: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut cert = Vec::new();
+    let mut key = Vec::new();
+    let mut cursor = 0;
 
-    match KEY_MARKERS
-        .iter()
-        .filter_map(|marker| find_bytes(pem, marker.as_bytes()))
-        .min()
-    {
-        Some(at) => (&pem[..at], &pem[at..]),
-        // No key marker: the whole blob is the chain, and the key half is empty so the loader
-        // reports a missing key rather than the chain being silently truncated.
-        None => (pem, &[]),
+    while let Some(relative) = find_bytes(&pem[cursor..], b"-----BEGIN ") {
+        let begin = cursor + relative;
+        let label_start = begin + b"-----BEGIN ".len();
+        let Some(label_end) = find_bytes(&pem[label_start..], b"-----").map(|at| label_start + at)
+        else {
+            break;
+        };
+        let label = &pem[label_start..label_end];
+        let mut end_marker = b"-----END ".to_vec();
+        end_marker.extend_from_slice(label);
+        end_marker.extend_from_slice(b"-----");
+        let block_end = match find_bytes(&pem[label_end..], &end_marker) {
+            Some(at) => {
+                let mut after = label_end + at + end_marker.len();
+                if pem.get(after) == Some(&b'\r') {
+                    after += 1;
+                }
+                if pem.get(after) == Some(&b'\n') {
+                    after += 1;
+                }
+                after
+            }
+            // A truncated block is handed to the loader whole rather than silently dropped; the
+            // error then names the half that is malformed instead of the half being empty.
+            None => pem.len(),
+        };
+        let block = &pem[begin..block_end];
+        match label {
+            b"CERTIFICATE" => cert.extend_from_slice(block),
+            b"PRIVATE KEY" | b"RSA PRIVATE KEY" | b"EC PRIVATE KEY" | b"ENCRYPTED PRIVATE KEY" => {
+                key.extend_from_slice(block)
+            }
+            _ => {}
+        }
+        cursor = block_end.max(begin + 1);
+        if cursor >= pem.len() {
+            break;
+        }
     }
+
+    // No PEM block at all: the whole input is the chain, and the key half is empty so the loader
+    // reports a missing key rather than the input being silently truncated.
+    if cert.is_empty() && key.is_empty() {
+        return (pem.to_vec(), Vec::new());
+    }
+    (cert, key)
 }
 
 /// The offset of `needle` in `haystack`, or `None`.

@@ -642,6 +642,7 @@ change without touching routing.
 |---|---|---|---|
 | `enabled` | bool | **required** | Whether this deployment caches at all. |
 | `driver` | string | `"memory"` | Where entries live: `memory` (this process's heap) or `disk` (one file per variant). |
+| `scope` | string | `"worker"` | Which lifetime the pools have: `worker` (per worker under `embedded_prefork`) or `shared` (one pool for the deployment — reserved and refused until measured). Only meaningful beside an `embedded_prefork` backend; refused elsewhere. |
 | `path` | path | *(required for `disk`)* | The directory a `disk` pool stores its files in, relative to the configuration file. A named pool with no `path` gets `<base>/<pool name>`. Refused beside `driver = "memory"`. |
 | `max_bytes` | size | `"256MiB"` | The bound on held bytes: disk file bytes for a `disk` pool, body plus a metadata estimate for a `memory` pool. |
 | `max_object_bytes` | size | `"2MiB"` | The largest single response stored; a larger one is streamed and never committed. |
@@ -1462,8 +1463,11 @@ opcache.jit_buffer_size=64M
 """
 ```
 
-**Cache is per worker and memory-only.** Each worker has its own memory cache; disk pools and a
-shared epoch are refused at startup, because there is no multi-process-safe disk lock yet.
+**Cache is per worker.** Each worker has its own cache. A `driver = "disk"` pool gives each worker
+its own `worker-<index>` subdirectory under `path` (so the exclusive directory lock is
+uncontended), and a shared cache epoch is dialled per worker after the fork. `[server.cache]
+scope` selects between per-worker (`"worker"`, the default) and one deployment-wide cache
+(`"shared"`, reserved and refused until measured); outside prefork the key is refused.
 
 ### `kind = "attach"`
 
