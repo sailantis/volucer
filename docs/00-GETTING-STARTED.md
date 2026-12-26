@@ -128,6 +128,61 @@ Download the archive for your platform from the
 [releases page](https://github.com/sailantis/volucer/releases), verify it using the
 adjacent `.sha256` file, and put the binary on your `PATH`.
 
+### From the package repository
+
+Volucer, its PHP plugin (NTS and ZTS) and the matching PHP stack are published for Ubuntu,
+Debian, Fedora, openSUSE, SLES 16 and EL 9, on amd64 and arm64, at
+`https://repo.sailantis.dev/<repository>/`. The metadata is signed; pick the directory for
+your distribution:
+
+| Distribution | Repository directory |
+| --- | --- |
+| Ubuntu 22.04 / 24.04 / 26.04 | `Ubuntu_22.04`, `Ubuntu_24.04`, `Ubuntu_26.04` |
+| Debian 12 / 13 | `Debian_12`, `Debian_13` |
+| Fedora 43 / 44 | `Fedora_43`, `Fedora_44` |
+| openSUSE Leap 16.0 / 16.1, Tumbleweed | `openSUSE_Leap_16.0`, `openSUSE_Leap_16.1`, `openSUSE_Tumbleweed` |
+| SLES 16.0 / 16.1 | `SLE_16.0`, `SLE_16.1` |
+| AlmaLinux / Rocky 9 | `EL_9` |
+
+APT (Ubuntu, Debian; `Ubuntu_24.04` shown):
+
+```sh
+sudo install -d -m 755 /etc/apt/keyrings
+sudo curl -fsSL https://repo.sailantis.dev/Ubuntu_24.04/Release.key -o /etc/apt/keyrings/volucer.asc
+echo "deb [signed-by=/etc/apt/keyrings/volucer.asc] https://repo.sailantis.dev/Ubuntu_24.04/ ./" \
+  | sudo tee /etc/apt/sources.list.d/volucer.list
+sudo apt update
+sudo apt install volucer
+```
+
+DNF (Fedora, EL; `Fedora_44` shown):
+
+```sh
+sudo curl -fsSL https://repo.sailantis.dev/Fedora_44/repodata/repomd.xml.key -o /etc/pki/rpm-gpg/RPM-GPG-KEY-volucer
+sudo tee /etc/yum.repos.d/volucer.repo <<'EOF'
+[volucer]
+name=Volucer
+baseurl=https://repo.sailantis.dev/Fedora_44/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-volucer
+EOF
+sudo dnf install volucer
+```
+
+zypper (openSUSE, SLES; `openSUSE_Tumbleweed` shown):
+
+```sh
+sudo rpm --import https://repo.sailantis.dev/openSUSE_Tumbleweed/repodata/repomd.xml.key
+sudo zypper addrepo -G https://repo.sailantis.dev/openSUSE_Tumbleweed/ volucer
+sudo zypper refresh
+sudo zypper install volucer
+```
+
+Alpine Linux: use the container image (`ghcr.io/sailantis/volucer:latest`) or a binary
+archive; there are no APK packages yet.
+
 ## Check your setup
 
 Run `volucer check` before starting the server:
