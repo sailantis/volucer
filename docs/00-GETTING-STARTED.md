@@ -183,6 +183,12 @@ sudo zypper install volucer
 Alpine Linux: use the container image (`ghcr.io/sailantis/volucer:latest`) or a binary
 archive; there are no APK packages yet.
 
+The repository directory names the distribution release, so after a release upgrade (for
+example Ubuntu 24.04 to 26.04) update the URL in the repository configuration to the new
+release's directory. APT and DNF cannot substitute the release automatically: Ubuntu's
+`do-release-upgrade` also disables third-party sources, and Debian leaves the file pointing at
+the old release, which would keep installing its packages.
+
 ## Check your setup
 
 Run `volucer check` before starting the server:
