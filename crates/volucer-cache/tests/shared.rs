@@ -217,6 +217,68 @@ fn a_too_large_object_is_refused_without_evicting_anything() {
 }
 
 #[test]
+fn a_decoded_entry_served_from_the_worker_memo_follows_replacement_and_a_soft_purge() {
+    let (_plan, _region, first, second) = region_with_two_stores();
+    let variant = key("/shared/memo");
+    let mut original = entry(100, Duration::from_secs(60));
+    original.metadata.stale_while_revalidate = Some(Duration::from_secs(30));
+    original.metadata.stale_if_error = Some(Duration::from_secs(30));
+    first
+        .insert(&variant, original, Instant::now())
+        .expect("insert");
+
+    // First hit decodes and fills this worker's memo; a second must hand back the same entry.
+    let now = Instant::now();
+    let first_hit = match first.lookup(&variant, now) {
+        Lookup::Hit(entry) => entry,
+        other => panic!("expected a hit, got {other:?}"),
+    };
+    let second_hit = match first.lookup(&variant, now) {
+        Lookup::Hit(entry) => entry,
+        other => panic!("expected a memoized hit, got {other:?}"),
+    };
+    assert!(
+        std::sync::Arc::ptr_eq(&first_hit, &second_hit),
+        "the second hit is served from the memo without a decode"
+    );
+
+    // Replacing the entry must not serve the memoized copy: the same key now names new bytes.
+    let mut replacement = entry(200, Duration::from_secs(60));
+    replacement.response.body = Bytes::from(vec![b'y'; 200]);
+    first
+        .insert(&variant, replacement, Instant::now())
+        .expect("replace");
+    match first.lookup(&variant, now) {
+        Lookup::Hit(entry) => assert_eq!(
+            entry.response.body.len(),
+            200,
+            "the memo is keyed by the block, so a replacement is decoded rather than shadowed"
+        ),
+        other => panic!("expected the replacement, got {other:?}"),
+    }
+
+    // A soft purge sets the stale flag in place, which the memo keys on, so the hit becomes stale.
+    assert_eq!(second.expire_primary(variant.primary()), 1);
+    match first.lookup(&variant, now) {
+        Lookup::Hit(entry) => assert_eq!(
+            entry.lifetime,
+            Duration::ZERO,
+            "a memoized entry is not served fresh after its block was marked stale"
+        ),
+        other => panic!("a soft-purged entry is still servable, got {other:?}"),
+    }
+
+    // A purge naming the URL serves the entry as stale without mutating the memo other hits read,
+    // and the next fresh lookup of a replacement is fresh again.
+    first
+        .insert(&variant, entry(50, Duration::from_secs(60)), Instant::now())
+        .expect("replace");
+    assert!(matches!(first.lookup(&variant, now), Lookup::Hit(_)));
+    assert_eq!(first.clear(), 1);
+    assert!(matches!(first.lookup(&variant, now), Lookup::Miss));
+}
+
+#[test]
 fn a_clear_empties_the_region_and_drops_the_purge_records() {
     let (_plan, _region, first, second) = region_with_two_stores();
     for index in 0..8 {

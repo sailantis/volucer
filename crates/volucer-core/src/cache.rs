@@ -59,6 +59,19 @@ pub const DEFAULT_POOL_NAME: &str = "default";
 /// with one configuration behave differently under load.
 pub const CACHE_SHARD_BUDGET: usize = 16;
 
+/// How many shards a `scope = "shared"` pool may have, divided across the shared pools.
+///
+/// A pool every `embedded_prefork` worker maps is one set of shard locks for the whole deployment
+/// rather than one set per worker, so a shard's lock is taken by every worker at once: the
+/// sixteen a per-worker pool divides between its own threads would serialise ten workers onto one
+/// shard for a hot key. A shared pool therefore gets a larger budget — fixed, for the same reason
+/// the per-worker one is fixed, so two hosts with one configuration behave alike under load.
+///
+/// It is a ceiling rather than a count: the budget is divided evenly across the shared pools, and
+/// what a shard holds is still sized from `max_bytes / shards`, so a small pool with many shards
+/// pays nothing per shard but its header, bucket table and a minimum arena.
+pub const CACHE_SHARED_SHARD_BUDGET: usize = 64;
+
 /// The fewest shards a pool may have.
 ///
 /// A pool with one shard serialises every hit in the pool, so it is a floor rather than a good
@@ -1115,7 +1128,8 @@ pub struct CachePoolPlan {
     pub fingerprint: u64,
     /// How long a request may wait for an in-flight fill of the same key.
     pub lock_wait: TimeSpan,
-    /// How many shards it gets out of [`CACHE_SHARD_BUDGET`].
+    /// How many shards it gets: out of [`CACHE_SHARD_BUDGET`], or out of
+    /// [`CACHE_SHARED_SHARD_BUDGET`] for a `scope = "shared"` pool.
     pub shards: usize,
     /// The sites whose entries live here, by name, `"<default>"` for `[server]`.
     pub sites: Vec<String>,
@@ -1213,13 +1227,29 @@ impl CachePools {
     /// what validation refuses by name; a caller that skipped validation therefore caches nothing
     /// for that site rather than inventing a pool whose bound nobody wrote.
     pub fn plan(cache: &CacheConfig, sites: &BTreeMap<String, SiteConfig>) -> Self {
+        Self::plan_with_shared_shards(cache, sites, CACHE_SHARED_SHARD_BUDGET)
+    }
+
+    /// Plan the pools with an explicit shard budget for the shared ones.
+    ///
+    /// [`CachePools::plan`] with the deployment's fixed [`CACHE_SHARED_SHARD_BUDGET`]; this exists so
+    /// a test can pin the budget without depending on the constant's value.
+    pub fn plan_with_shared_shards(
+        cache: &CacheConfig,
+        sites: &BTreeMap<String, SiteConfig>,
+        shared_shards: usize,
+    ) -> Self {
         if !cache.enabled {
             return CachePools::default();
         }
         let mut names: Vec<String> = vec![DEFAULT_POOL_NAME.to_string()];
         names.extend(cache.pools.keys().cloned());
 
-        let shards = divide_shards(names.len());
+        let shards = if cache.scope().is_shared() {
+            divide_shards_from(names.len(), shared_shards)
+        } else {
+            divide_shards(names.len())
+        };
         let fingerprint = cache_fingerprint(cache, sites);
         let mut pools = Vec::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
@@ -1269,20 +1299,38 @@ impl CachePools {
                     assigned.push(site_name.clone());
                 }
             }
+            let max_bytes = resolved
+                .max_bytes
+                .unwrap_or_else(|| ByteSize::from_bytes(0));
+            let max_object_bytes = resolved
+                .max_object_bytes
+                .unwrap_or_else(|| ByteSize::from_bytes(0));
+            // **A shared pool may not be so finely sharded that an allowed object no longer fits a
+            // shard.** A shard's share is `max_bytes / shards`, so a shard count computed from the
+            // shared budget alone could put an object the pool says it may hold above every shard's
+            // bound. The count is therefore capped at `max_bytes / max_object_bytes`, the largest
+            // shard count that still admits any object the object bound admits. A worker pool keeps
+            // the count it was always given, so its plan is unchanged.
+            let shards_for_pool = if cache.scope().is_shared() && max_object_bytes.as_u64() > 0 {
+                let floor = max_bytes.as_u64() / max_object_bytes.as_u64();
+                shards[index].min(
+                    usize::try_from(floor)
+                        .unwrap_or(usize::MAX)
+                        .max(CACHE_MIN_SHARDS),
+                )
+            } else {
+                shards[index]
+            };
             pools.push(CachePoolPlan {
                 name: name.clone(),
                 driver,
                 scope: cache.scope(),
                 path,
-                max_bytes: resolved
-                    .max_bytes
-                    .unwrap_or_else(|| ByteSize::from_bytes(0)),
-                max_object_bytes: resolved
-                    .max_object_bytes
-                    .unwrap_or_else(|| ByteSize::from_bytes(0)),
+                max_bytes,
+                max_object_bytes,
                 eviction: resolved.eviction.unwrap_or_default(),
                 lock_wait: resolved.lock_wait.unwrap_or_default(),
-                shards: shards[index],
+                shards: shards_for_pool,
                 sites: assigned,
                 fingerprint,
                 shared,
@@ -1380,12 +1428,18 @@ fn cache_fingerprint(cache: &CacheConfig, sites: &BTreeMap<String, SiteConfig>) 
 /// total exceeds the budget. That is the honest outcome: a pool with no shard is a pool that caches
 /// nothing, and refusing to start would be a configuration this server could run but declines to.
 fn divide_shards(count: usize) -> Vec<usize> {
+    divide_shards_from(count, CACHE_SHARD_BUDGET)
+}
+
+/// Divide `budget` across `count` pools, evenly with the remainder to the pools in declaration
+/// order — the divisor [`divide_shards`] and the shared-pool budget share.
+fn divide_shards_from(count: usize, budget: usize) -> Vec<usize> {
     if count == 0 {
         return Vec::new();
     }
-    let even = (CACHE_SHARD_BUDGET / count).max(CACHE_MIN_SHARDS);
+    let even = (budget / count).max(CACHE_MIN_SHARDS);
     let spent = even * count;
-    let remainder = CACHE_SHARD_BUDGET.saturating_sub(spent);
+    let remainder = budget.saturating_sub(spent);
     (0..count)
         .map(|index| if index < remainder { even + 1 } else { even })
         .collect()

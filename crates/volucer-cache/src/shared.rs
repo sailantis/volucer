@@ -72,7 +72,7 @@ use crate::store::{PoolStats, Store, UNSTAMPED};
 
 /// The first eight bytes of the region.
 const MAGIC: u64 = 0x564f_4c55_4345_5348;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Block layout inside an arena: a header, then the payload, padded to `BLOCK_ALIGN`, with the
 /// block's size repeated in the last eight bytes so coalescing with the previous block is one read.
@@ -142,6 +142,10 @@ struct Counters {
     entries: AtomicU64,
     invalidation: AtomicU64,
     purged_len: AtomicU64,
+    /// The next sequence number for an entry block. Monotonic for the life of the region and
+    /// never reset — a per-worker decoded-entry memo uses it to tell a current block at an offset
+    /// from an older one that occupied the same bytes.
+    sequence: AtomicU64,
 }
 
 fn empty_counters() -> Counters {
@@ -150,6 +154,7 @@ fn empty_counters() -> Counters {
         entries: AtomicU64::new(0),
         invalidation: AtomicU64::new(0),
         purged_len: AtomicU64::new(0),
+        sequence: AtomicU64::new(0),
     }
 }
 
@@ -214,6 +219,10 @@ struct EntryMeta {
     last_used: u64,
     /// Set once a soft purge marked the entry stale; a stale entry is built with a zero lifetime.
     stale: u64,
+    /// The block's sequence number from [`Counters::sequence`], unique for the region's lifetime.
+    /// A reader tells a block it has already decoded from whatever previously occupied the same
+    /// bytes by comparing this.
+    sequence: u64,
 }
 
 /// One block header at the front of a block.
@@ -1188,6 +1197,87 @@ fn to_stored(value: i128) -> u64 {
 
 /// One pool's store inside a shared region.
 ///
+/// One decoded entry this worker has seen, kept so the next hit on it neither copies the body out
+/// of the mapping nor decodes the header again.
+///
+/// Keyed by the block's region-wide `sequence`, which is unique for the life of the region, so a
+/// memo entry can never be mistaken for a later block that reuses the same bytes. `stale` records
+/// the soft-purge flag the entry was decoded with; a block whose flag has since been set is
+/// re-decoded rather than served with the lifetime it no longer has.
+struct MemoEntry {
+    stale: bool,
+    bytes: usize,
+    entry: Arc<Entry>,
+}
+
+/// The per-worker decoded-entry memo.
+///
+/// The mapping is the authoritative copy; this is a read-through cache of decoded `Entry`s bounded
+/// both in entries and in accounted bytes, so a worker that hits a small hot set repeatedly pays
+/// one shard lock and a bucket probe per hit instead of a copy and a decode. A worker that hits many
+/// cold keys pays one extra small table lookup and an insert.
+struct Memo {
+    entries: std::collections::HashMap<u64, MemoEntry>,
+    order: std::collections::VecDeque<u64>,
+    bytes: usize,
+    budget: usize,
+    max_entries: usize,
+}
+
+impl Memo {
+    fn new(budget: usize) -> Memo {
+        Memo {
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+            budget,
+            max_entries: 4096,
+        }
+    }
+
+    fn get(&self, sequence: u64, stale: bool) -> Option<Arc<Entry>> {
+        let found = self.entries.get(&sequence)?;
+        if found.stale != stale {
+            return None;
+        }
+        Some(Arc::clone(&found.entry))
+    }
+
+    fn insert(&mut self, sequence: u64, stale: bool, entry: Arc<Entry>) {
+        if self.budget == 0 || self.entries.contains_key(&sequence) {
+            return;
+        }
+        let bytes = entry.counted_bytes() + 256;
+        if bytes > self.budget {
+            return;
+        }
+        while self.bytes + bytes > self.budget || self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.bytes += bytes;
+        self.order.push_back(sequence);
+        self.entries.insert(
+            sequence,
+            MemoEntry {
+                stale,
+                bytes,
+                entry,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
 /// `Store` holds one of these when its plan says `scope = "shared"`; every method here mirrors the
 /// local store's method of the same name and makes the same decisions, with the difference being
 /// only where the entries and the counters live.
@@ -1195,6 +1285,10 @@ pub(crate) struct SharedStore {
     plan: CachePoolPlan,
     region: Arc<Region>,
     shards: usize,
+    /// Decoded entries this worker has already built, bounded by bytes and count. Local to the
+    /// worker, never shared, so no lock of the region is ever held while it is touched except by
+    /// this process's own single thread.
+    memo: std::sync::Mutex<Memo>,
 }
 
 // SAFETY: every mutation goes through the in-region locks, and the raw addresses point into a
@@ -1204,11 +1298,40 @@ unsafe impl Sync for SharedStore {}
 
 impl SharedStore {
     pub(crate) fn from_region(plan: &CachePoolPlan, region: Arc<Region>) -> SharedStore {
+        // A memo of at most a sixty-fourth of the pool's bytes, an eighth of a megabyte at the
+        // floor and two mebibytes at the ceiling: enough that a worker's hot set stays decoded,
+        // small enough that it is not a second copy of the pool.
+        let budget = (plan.max_bytes.as_u64() / 64).clamp(128 * 1024, 2 * 1024 * 1024) as usize;
         SharedStore {
             plan: plan.clone(),
             region,
             shards: plan.shards.max(1),
+            memo: std::sync::Mutex::new(Memo::new(budget)),
         }
+    }
+
+    fn memo_get(&self, sequence: u64, stale: bool) -> Option<Arc<Entry>> {
+        let memo = self
+            .memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memo.get(sequence, stale)
+    }
+
+    fn memo_insert(&self, sequence: u64, stale: bool, entry: Arc<Entry>) {
+        let mut memo = self
+            .memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memo.insert(sequence, stale, entry);
+    }
+
+    fn memo_clear(&self) {
+        let mut memo = self
+            .memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memo.clear();
     }
 
     // --- shared totals ------------------------------------------------------------------------
@@ -2121,13 +2244,19 @@ impl SharedStore {
             self.adjust_vary(&removed_primary, None);
             return crate::Lookup::Miss;
         }
+        // A decoded entry this worker already holds needs neither the copy out of the mapping nor
+        // the decode: the memo is keyed by the block's region-wide sequence, so it names this block
+        // and not an older one that stood at the same offset. The stale flag is part of the key
+        // because a soft purge sets it in place.
+        let memoized = self.memo_get(meta.sequence, meta.stale != 0);
         // Copy the blob out while the lock is held — one memcpy, and the only work the critical
         // section does on a hit besides the recency stamp. Everything that allocates (the header
         // decode, the `Arc`, the clock reads) happens after the lock is released, so the time a
-        // shard is held for a hit is a copy rather than a decode.
-        // SAFETY: the shard lock is held and the block was intact a moment ago.
-        let blob = bytes::Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(blob_ptr, blob_len)
+        // shard is held for a hit is a copy rather than a decode. A memoized entry skips the copy
+        // altogether.
+        let blob = memoized.is_none().then(|| {
+            // SAFETY: the shard lock is held and the block was intact a moment ago.
+            bytes::Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(blob_ptr, blob_len) })
         });
         // Stamp recency: the write is one store under the lock already held, and the shard's tick
         // moves only on a write, so a burst of hits on an already-stamped entry changes nothing.
@@ -2140,51 +2269,61 @@ impl SharedStore {
             }
         }
         drop(guard);
-        let built = self.build_entry(&meta, &blob, now);
-        let Some(mut entry) = built else {
-            // An undecodable blob: drop the entry and report a miss.
-            //
-            // The decode happened outside the lock, so the entry may have been removed or replaced
-            // by another worker in between. Re-find it under the lock and only take the accounting
-            // out when *this* worker removed it, so the totals are not decremented twice.
-            let accounted = meta.accounted;
-            let mut removed = false;
-            // SAFETY: process-shared mutex; guard unlocks on drop.
-            if let Some((guard, recovered)) =
-                unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) }
-            {
-                if recovered {
-                    unsafe { self.repair(shard) };
-                }
-                // SAFETY: the shard lock is held; re-find the bucket.
-                unsafe {
-                    if let Some((bucket_index, offset)) =
-                        self.bucket_find(buckets, count, &arena, hash, key)
+        let entry = match memoized {
+            Some(entry) => entry,
+            None => {
+                let Some(entry) = blob
+                    .as_ref()
+                    .and_then(|blob| self.build_entry(&meta, blob, now))
+                    .map(Arc::new)
+                else {
+                    // An undecodable blob: drop the entry and report a miss.
+                    //
+                    // The decode happened outside the lock, so the entry may have been removed or
+                    // replaced by another worker in between. Re-find it under the lock and only
+                    // take the accounting out when *this* worker removed it, so the totals are not
+                    // decremented twice.
+                    let accounted = meta.accounted;
+                    let mut removed = false;
+                    // SAFETY: process-shared mutex; guard unlocks on drop.
+                    if let Some((guard, recovered)) =
+                        unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) }
                     {
-                        if self
-                            .entry_at(&arena, offset)
-                            .is_some_and(|(m, _, _)| m.accounted == accounted && m.hash == hash)
-                        {
-                            self.bucket_remove(buckets, count, bucket_index);
-                            arena.free(offset, &(*shard).entry_free_head);
-                            (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
-                            (*shard).entries.fetch_sub(1, Ordering::Relaxed);
-                            removed = true;
+                        if recovered {
+                            unsafe { self.repair(shard) };
                         }
+                        // SAFETY: the shard lock is held; re-find the bucket.
+                        unsafe {
+                            if let Some((bucket_index, offset)) =
+                                self.bucket_find(buckets, count, &arena, hash, key)
+                            {
+                                if self.entry_at(&arena, offset).is_some_and(|(m, _, _)| {
+                                    m.accounted == accounted && m.hash == hash
+                                }) {
+                                    self.bucket_remove(buckets, count, bucket_index);
+                                    arena.free(offset, &(*shard).entry_free_head);
+                                    (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
+                                    (*shard).entries.fetch_sub(1, Ordering::Relaxed);
+                                    removed = true;
+                                }
+                            }
+                        }
+                        drop(guard);
                     }
-                }
-                drop(guard);
+                    if removed {
+                        self.counters()
+                            .used_bytes
+                            .fetch_sub(accounted, Ordering::Relaxed);
+                        self.counters().entries.fetch_sub(1, Ordering::Relaxed);
+                        let removed_primary = vec![Self::primary_prefix(key).to_vec()];
+                        self.adjust_vary(&removed_primary, None);
+                    }
+                    self.stats().misses.fetch_add(1, Ordering::Relaxed);
+                    return crate::Lookup::Miss;
+                };
+                self.memo_insert(meta.sequence, meta.stale != 0, Arc::clone(&entry));
+                entry
             }
-            if removed {
-                self.counters()
-                    .used_bytes
-                    .fetch_sub(accounted, Ordering::Relaxed);
-                self.counters().entries.fetch_sub(1, Ordering::Relaxed);
-                let removed_primary = vec![Self::primary_prefix(key).to_vec()];
-                self.adjust_vary(&removed_primary, None);
-            }
-            self.stats().misses.fetch_add(1, Ordering::Relaxed);
-            return crate::Lookup::Miss;
         };
         // The purge check: a record naming this URL (from a purge or ban any worker ran), and — for
         // a fleet-wide epoch — the global counter, the coarse catch for a fill that raced a purge.
@@ -2198,13 +2337,16 @@ impl SharedStore {
         );
         if let Some(epoch) = purged {
             if entry.epoch < epoch {
-                entry.lifetime = Duration::ZERO;
+                // **Served as stale, not refused**, and a clone rather than a mutation: the memo
+                // holds the entry other hits read, so a purge must not zero its lifetime in place.
+                let mut stale = (*entry).clone();
+                stale.lifetime = Duration::ZERO;
                 self.stats().revalidations.fetch_add(1, Ordering::Relaxed);
-                return crate::Lookup::Hit(Arc::new(entry));
+                return crate::Lookup::Hit(Arc::new(stale));
             }
         }
         self.stats().hits.fetch_add(1, Ordering::Relaxed);
-        crate::Lookup::Hit(Arc::new(entry))
+        crate::Lookup::Hit(entry)
     }
 
     /// Decode one stored blob into an [`Entry`], or `None` when it is unreadable.
@@ -2269,7 +2411,15 @@ impl SharedStore {
             Some((*meta, bytes::Bytes::copy_from_slice(blob)))
         });
         drop(guard);
-        copied.and_then(|(meta, blob)| self.build_entry(&meta, &blob, now).map(Arc::new))
+        let (meta, blob) = copied?;
+        if let Some(entry) = self.memo_get(meta.sequence, meta.stale != 0) {
+            return Some(entry);
+        }
+        self.build_entry(&meta, &blob, now).map(|entry| {
+            let entry = Arc::new(entry);
+            self.memo_insert(meta.sequence, meta.stale != 0, Arc::clone(&entry));
+            entry
+        })
     }
 
     // --- insert -------------------------------------------------------------------------------
@@ -2440,6 +2590,9 @@ impl SharedStore {
         };
         // SAFETY: the shard lock is held and `shard` points inside the live mapping.
         let tick = unsafe { (*shard).tick.fetch_add(1, Ordering::Relaxed) + 1 };
+        // The region-wide sequence this block is known by; a reader's memo compares it so a block
+        // that later reuses these bytes cannot be served a memo of its predecessor.
+        let sequence = self.counters().sequence.fetch_add(1, Ordering::Relaxed) + 1;
         // SAFETY: `offset` is a fresh block with room for the record, the key and the blob.
         unsafe {
             let meta_ptr = arena.raw(offset + BLOCK_HEADER) as *mut EntryMeta;
@@ -2455,6 +2608,7 @@ impl SharedStore {
                     dead_at,
                     last_used: tick,
                     stale: 0,
+                    sequence,
                 },
             );
             let key_at = arena.raw(offset + BLOCK_HEADER + std::mem::size_of::<EntryMeta>() as u64);
@@ -2938,6 +3092,7 @@ impl SharedStore {
         }
         self.counters().used_bytes.store(0, Ordering::Relaxed);
         self.counters().entries.store(0, Ordering::Relaxed);
+        self.memo_clear();
         removed
     }
 

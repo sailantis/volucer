@@ -168,7 +168,10 @@ A pool states storage and nothing else — a driver, a bound, an eviction policy
 collapse wait. A site states policy and nothing else. A site that needs its own bound
 gets its own pool, which is one table rather than a second inheritance path.
 
-The shard budget is divided across pools, so ten pools do not multiply the lock count.
+The shard budget is divided across pools, so ten pools do not multiply the lock count. A
+`scope = "shared"` pool has a larger budget — 64 shards rather than 16 — because its shard locks are
+one set for the whole deployment rather than one set per worker; the count is capped at
+`max_bytes / max_object_bytes`, so an object the pool's object bound allows still fits a shard's share.
 `eviction = "lru"` (the default) drops the least recently used entry in a shard;
 `"ttl-first"` drops the soonest to expire, which suits a pool holding many short-lived
 objects with different lifetimes.
@@ -214,15 +217,20 @@ What it costs, and what it cannot do:
 
 - **A hit takes a shard's process-shared lock, and a hot key is one lock for every worker.**
   Each shard holds a process-shared, robust `pthread_mutex_t`; a hit takes it, copies the entry's
-  bytes out, stamps recency and releases it before decoding. That makes a warm shared pool
-  close to, not equal to, per-worker throughput: measured with `wrk` on a separate client VM
-  against a 10-worker prefork deployment, warm cache, 3 interleaved rounds, 15% cache-bypass mix,
-  the four benchmark routes at c=384 are **88–92%** of the per-worker arm (350k vs 397k req/s on
-  `/echo`) and **94–99%** at c=64; a pure-hit run over 4096 cold keys on `/echo` is **82%**
-  (385k vs 467k req/s). p99 latency is within about 5–12% of the per-worker arm.
+  bytes out (unless this worker already holds the decoded entry — below), stamps recency and
+  releases it before decoding. A shared pool is spread over up to 64 shards rather than 16, and
+  each worker keeps a bounded memo of decoded entries, so a repeated hit pays the lock and a bucket
+  probe rather than a copy and a decode. Measured with `wrk` on a separate client VM against a
+  10-worker prefork deployment, warm cache, 3 interleaved rounds, 15% cache-bypass mix, the four
+  benchmark routes at c=64–384 are **93–106%** of the per-worker arm (382k vs 393k req/s on `/echo`
+  at c=384); a pure-hit run with no bypass is **96–101%**. p99 latency is within about 5–12% of the
+  per-worker arm, and resident memory is the same.
 - **A hit copies the body** out of the mapping into the response, where a per-worker memory pool
   hands back the same `Arc`'s bytes. That is what makes a hit safe to serve after the shard lock is
-  released and the entry could be evicted by another worker.
+  released and the entry could be evicted by another worker. A worker that hits the same entry again
+  serves the decoded `Arc` from its own memo, keyed by the block's region-wide sequence number and
+  bounded to a small fraction of the pool's bytes, so the copy and the decode are paid once per
+  (worker, entry) pair rather than once per hit.
 - **Request collapse stays per worker.** It is a guard over an in-flight fill; two workers can fill
   the same cold key at once, and every request after that is a hit.
 - **It needs Linux, the `memory` driver and a local epoch.** The region is a `memfd` mapping with
@@ -813,7 +821,7 @@ one worth knowing:
 | `[status] allow` — any of `cache.read` / `cache.purge` / `cache.ban` | **Applied, on the next request.** A route added answers immediately; one removed becomes a 404 immediately. |
 | `[server.cache.purge] soft_purge` | **Applied, on the next purge.** A request that states no `mode` uses the reloaded value. |
 | `[server.cache.purge] enable_tags` | **Applied, on the next response that is stored.** |
-| `[server.cache] enabled`, `driver`, `scope`, `max_bytes`, `max_object_bytes`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. **There is no `shards` key**: the count is divided evenly across the pools rather than configured, so it is not a setting a file can get wrong. A `scope = "shared"` pool's region is laid out from its policy when the supervisor creates it, so changing a shared pool's bound on reload starts a fresh region for the new generation rather than resizing the old one. |
+| `[server.cache] enabled`, `driver`, `scope`, `max_bytes`, `max_object_bytes`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. **There is no `shards` key**: the count is divided evenly across the pools rather than configured (64 for a `scope = "shared"` pool, 16 for a worker pool), so it is not a setting a file can get wrong. A `scope = "shared"` pool's region is laid out from its policy when the supervisor creates it, so changing a shared pool's bound on reload starts a fresh region for the new generation rather than resizing the old one. |
 
 The last row is the one that can look like a bug, so it is detected rather than trusted: a reload that enables caching
 where the process allocated no store, or that moves a site onto a pool the plan did not contain, **logs an error naming

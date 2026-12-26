@@ -642,7 +642,7 @@ change without touching routing.
 |---|---|---|---|
 | `enabled` | bool | **required** | Whether this deployment caches at all. |
 | `driver` | string | `"memory"` | Where entries live: `memory` (this process's heap) or `disk` (one file per variant). |
-| `scope` | string | `"worker"` | Which lifetime the pools have: `worker` (one cache per worker under `embedded_prefork`) or `shared` (one shared-memory region every worker maps, so a fill anywhere is a hit everywhere and a purge reaches everyone). `shared` needs Linux, `driver = "memory"` and a local epoch, and is refused beside `epoch.driver = "redis"`. Only meaningful beside an `embedded_prefork` backend; refused elsewhere. |
+| `scope` | string | `"worker"` | Which lifetime the pools have: `worker` (one cache per worker under `embedded_prefork`) or `shared` (one shared-memory region every worker maps, so a fill anywhere is a hit everywhere and a purge reaches everyone). A shared pool is spread over up to 64 shards (a worker pool over 16), capped so an allowed object still fits a shard. `shared` needs Linux, `driver = "memory"` and a local epoch, and is refused beside `epoch.driver = "redis"`. Only meaningful beside an `embedded_prefork` backend; refused elsewhere. |
 | `path` | path | *(required for `disk`)* | The directory a `disk` pool stores its files in, relative to the configuration file. A named pool with no `path` gets `<base>/<pool name>`. Refused beside `driver = "memory"`. |
 | `max_bytes` | size | `"256MiB"` | The bound on held bytes: disk file bytes for a `disk` pool, body plus a metadata estimate for a `memory` pool. |
 | `max_object_bytes` | size | `"2MiB"` | The largest single response stored; a larger one is streamed and never committed. |
@@ -761,7 +761,8 @@ A second pool, stating **storage only** and inheriting whatever it omits: `drive
 `path`, `max_bytes`, `max_object_bytes`, `eviction`, `lock_wait`. A site selects one with
 `[sites.<name>.cache] pool = "<name>"`; a pool no site names is reported by `volucer
 check` as memory or disk space nothing will fill. The shard budget is divided across
-pools, so ten pools do not multiply the lock count.
+pools, so ten pools do not multiply the lock count; a `scope = "shared"` pool divides a
+larger budget (64 shards rather than 16) because its locks are shared by every worker.
 
 `[server.cache]` **is** the default pool. A deployment cannot declare a pool called
 `default`, because then one name would be two tables.

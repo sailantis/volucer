@@ -1423,6 +1423,64 @@ scope = "worker"
 }
 
 #[test]
+fn a_shared_pool_gets_more_shards_than_a_worker_pool_and_keeps_every_allowed_object_fitting() {
+    let prefork = |scope: &str, max_bytes: &str, max_object_bytes: &str| {
+        format!(
+            r#"
+[server]
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "embedded_prefork"
+module = "m.so"
+processes = 4
+request_timeout = "30s"
+
+[server.cache]
+enabled = true
+scope = "{scope}"
+driver = "memory"
+max_bytes = "{max_bytes}"
+max_object_bytes = "{max_object_bytes}"
+"#
+        )
+    };
+
+    let worker = SiteCache::from_config(
+        &Config::from_toml(&prefork("worker", "256MiB", "2MiB")).expect("parses"),
+    )
+    .expect("resolves");
+    assert_eq!(
+        worker.pools().get("default").expect("default").shards,
+        crate::cache::CACHE_SHARD_BUDGET,
+        "a per-worker pool keeps the shard count it always had"
+    );
+
+    let shared = SiteCache::from_config(
+        &Config::from_toml(&prefork("shared", "256MiB", "2MiB")).expect("parses"),
+    )
+    .expect("resolves");
+    assert_eq!(
+        shared.pools().get("default").expect("default").shards,
+        crate::cache::CACHE_SHARED_SHARD_BUDGET,
+        "a shared pool spreads over more shard locks"
+    );
+
+    // A shard's share is `max_bytes / shards`, so a pool whose object bound is a large fraction of
+    // its byte bound must not be split so finely that the object it allows can no longer fit a shard.
+    let tight = SiteCache::from_config(
+        &Config::from_toml(&prefork("shared", "4MiB", "1MiB")).expect("parses"),
+    )
+    .expect("resolves");
+    let pool = tight.pools().get("default").expect("default");
+    assert_eq!(
+        pool.shards, 4,
+        "four allowed objects fit four shards, so the count is capped at max_bytes / max_object_bytes"
+    );
+    assert!(pool.max_bytes.as_u64() / pool.shards as u64 >= pool.max_object_bytes.as_u64());
+}
+
+#[test]
 fn each_prefork_worker_gets_its_own_disk_cache_directory() {
     let config = Config::from_toml(
         r#"
