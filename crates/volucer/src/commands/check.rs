@@ -765,10 +765,12 @@ pub(crate) fn check(
             );
             println!(
                 "      cache:             {}",
-                if config.server.cache.is_enabled() {
-                    "per worker (memory driver only)"
-                } else {
+                if !config.server.cache.is_enabled() {
                     "disabled"
+                } else if config.server.cache.scope().is_shared() {
+                    "shared (one region every worker maps)"
+                } else {
+                    "per worker (memory driver only)"
                 }
             );
         }
