@@ -1476,7 +1476,11 @@ impl SharedStore {
 
     // --- the Vary index -----------------------------------------------------------------------
 
-    /// Borrow the `Vary` field names stored for `primary` while the shard lock is held.
+    /// Borrow the `Vary` field names stored for `primary`.
+    ///
+    /// The field list's bytes are copied out of the mapping under the shard lock and decoded
+    /// after it is released, so the variant-key build the caller does with them does not hold
+    /// the shard.
     pub(crate) fn with_vary_fields<R>(
         &self,
         primary: &crate::key::PrimaryKey,

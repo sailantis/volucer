@@ -30,10 +30,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pthread mutex; a worker killed while holding one is recovered by the next locker, which repairs
   the shard's index and arena rather than losing the cache. Memory driver only, and refused beside
   `epoch.driver = "redis"` (the region carries its own invalidation counter). `scope = "worker"`
-  stays the default. Measured against per-worker pools on a 4-worker prefork deployment: a fresh
-  300-URL working set goes from a 25% cross-worker hit ratio to 100%, with throughput level once
-  keys are spread across shards. `volucer check` and the status listener's cache document report
-  each pool's scope.
+  stays the default. Measured against per-worker pools on a 10-worker prefork deployment: a fresh
+  300-URL working set goes from a 25% cross-worker hit ratio to 100%, and warm throughput is
+  88–99% of the per-worker arm on the four benchmark routes (82–91% on pure hits), with p99
+  within about 5–12%. `volucer check` and the status listener's cache document report each pool's
+  scope.
 - **ACME works under `embedded_prefork` through a sidecar challenge relay.** The sidecar forked by
   the supervisor owns the ACME engines (one per table) and binds a challenge-only TLS listener on a
   private unix socket. A worker that receives an `acme-tls/1` validation handshake forwards the

@@ -212,12 +212,14 @@ and every worker map the same pages. What follows from one set of pages:
 
 What it costs, and what it cannot do:
 
-- **A hot key is one shard's lock for every worker.** Every shard holds a process-shared, robust
-  `pthread_mutex_t`; hits take it briefly to read the entry and stamp recency. With keys spread over
-  shards the throughput is level with per-worker pools; a single very hot key is where the
-  cross-process lock shows. Measured with `wrk -t2 -c100 -d10s` against a warm cache:
-  64 keys spread — 69.5k vs 66.6k req/s (2 workers), 74.5k vs 74.7k req/s (4 workers);
-  one hot key — 73.0k vs 62.3k req/s (2 workers), 78.1k vs 70.7k req/s (4 workers).
+- **A hit takes a shard's process-shared lock, and a hot key is one lock for every worker.**
+  Each shard holds a process-shared, robust `pthread_mutex_t`; a hit takes it, copies the entry's
+  bytes out, stamps recency and releases it before decoding. That makes a warm shared pool
+  close to, not equal to, per-worker throughput: measured with `wrk` on a separate client VM
+  against a 10-worker prefork deployment, warm cache, 3 interleaved rounds, 15% cache-bypass mix,
+  the four benchmark routes at c=384 are **88–92%** of the per-worker arm (350k vs 397k req/s on
+  `/echo`) and **94–99%** at c=64; a pure-hit run over 4096 cold keys on `/echo` is **82%**
+  (385k vs 467k req/s). p99 latency is within about 5–12% of the per-worker arm.
 - **A hit copies the body** out of the mapping into the response, where a per-worker memory pool
   hands back the same `Arc`'s bytes. That is what makes a hit safe to serve after the shard lock is
   released and the entry could be evicted by another worker.
