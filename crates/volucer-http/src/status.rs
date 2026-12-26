@@ -836,6 +836,7 @@ impl CacheControl for PoolCacheControl {
                 serde_json::json!({
                     "name": report.name,
                     "driver": report.driver,
+                    "scope": report.scope,
                     "entries": report.entries,
                     "bytes": report.bytes,
                     "max_bytes": report.max_bytes,

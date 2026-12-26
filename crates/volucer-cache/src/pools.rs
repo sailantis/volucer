@@ -105,6 +105,16 @@ impl Pools {
                 let root = volucer_core::config::resolve_cache_path(relative, config_dir);
                 Store::open_disk(pool, root)?
             } else {
+                // SAFETY of scope: a shared pool is one region its supervisor created and named in the
+                // environment before forking, so every process that builds this pool maps the same pages.
+                #[cfg(target_os = "linux")]
+                if pool.scope.is_shared() {
+                    let region = crate::shared::SharedRegion::attach(pool)?;
+                    region.store(pool)
+                } else {
+                    Store::new(pool)
+                }
+                #[cfg(not(target_os = "linux"))]
                 Store::new(pool)
             };
             stores.insert(pool.name.clone(), store);
@@ -170,7 +180,9 @@ impl Pools {
     ///
     /// A disk pool's directory is private to one process — the driver holds an exclusive lock for
     /// the life of the process — so each worker gets its own `worker-<index>` subdirectory under
-    /// the configured path. Memory pools are unaffected: each worker already has its own.
+    /// the configured path. Memory pools are unaffected: each worker already has its own, and a
+    /// `scope = "shared"` pool is the one region the supervisor created and named in the
+    /// environment, which this process maps.
     pub fn from_config_prefork(
         config: &volucer_core::config::Config,
         config_dir: &std::path::Path,
@@ -188,6 +200,46 @@ impl Pools {
             config_dir,
         )?;
         Ok((cache, pools))
+    }
+
+    /// Build only the pools that are shared between processes.
+    ///
+    /// For a process that observes and controls a deployment's cache but does not serve from it —
+    /// the `embedded_prefork` sidecar. A worker-scope pool is one each worker owns, so a second,
+    /// empty copy in the sidecar would describe nothing; a shared-scope pool is the same region
+    /// every process maps, so the sidecar's status routes and purges reach the workers' cache.
+    #[cfg(target_os = "linux")]
+    pub fn from_config_shared(
+        config: &volucer_core::config::Config,
+        config_dir: &std::path::Path,
+    ) -> std::result::Result<(volucer_core::cache::SiteCache, Arc<Self>), String> {
+        let cache = volucer_core::cache::SiteCache::from_config(config)?;
+        let mut stores = BTreeMap::new();
+        for pool in cache.pools().iter() {
+            if !pool.is_used() || !pool.scope.is_shared() {
+                continue;
+            }
+            // A shared pool is memory only (validation refuses disk under shared scope), so no path
+            // resolution and no per-worker directory applies.
+            let _ = config_dir;
+            let region = crate::shared::SharedRegion::attach(pool)?;
+            stores.insert(pool.name.clone(), region.store(pool));
+        }
+        let mut by_site = BTreeMap::new();
+        for (site, policy) in cache.iter() {
+            if policy.enabled && stores.contains_key(&policy.pool) {
+                by_site.insert(site.clone(), policy.pool.clone());
+            }
+        }
+        Ok((
+            cache,
+            Arc::new(Pools {
+                stores,
+                #[cfg(feature = "redis")]
+                epochs: BTreeMap::new(),
+                by_site,
+            }),
+        ))
     }
 
     /// Dial every shared epoch this deployment asked for, and install the readers.

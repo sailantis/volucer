@@ -176,6 +176,66 @@ objects with different lifetimes.
 A pool no site names is reported by `volucer check` as memory nothing will fill, rather
 than allocated silently.
 
+## One cache for every worker: `scope = "shared"`
+
+Under `embedded_prefork` the default is one pool **per worker process**: a cold URL is filled once per
+worker, `max_bytes` is a bound per worker, and a purge reaches only the worker that served the request.
+`scope = "shared"` makes the pool **one** for the deployment:
+
+```toml
+[server.cache]
+enabled = true
+scope = "shared"
+max_bytes = "256MiB"
+
+[backends.app]
+kind = "embedded_prefork"
+module = "/path/to/volucer_php.so"
+processes = 4
+request_timeout = "30s"
+```
+
+The supervisor creates one `memfd` region per shared pool **before** it forks, and publishes its
+descriptor in the environment (`VOLUCER_SHARED_CACHE_<hex pool name>` = `<fd>:<len>`); the manager
+and every worker map the same pages. What follows from one set of pages:
+
+- **A fill anywhere is a hit everywhere.** A URL requested once is in the cache for every worker,
+  not once per worker. Measured on a 4-worker prefork deployment with a fixture origin, the
+  cross-worker hit ratio for a fresh set of 300 URLs went from **25%** (per-worker pools — only the
+  connections the kernel routed back to the worker that filled them hit) to **100%**.
+- **`max_bytes` bounds the deployment**, not each worker. Four workers with `max_bytes = "256MiB"`
+  hold 256 MiB in total, not 4 × 256 MiB.
+- **A purge, ban, clear or stale mark reaches every worker at once**, because the invalidation
+  counter and the purge records are also in the region. A fill that was already at the origin when
+  a purge landed still refuses its answer, in any worker.
+- **`Vary` is shared too**, so every worker builds the same variant key for a URL.
+
+What it costs, and what it cannot do:
+
+- **A hot key is one shard's lock for every worker.** Every shard holds a process-shared, robust
+  `pthread_mutex_t`; hits take it briefly to read the entry and stamp recency. With keys spread over
+  shards the throughput is level with per-worker pools; a single very hot key is where the
+  cross-process lock shows. Measured with `wrk -t2 -c100 -d10s` against a warm cache:
+  64 keys spread — 69.5k vs 66.6k req/s (2 workers), 74.5k vs 74.7k req/s (4 workers);
+  one hot key — 73.0k vs 62.3k req/s (2 workers), 78.1k vs 70.7k req/s (4 workers).
+- **A hit copies the body** out of the mapping into the response, where a per-worker memory pool
+  hands back the same `Arc`'s bytes. That is what makes a hit safe to serve after the shard lock is
+  released and the entry could be evicted by another worker.
+- **Request collapse stays per worker.** It is a guard over an in-flight fill; two workers can fill
+  the same cold key at once, and every request after that is a hit.
+- **It needs Linux, the `memory` driver and a local epoch.** The region is a `memfd` mapping with
+  robust process-shared mutexes inside it; a `disk` pool already gives each worker its own
+  directory and one directory cannot be shared; and a `redis` epoch would be a second, contradictory
+  invalidation counter beside the one in the region. `volucer check` prints the scope for each pool.
+- **A worker killed while holding a shard's lock does not take the cache down.** The next worker to
+  lock that shard gets `EOWNERDEAD`, makes the mutex consistent, and repairs the shard: the entry
+  index is rebuilt from the blocks that are still intact and the arena's free list is rebuilt from
+  the block chain. A worker killed mid-insert loses at most that half-written entry.
+
+The status listener's cache document reports `"scope": "shared"` for such a pool, and its purge and
+ban routes act on the one region, so a control-plane purge issued through the `embedded_prefork`
+sidecar reaches every worker.
+
 ## Purge and ban
 
 Invalidation is local to this process: **two Volucer processes do not share it**, so a deployment behind a load
@@ -751,7 +811,7 @@ one worth knowing:
 | `[status] allow` — any of `cache.read` / `cache.purge` / `cache.ban` | **Applied, on the next request.** A route added answers immediately; one removed becomes a 404 immediately. |
 | `[server.cache.purge] soft_purge` | **Applied, on the next purge.** A request that states no `mode` uses the reloaded value. |
 | `[server.cache.purge] enable_tags` | **Applied, on the next response that is stored.** |
-| `[server.cache] enabled`, `driver`, `max_bytes`, `max_object_bytes`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. **There is no `shards` key**: the count is divided evenly across the pools rather than configured, so it is not a setting a file can get wrong. |
+| `[server.cache] enabled`, `driver`, `scope`, `max_bytes`, `max_object_bytes`, `[server.cache.pools]` | **Not applied — restart.** The stores are allocated once and own bytes; replacing one would empty it, which is a stampede nobody asked for. **There is no `shards` key**: the count is divided evenly across the pools rather than configured, so it is not a setting a file can get wrong. A `scope = "shared"` pool's region is laid out from its policy when the supervisor creates it, so changing a shared pool's bound on reload starts a fresh region for the new generation rather than resizing the old one. |
 
 The last row is the one that can look like a bug, so it is detected rather than trusted: a reload that enables caching
 where the process allocated no store, or that moves a site onto a pool the plan did not contain, **logs an error naming

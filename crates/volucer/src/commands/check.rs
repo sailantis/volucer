@@ -1402,6 +1402,15 @@ pub(crate) fn check(
                 pool.eviction.as_str()
             );
             println!("      driver:          {}", pool.driver.as_str());
+            println!(
+                "      scope:           {} ({})",
+                pool.scope.as_str(),
+                if pool.scope.is_shared() {
+                    "one shared-memory region every worker maps"
+                } else {
+                    "one cache per worker process"
+                }
+            );
             if let Some(path) = &pool.path {
                 let resolved = volucer_core::config::resolve_cache_path(path, &config_dir);
                 println!("      path:            {}", resolved.display());

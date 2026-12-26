@@ -28,6 +28,7 @@ fn plan(max_bytes: usize, max_object_bytes: usize, eviction: CacheEviction) -> C
     CachePoolPlan {
         name: "test".to_string(),
         driver: CacheDriver::Memory,
+        scope: volucer_core::config::CacheScope::Worker,
         path: None,
         max_bytes: ByteSize::from_bytes(max_bytes as u64),
         max_object_bytes: ByteSize::from_bytes(max_object_bytes as u64),

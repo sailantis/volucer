@@ -52,7 +52,7 @@ use crate::key::{PrimaryKey, VariantKey};
 /// object could evict a hundred hot 10 KiB pages, and the failure follows exactly: one expensive response
 /// empties a shard. Sixty-four is larger than any plausible burst of expired entries beside the new one
 /// and far smaller than a shard's capacity.
-const EVICTION_BUDGET: usize = 64;
+pub(crate) const EVICTION_BUDGET: usize = 64;
 
 /// The outcome of a lookup.
 #[derive(Debug)]
@@ -290,8 +290,10 @@ pub struct Recount {
 pub struct PoolReport {
     /// The pool's name, as configured.
     pub name: String,
-    /// The storage driver, as configured. Only `"memory"` exists today.
+    /// The storage driver, as configured. Only `"memory"` and `"disk"` exist today.
     pub driver: &'static str,
+    /// Whether this pool is one per worker or one shared by the deployment.
+    pub scope: &'static str,
     /// Bytes accounted for, body plus metadata estimate.
     pub bytes: usize,
     /// The bound those bytes count against.
@@ -520,6 +522,13 @@ pub struct Store {
     disk: Option<Arc<crate::disk::DiskBacking>>,
     /// Set when this store is dropped, so disk slots left at shutdown keep their files.
     keep_files: Arc<std::sync::atomic::AtomicBool>,
+    /// The store over a shared-memory region, when `scope = "shared"`.
+    ///
+    /// `Some` makes every method below dispatch to it; the fields above are then unused
+    /// placeholders (empty shards, zero counters) so the `Store` keeps one shape. Collapse stays
+    /// here in both cases, because in-flight fills are per worker.
+    #[cfg(target_os = "linux")]
+    shared: Option<crate::shared::SharedStore>,
 }
 
 impl Drop for Store {
@@ -567,6 +576,41 @@ impl Store {
             stats: PoolStats::default(),
             disk: None,
             keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            shared: None,
+        })
+    }
+
+    /// A store over a shared-memory region its supervisor created.
+    ///
+    /// The region is the pool: every worker's `Store` for this plan points at the same pages, so the
+    /// entries, the accounting and the invalidation counter are one set. What stays per worker is
+    /// [`Store::collapse`], because an in-flight fill is a fact about one process.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_shared(
+        plan: &CachePoolPlan,
+        region: Arc<crate::shared::SharedMapping>,
+    ) -> Arc<Self> {
+        let shards = (0..plan.shards.max(1))
+            .map(|_| RwLock::new(Shard::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let shared = crate::shared::SharedStore::from_region(plan, region);
+        Arc::new(Store {
+            plan: plan.clone(),
+            shards,
+            used_bytes: AtomicUsize::new(0),
+            entries: AtomicUsize::new(0),
+            vary_fields: RwLock::new(HashMap::new()),
+            collapse: crate::collapse::Collapse::new(plan.shards.max(1)),
+            invalidation: AtomicU64::new(0),
+            purged: RwLock::new(HashMap::new()),
+            purged_len: AtomicUsize::new(0),
+            last_epoch_read: RwLock::new(None),
+            stats: PoolStats::default(),
+            disk: None,
+            keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shared: Some(shared),
         })
     }
 
@@ -606,6 +650,8 @@ impl Store {
             stats: PoolStats::default(),
             disk: Some(Arc::clone(&backing)),
             keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            shared: None,
         });
         backing.start_scan(Arc::downgrade(&store));
         Ok(store)
@@ -666,6 +712,10 @@ impl Store {
 
     /// The bytes currently accounted for.
     pub fn used_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.used_bytes();
+        }
         self.used_bytes.load(Ordering::Relaxed)
     }
 
@@ -674,6 +724,10 @@ impl Store {
     /// Not a defect: an expired entry still holds its bytes until something looks at it, and a count that
     /// hid them would disagree with [`Store::used_bytes`], the number an operator sizes a pool by.
     pub fn len(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.len();
+        }
         self.entries.load(Ordering::Relaxed)
     }
 
@@ -684,6 +738,10 @@ impl Store {
 
     /// The counters a scrape reads.
     pub fn stats(&self) -> &PoolStats {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.stats_ref();
+        }
         &self.stats
     }
 
@@ -699,6 +757,10 @@ impl Store {
     /// here is cheap enough to run per lookup. It exists so a test can assert the two agree, which is the only way
     /// the accounting is checkable at all.
     pub fn recount(&self) -> Recount {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.recount();
+        }
         let mut entries = 0usize;
         let mut bytes = 0usize;
         for shard in self.shards.iter() {
@@ -723,6 +785,10 @@ impl Store {
     /// can read is a claim nobody checks. It is also the number an operator would need if a pool's resident size
     /// ever came up short of `used_bytes`.
     pub fn tracked_urls(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.tracked_urls();
+        }
         self.vary_fields
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -743,10 +809,17 @@ impl Store {
     /// that a pool is full rather than which page filled it, and a body of URLs on a listener that is
     /// unauthenticated by default would be an inventory of everything the deployment serves.
     pub fn report(&self) -> PoolReport {
+        #[cfg(target_os = "linux")]
+        let stats = match &self.shared {
+            Some(shared) => shared.stats_ref(),
+            None => &self.stats,
+        };
+        #[cfg(not(target_os = "linux"))]
         let stats = &self.stats;
         PoolReport {
             name: self.plan.name.clone(),
             driver: self.plan.driver.as_str(),
+            scope: self.plan.scope.as_str(),
             bytes: self.used_bytes(),
             max_bytes: self.plan.max_bytes.as_usize(),
             max_object_bytes: self.plan.max_object_bytes.as_usize(),
@@ -810,6 +883,10 @@ impl Store {
         primary: &PrimaryKey,
         body: impl FnOnce(&[String]) -> R,
     ) -> Option<R> {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.with_vary_fields(primary, body);
+        }
         self.vary_fields
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -826,6 +903,15 @@ impl Store {
     /// momentarily drop the record — an interval in which a concurrent lookup would miss a URL that is stored.
     fn adjust_vary(&self, removed: &[PrimaryKey], added: Option<(&PrimaryKey, Vec<String>)>) {
         if removed.is_empty() && added.is_none() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            let removed: Vec<Vec<u8>> = removed
+                .iter()
+                .map(|primary| primary.as_bytes().to_vec())
+                .collect();
+            shared.adjust_vary(&removed, added);
             return;
         }
         let mut index = self
@@ -910,6 +996,10 @@ impl Store {
     /// a [`VariantKey`] clones the primary — bytes, URL parts and an `Arc` bump — for a value that is
     /// dropped as soon as the lookup returns.
     pub fn lookup_key(&self, key: &[u8], url: &crate::key::UrlParts, now: Instant) -> Lookup {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.lookup_key(key, url, now);
+        }
         let index = self.shard_of(key);
         let shard = &self.shards[index];
         let mut dead = false;
@@ -1001,6 +1091,10 @@ impl Store {
     /// serves one and the collapse path counts a joined waiter as a hit — so counting it again here would
     /// double a hit ratio. Returns `None` when nothing is stored under the key at `now`.
     pub fn peek(&self, key: &[u8], now: Instant) -> Option<Arc<Entry>> {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.peek(key, now);
+        }
         let shard = &self.shards[self.shard_of(key)];
         let guard = shard
             .read()
@@ -1077,6 +1171,10 @@ impl Store {
         now: Instant,
         seen: u64,
     ) -> std::result::Result<Option<Eviction>, Refusal> {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.insert_at_generation(key, entry, now, seen);
+        }
         if self.invalidation() != seen {
             self.stats
                 .refused_invalidated
@@ -1460,6 +1558,10 @@ impl Store {
     /// that early return was invisible, which made `misses` a count of misses *on URLs already cached*. A cold
     /// cache reported `miss` 0, which is the precise moment an operator looks at it and the worst moment to lie.
     pub fn count_miss(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.count_miss();
+        }
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1495,6 +1597,10 @@ impl Store {
     /// afterwards — see [`Store::insert`]. That is the whole race the control plane has to win: a purge that
     /// removed the entry and then let the in-flight fill put it back would be a purge that silently did nothing.
     pub fn purge_primary(&self, primary: &PrimaryKey) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.purge_primary(primary);
+        }
         let epoch = self.advance_invalidation();
         let selector = crate::key::UrlSelector {
             scheme: Some(primary.url().scheme.clone()).filter(|scheme| !scheme.is_empty()),
@@ -1546,6 +1652,10 @@ impl Store {
     /// what makes a purged entry unservable — but it is worth keeping, because it avoids storing an answer that
     /// is already known to be dead.
     pub fn invalidation(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.invalidation();
+        }
         self.invalidation.load(Ordering::Acquire)
     }
 
@@ -1571,6 +1681,11 @@ impl Store {
     /// `None` once every record for this path has passed its deadline, and the dead ones are removed here
     /// rather than by a sweep, so the map is bounded by what is still reachable.
     pub fn purged_since(&self, url: &crate::key::UrlParts, now: Instant) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            let now_mono = crate::shared::monotonic_at(now);
+            return shared.purged_since_for(url, now_mono);
+        }
         let mut records = self
             .purged
             .write()
@@ -1605,6 +1720,11 @@ impl Store {
     /// a slower server must not walk the counter backwards and make a purged entry look fresh again. That is the
     /// fail-closed direction: the cost of ignoring a lower value is one extra revalidation.
     pub fn observe_epoch(&self, epoch: u64) {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            shared.observe_epoch(epoch);
+            return;
+        }
         let mut current = self.invalidation.load(Ordering::Acquire);
         while epoch > current {
             match self.invalidation.compare_exchange_weak(
@@ -1660,6 +1780,11 @@ impl Store {
     /// the prefix form, kept separate rather than folded in because the two selectors mean different things:
     /// `/products/` as a purge names a path that happens to end in a slash, and as a ban names a subtree.
     pub fn purged_under(&self, url: &crate::key::UrlParts, now: Instant) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            let now_mono = crate::shared::monotonic_at(now);
+            return shared.purge_epoch_for(url, now_mono, true);
+        }
         let mut records = self
             .purged
             .write()
@@ -1700,6 +1825,10 @@ impl Store {
 
     /// How many purge records this pool holds, for a test that asserts they are forgotten.
     pub fn tracked_purges(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.tracked_purges_public();
+        }
         self.purged
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1765,6 +1894,10 @@ impl Store {
     /// Returns how many entries were marked. The generation advances, so a fill that started before this cannot
     /// publish a copy the operator asked to have revalidated.
     pub fn expire_primary(&self, primary: &PrimaryKey) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.expire_primary(primary);
+        }
         let epoch = self.advance_invalidation();
         if let Some(disk) = &self.disk {
             let selector = crate::key::UrlSelector {
@@ -1816,6 +1949,10 @@ impl Store {
     /// have used, and any rule added later would silently not be purged. Comparing what the fill actually wrote cannot
     /// drift, because there is one copy of the fact.
     pub fn purge_matching(&self, selector: &crate::key::UrlSelector) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.purge_matching(selector);
+        }
         let epoch = self.advance_invalidation();
         self.record_purge(selector, epoch, self.forget_after());
         if let Some(disk) = &self.disk {
@@ -1831,6 +1968,10 @@ impl Store {
     /// "stale, serve it while one request refreshes". The stale window survives, which is what makes the next request
     /// a refresh rather than a wait.
     pub fn expire_matching(&self, selector: &crate::key::UrlSelector) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.expire_matching(selector);
+        }
         let epoch = self.advance_invalidation();
         if let Some(disk) = &self.disk {
             disk.record(crate::disk::JournalRecord::SoftUrl(selector.clone(), epoch));
@@ -1872,6 +2013,10 @@ impl Store {
     /// form, and every path starts with `/`, so it catches an entry a fill publishes after this returns. On a
     /// shared epoch the counter alone would do, and the record costs one extra revalidation of the root.
     pub fn mark_all_stale(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.mark_all_stale();
+        }
         let epoch = self.advance_invalidation();
         if let Some(disk) = &self.disk {
             disk.record(crate::disk::JournalRecord::StaleAll(epoch));
@@ -1943,6 +2088,10 @@ impl Store {
         if tags.is_empty() {
             return 0;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.ban_tags(tags);
+        }
         let epoch = self.advance_invalidation();
         if let Some(disk) = &self.disk {
             disk.record(crate::disk::JournalRecord::HardTags(
@@ -1965,6 +2114,10 @@ impl Store {
     pub fn ban_prefixes<S: AsRef<str>>(&self, prefixes: &[S]) -> usize {
         if prefixes.is_empty() {
             return 0;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.ban_prefixes(prefixes);
         }
         let epoch = self.advance_invalidation();
         if let Some(disk) = &self.disk {
@@ -2001,6 +2154,10 @@ impl Store {
 
     /// Empty the pool. Returns how many entries were dropped.
     pub fn clear(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.clear();
+        }
         let epoch = self.advance_invalidation();
         if let Some(disk) = &self.disk {
             disk.record(crate::disk::JournalRecord::Clear(epoch));
@@ -2105,6 +2262,10 @@ impl Store {
     /// Called once per request, at the point the decision is final, so the outcomes partition the traffic that
     /// reached the cache. See [`PoolStats::served`] for why this is not the same number as [`PoolStats::hits`].
     pub fn count_outcome(&self, outcome: crate::metrics::Result) {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.count_outcome(outcome);
+        }
         use crate::metrics::Result;
         let counter = match outcome {
             Result::Hit => &self.stats.served,
@@ -2123,6 +2284,10 @@ impl Store {
     /// `stale-if-error` serve is reached after the request counted a revalidation on its way to the origin, and it is
     /// re-settled here as the outcome it turned out to be, so one request records one counter either way.
     pub fn count_stale(&self, cause: crate::freshness::StaleCause) {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.count_stale(cause);
+        }
         match cause {
             crate::freshness::StaleCause::WhileRevalidate => {
                 self.count_outcome(crate::metrics::Result::Stale);
@@ -2135,6 +2300,10 @@ impl Store {
 
     /// Count a request that joined another's fill, and how the wait ended.
     pub fn count_collapse(&self, waited: crate::collapse::Waited) {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.count_collapse(waited);
+        }
         match waited {
             crate::collapse::Waited::Joined => {
                 self.stats.collapsed.fetch_add(1, Ordering::Relaxed);

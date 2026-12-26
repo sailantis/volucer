@@ -826,6 +826,102 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
     }
 }
 
+#[test]
+fn a_shared_cache_pool_is_one_cache_for_every_worker() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    // The fixture answers every request with the worker lane's own count and the path, so a cache
+    // hit is visible as the *same* body from a later request whichever worker accepts it.
+    let root = scratch("shared-cache");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         scope = \"shared\"\n\
+         diagnostic = true\n\
+         max_bytes = \"16MiB\"\n\
+         default_ttl = \"30s\"\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!(
+            "the prefork server with a shared cache did not start from {}",
+            config_path.display()
+        );
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2)
+        .unwrap_or_else(|| panic!("expected a supervisor, manager and two workers for {address}"));
+
+    let path = "/shared-fixture-path";
+    let first = http_get(&address, path);
+    assert_eq!(first.status, 200, "the worker serves the first request");
+    let body = first.text();
+    assert!(
+        body.contains(path),
+        "the fixture's own answer names the path: {body:?}"
+    );
+    assert_eq!(
+        first.header("x-volucer-cache"),
+        Some("MISS"),
+        "the first request was a miss"
+    );
+
+    // With one shared cache, every later request is the same stored answer — the origin is not
+    // asked again, whichever worker the kernel gave the connection to. (A worker-scope pool would
+    // answer `worker 1: …` again from the other worker, with a different body.)
+    let mut hits = 0usize;
+    for attempt in 0..8 {
+        let later = http_get(&address, path);
+        assert_eq!(later.status, 200);
+        assert_eq!(
+            later.text(),
+            body,
+            "attempt {attempt}: the shared pool serves the stored body from any worker"
+        );
+        if later.header("x-volucer-cache") == Some("HIT") {
+            hits += 1;
+        }
+    }
+    assert!(
+        hits >= 6,
+        "the cross-worker requests were served from the shared pool ({hits} hits of 8)"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, signal: i32) -> i32;

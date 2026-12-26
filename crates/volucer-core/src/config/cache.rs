@@ -57,8 +57,7 @@ pub struct CacheConfig {
 
     /// Whether this cache's pools live per worker or are shared by the deployment.
     ///
-    /// Absent means [`CacheScope::Worker`]. See [`CacheScope`] for what each value means and why
-    /// `"shared"` is reserved rather than implemented today.
+    /// Absent means [`CacheScope::Worker`]. See [`CacheScope`] for what each value means.
     #[serde(default)]
     pub scope: Option<CacheScope>,
 
@@ -211,9 +210,9 @@ impl CacheConfig {
     /// Which lifetime this cache's pools have within a deployment.
     ///
     /// The knob for a multi-process deployment: under `embedded_prefork` the default `"worker"`
-    /// gives every worker its own pools, and `"shared"` — one pool for the deployment — is
-    /// reserved and refused at startup until it has been measured and implemented. A
-    /// single-process deployment has one process either way, so the key is refused there rather
+    /// gives every worker its own pools, and `"shared"` puts one pool in a shared-memory region
+    /// the supervisor creates before it forks, so every worker reads and writes the same entries.
+    /// A single-process deployment has one process either way, so the key is refused there rather
     /// than silently ignored.
     pub fn scope(&self) -> CacheScope {
         self.scope.unwrap_or_default()
@@ -260,19 +259,25 @@ fn default_cache_key_prefix() -> String {
 /// A single-process deployment has one process, so the question does not arise there and the key
 /// is refused. Under `embedded_prefork` there are `processes` workers and the answer matters:
 ///
-/// - `Worker` (the default) — every worker process builds and owns its own pools. That is today's
-///   behaviour and the only one implemented.
-/// - `Shared` — one pool for the whole deployment, so a fill in one worker is a hit in every
-///   other and a purge reaches all of them at once. **Reserved, not implemented**: it is refused
-///   at startup today, and will be offered only once a shared implementation has been measured
-///   against the per-worker one on the same harness.
+/// - `Worker` (the default) — every worker process builds and owns its own pools, so a cold entry
+///   is fetched once per worker and a purge reaches the worker that served it.
+/// - `Shared` — one pool for the whole deployment, in a shared-memory region the supervisor maps
+///   before it forks: a fill in one worker is a hit in every other, the accounting is one bound for
+///   the deployment rather than `processes` of them, and a purge reaches all of them at once. It
+///   needs `driver = "memory"` and Linux (memfd plus robust process-shared mutexes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheScope {
     /// Each worker process owns its own pool (the default).
     #[default]
     Worker,
-    /// One pool shared by the whole deployment (reserved; refused until measured/implemented).
+    /// One pool shared by the whole deployment, in a shared-memory region every worker maps.
+    ///
+    /// Implemented for the `memory` driver under `embedded_prefork` on Linux: the supervisor creates
+    /// one memfd region per pool before it forks, so the manager's workers inherit the same mapping
+    /// and a hit in one worker is a hit in all of them. It needs `driver = "memory"` — a disk pool
+    /// already gives each worker its own directory — and it is refused on other platforms, which
+    /// have no process-shared robust mutex to guard the region.
     Shared,
 }
 

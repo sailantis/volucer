@@ -101,6 +101,7 @@ fn plan(settings: &SharedCacheSettings) -> volucer_core::cache::CachePoolPlan {
         name: "test".to_string(),
         // **The entries stay local**, which is the design: only the counter crosses a process boundary.
         driver: CacheDriver::Memory,
+        scope: volucer_core::config::CacheScope::Worker,
         path: None,
         max_bytes: ByteSize::from_bytes(1 << 20),
         max_object_bytes: ByteSize::from_bytes(1 << 20),

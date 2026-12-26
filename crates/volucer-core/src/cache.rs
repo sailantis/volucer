@@ -1090,6 +1090,12 @@ pub struct CachePoolPlan {
     pub name: String,
     /// Which driver holds it.
     pub driver: crate::config::CacheDriver,
+    /// Whether this pool is one per worker or one shared by the whole deployment.
+    ///
+    /// Carried on the plan so the store, `check` and the status listener all answer from one word
+    /// rather than re-reading the configuration. A shared pool is memory-only: [`crate::config::CacheScope`]
+    /// documents why.
+    pub scope: crate::config::CacheScope,
     /// The directory a disk pool stores its files in, relative to the configuration file, with a named
     /// pool's own subdirectory appended. `None` for a memory pool, or for a disk pool whose path the
     /// file omitted (validation refuses that).
@@ -1266,6 +1272,7 @@ impl CachePools {
             pools.push(CachePoolPlan {
                 name: name.clone(),
                 driver,
+                scope: cache.scope(),
                 path,
                 max_bytes: resolved
                     .max_bytes

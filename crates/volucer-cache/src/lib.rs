@@ -43,6 +43,8 @@ pub mod freshness;
 pub mod key;
 pub mod metrics;
 pub mod pools;
+#[cfg(target_os = "linux")]
+pub mod shared;
 pub mod store;
 pub(crate) mod value;
 
@@ -53,6 +55,8 @@ pub use freshness::{age_value, Entry, EntryTiming, Freshness, StaleCause};
 pub use key::{hex, KeyRequest, MethodClass, PrimaryKey, UrlParts, UrlSelector, VariantKey};
 pub use metrics::Result;
 pub use pools::Pools;
+#[cfg(target_os = "linux")]
+pub use shared::SharedRegion;
 pub use store::{Eviction, Lookup, PoolReport, PoolStats, Recount, Refusal, Store, UNSTAMPED};
 pub use value::{CachingMetadata, StoredResponse};
 

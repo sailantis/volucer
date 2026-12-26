@@ -742,6 +742,45 @@ fn parse_header(bytes: &[u8], expected_fingerprint: u64) -> Result<ParsedHeader,
     })
 }
 
+/// One entry decoded from the same header+body blob encoding the disk driver writes.
+///
+/// The shared store keeps its entries in this encoding too — one contiguous `[header][body]` span
+/// in the shared mapping — so a hit decodes with the same parser a disk hit uses and the two cannot
+/// disagree about what an entry means.
+#[cfg(target_os = "linux")]
+pub(crate) struct DecodedBlob {
+    pub key: VariantKey,
+    pub status: u16,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub metadata: CachingMetadata,
+    pub tags: Vec<String>,
+    pub stored_wall: SystemTime,
+    pub date: SystemTime,
+    pub lifetime: Duration,
+    pub epoch: u64,
+    pub body_offset: usize,
+    pub body_len: usize,
+}
+
+/// Decode one `[header][body]` blob, or `None` when it is corrupt or from another policy.
+#[cfg(target_os = "linux")]
+pub(crate) fn decode_blob(bytes: &[u8], expected_fingerprint: u64) -> Option<DecodedBlob> {
+    let parsed = parse_header(bytes, expected_fingerprint).ok()?;
+    Some(DecodedBlob {
+        key: parsed.key,
+        status: parsed.status,
+        headers: parsed.headers,
+        metadata: parsed.metadata,
+        tags: parsed.tags,
+        stored_wall: parsed.stored_wall,
+        date: parsed.date,
+        lifetime: parsed.lifetime,
+        epoch: parsed.epoch,
+        body_offset: parsed.body_offset,
+        body_len: parsed.body_len,
+    })
+}
+
 /// The header bytes for one entry. The body follows unchanged.
 pub fn encode_header(entry: &Entry, key: &VariantKey, fingerprint: u64) -> Vec<u8> {
     let mut header = Vec::with_capacity(256);

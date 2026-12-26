@@ -109,8 +109,8 @@ impl Config {
         Ok(())
     }
 
-    /// The scope rules: a reserved `"shared"` is refused under prefork, and the key itself is
-    /// refused outside a multi-process deployment where it would have nothing to decide.
+    /// The scope rules: `"shared"` is a shared-memory pool under prefork on Linux, and the key
+    /// itself is refused outside a multi-process deployment where it would have nothing to decide.
     fn validate_cache_scope(&self) -> Result<()> {
         let cache = &self.server.cache;
         let prefork = self
@@ -119,18 +119,66 @@ impl Config {
             .any(|backend| matches!(backend, BackendConfig::EmbeddedPrefork(_)));
         match (cache.scope(), prefork) {
             (CacheScope::Worker, true) => Ok(()),
-            (CacheScope::Shared, true) => Err(Error::Config(
-                "server.cache.scope = \"shared\" is reserved and not implemented yet: \
-                 embedded_prefork workers currently own one cache each. Leave it as \"worker\" (the \
-                 default) until the shared cache has been measured against the per-worker one"
-                    .to_string(),
-            )),
+            (CacheScope::Shared, true) => self.validate_shared_scope(),
             (_, false) => Err(Error::Config(
                 "server.cache.scope is only meaningful beside an embedded_prefork backend, where \
                  there is more than one process to share or not share a cache with; remove the key"
                     .to_string(),
             )),
         }
+    }
+
+    /// What a shared pool needs: the memory driver, and a platform with a process-shared mutex.
+    ///
+    /// **Memory only, because a disk pool cannot be shared this way and does not need to be.** The
+    /// disk driver already gives every worker its own directory; putting one directory behind two
+    /// processes is what its exclusive lock exists to refuse.
+    fn validate_shared_scope(&self) -> Result<()> {
+        let cache = &self.server.cache;
+
+        // The shared region is a memfd mapping with robust process-shared pthread mutexes inside
+        // it, so an operating system without those has nothing to build it from.
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Config(
+                "server.cache.scope = \"shared\" needs a Linux shared-memory region (memfd plus \
+                 robust process-shared mutexes); this build cannot serve it. Use scope = \"worker\" \
+                 (the default), or run on Linux"
+                    .to_string(),
+            ));
+        }
+
+        // A shared region has one invalidation counter inside it, so a remote epoch would be a
+        // second, contradictory answer to the same question.
+        if cache.epoch.driver.is_shared() {
+            return Err(Error::Config(
+                "server.cache.scope = \"shared\" and server.cache.epoch.driver = \"redis\" cannot \
+                 both be set: a shared pool's invalidation counter already lives in the shared \
+                 memory every worker maps. Leave epoch.driver as \"local\", or use scope = \"worker\""
+                    .to_string(),
+            ));
+        }
+
+        let default_driver = cache.driver;
+        if default_driver.is_disk() {
+            return Err(Error::Config(
+                "server.cache.scope = \"shared\" needs driver = \"memory\": a disk pool already \
+                 gives each worker its own directory under path, and one directory cannot be \
+                 shared. Use scope = \"worker\", or driver = \"memory\""
+                    .to_string(),
+            ));
+        }
+        for (name, pool) in &cache.pools {
+            let resolved = pool.resolved_against(cache);
+            if resolved.driver.unwrap_or(default_driver).is_disk() {
+                return Err(Error::Config(format!(
+                    "server.cache.pools.{name} uses driver = \"disk\" under \
+                     server.cache.scope = \"shared\", which needs driver = \"memory\": a disk pool \
+                     already gives each worker its own directory under path. Use scope = \"worker\", \
+                     or driver = \"memory\""
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The shared-epoch rules: what it needs, and why a zero refresh would defeat the point.

@@ -124,9 +124,15 @@ pub(crate) fn serve(
     println!("  processes:        {}", embedded.processes);
     println!("  mode:             {}", embedded.mode.describe());
     if config.server.cache.is_enabled() {
+        let scope = config.server.cache.scope();
         println!(
-            "  cache:            enabled ({} driver, one cache per worker process)",
-            config.server.cache.driver.as_str()
+            "  cache:            enabled ({} driver, {})",
+            config.server.cache.driver.as_str(),
+            if scope.is_shared() {
+                "one shared region for every worker"
+            } else {
+                "one cache per worker process"
+            }
         );
     }
     // The same `http:`/`https:` lines `serve` prints, so a tool that reads a deployment's
@@ -167,6 +173,11 @@ pub(crate) fn serve(
     // the supervisor stops. Its path stays the same across reload generations, so a worker of the
     // new generation reaches the new sidecar without a restart.
     let mut acme_relay = acme_relay_path(&config, None)?;
+    // A shared cache is one memfd per `scope = "shared"` pool, created here before any fork and
+    // published in the environment, so the sidecar, the manager and every worker map the same
+    // pages. Held for the supervisor's lifetime: dropping it unmaps this process's view, and the
+    // pages live while any child still maps the descriptor.
+    let mut shared_cache = SharedCache::create(&config)?;
 
     let mut sidecar = spawn_sidecar(
         &config,
@@ -220,6 +231,20 @@ pub(crate) fn serve(
                                     }
                                 };
                             let old_relay = acme_relay.clone();
+                            // A reload that changed a shared pool's policy gets a fresh region, so
+                            // the new generation's workers map a region matching their own policy;
+                            // the old generation keeps its own until it is replaced.
+                            let candidate_shared = if shared_cache.matches(&new_config) {
+                                None
+                            } else {
+                                match SharedCache::create(&new_config) {
+                                    Ok(created) => Some(created),
+                                    Err(err) => {
+                                        tracing::error!("prefork reload refused: {err}");
+                                        continue;
+                                    }
+                                }
+                            };
                             // The sidecar binds its own status/RPC addresses, so a new one cannot
                             // start while the old one still holds them: stop and reap the old
                             // generation first, then spawn the new sidecar and manager. A failure
@@ -261,6 +286,9 @@ pub(crate) fn serve(
                                             sidecar = new_sidecar;
                                             config = new_config;
                                             rpc_secret = new_secret;
+                                            if let Some(created) = candidate_shared {
+                                                shared_cache = created;
+                                            }
                                             if old_relay != new_relay {
                                                 cleanup_acme_relay(old_relay.as_deref());
                                             }
@@ -269,11 +297,23 @@ pub(crate) fn serve(
                                         Err(err) => {
                                             terminate(new_sidecar, SIGTERM);
                                             wait_for_exit(new_sidecar, Duration::from_secs(5));
+                                            // Restore the environment the next attempt's children
+                                            // inherit to the regions the current generation maps.
+                                            if candidate_shared.is_some() {
+                                                shared_cache.publish();
+                                            }
                                             tracing::error!("prefork reload refused: {err}");
                                         }
                                     }
                                 }
-                                Err(err) => tracing::error!("prefork reload refused: {err}"),
+                                Err(err) => {
+                                    // The sidecar's fork inherited the candidate environment; put
+                                    // the current generation's regions back for the next child.
+                                    if candidate_shared.is_some() {
+                                        shared_cache.publish();
+                                    }
+                                    tracing::error!("prefork reload refused: {err}");
+                                }
                             }
                         }
                     }
@@ -467,13 +507,107 @@ fn validate_shape(config: &Config) -> Result<()> {
     if config.sites.values().any(|site| site.websockets.is_some()) {
         return bad("embedded_prefork does not support WebSocket endpoints yet");
     }
-    if config.server.cache.is_enabled() && config.server.cache.scope().is_shared() {
-        return bad(
-            "server.cache.scope = \"shared\" is reserved and not implemented yet: embedded_prefork \
-             workers currently own one cache each",
-        );
-    }
     Ok(())
+}
+
+/// The shared cache regions the supervisor owns, one per `scope = "shared"` pool.
+///
+/// Created before any fork, so the descriptor is already in the environment when the sidecar,
+/// the manager and every worker are forked from this process — an inherited descriptor is one
+/// mapping shared by all of them, which is the whole point. On a platform without the shared
+/// region there is nothing to create and the configuration cannot ask for one (validation refuses
+/// `scope = "shared"` off Linux).
+struct SharedCache {
+    /// Kept alive for the supervisor's lifetime: dropping a region unmaps this process's view, and
+    /// the mapping (not the destructor) is what keeps the environment's descriptor valid.
+    #[cfg(target_os = "linux")]
+    regions: Vec<(String, volucer_cache::SharedRegion)>,
+    #[cfg(target_os = "linux")]
+    policies: Vec<(String, u64, u64, usize)>,
+}
+
+impl SharedCache {
+    #[cfg(target_os = "linux")]
+    fn create(config: &Config) -> Result<SharedCache> {
+        let mut regions = Vec::new();
+        let mut policies = Vec::new();
+        let cache = volucer_core::cache::SiteCache::from_config(config).map_err(|reason| {
+            ServerError::Misconfigured {
+                backend: "<server.cache>".to_string(),
+                reason,
+            }
+        })?;
+        for pool in cache.pools().iter() {
+            if !pool.is_used() || !pool.scope.is_shared() {
+                continue;
+            }
+            let region = volucer_cache::SharedRegion::create(pool).map_err(|reason| {
+                ServerError::Misconfigured {
+                    backend: "<server.cache>".to_string(),
+                    reason,
+                }
+            })?;
+            policies.push((
+                pool.name.clone(),
+                pool.fingerprint,
+                pool.max_bytes.as_u64(),
+                pool.shards.max(1),
+            ));
+            regions.push((pool.name.clone(), region));
+        }
+        Ok(SharedCache { regions, policies })
+    }
+
+    /// Republish every region this supervisor owns in the environment.
+    ///
+    /// Used when a reload created replacement regions and then failed to start its generation: the
+    /// environment still names the abandoned ones, and the next child forked must inherit the
+    /// regions the generation that is still running maps.
+    #[cfg(target_os = "linux")]
+    fn publish(&self) {
+        for (pool, region) in &self.regions {
+            region.publish_env(pool);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn publish(&self) {}
+
+    #[cfg(not(target_os = "linux"))]
+    fn create(_config: &Config) -> Result<SharedCache> {
+        Ok(SharedCache {})
+    }
+
+    /// Whether the regions this supervisor holds already match `config`'s shared pools.
+    ///
+    /// If they do, a reload generation keeps mapping the same pages, so the cache survives a
+    /// reload. If they do not — a shared pool was added, resized or dropped — the supervisor
+    /// creates a fresh set, because a region's layout and policy are fixed at creation.
+    #[cfg(target_os = "linux")]
+    fn matches(&self, config: &Config) -> bool {
+        let Ok(cache) = volucer_core::cache::SiteCache::from_config(config) else {
+            return false;
+        };
+        let wanted: Vec<(String, u64, u64, usize)> = cache
+            .pools()
+            .iter()
+            .filter(|pool| pool.is_used() && pool.scope.is_shared())
+            .map(|pool| {
+                (
+                    pool.name.clone(),
+                    pool.fingerprint,
+                    pool.max_bytes.as_u64(),
+                    pool.shards.max(1),
+                )
+            })
+            .collect();
+        wanted == self.policies
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn matches(&self, _config: &Config) -> bool {
+        true
+    }
 }
 
 /// The accept backlog of a prefork listener, matching the multi-runtime listener's.
@@ -1150,8 +1284,19 @@ fn sidecar_main(
                 return;
             }
         };
-    // The workers own the cache; the sidecar has no stores to describe, so the status routes
-    // report no cache surface rather than a second, empty one.
+    // A worker-scope pool is one each worker owns, so a copy here would be a second, empty cache
+    // that describes nothing; a shared-scope pool is the same region every worker maps, so the
+    // status routes and purges reach the live cache.
+    #[cfg(target_os = "linux")]
+    let cache_pools = match volucer_cache::Pools::from_config_shared(config, config_dir) {
+        Ok((_site_cache, pools)) => pools,
+        Err(err) => {
+            eprintln!("volucer prefork sidecar: {err}");
+            announce_failure(&mut ready);
+            return;
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let cache_pools = Arc::new(volucer_cache::Pools::default());
 
     let reset_gate = Arc::new(match &config.status {

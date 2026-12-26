@@ -46,6 +46,7 @@ fn plan(fingerprint: u64, max_bytes: usize) -> CachePoolPlan {
     CachePoolPlan {
         name: "test".to_string(),
         driver: CacheDriver::Disk,
+        scope: volucer_core::config::CacheScope::Worker,
         path: Some(PathBuf::from("cache")),
         max_bytes: ByteSize::from_bytes(max_bytes as u64),
         max_object_bytes: ByteSize::from_bytes(1 << 20),

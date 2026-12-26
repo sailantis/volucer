@@ -23,9 +23,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and dials the shared epoch after the fork (a connection is not fork-safe).
 - **`[server.http3]` works under `embedded_prefork`.** Each worker binds its own `SO_REUSEPORT` UDP
   socket on the reserved address and advertises the port in the TCP listeners' `Alt-Svc`.
-- **`[server.cache] scope` reserves per-worker vs shared caching.** `scope = "worker"` (the default)
-  is today's per-worker cache; `scope = "shared"` is reserved and refused until a shared
-  implementation has been measured against the per-worker one. The key is refused outside prefork.
+- **`[server.cache] scope = "shared"` is implemented for `embedded_prefork` on Linux.** The
+  supervisor creates one `memfd` region per shared pool before it forks and every worker maps the
+  same pages, so a fill in one worker is a hit in every other, `max_bytes` bounds the deployment and
+  a purge, ban or clear reaches every worker at once. Each shard holds a process-shared, robust
+  pthread mutex; a worker killed while holding one is recovered by the next locker, which repairs
+  the shard's index and arena rather than losing the cache. Memory driver only, and refused beside
+  `epoch.driver = "redis"` (the region carries its own invalidation counter). `scope = "worker"`
+  stays the default. Measured against per-worker pools on a 4-worker prefork deployment: a fresh
+  300-URL working set goes from a 25% cross-worker hit ratio to 100%, with throughput level once
+  keys are spread across shards. `volucer check` and the status listener's cache document report
+  each pool's scope.
 - **ACME works under `embedded_prefork` through a sidecar challenge relay.** The sidecar forked by
   the supervisor owns the ACME engines (one per table) and binds a challenge-only TLS listener on a
   private unix socket. A worker that receives an `acme-tls/1` validation handshake forwards the

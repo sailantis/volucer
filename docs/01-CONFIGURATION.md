@@ -642,7 +642,7 @@ change without touching routing.
 |---|---|---|---|
 | `enabled` | bool | **required** | Whether this deployment caches at all. |
 | `driver` | string | `"memory"` | Where entries live: `memory` (this process's heap) or `disk` (one file per variant). |
-| `scope` | string | `"worker"` | Which lifetime the pools have: `worker` (per worker under `embedded_prefork`) or `shared` (one pool for the deployment — reserved and refused until measured). Only meaningful beside an `embedded_prefork` backend; refused elsewhere. |
+| `scope` | string | `"worker"` | Which lifetime the pools have: `worker` (one cache per worker under `embedded_prefork`) or `shared` (one shared-memory region every worker maps, so a fill anywhere is a hit everywhere and a purge reaches everyone). `shared` needs Linux, `driver = "memory"` and a local epoch, and is refused beside `epoch.driver = "redis"`. Only meaningful beside an `embedded_prefork` backend; refused elsewhere. |
 | `path` | path | *(required for `disk`)* | The directory a `disk` pool stores its files in, relative to the configuration file. A named pool with no `path` gets `<base>/<pool name>`. Refused beside `driver = "memory"`. |
 | `max_bytes` | size | `"256MiB"` | The bound on held bytes: disk file bytes for a `disk` pool, body plus a metadata estimate for a `memory` pool. |
 | `max_object_bytes` | size | `"2MiB"` | The largest single response stored; a larger one is streamed and never committed. |
@@ -1463,11 +1463,13 @@ opcache.jit_buffer_size=64M
 """
 ```
 
-**Cache is per worker.** Each worker has its own cache. A `driver = "disk"` pool gives each worker
-its own `worker-<index>` subdirectory under `path` (so the exclusive directory lock is
+**Cache is per worker by default.** Each worker has its own cache. A `driver = "disk"` pool gives
+each worker its own `worker-<index>` subdirectory under `path` (so the exclusive directory lock is
 uncontended), and a shared cache epoch is dialled per worker after the fork. `[server.cache]
-scope` selects between per-worker (`"worker"`, the default) and one deployment-wide cache
-(`"shared"`, reserved and refused until measured); outside prefork the key is refused.
+scope = "shared"` replaces that with **one** cache: the supervisor creates a `memfd` region before
+it forks and every worker maps the same pages, so a fill in one worker is a hit in every other,
+`max_bytes` bounds the deployment and a purge reaches every worker at once. It needs Linux, the
+`memory` driver and a local epoch; outside prefork the key is refused.
 
 ### `kind = "attach"`
 

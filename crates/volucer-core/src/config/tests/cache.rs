@@ -1393,11 +1393,28 @@ scope = "worker"
         .validate()
         .expect("worker scope validates under prefork");
 
-    // `"shared"` is reserved and refused with the reason named.
-    let shared_error = refuse(&prefork.replace("scope = \"worker\"", "scope = \"shared\""));
+    // `"shared"` needs a Linux shared-memory region; where that exists it validates with the
+    // memory driver, and off it the refusal says what is missing.
+    let shared = prefork.replace("scope = \"worker\"", "scope = \"shared\"");
+    if cfg!(target_os = "linux") {
+        let config = Config::from_toml(&shared).expect("parses");
+        config
+            .validate()
+            .expect("shared scope validates under prefork with the memory driver");
+    } else {
+        let shared_error = refuse(&shared);
+        assert!(
+            shared_error.contains("shared") && shared_error.contains("Linux"),
+            "the refusal names the platform the region needs: {shared_error}"
+        );
+    }
+
+    // Shared scope is memory only: a disk pool already gives each worker its own directory.
+    let shared_disk = format!("{shared}\ndriver = \"disk\"\npath = \"var/cache\"\n");
+    let disk_error = refuse(&shared_disk);
     assert!(
-        shared_error.contains("reserved") && shared_error.contains("not implemented"),
-        "the refusal says the mode is reserved: {shared_error}"
+        disk_error.contains("driver = \"memory\"") && disk_error.contains("scope"),
+        "the refusal names memory as what a shared pool needs: {disk_error}"
     );
 
     // Absent is `worker`, so a prefork deployment that never wrote the key validates the same way.
