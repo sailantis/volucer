@@ -132,37 +132,38 @@ adjacent `.sha256` file, and put the binary on your `PATH`.
 
 Volucer, its PHP plugin (NTS and ZTS) and the matching PHP stack are published for Ubuntu,
 Debian, Fedora, openSUSE, SLES 16 and EL 9, on amd64 and arm64, at
-`https://repo.sailantis.dev/<repository>/`. The metadata is signed; pick the directory for
+`https://repo.volucer.dev/<family>/<release>/`. The metadata is signed; pick the path for
 your distribution:
 
-| Distribution | Repository directory |
+| Distribution | Repository path |
 | --- | --- |
-| Ubuntu 22.04 / 24.04 / 26.04 | `Ubuntu_22.04`, `Ubuntu_24.04`, `Ubuntu_26.04` |
-| Debian 12 / 13 | `Debian_12`, `Debian_13` |
-| Fedora 43 / 44 | `Fedora_43`, `Fedora_44` |
-| openSUSE Leap 16.0 / 16.1, Tumbleweed | `openSUSE_Leap_16.0`, `openSUSE_Leap_16.1`, `openSUSE_Tumbleweed` |
-| SLES 16.0 / 16.1 | `SLE_16.0`, `SLE_16.1` |
-| AlmaLinux / Rocky 9 | `EL_9` |
+| Ubuntu 22.04 / 24.04 / 26.04 | `ubuntu/22.04`, `ubuntu/24.04`, `ubuntu/26.04` |
+| Debian 12 / 13 | `debian/12`, `debian/13` |
+| Fedora 43 / 44 | `fedora/43`, `fedora/44` |
+| openSUSE Leap 16.0 / 16.1, Tumbleweed | `opensuse/leap/16.0`, `opensuse/leap/16.1`, `opensuse/tumbleweed` |
+| SLES 16.0 / 16.1 | `sles/16.0`, `sles/16.1` |
+| AlmaLinux / Rocky 9 | `el/9` |
+| Alpine 3.23 | `alpine/3.23` |
 
-APT (Ubuntu, Debian; `Ubuntu_24.04` shown):
+APT (Ubuntu, Debian; `ubuntu/24.04` shown):
 
 ```sh
 sudo install -d -m 755 /etc/apt/keyrings
-sudo curl -fsSL https://repo.sailantis.dev/Ubuntu_24.04/Release.key -o /etc/apt/keyrings/volucer.asc
-echo "deb [signed-by=/etc/apt/keyrings/volucer.asc] https://repo.sailantis.dev/Ubuntu_24.04/ ./" \
+sudo curl -fsSL https://repo.volucer.dev/ubuntu/24.04/Release.key -o /etc/apt/keyrings/volucer.asc
+echo "deb [signed-by=/etc/apt/keyrings/volucer.asc] https://repo.volucer.dev/ubuntu/24.04/ ./" \
   | sudo tee /etc/apt/sources.list.d/volucer.list
 sudo apt update
 sudo apt install volucer
 ```
 
-DNF (Fedora, EL; `Fedora_44` shown):
+DNF (Fedora, EL; `fedora/44` shown):
 
 ```sh
-sudo curl -fsSL https://repo.sailantis.dev/Fedora_44/repodata/repomd.xml.key -o /etc/pki/rpm-gpg/RPM-GPG-KEY-volucer
+sudo curl -fsSL https://repo.volucer.dev/fedora/44/repodata/repomd.xml.key -o /etc/pki/rpm-gpg/RPM-GPG-KEY-volucer
 sudo tee /etc/yum.repos.d/volucer.repo <<'EOF'
 [volucer]
 name=Volucer
-baseurl=https://repo.sailantis.dev/Fedora_44/
+baseurl=https://repo.volucer.dev/fedora/44/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
@@ -171,21 +172,28 @@ EOF
 sudo dnf install volucer
 ```
 
-zypper (openSUSE, SLES; `openSUSE_Tumbleweed` shown):
+zypper (openSUSE, SLES; `opensuse/tumbleweed` shown):
 
 ```sh
-sudo rpm --import https://repo.sailantis.dev/openSUSE_Tumbleweed/repodata/repomd.xml.key
-sudo zypper addrepo -G https://repo.sailantis.dev/openSUSE_Tumbleweed/ volucer
+sudo rpm --import https://repo.volucer.dev/opensuse/tumbleweed/repodata/repomd.xml.key
+sudo zypper addrepo -G https://repo.volucer.dev/opensuse/tumbleweed/ volucer
 sudo zypper refresh
 sudo zypper install volucer
 ```
 
-Alpine Linux: use the container image (`ghcr.io/sailantis/volucer:latest`) or a binary
-archive; there are no APK packages yet.
+APK (Alpine 3.23):
 
-The repository directory names the distribution release, so after a release upgrade (for
+```sh
+sudo wget -P /etc/apk/keys https://repo.volucer.dev/alpine/alpine-keys/volucer.rsa.pub
+echo "https://repo.volucer.dev/alpine/3.23" | sudo tee -a /etc/apk/repositories
+sudo apk add --update-cache volucer
+# embedded_language needs the thread-safe stack; Alpine itself ships only NTS PHP:
+sudo apk add volucer-php85-zts php85-zts-embed php85-zts-openssl
+```
+
+The repository path names the distribution release, so after a release upgrade (for
 example Ubuntu 24.04 to 26.04) update the URL in the repository configuration to the new
-release's directory. APT and DNF cannot substitute the release automatically: Ubuntu's
+release's path. APT and DNF cannot substitute the release automatically: Ubuntu's
 `do-release-upgrade` also disables third-party sources, and Debian leaves the file pointing at
 the old release, which would keep installing its packages.
 
