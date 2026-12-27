@@ -1388,6 +1388,18 @@ request_timeout = "30s"
 enabled = true
 scope = "worker"
 "#;
+    // Everything below needs a prefork backend, and `validate_backend` refuses that kind off
+    // unix because it forks — before the cache rules are reached. The platform refusal is
+    // asserted here rather than the half of the test skipped, so Windows still covers a rule
+    // it is the only platform to hit.
+    if cfg!(not(unix)) {
+        let error = refuse(prefork);
+        assert!(
+            error.contains("embedded_prefork") && error.contains("Unix-only"),
+            "the refusal names the kind and the platform: {error}"
+        );
+        return;
+    }
     let config = Config::from_toml(prefork).expect("parses");
     config
         .validate()

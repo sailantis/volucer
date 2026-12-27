@@ -297,6 +297,22 @@ driver = "memory"
 listen = "unix:/run/volucer/rpc.sock"
 "#;
     let config = Config::from_toml(text).expect("parses");
+
+    // `embedded_prefork` forks, so `validate_backend` refuses the kind off unix before any
+    // grant is looked at. That refusal is what Windows can assert; the grant rules below need
+    // a platform where the backend itself is accepted.
+    if cfg!(not(unix)) {
+        let error = config
+            .validate()
+            .expect_err("a prefork backend is refused on this platform");
+        let message = error.to_string();
+        assert!(
+            message.contains("embedded_prefork") && message.contains("Unix-only"),
+            "the refusal names the kind and the platform: {message}"
+        );
+        return;
+    }
+
     config
         .validate()
         .expect("a prefork grant beside a listener is valid");
