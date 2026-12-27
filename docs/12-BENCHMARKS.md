@@ -2,6 +2,12 @@
 
 A comparison of Volucer, RoadRunner, FrankenPHP, and nginx with PHP-FPM using a shared benchmark harness. Results include throughput, latency, and process-tree memory.
 
+Every server runs the same small web application — the `azera` benchmark app
+from `volucer-competition`: routed controllers with middleware, ClarityEngine templates,
+and an `Item` model over SQLite — so the numbers compare the servers rather than the
+applications. Each section below measures one route of it, and the sentence under each
+heading says what that route makes the server do.
+
 All values come from committed benchmark results in
 [`volucer-competition`](https://github.com/sailantis/volucer-competition). Tables and
 charts are generated from the same measurements. Missing successful measurements are
@@ -11,6 +17,8 @@ Measurements were interleaved on the same host using the same harness and PHP bu
 Each chart identifies its host, method, and measured software versions.
 
 ## C1 — Echo — `GET /echo`
+
+A constant handler through the full HTTP path.
 
 Measurements were interleaved across server arms, sizing numbers, and load levels on the same host. The order rotated between rounds to reduce ordering effects. **PHP procs** is how many PHP processes serve requests, and it provides a resource-use context for each result.
 
@@ -73,17 +81,6 @@ The **factor** compares each row with the fastest server in the table (`x1.0`). 
 | nginx + php-fpm | cold, unix socket | 32 | **37,366** | 10.2 ms | 12.35 ms | x10.7 (10.50–10.69) |
 | volucer | spawn_cgi (cold, unix, children) | 12 | **27,191** | 14.36 ms | 65.33 ms | x14.7 (14.14–14.81) |
 
-This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
-
-| PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
-|---:|---|---|---:|---:|
-| 32 | volucer | spawn_cgi (cold, unix, children) | **39,053** | x1.05 |
-| 32 | nginx + php-fpm | cold, unix socket | **37,366** | — |
-| 64 | volucer | spawn_cgi (cold, unix, children) | **41,838** | x1.08 |
-| 64 | nginx + php-fpm | cold, unix socket | **38,646** | — |
-
-The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
-
 This table compares each arm across each step between consecutive published sizing numbers, so an arm that peaks in the middle is visible as a step of its own. Ratios are paired by measurement round. A ratio above 1.0 indicates higher throughput at the larger number, and below 1.0 higher throughput at the smaller one; a range including 1.0 means the measured rounds also include equal throughput.
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
@@ -133,6 +130,8 @@ RSS is shown in parentheses for reference. Summed across processes, RSS counts s
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
 
 ## C2 — Home — `GET /`
+
+The landing page, rendered by a template, with no database access.
 
 Measurements were interleaved across server arms, sizing numbers, and load levels on the same host. The order rotated between rounds to reduce ordering effects. **PHP procs** is how many PHP processes serve requests, and it provides a resource-use context for each result.
 
@@ -195,17 +194,6 @@ The **factor** compares each row with the fastest server in the table (`x1.0`). 
 | FrankenPHP | worker (warm, embedded) | 8 threads | **22,252** | 17.05 ms | 20.94 ms | x14.2 (13.70–43.03) |
 | volucer | spawn_cgi (cold, unix, children) | 12 | **19,214** | 20.27 ms | 80.91 ms | x16.4 (16.27–16.76) |
 
-This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
-
-| PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
-|---:|---|---|---:|---:|
-| 32 | volucer | spawn_cgi (cold, unix, children) | **27,091** | x1.10 |
-| 32 | nginx + php-fpm | cold, unix socket | **24,678** | — |
-| 64 | volucer | spawn_cgi (cold, unix, children) | **28,923** | x1.15 |
-| 64 | nginx + php-fpm | cold, unix socket | **25,100** | — |
-
-The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
-
 This table compares each arm across each step between consecutive published sizing numbers, so an arm that peaks in the middle is visible as a step of its own. Ratios are paired by measurement round. A ratio above 1.0 indicates higher throughput at the larger number, and below 1.0 higher throughput at the smaller one; a range including 1.0 means the measured rounds also include equal throughput.
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
@@ -255,6 +243,8 @@ RSS is shown in parentheses for reference. Summed across processes, RSS counts s
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
 
 ## C6 — API Items — `GET /api/items-fast`
+
+The ORM API request without row hydration: rows fetched as plain data, serialized as JSON.
 
 Measurements were interleaved across server arms, sizing numbers, and load levels on the same host. The order rotated between rounds to reduce ordering effects. **PHP procs** is how many PHP processes serve requests, and it provides a resource-use context for each result.
 
@@ -317,17 +307,6 @@ The **factor** compares each row with the fastest server in the table (`x1.0`). 
 | nginx + php-fpm | cold, unix socket | 32 | **13,506** | 28.31 ms | 31.37 ms | x21.7 (21.08–21.97) |
 | volucer | spawn_cgi (cold, unix, children) | 12 | **10,337** | 37.08 ms | 144 ms | x28.3 (28.11–28.70) |
 
-This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
-
-| PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
-|---:|---|---|---:|---:|
-| 32 | volucer | spawn_cgi (cold, unix, children) | **14,294** | x1.06 |
-| 32 | nginx + php-fpm | cold, unix socket | **13,506** | — |
-| 64 | volucer | spawn_cgi (cold, unix, children) | **14,406** | x1.06 |
-| 64 | nginx + php-fpm | cold, unix socket | **13,634** | — |
-
-The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
-
 This table compares each arm across each step between consecutive published sizing numbers, so an arm that peaks in the middle is visible as a step of its own. Ratios are paired by measurement round. A ratio above 1.0 indicates higher throughput at the larger number, and below 1.0 higher throughput at the smaller one; a range including 1.0 means the measured rounds also include equal throughput.
 
 | server | model | step (PHP procs) | rps at smaller | rps at larger | larger/smaller (range) |
@@ -377,6 +356,8 @@ RSS is shown in parentheses for reference. Summed across processes, RSS counts s
 Each value is PSS in MiB; RSS in MiB is shown in parentheses.
 
 ## C5 — HTML Items — `GET /items-fast`
+
+The ORM page without row hydration: rows fetched as plain data, rendered by a template.
 
 Measurements were interleaved across server arms, sizing numbers, and load levels on the same host. The order rotated between rounds to reduce ordering effects. **PHP procs** is how many PHP processes serve requests, and it provides a resource-use context for each result.
 
@@ -438,17 +419,6 @@ The **factor** compares each row with the fastest server in the table (`x1.0`). 
 | nginx + php-fpm | cold, unix socket | 64 | **10,908** | 34.91 ms | 41.38 ms | x20.8 (20.81–20.92) |
 | nginx + php-fpm | cold, unix socket | 32 | **10,879** | 35.16 ms | 38.86 ms | x20.9 (20.48–21.19) |
 | volucer | spawn_cgi (cold, unix, children) | 12 | **8,504** | 45.25 ms | 176 ms | x26.7 (26.46–26.73) |
-
-This table compares the two cold PHP process pools head to head at equal process counts: `spawn_cgi` with `children` and nginx with php-fpm.
-
-| PHP procs | server | model | rps | spawn_cgi ÷ php-fpm |
-|---:|---|---|---:|---:|
-| 32 | volucer | spawn_cgi (cold, unix, children) | **11,502** | x1.06 |
-| 32 | nginx + php-fpm | cold, unix socket | **10,879** | — |
-| 64 | volucer | spawn_cgi (cold, unix, children) | **11,274** | x1.03 |
-| 64 | nginx + php-fpm | cold, unix socket | **10,908** | — |
-
-The factor is `spawn_cgi` throughput divided by php-fpm throughput at the same process count. Values above 1.0 indicate higher measured throughput for `spawn_cgi`; values below 1.0 indicate higher throughput for php-fpm.
 
 This table compares each arm across each step between consecutive published sizing numbers, so an arm that peaks in the middle is visible as a step of its own. Ratios are paired by measurement round. A ratio above 1.0 indicates higher throughput at the larger number, and below 1.0 higher throughput at the smaller one; a range including 1.0 means the measured rounds also include equal throughput.
 
