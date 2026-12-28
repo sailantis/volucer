@@ -826,6 +826,10 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
     }
 }
 
+/// A `scope = "shared"` pool is one shared-memory region every forked worker maps: a fill in one
+/// worker is a hit in another. Linux-only, because validation refuses `scope = "shared"` where the
+/// region cannot be created.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_shared_cache_pool_is_one_cache_for_every_worker() {
     require_binary!(binary);
@@ -922,10 +926,9 @@ fn a_shared_cache_pool_is_one_cache_for_every_worker() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A `scope = "worker"` prefork deployment answers the status listener's cache routes by fanning
-/// them out to every worker: `GET /cache` merges the workers' reports and a purge reaches each one,
-/// so the stored answer is a miss again after the purge.
-#[cfg(target_os = "linux")]
+/// A `scope = "shared"` disk pool keeps the index in one region and the bodies as files: a hit in
+/// one worker is a hit in every worker, and the next generation rebuilds the same index from the
+/// directory.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_shared_disk_cache_pool_serves_one_index_and_survives_a_restart() {
@@ -1059,6 +1062,9 @@ fn a_shared_disk_cache_pool_serves_one_index_and_survives_a_restart() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A `scope = "worker"` prefork deployment answers the status listener's cache routes by fanning
+/// them out to every worker: `GET /cache` merges the workers' reports and a purge reaches each one,
+/// so the stored answer is a miss again after the purge.
 #[test]
 fn a_worker_scope_cache_is_controlled_through_the_sidecar_fanout() {
     require_binary!(binary);
@@ -1213,7 +1219,6 @@ fn a_worker_scope_cache_is_controlled_through_the_sidecar_fanout() {
 }
 
 /// `http_request` with a body, for the `POST /cache/*` routes.
-#[cfg(target_os = "linux")]
 fn http_request_with_body(address: &str, method: &str, path: &str, body: &str) -> HttpResponse {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect(address).expect("connect to the status listener");
