@@ -922,6 +922,564 @@ fn a_shared_cache_pool_is_one_cache_for_every_worker() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A `scope = "worker"` prefork deployment answers the status listener's cache routes by fanning
+/// them out to every worker: `GET /cache` merges the workers' reports and a purge reaches each one,
+/// so the stored answer is a miss again after the purge.
+#[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_disk_cache_pool_serves_one_index_and_survives_a_restart() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+    let root = scratch("shared-disk-cache");
+    let cache_dir = root.join("var/cache");
+    let config_path = root.join("volucer.toml");
+    let write_config = || {
+        let config = format!(
+            "[server]\n\
+             http = \"127.0.0.1:0\"\n\
+             document_root = {root}\n\
+             \n\
+             [server.cache]\n\
+             enabled = true\n\
+             scope = \"shared\"\n\
+             driver = \"disk\"\n\
+             path = \"var/cache\"\n\
+             diagnostic = true\n\
+             max_bytes = \"16MiB\"\n\
+             default_ttl = \"30s\"\n\
+             \n\
+             [backends.app]\n\
+             kind = \"embedded_prefork\"\n\
+             module = {module}\n\
+             processes = 2\n\
+             request_timeout = \"30s\"\n\
+             mode = \"per_request\"\n",
+            root = toml_string(&root.display().to_string()),
+            module = toml_string(&fixture.display().to_string()),
+        );
+        std::fs::write(&config_path, config).expect("write the config");
+    };
+    write_config();
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with a shared disk cache did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+
+    let path = "/shared-disk-fixture-path";
+    let first = http_get(&address, path);
+    assert_eq!(first.status, 200);
+    assert_eq!(
+        first.header("x-volucer-cache"),
+        Some("MISS"),
+        "the first request fills the shared disk pool"
+    );
+    let body = first.text();
+    // Every later request is the same stored body from any worker.
+    let mut hits = 0usize;
+    for _ in 0..8 {
+        let later = http_get(&address, path);
+        assert_eq!(later.status, 200);
+        assert_eq!(later.text(), body, "the same stored answer from any worker");
+        if later.header("x-volucer-cache") == Some("HIT") {
+            hits += 1;
+        }
+    }
+    assert!(
+        hits >= 6,
+        "the shared disk pool served the hits ({hits} of 8)"
+    );
+    // The bodies are files under the one configured directory (not worker-<index> subdirectories).
+    let mut files = Vec::new();
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("cache") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    walk(&cache_dir, &mut files);
+    assert_eq!(files.len(), 1, "one cache file for the one URL: {files:?}");
+    assert!(
+        !cache_dir.join("worker-0").exists(),
+        "a shared disk pool uses the one directory, not per-worker subdirectories"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+
+    // A restart rebuilds the index from the directory: the entry is a hit on the first request, no
+    // origin fill at all.
+    write_config();
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with a shared disk cache did not restart");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("the restarted tree");
+    let restarted = http_get(&address, path);
+    assert_eq!(restarted.status, 200);
+    assert_eq!(
+        restarted.header("x-volucer-cache"),
+        Some("HIT"),
+        "the restarted supervisor scanned the directory into a fresh index"
+    );
+    assert_eq!(
+        restarted.text(),
+        body,
+        "the stored body survived the restart"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_worker_scope_cache_is_controlled_through_the_sidecar_fanout() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch("worker-cache-fanout");
+    let config_path = root.join("volucer.toml");
+    // The sidecar binds its status listener after the supervisor's banner was already printed, so
+    // the address is reserved here and dialled by port rather than read from the banner.
+    let Some(status_port) = free_port_run(1) else {
+        skip_or_fail!("no free port for the status listener");
+    };
+    let status_address = format!("127.0.0.1:{status_port}");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         scope = \"worker\"\n\
+         diagnostic = true\n\
+         max_bytes = \"16MiB\"\n\
+         default_ttl = \"30s\"\n\
+         \n\
+         [status]\n\
+         listen = {status_address}\n\
+         allow = [\"cache.read\", \"cache.purge\", \"cache.ban\"]\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+        status_address = toml_string(&status_address),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with a worker-scope cache did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+    // The sidecar binds the reserved status port right after it starts; wait until it answers.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(&status_address).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Warm the cache across the workers: the fixture answers with the worker lane's own count, so a
+    // per-worker pool serves a different body per worker and every request after the first worker
+    // that filled its own pool is a hit there.
+    let path = "/fanout-fixture-path";
+    let mut filled = false;
+    for _ in 0..24 {
+        let response = http_get(&address, path);
+        assert_eq!(response.status, 200);
+        if response.header("x-volucer-cache") == Some("HIT") {
+            filled = true;
+            break;
+        }
+    }
+    assert!(filled, "a worker stored and then served the entry");
+
+    // Every worker's cache reports through the fan-out.
+    let report = http_get(&status_address, "/cache");
+    assert_eq!(
+        report.status,
+        200,
+        "GET /cache is answered: {}",
+        report.text()
+    );
+    let document: serde_json::Value = serde_json::from_str(&report.text())
+        .unwrap_or_else(|err| panic!("the cache document is JSON: {err}: {}", report.text()));
+    let pools = document
+        .get("pools")
+        .and_then(|pools| pools.as_array())
+        .expect("the document names pools");
+    assert!(
+        pools.len() >= 2,
+        "one report per worker was merged ({pools:?})"
+    );
+
+    // A purge is broadcast to every worker. Both workers stored the entry (the loop above kept
+    // asking until a hit, and the fixture's body is per-worker, so a second worker filled its own
+    // pool on its first connection), so the purge reports at least one entry from each.
+    let purge = http_request_with_body(
+        &status_address,
+        "POST",
+        "/cache/purge",
+        &format!("{{\"url\": \"{path}\"}}"),
+    );
+    assert_eq!(
+        purge.status,
+        200,
+        "the purge reached the workers: {}",
+        purge.text()
+    );
+    let purged: serde_json::Value = serde_json::from_str(&purge.text())
+        .unwrap_or_else(|err| panic!("the purge answer is JSON: {err}: {}", purge.text()));
+    let matched = purged
+        .get("matched")
+        .and_then(|matched| matched.as_u64())
+        .unwrap_or(0);
+    assert!(
+        matched >= 1,
+        "the purge reached a worker's copy ({matched} matched): {}",
+        purge.text()
+    );
+    // Every worker's cache is empty right after the purge, as the merged report shows.
+    let after = http_get(&status_address, "/cache");
+    assert_eq!(after.status, 200, "GET /cache: {}", after.text());
+    let after_doc: serde_json::Value =
+        serde_json::from_str(&after.text()).expect("the report is JSON");
+    for pool in after_doc
+        .get("pools")
+        .and_then(|pools| pools.as_array())
+        .expect("the report names pools")
+    {
+        let entries = pool
+            .get("entries")
+            .and_then(|entries| entries.as_u64())
+            .unwrap_or(0);
+        assert_eq!(
+            entries, 0,
+            "every worker's pool is empty after the purge: {pool}"
+        );
+    }
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `http_request` with a body, for the `POST /cache/*` routes.
+#[cfg(target_os = "linux")]
+fn http_request_with_body(address: &str, method: &str, path: &str, body: &str) -> HttpResponse {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(address).expect("connect to the status listener");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("write the request");
+    stream.flush().expect("flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read the response");
+    parse_http_response(&raw)
+}
+
+/// A prefork roll applies `[server.cache.purge] on_roll`: after a completed generation swap a
+/// shared pool is cleared, so an entry stored before the roll is a miss again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prefork_roll_applies_on_roll_to_a_shared_cache() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+    let root = scratch("prefork-on-roll");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         scope = \"shared\"\n\
+         diagnostic = true\n\
+         max_bytes = \"16MiB\"\n\
+         default_ttl = \"30s\"\n\
+         \n\
+         [server.cache.purge]\n\
+         on_roll = \"clear\"\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with on_roll did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+
+    let path = "/on-roll-fixture-path";
+    let first = http_get(&address, path);
+    assert_eq!(first.status, 200);
+    assert_eq!(first.header("x-volucer-cache"), Some("MISS"));
+    let later = http_get(&address, path);
+    assert_eq!(
+        later.header("x-volucer-cache"),
+        Some("HIT"),
+        "the entry is stored in the shared pool"
+    );
+
+    // A plain SIGHUP reload is **not** a roll: the entries survive it. A probe can meet a closing
+    // worker while the generation swaps and be reset, so wait for one successful answer.
+    let sent = unsafe { libc_kill(server.child.id() as i32, signal_hangup()) };
+    assert_eq!(sent, 0, "SIGHUP could not be delivered");
+    std::thread::sleep(Duration::from_millis(1500));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut hit_after_reload = false;
+    while Instant::now() < deadline {
+        if let Some(response) = try_http_get(&address, path) {
+            hit_after_reload = response.header("x-volucer-cache") == Some("HIT");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        hit_after_reload,
+        "a config reload is not a roll, so on_roll must not clear the shared cache"
+    );
+
+    // SIGUSR2 rolls the generation: the supervisor swaps in a new manager and then applies
+    // `on_roll = "clear"` to the shared pool.
+    let sent = unsafe { libc_kill(server.child.id() as i32, signal_user2()) };
+    assert_eq!(sent, 0, "SIGUSR2 could not be delivered");
+    // Wait for the new generation to be serving: the roll replaces the manager and its workers, and
+    // a request after it must miss the pool the clear emptied.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some(response) = try_http_get(&address, path) {
+            if response.header("x-volucer-cache") == Some("MISS") {
+                cleared = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        cleared,
+        "after the roll the shared cache was cleared, so the next request is a miss again"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+fn signal_hangup() -> i32 {
+    // SIGHUP on Linux.
+    1
+}
+
+#[cfg(target_os = "linux")]
+fn signal_user2() -> i32 {
+    // SIGUSR2 on Linux.
+    12
+}
+
+/// One `GET` that answers `None` when the connection fails or resets, for a request that may race a
+/// worker generation swap.
+#[cfg(target_os = "linux")]
+fn try_http_get(address: &str, path: &str) -> Option<HttpResponse> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(address).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).is_err() || raw.is_empty() {
+        return None;
+    }
+    std::panic::catch_unwind(|| parse_http_response(&raw)).ok()
+}
+
+/// A prefork roll applies `[server.cache.purge] on_roll` to a `scope = "worker"` pool too: the
+/// supervisor broadcasts the invalidation through the per-worker control sockets, so a worker's
+/// per-worker memory (or `worker-<index>` disk) pool no longer serves the pre-roll entry.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prefork_roll_applies_on_roll_to_a_worker_scope_cache() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+    let root = scratch("prefork-on-roll-worker");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         scope = \"worker\"\n\
+         driver = \"disk\"\n\
+         path = \"var/cache\"\n\
+         diagnostic = true\n\
+         max_bytes = \"16MiB\"\n\
+         default_ttl = \"30s\"\n\
+         \n\
+         [server.cache.purge]\n\
+         on_roll = \"clear\"\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with worker-scope on_roll did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+
+    let path = "/on-roll-worker-fixture-path";
+    // Fill one worker's disk pool: keep asking until a hit happens.
+    let first = http_get(&address, path);
+    assert_eq!(first.status, 200);
+    assert_eq!(first.header("x-volucer-cache"), Some("MISS"));
+    let mut hits = 0usize;
+    for _ in 0..16 {
+        let response = http_get(&address, path);
+        if response.header("x-volucer-cache") == Some("HIT") {
+            hits += 1;
+            if hits >= 4 {
+                break;
+            }
+        }
+    }
+    assert!(hits >= 1, "the per-worker disk pool stored the entry");
+
+    // SIGUSR2 rolls the generation: the supervisor swaps in a new manager and then broadcasts
+    // `on_roll = "clear"` to the workers' control sockets. Without the fan-out the new workers
+    // would replay their `worker-<index>` directories and serve the pre-roll entry as a HIT.
+    let sent = unsafe { libc_kill(server.child.id() as i32, signal_user2()) };
+    assert_eq!(sent, 0, "SIGUSR2 could not be delivered");
+    // A request racing the generation swap can meet a closing worker and be reset, and one that
+    // reaches a new worker before the supervisor's clear lands can still be a HIT, so the probes
+    // tolerate both and only a MISS ends the wait. Without the clear, every probe would stay a HIT
+    // (the new generation replays its `worker-<index>` directory) and the wait would time out.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some(response) = try_http_get(&address, path) {
+            if response.header("x-volucer-cache") == Some("MISS") {
+                cleared = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        cleared,
+        "after the roll the worker-scope disk pool was cleared, so the next request is a miss \
+         again; diagnostics:\n{}",
+        server.diagnostics()
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, signal: i32) -> i32;

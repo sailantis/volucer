@@ -260,11 +260,13 @@ fn default_cache_key_prefix() -> String {
 /// is refused. Under `embedded_prefork` there are `processes` workers and the answer matters:
 ///
 /// - `Worker` (the default) — every worker process builds and owns its own pools, so a cold entry
-///   is fetched once per worker and a purge reaches the worker that served it.
-/// - `Shared` — one pool for the whole deployment, in a shared-memory region the supervisor maps
-///   before it forks: a fill in one worker is a hit in every other, the accounting is one bound for
-///   the deployment rather than `processes` of them, and a purge reaches all of them at once. It
-///   needs `driver = "memory"` and Linux (memfd plus robust process-shared mutexes).
+///   is fetched once per worker and the control plane fans an invalidation out to every worker.
+/// - `Shared` — one pool for the whole deployment, built over a shared-memory region the supervisor
+///   maps before it forks: a fill in one worker is a hit in every other, the accounting is one bound
+///   for the deployment rather than `processes` of them, and a purge reaches all of them at once.
+///   It needs Linux (memfd plus robust process-shared mutexes) and works with either driver: a
+///   shared memory pool keeps entries in the region, a shared disk pool keeps one index in the
+///   region and the bodies in one file per variant under the pool's `path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheScope {
@@ -273,11 +275,13 @@ pub enum CacheScope {
     Worker,
     /// One pool shared by the whole deployment, in a shared-memory region every worker maps.
     ///
-    /// Implemented for the `memory` driver under `embedded_prefork` on Linux: the supervisor creates
-    /// one memfd region per pool before it forks, so the manager's workers inherit the same mapping
-    /// and a hit in one worker is a hit in all of them. It needs `driver = "memory"` — a disk pool
-    /// already gives each worker its own directory — and it is refused on other platforms, which
-    /// have no process-shared robust mutex to guard the region.
+    /// Implemented under `embedded_prefork` on Linux for both drivers: the supervisor creates one
+    /// memfd region per pool before it forks, so the manager's workers inherit the same mapping and
+    /// a hit in one worker is a hit in all of them. For `driver = "disk"` the region holds the
+    /// index (metadata, `Vary` table, purge records and locks) and the bodies stay one cache file
+    /// per variant under `path`; the supervisor holds the directory lock and rebuilds the index by
+    /// scanning the directory and replaying the invalidation journal before forking. It is refused
+    /// on other platforms, which have no process-shared robust mutex to guard the region.
     Shared,
 }
 

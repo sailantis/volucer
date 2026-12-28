@@ -182,8 +182,8 @@ than allocated silently.
 ## One cache for every worker: `scope = "shared"`
 
 Under `embedded_prefork` the default is one pool **per worker process**: a cold URL is filled once per
-worker, `max_bytes` is a bound per worker, and a purge reaches only the worker that served the request.
-`scope = "shared"` makes the pool **one** for the deployment:
+worker, `max_bytes` is a bound per worker, and a control-plane purge is fanned out to every worker by
+the sidecar. `scope = "shared"` makes the pool **one** for the deployment:
 
 ```toml
 [server.cache]
@@ -233,10 +233,19 @@ What it costs, and what it cannot do:
   (worker, entry) pair rather than once per hit.
 - **Request collapse stays per worker.** It is a guard over an in-flight fill; two workers can fill
   the same cold key at once, and every request after that is a hit.
-- **It needs Linux, the `memory` driver and a local epoch.** The region is a `memfd` mapping with
-  robust process-shared mutexes inside it; a `disk` pool already gives each worker its own
-  directory and one directory cannot be shared; and a `redis` epoch would be a second, contradictory
-  invalidation counter beside the one in the region. `volucer check` prints the scope for each pool.
+- **It needs Linux and a local epoch.** The region is a `memfd` mapping with robust process-shared
+  mutexes inside it, and a `redis` epoch would be a second, contradictory invalidation counter beside
+  the one in the region. Both drivers work: with `driver = "disk"` the region holds the **index**
+  (metadata, the `Vary` table, purge records and the shard locks) and the bodies stay one
+  `xx/yy/<name>.cache` file per variant under the pool's `path`. The supervisor takes the directory's
+  exclusive lock for the deployment's lifetime, scans the directory and replays the invalidation
+  journal into a fresh index before it forks, and compacts the journal afterwards; the index is
+  rebuilt from the files at every start rather than persisted. A hit copies only the small record and
+  file name from the index, then maps the file read-only and serves a zero-copy slice of the page
+  cache; a removal unlinks the file after the shard lock is released. A worker killed mid-removal can
+  leave a file the index no longer names; the next start does not admit it (and removes corrupt or
+  expired ones), so leaks are bounded and reconciled by a restart. `volucer check` prints the scope
+  and driver for each pool.
 - **A worker killed while holding a shard's lock does not take the cache down.** The next worker to
   lock that shard gets `EOWNERDEAD`, makes the mutex consistent, and repairs the shard: the entry
   index is rebuilt from the blocks that are still intact and the arena's free list is rebuilt from
@@ -245,6 +254,26 @@ What it costs, and what it cannot do:
 The status listener's cache document reports `"scope": "shared"` for such a pool, and its purge and
 ban routes act on the one region, so a control-plane purge issued through the `embedded_prefork`
 sidecar reaches every worker.
+
+### Invalidation under `embedded_prefork`
+
+The status listener lives in the prefork **sidecar**, which owns no request-path cache of its own, so
+its cache routes reach the workers over a private control socket the supervisor creates before it
+forks:
+
+- With `scope = "shared"` the sidecar maps the same region the workers map and acts on it directly.
+- With `scope = "worker"` the sidecar fans **every** cache route out to every worker — `GET /cache`
+  merges the workers' reports, and `POST /cache/purge`, `/cache/ban` and `/cache/clear` broadcast to
+  all of them, summing the entries removed and reporting the highest generation. A worker that is
+  dead or unreachable is skipped; if a mutation reaches no worker at all the route answers `502`.
+- `[server.cache.purge] on_roll` is applied by the supervisor after a **completed** generation swap:
+  a shared pool is cleared or marked stale directly, and a worker-scope pool is invalidated through
+  the same fan-out, so a worker's `worker-<index>` disk directory does not keep serving entries
+  stored before the roll.
+
+`GET /cache` and the mutation routes exist only when `[status]` is configured (the sidecar is what
+serves them) and the deployment's `[status] allow` grants them (`cache.read`, `cache.purge`,
+`cache.ban`).
 
 ## Purge and ban
 
@@ -288,10 +317,11 @@ reload does **not** do is free the bytes — `max_ttl` is what eventually does �
   which purge cannot reach, so they are a separate decision.
 - It does not support regular-expression path rules. A path pattern is a literal prefix
   or an exact path, so what a rule can match is bounded by what a reader can see.
-- It does not share **entries** across processes. A shared epoch shares the invalidation counter, so a
-  purge reaches every instance, but each process keeps its own bytes (in its heap or in its own disk
-  directory). Putting the entries themselves in another process needs atomic fill publication and a
-  distributed store, and that is a later phase.
+- It does not share **entries** across separate Volucer processes (a load-balanced fleet). A shared
+  epoch shares the invalidation counter, so a purge reaches every instance, but each process keeps its
+  own bytes (in its heap or in its own disk directory). Under `embedded_prefork` the `scope = "shared"`
+  pool *does* share them among the forked workers of one deployment, through one shared-memory region;
+  sharing them across separate machines needs a distributed store, and that is a later phase.
 - **It does not serve a stale entry** outside the windows below: past `stale_if_error` an
   entry is dead, and the origin's failure is the client's.
 - **It does not cache an unknown-length response.** A relayed response and an origin's

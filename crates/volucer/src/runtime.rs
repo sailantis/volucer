@@ -216,6 +216,32 @@ pub(crate) fn build_status(
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
 ) -> Result<Option<RunningStatus>, ServerError> {
+    build_status_with_cache(
+        config,
+        dispatcher,
+        reset_gate,
+        cache_gate,
+        pair_gates,
+        pools,
+        cache_control(pools),
+    )
+}
+
+/// [`build_status`] with the cache-control surface supplied by the caller.
+///
+/// The prefork sidecar's control is a fan-out over the workers (plus any shared pools), not the
+/// sidecar's own `Pools` — so the listener is built with the control the caller assembled, while
+/// `pools` still feeds the metric scrape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_status_with_cache(
+    config: &Config,
+    dispatcher: &Arc<Dispatcher>,
+    reset_gate: &Arc<volucer_http::WorkerResetGate>,
+    cache_gate: &Arc<volucer_http::CacheControlGate>,
+    pair_gates: &PairGates,
+    pools: &Arc<volucer_cache::Pools>,
+    control: Option<Arc<dyn volucer_http::CacheControl>>,
+) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
         return Ok(None);
     };
@@ -270,7 +296,7 @@ pub(crate) fn build_status(
         //
         // The gate is the second question, as it is for the workers: the handler says whether there is a cache to
         // reach, the gate says whether a caller may reach it now.
-        cache_control: cache_control(pools),
+        cache_control: control,
         cache_gate: Some(Arc::clone(cache_gate)),
         // **A pair route exists only when a backend of that kind does**, for the reason the cache ones
         // do: a deployment with no `upstream` backend has no side to report and none to switch, which

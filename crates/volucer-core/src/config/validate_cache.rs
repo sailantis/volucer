@@ -128,11 +128,11 @@ impl Config {
         }
     }
 
-    /// What a shared pool needs: the memory driver, and a platform with a process-shared mutex.
+    /// What a shared pool needs: a platform with a process-shared mutex, and a local epoch.
     ///
-    /// **Memory only, because a disk pool cannot be shared this way and does not need to be.** The
-    /// disk driver already gives every worker its own directory; putting one directory behind two
-    /// processes is what its exclusive lock exists to refuse.
+    /// Both drivers are allowed. A shared memory pool is one region every worker maps; a shared
+    /// disk pool is one index over one directory of cache files, with the supervisor holding the
+    /// directory lock and rebuilding the index from the files at startup.
     fn validate_shared_scope(&self) -> Result<()> {
         let cache = &self.server.cache;
 
@@ -158,26 +158,6 @@ impl Config {
             ));
         }
 
-        let default_driver = cache.driver;
-        if default_driver.is_disk() {
-            return Err(Error::Config(
-                "server.cache.scope = \"shared\" needs driver = \"memory\": a disk pool already \
-                 gives each worker its own directory under path, and one directory cannot be \
-                 shared. Use scope = \"worker\", or driver = \"memory\""
-                    .to_string(),
-            ));
-        }
-        for (name, pool) in &cache.pools {
-            let resolved = pool.resolved_against(cache);
-            if resolved.driver.unwrap_or(default_driver).is_disk() {
-                return Err(Error::Config(format!(
-                    "server.cache.pools.{name} uses driver = \"disk\" under \
-                     server.cache.scope = \"shared\", which needs driver = \"memory\": a disk pool \
-                     already gives each worker its own directory under path. Use scope = \"worker\", \
-                     or driver = \"memory\""
-                )));
-            }
-        }
         Ok(())
     }
 

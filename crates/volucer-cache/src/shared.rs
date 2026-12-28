@@ -65,14 +65,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use volucer_core::cache::CachePoolPlan;
 
-use crate::disk::encode_header;
+use crate::disk::{encode_header, JournalRecord};
 use crate::freshness::Entry;
 use crate::key::UrlParts;
 use crate::store::{PoolStats, Store, UNSTAMPED};
 
+/// A cache file that a removal took out of the index, to be unlinked once the shard lock is
+/// released.
+///
+/// Unlinking under the lock would hold every other worker off the shard for the duration of a
+/// filesystem call; unlinking after it is safe because a mapping already open keeps the inode alive
+/// until its last owner drops.
+type DoomedFiles = Vec<std::path::PathBuf>;
+
 /// The first eight bytes of the region.
 const MAGIC: u64 = 0x564f_4c55_4345_5348;
-const VERSION: u32 = 2;
+/// Bumped from 2 when the payload kind joined the header: a region created by a build that predates
+/// the shared-index disk mode must be rebuilt rather than misread.
+const VERSION: u32 = 3;
+
+/// What a region's entry blocks carry after `EntryMeta + key`.
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PayloadKind {
+    /// The `[header][body]` blob itself, for `driver = "memory"`.
+    Memory = 1,
+    /// A relative cache-file name, for `driver = "disk"` (the shared region is the index; the
+    /// bodies stay one file per variant under the pool's directory).
+    Disk = 2,
+}
 
 /// Block layout inside an arena: a header, then the payload, padded to `BLOCK_ALIGN`, with the
 /// block's size repeated in the last eight bytes so coalescing with the previous block is one read.
@@ -121,7 +142,12 @@ extern "C" {
 struct Header {
     magic: u64,
     version: u32,
+    /// The payload kind this region's entry blocks carry: [`PayloadKind::Memory`] or
+    /// [`PayloadKind::Disk`]. Part of the attach check so a reload that changed the driver cannot
+    /// map an incompatible region.
+    payload_kind: u32,
     shards: u32,
+    _pad: u32,
     max_bytes: u64,
     max_object_bytes: u64,
     fingerprint: u64,
@@ -146,6 +172,12 @@ struct Counters {
     /// never reset — a per-worker decoded-entry memo uses it to tell a current block at an offset
     /// from an older one that occupied the same bytes.
     sequence: AtomicU64,
+    /// Files admitted into the region by the supervisor's startup scan.
+    disk_loaded: AtomicU64,
+    /// Files rejected as corrupt, truncated or from another policy by that scan or a hit.
+    disk_corrupt: AtomicU64,
+    /// Disk writes or journal appends a worker could not complete.
+    disk_write_failures: AtomicU64,
 }
 
 fn empty_counters() -> Counters {
@@ -155,6 +187,9 @@ fn empty_counters() -> Counters {
         invalidation: AtomicU64::new(0),
         purged_len: AtomicU64::new(0),
         sequence: AtomicU64::new(0),
+        disk_loaded: AtomicU64::new(0),
+        disk_corrupt: AtomicU64::new(0),
+        disk_write_failures: AtomicU64::new(0),
     }
 }
 
@@ -373,6 +408,15 @@ impl SharedRegion {
     /// environment variable is set here rather than by the caller so the name and the value cannot
     /// disagree about which pool the region belongs to.
     pub fn create(plan: &CachePoolPlan) -> Result<SharedRegion, String> {
+        Self::create_with(plan, 0)
+    }
+
+    /// [`SharedRegion::create`] with the invalidation epoch the region starts at.
+    ///
+    /// A shared disk pool's region is rebuilt at every start, so its counter must resume from the
+    /// journal's floor rather than from zero; otherwise an entry stored before a purge would look
+    /// newer than the purge after a restart.
+    pub fn create_with(plan: &CachePoolPlan, epoch: u64) -> Result<SharedRegion, String> {
         let label = format!("cache pool {}: shared region", plan.name);
         let shards = plan.shards.max(1);
         let layout = Layout::compute(plan, shards);
@@ -429,8 +473,26 @@ impl SharedRegion {
         });
         // SAFETY: the mapping is fresh, zeroed and private to this process until the fork.
         unsafe { layout.initialise(&region, plan) };
+        if epoch > 0 {
+            // SAFETY: `counters` was just initialised by `layout.initialise` and no other process
+            // maps the region yet.
+            unsafe {
+                (*region.counters())
+                    .invalidation
+                    .store(epoch, Ordering::Release);
+            }
+        }
         std::env::set_var(env_var(&plan.name), format!("{fd}:{len}"));
         Ok(SharedRegion { inner: region })
+    }
+
+    /// The directory of the shared disk pool this region is for, if it is a disk pool.
+    fn payload_kind(plan: &CachePoolPlan) -> PayloadKind {
+        if plan.driver.is_disk() {
+            PayloadKind::Disk
+        } else {
+            PayloadKind::Memory
+        }
     }
 
     /// Publish this region's descriptor in the environment again.
@@ -517,12 +579,55 @@ impl SharedRegion {
                 plan.shards.max(1)
             ));
         }
+        let wanted = Self::payload_kind(plan);
+        if header.payload_kind != wanted as u32 {
+            return Err(format!(
+                "{label}: the region carries entries in {:?} form while this configuration asks \
+                 for {:?}; changing a shared pool's driver needs a restart",
+                header.payload_kind, wanted
+            ));
+        }
         Ok(SharedRegion { inner: region })
     }
 
-    /// A store over this region for `plan`.
+    /// A store over this region for `plan` (memory driver).
     pub fn store(&self, plan: &CachePoolPlan) -> Arc<Store> {
-        Store::open_shared(plan, Arc::clone(&self.inner))
+        Store::open_shared(plan, Arc::clone(&self.inner), None)
+    }
+
+    /// A store over this region for a shared **disk** pool.
+    ///
+    /// `root` is the pool's resolved directory; the region is the index and the files under `root`
+    /// hold the bodies.
+    pub fn store_at(&self, plan: &CachePoolPlan, root: &std::path::Path) -> Arc<Store> {
+        Store::open_shared(plan, Arc::clone(&self.inner), Some(root.to_path_buf()))
+    }
+
+    /// Take the pool directory's exclusive lock for the deployment's lifetime.
+    pub fn lock_directory(root: &std::path::Path) -> std::io::Result<crate::disk::DirLock> {
+        crate::disk::lock_directory(root)
+    }
+
+    /// The newest epoch and clear floor in a pool directory's journal.
+    pub fn journal_floors(root: &std::path::Path) -> (u64, u64) {
+        let (_records, epoch_floor, clear_floor) = crate::disk::read_journal(root);
+        (epoch_floor, clear_floor)
+    }
+
+    /// Admit the pool directory's surviving cache files into this freshly created region.
+    ///
+    /// The supervisor calls this before forking any worker, so every child inherits a warm index;
+    /// the region is private to the supervisor at that point.
+    pub fn scan_disk(&self, plan: &CachePoolPlan, root: &std::path::Path) -> usize {
+        let store =
+            SharedStore::from_region(plan, Arc::clone(&self.inner), Some(root.to_path_buf()));
+        store.scan_disk()
+    }
+
+    /// The number of entries the supervisor's startup scan admitted (disk pools).
+    pub fn disk_loaded(&self) -> u64 {
+        // SAFETY: the counters block lives in the mapping this region owns and is an atomic.
+        unsafe { (*self.inner.counters()).disk_loaded.load(Ordering::Relaxed) }
     }
 }
 
@@ -645,7 +750,9 @@ impl Layout {
             Header {
                 magic: MAGIC,
                 version: VERSION,
+                payload_kind: SharedRegion::payload_kind(plan) as u32,
                 shards: self.shards as u32,
+                _pad: 0,
                 max_bytes: plan.max_bytes.as_u64(),
                 max_object_bytes: plan.max_object_bytes.as_u64(),
                 fingerprint: plan.fingerprint,
@@ -1285,6 +1392,8 @@ pub(crate) struct SharedStore {
     plan: CachePoolPlan,
     region: Arc<Region>,
     shards: usize,
+    /// The resolved directory of a shared disk pool; `None` for a memory pool.
+    root: Option<std::path::PathBuf>,
     /// Decoded entries this worker has already built, bounded by bytes and count. Local to the
     /// worker, never shared, so no lock of the region is ever held while it is touched except by
     /// this process's own single thread.
@@ -1297,7 +1406,11 @@ unsafe impl Send for SharedStore {}
 unsafe impl Sync for SharedStore {}
 
 impl SharedStore {
-    pub(crate) fn from_region(plan: &CachePoolPlan, region: Arc<Region>) -> SharedStore {
+    pub(crate) fn from_region(
+        plan: &CachePoolPlan,
+        region: Arc<Region>,
+        root: Option<std::path::PathBuf>,
+    ) -> SharedStore {
         // A memo of at most a sixty-fourth of the pool's bytes, an eighth of a megabyte at the
         // floor and two mebibytes at the ceiling: enough that a worker's hot set stays decoded,
         // small enough that it is not a second copy of the pool.
@@ -1306,8 +1419,29 @@ impl SharedStore {
             plan: plan.clone(),
             region,
             shards: plan.shards.max(1),
+            root,
             memo: std::sync::Mutex::new(Memo::new(budget)),
         }
+    }
+
+    /// Whether this store's entry blocks carry cache-file names instead of `[header][body]` blobs.
+    pub(crate) fn is_disk(&self) -> bool {
+        self.root.is_some()
+    }
+
+    /// The directory of a shared disk pool.
+    pub(crate) fn disk_root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
+    /// Counters of the region, for `PoolReport`'s disk fields.
+    pub(crate) fn disk_counters(&self) -> (u64, u64, u64) {
+        let counters = self.counters();
+        (
+            counters.disk_loaded.load(Ordering::Relaxed),
+            counters.disk_corrupt.load(Ordering::Relaxed),
+            counters.disk_write_failures.load(Ordering::Relaxed),
+        )
     }
 
     fn memo_get(&self, sequence: u64, stale: bool) -> Option<Arc<Entry>> {
@@ -1389,6 +1523,39 @@ impl SharedStore {
         (hash as usize) % self.shards
     }
 
+    /// The full path of a cache file named by a block's payload, refusing anything that could walk
+    /// out of the pool's directory.
+    ///
+    /// `name` is a relative `xx/yy/<name>.cache`; anything else is refused, because a worker killed
+    /// while writing a block could leave arbitrary bytes there.
+    fn file_path(&self, name: &[u8]) -> Option<std::path::PathBuf> {
+        let root = self.root.as_deref()?;
+        let text = std::str::from_utf8(name).ok()?;
+        crate::disk::under_root(root, text)
+    }
+
+    /// Append one invalidation record to the pool's journal, if this is a shared disk pool.
+    ///
+    /// Called under no shard lock (after a sweep released every guard), so a slow filesystem append
+    /// never stalls a lookup on a shard. The journal is what a restart replays to drop entries a
+    /// purge, ban or clear removed while the region was alive.
+    fn journal(&self, record: JournalRecord) {
+        if !self.is_disk() {
+            return;
+        }
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        // The journal is appended per record as one whole line with `O_APPEND`: the deployment's
+        // supervisor owns the directory lock and compacted the journal before forking, and two
+        // workers appending at once cannot interleave a line.
+        if crate::disk::append_journal_at(root, &record).is_err() {
+            self.counters()
+                .disk_write_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// What one shard may hold, so the pool as a whole cannot exceed `max_bytes`. The remainder goes
     /// to the last shard so a bound is never lost to integer division.
     fn share_of(&self, index: usize) -> u64 {
@@ -1453,7 +1620,14 @@ impl SharedStore {
 
     // --- entry blocks -------------------------------------------------------------------------
 
-    /// The fixed record, key and blob of the entry a bucket names, if the block is intact.
+    /// What one block holds besides its key: an inline `[header][body]` blob (memory driver) or the
+    /// cache file's relative name (disk driver).
+    ///
+    /// The two payload kinds are one field in [`EntryMeta`] (`blob_len` is the payload's length
+    /// either way), so every walk — eviction, expiry, repair, recount — reads one record and never
+    /// has to decode the body to decide what to do with an entry.
+    ///
+    /// The fixed record, key and payload of the entry a bucket names, if the block is intact.
     ///
     /// Returns nothing rather than reading out of the mapping when any length in the record fails
     /// its bounds check — the state a worker killed while writing an entry leaves behind.
@@ -2213,9 +2387,9 @@ impl SharedStore {
         // SAFETY: the shard lock is held and `offset` came from the index.
         let facts = unsafe {
             self.entry_at(&arena, offset)
-                .map(|(meta, _, blob)| (*meta, blob.as_ptr(), blob.len()))
+                .map(|(meta, _, payload)| (*meta, payload.as_ptr(), payload.len()))
         };
-        let Some((meta, blob_ptr, blob_len)) = facts else {
+        let Some((meta, payload_ptr, payload_len)) = facts else {
             // A bucket naming an unreadable block: drop it and report a miss.
             unsafe {
                 self.bucket_remove(buckets, count, bucket_index);
@@ -2227,6 +2401,9 @@ impl SharedStore {
         };
         if meta.dead_at as i128 <= now_mono {
             let accounted = meta.accounted;
+            // SAFETY: the block is intact and `payload` names the file (disk) or the blob (memory).
+            let doomed =
+                unsafe { self.doomed_name(std::slice::from_raw_parts(payload_ptr, payload_len)) };
             unsafe {
                 // SAFETY: the block is intact; free it and close the bucket.
                 self.bucket_remove(buckets, count, bucket_index);
@@ -2239,6 +2416,9 @@ impl SharedStore {
                     .fetch_sub(accounted, Ordering::Relaxed);
                 self.counters().entries.fetch_sub(1, Ordering::Relaxed);
             }
+            if let Some(path) = doomed {
+                let _ = std::fs::remove_file(path);
+            }
             self.stats().evicted_expired.fetch_add(1, Ordering::Relaxed);
             let removed_primary = vec![Self::primary_prefix(key).to_vec()];
             self.adjust_vary(&removed_primary, None);
@@ -2249,14 +2429,15 @@ impl SharedStore {
         // and not an older one that stood at the same offset. The stale flag is part of the key
         // because a soft purge sets it in place.
         let memoized = self.memo_get(meta.sequence, meta.stale != 0);
-        // Copy the blob out while the lock is held — one memcpy, and the only work the critical
-        // section does on a hit besides the recency stamp. Everything that allocates (the header
-        // decode, the `Arc`, the clock reads) happens after the lock is released, so the time a
-        // shard is held for a hit is a copy rather than a decode. A memoized entry skips the copy
-        // altogether.
-        let blob = memoized.is_none().then(|| {
+        // For the memory driver the hit copies the blob out while the lock is held — one memcpy,
+        // and the only work the critical section does on a hit besides the recency stamp. For the
+        // disk driver only the small meta and the file name are copied under the lock; the file is
+        // mapped outside it, so the critical section is constant-size however large the body is.
+        let payload = memoized.is_none().then(|| {
             // SAFETY: the shard lock is held and the block was intact a moment ago.
-            bytes::Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(blob_ptr, blob_len) })
+            bytes::Bytes::copy_from_slice(unsafe {
+                std::slice::from_raw_parts(payload_ptr, payload_len)
+            })
         });
         // Stamp recency: the write is one store under the lock already held, and the shard's tick
         // moves only on a write, so a burst of hits on an already-stamped entry changes nothing.
@@ -2272,19 +2453,20 @@ impl SharedStore {
         let entry = match memoized {
             Some(entry) => entry,
             None => {
-                let Some(entry) = blob
+                let built = payload
                     .as_ref()
-                    .and_then(|blob| self.build_entry(&meta, blob, now))
-                    .map(Arc::new)
-                else {
-                    // An undecodable blob: drop the entry and report a miss.
+                    .and_then(|payload| self.build_payload_entry(&meta, payload, now));
+                let Some(entry) = built else {
+                    // An undecodable blob or an unreadable file: drop the entry and report a miss.
                     //
-                    // The decode happened outside the lock, so the entry may have been removed or
-                    // replaced by another worker in between. Re-find it under the lock and only
+                    // The decode/map happened outside the lock, so the entry may have been removed
+                    // or replaced by another worker in between. Re-find it under the lock and only
                     // take the accounting out when *this* worker removed it, so the totals are not
                     // decremented twice.
                     let accounted = meta.accounted;
+                    let sequence = meta.sequence;
                     let mut removed = false;
+                    let mut doomed: Option<std::path::PathBuf> = None;
                     // SAFETY: process-shared mutex; guard unlocks on drop.
                     if let Some((guard, recovered)) =
                         unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) }
@@ -2297,18 +2479,25 @@ impl SharedStore {
                             if let Some((bucket_index, offset)) =
                                 self.bucket_find(buckets, count, &arena, hash, key)
                             {
-                                if self.entry_at(&arena, offset).is_some_and(|(m, _, _)| {
-                                    m.accounted == accounted && m.hash == hash
-                                }) {
-                                    self.bucket_remove(buckets, count, bucket_index);
-                                    arena.free(offset, &(*shard).entry_free_head);
-                                    (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
-                                    (*shard).entries.fetch_sub(1, Ordering::Relaxed);
-                                    removed = true;
+                                if let Some((m, _, payload)) = self.entry_at(&arena, offset) {
+                                    if m.accounted == accounted
+                                        && m.hash == hash
+                                        && m.sequence == sequence
+                                    {
+                                        doomed = self.doomed_name(payload);
+                                        self.bucket_remove(buckets, count, bucket_index);
+                                        arena.free(offset, &(*shard).entry_free_head);
+                                        (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
+                                        (*shard).entries.fetch_sub(1, Ordering::Relaxed);
+                                        removed = true;
+                                    }
                                 }
                             }
                         }
                         drop(guard);
+                    }
+                    if let Some(path) = doomed {
+                        let _ = std::fs::remove_file(path);
                     }
                     if removed {
                         self.counters()
@@ -2321,6 +2510,7 @@ impl SharedStore {
                     self.stats().misses.fetch_add(1, Ordering::Relaxed);
                     return crate::Lookup::Miss;
                 };
+                let entry = Arc::new(entry);
                 self.memo_insert(meta.sequence, meta.stale != 0, Arc::clone(&entry));
                 entry
             }
@@ -2347,6 +2537,91 @@ impl SharedStore {
         }
         self.stats().hits.fetch_add(1, Ordering::Relaxed);
         crate::Lookup::Hit(entry)
+    }
+
+    /// The path a removal must unlink for this block's payload, or `None` for a memory pool.
+    ///
+    /// # Safety
+    ///
+    /// `payload` must be a slice of the block currently named by a bucket; the returned path is
+    /// resolved immediately into a `PathBuf`, so the caller may unlink it after the shard lock is
+    /// released.
+    unsafe fn doomed_name(&self, payload: &[u8]) -> Option<std::path::PathBuf> {
+        self.is_disk().then(|| self.file_path(payload)).flatten()
+    }
+
+    /// Build an [`Entry`] from a block's payload: decode the inline blob for a memory pool, or map
+    /// the cache file for a disk pool.
+    ///
+    /// `payload` is the `Bytes` copied out under the shard lock, so the decode or map happens after
+    /// the lock is released.
+    fn build_payload_entry(
+        &self,
+        meta: &EntryMeta,
+        payload: &bytes::Bytes,
+        now: Instant,
+    ) -> Option<Entry> {
+        if self.is_disk() {
+            self.build_disk_entry(meta, payload, now)
+        } else {
+            self.build_entry(meta, payload, now)
+        }
+    }
+
+    /// Map the cache file a disk block names and build its [`Entry`], or `None` when the file is
+    /// missing, corrupt, from another policy, or past its last servable instant.
+    ///
+    /// The body is a zero-copy slice of the file's mapping: the page cache serves every worker that
+    /// maps the same inode, which is what makes the shared-index layout as fast on a hit as a
+    /// per-worker disk store.
+    fn build_disk_entry(
+        &self,
+        meta: &EntryMeta,
+        name: &bytes::Bytes,
+        now: Instant,
+    ) -> Option<Entry> {
+        let path = self.file_path(name)?;
+        let (header, body, _mapping) =
+            match crate::disk::map_hit(&path, self.plan.fingerprint, SystemTime::now()) {
+                Ok(mapped) => mapped,
+                Err(crate::disk::ReadMiss::Invalid) => {
+                    self.counters().disk_corrupt.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                Err(crate::disk::ReadMiss::Missing) => return None,
+                Err(crate::disk::ReadMiss::Expired) => {
+                    // The file is past every window, so the index entry is dropped by the caller and
+                    // nothing else will name the file; remove it now.
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+            };
+        let stored_wall = header.stored_wall;
+        let age_offset = SystemTime::now()
+            .duration_since(stored_wall)
+            .unwrap_or(Duration::ZERO);
+        let lifetime = if meta.stale != 0 {
+            Duration::ZERO
+        } else {
+            header.lifetime
+        };
+        Some(Entry {
+            response: crate::value::StoredResponse {
+                status: header.status,
+                headers: header.headers,
+                body,
+            },
+            timing: crate::freshness::EntryTiming {
+                stored_at: now,
+                stored_wall,
+                date: header.date,
+                age_offset,
+            },
+            metadata: header.metadata,
+            lifetime,
+            tags: header.tags,
+            epoch: header.epoch,
+        })
     }
 
     /// Decode one stored blob into an [`Entry`], or `None` when it is unreadable.
@@ -2402,20 +2677,21 @@ impl SharedStore {
         let arena = unsafe { self.entry_arena(shard) };
         let (buckets, count) = unsafe { self.buckets(shard) };
         let found = unsafe { self.bucket_find(buckets, count, &arena, hash, key) };
-        // Copy out under the lock as a hit does, and decode after releasing it.
+        // Copy out under the lock as a hit does, and decode (or map, for a disk pool) after
+        // releasing it.
         let copied = found.and_then(|(_, offset)| unsafe {
-            let (meta, _, blob) = self.entry_at(&arena, offset)?;
+            let (meta, _, payload) = self.entry_at(&arena, offset)?;
             if meta.dead_at as i128 <= now_mono {
                 return None;
             }
-            Some((*meta, bytes::Bytes::copy_from_slice(blob)))
+            Some((*meta, bytes::Bytes::copy_from_slice(payload)))
         });
         drop(guard);
-        let (meta, blob) = copied?;
+        let (meta, payload) = copied?;
         if let Some(entry) = self.memo_get(meta.sequence, meta.stale != 0) {
             return Some(entry);
         }
-        self.build_entry(&meta, &blob, now).map(|entry| {
+        self.build_payload_entry(&meta, &payload, now).map(|entry| {
             let entry = Arc::new(entry);
             self.memo_insert(meta.sequence, meta.stale != 0, Arc::clone(&entry));
             entry
@@ -2460,17 +2736,102 @@ impl SharedStore {
         let dead_at = to_stored(
             now_mono + entry.lifetime.as_nanos() as i128 + stale_window.as_nanos() as i128,
         );
-        let header = encode_header(&entry, key, self.plan.fingerprint);
-        let blob_len = header.len() + entry.response.body.len();
         let key_bytes = key.as_bytes();
         let hash = Self::hash(key_bytes);
         let index = self.shard_of(hash);
         let share = self.share_of(index);
         let shard = self.region.shard(index);
+
+        // **For a disk pool the file is written before any shard lock is taken.** A disk write can
+        // block; holding a shard lock through it would stall every lookup on that shard for the
+        // duration of a filesystem call. The generation is checked again under the lock, and a
+        // superseded write is simply removed.
+        let mut written_file: Option<std::path::PathBuf> = None;
+        let counted;
+        let payload_len;
+        let payload_source: Vec<u8>;
+        if self.is_disk() {
+            let Some(root) = self.root.as_deref() else {
+                self.stats()
+                    .refused_eviction_budget
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(crate::Refusal::EvictionBudget);
+            };
+            let plan = match crate::disk::plan_write(root, key_bytes) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    self.counters()
+                        .disk_write_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(pool = %self.plan.name, %err, "could not prepare a cache file");
+                    self.stats()
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(crate::Refusal::EvictionBudget);
+                }
+            };
+            let header = encode_header(&entry, key, self.plan.fingerprint);
+            let written = match crate::disk::write_entry(&plan, &header, &entry.response.body) {
+                Ok(len) => len,
+                Err(err) => {
+                    self.counters()
+                        .disk_write_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(pool = %self.plan.name, path = %plan.final_path.display(), %err, "could not write a cache file");
+                    self.stats()
+                        .refused_eviction_budget
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(crate::Refusal::EvictionBudget);
+                }
+            };
+            if written as usize > self.plan.max_object_bytes.as_usize() {
+                let _ = std::fs::remove_file(&plan.final_path);
+                self.stats()
+                    .refused_too_large
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(crate::Refusal::TooLarge);
+            }
+            let Some(relative) = crate::disk::relative_path(&plan, root) else {
+                let _ = std::fs::remove_file(&plan.final_path);
+                self.counters()
+                    .disk_write_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats()
+                    .refused_eviction_budget
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(crate::Refusal::EvictionBudget);
+            };
+            let Some(name) = relative.to_str().map(str::as_bytes).map(<[u8]>::to_vec) else {
+                let _ = std::fs::remove_file(&plan.final_path);
+                self.counters()
+                    .disk_write_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats()
+                    .refused_eviction_budget
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(crate::Refusal::EvictionBudget);
+            };
+            counted = written;
+            payload_len = name.len();
+            payload_source = name;
+            written_file = Some(plan.final_path);
+        } else {
+            let header = encode_header(&entry, key, self.plan.fingerprint);
+            let mut blob = Vec::with_capacity(header.len() + entry.response.body.len());
+            blob.extend_from_slice(&header);
+            blob.extend_from_slice(&entry.response.body);
+            counted = estimated as u64;
+            payload_len = blob.len();
+            payload_source = blob;
+        }
+
         // SAFETY: process-shared mutex; guard unlocks on drop; a dead owner's shard is repaired.
         let Some((guard, recovered)) =
             (unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) })
         else {
+            if let Some(path) = written_file {
+                let _ = std::fs::remove_file(path);
+            }
             self.stats()
                 .refused_eviction_budget
                 .fetch_add(1, Ordering::Relaxed);
@@ -2481,6 +2842,9 @@ impl SharedStore {
         }
         if self.invalidation() != seen {
             drop(guard);
+            if let Some(path) = written_file {
+                let _ = std::fs::remove_file(path);
+            }
             self.stats()
                 .refused_invalidated
                 .fetch_add(1, Ordering::Relaxed);
@@ -2489,6 +2853,7 @@ impl SharedStore {
         let arena = unsafe { self.entry_arena(shard) };
         let (buckets, count) = unsafe { self.buckets(shard) };
         let mut removed_primaries: Vec<Vec<u8>> = Vec::new();
+        let mut doomed: DoomedFiles = Vec::new();
 
         // Replacing: the entry already stored under this key goes first.
         if let Some((bucket_index, old_offset)) =
@@ -2503,14 +2868,14 @@ impl SharedStore {
                     bucket_index,
                     old_offset,
                     &mut removed_primaries,
+                    &mut doomed,
                 );
             }
             self.stats().replaced.fetch_add(1, Ordering::Relaxed);
         }
 
-        let counted = estimated as u64;
         let payload =
-            std::mem::size_of::<EntryMeta>() as u64 + key_bytes.len() as u64 + blob_len as u64;
+            std::mem::size_of::<EntryMeta>() as u64 + key_bytes.len() as u64 + payload_len as u64;
         let mut last_eviction: Option<crate::Eviction> = None;
         let mut evicted = 0usize;
 
@@ -2543,6 +2908,7 @@ impl SharedStore {
                         bucket_index,
                         victim,
                         &mut removed_primaries,
+                        &mut doomed,
                     );
                 }
                 self.stats().evicted_expired.fetch_add(1, Ordering::Relaxed);
@@ -2563,6 +2929,7 @@ impl SharedStore {
                     bucket_index,
                     victim,
                     &mut removed_primaries,
+                    &mut doomed,
                 );
             }
             let reason = match self.plan.eviction {
@@ -2582,6 +2949,12 @@ impl SharedStore {
         };
         let Some(offset) = offset else {
             drop(guard);
+            if let Some(path) = written_file {
+                let _ = std::fs::remove_file(path);
+            }
+            for path in doomed {
+                let _ = std::fs::remove_file(path);
+            }
             self.stats()
                 .refused_eviction_budget
                 .fetch_add(1, Ordering::Relaxed);
@@ -2593,7 +2966,7 @@ impl SharedStore {
         // The region-wide sequence this block is known by; a reader's memo compares it so a block
         // that later reuses these bytes cannot be served a memo of its predecessor.
         let sequence = self.counters().sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        // SAFETY: `offset` is a fresh block with room for the record, the key and the blob.
+        // SAFETY: `offset` is a fresh block with room for the record, the key and the payload.
         unsafe {
             let meta_ptr = arena.raw(offset + BLOCK_HEADER) as *mut EntryMeta;
             std::ptr::write(
@@ -2601,7 +2974,7 @@ impl SharedStore {
                 EntryMeta {
                     hash,
                     key_len: key_bytes.len() as u64,
-                    blob_len: blob_len as u64,
+                    blob_len: payload_len as u64,
                     accounted: counted,
                     epoch: entry.epoch,
                     expires_at,
@@ -2613,12 +2986,11 @@ impl SharedStore {
             );
             let key_at = arena.raw(offset + BLOCK_HEADER + std::mem::size_of::<EntryMeta>() as u64);
             std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), key_at, key_bytes.len());
-            let blob_at = key_at.add(key_bytes.len());
-            std::ptr::copy_nonoverlapping(header.as_ptr(), blob_at, header.len());
+            let payload_at = key_at.add(key_bytes.len());
             std::ptr::copy_nonoverlapping(
-                entry.response.body.as_ptr(),
-                blob_at.add(header.len()),
-                entry.response.body.len(),
+                payload_source.as_ptr(),
+                payload_at,
+                payload_source.len(),
             );
         }
         let inserted = unsafe { self.bucket_insert_new(buckets, count, hash, offset) };
@@ -2627,6 +2999,12 @@ impl SharedStore {
                 arena.free(offset, &(*shard).entry_free_head);
             }
             drop(guard);
+            if let Some(path) = written_file {
+                let _ = std::fs::remove_file(path);
+            }
+            for path in doomed {
+                let _ = std::fs::remove_file(path);
+            }
             self.stats()
                 .refused_eviction_budget
                 .fetch_add(1, Ordering::Relaxed);
@@ -2646,6 +3024,9 @@ impl SharedStore {
         let vary = entry.metadata.vary.clone();
         let primary = key.primary().clone();
         drop(guard);
+        for path in doomed {
+            let _ = std::fs::remove_file(path);
+        }
         self.adjust_vary(&removed_primaries, Some((&primary, vary)));
         Ok(last_eviction)
     }
@@ -2653,9 +3034,14 @@ impl SharedStore {
     /// Remove one entry from a shard's index and arena, keeping the shard's and region's totals in
     /// step and recording the primary key the entry belonged to.
     ///
+    /// For a disk pool the cache file is pushed to `doomed`, not unlinked here: unlinking under the
+    /// shard lock would stall every other worker for a filesystem call, and unlinking after the
+    /// lock is released is safe because a mapping another worker still holds keeps the inode alive.
+    ///
     /// # Safety
     ///
     /// The caller holds the shard lock and `bucket_index` names `offset`.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn remove_entry(
         &self,
         shard: *mut ShardHeader,
@@ -2664,15 +3050,18 @@ impl SharedStore {
         bucket_index: u64,
         offset: u64,
         removed_primaries: &mut Vec<Vec<u8>>,
+        doomed: &mut DoomedFiles,
     ) {
         let (buckets, count) = buckets;
-        let accounted = self
-            .entry_at(arena, offset)
-            .map(|(meta, stored_key, _)| {
-                removed_primaries.push(Self::primary_prefix(stored_key).to_vec());
-                meta.accounted
-            })
-            .unwrap_or(0);
+        let accounted = if let Some((meta, stored_key, payload)) = self.entry_at(arena, offset) {
+            removed_primaries.push(Self::primary_prefix(stored_key).to_vec());
+            if let Some(path) = self.doomed_name(payload) {
+                doomed.push(path);
+            }
+            meta.accounted
+        } else {
+            0
+        };
         self.bucket_remove(buckets, count, bucket_index);
         arena.free(offset, &(*shard).entry_free_head);
         (*shard).bytes.fetch_sub(accounted, Ordering::Relaxed);
@@ -2791,6 +3180,10 @@ impl SharedStore {
 
     /// Walk every entry of every shard, applying `decide` to each: keep it, remove it, or mark it
     /// stale. The one traversal every purge, ban and stale mark is built on.
+    ///
+    /// For a disk pool the facts (the decoded header a selector is compared against) come from the
+    /// cache file; a purge is rare and the header is in the page cache, so the read happens inline
+    /// and the file is unlinked after the shard lock is released.
     fn sweep<F>(&self, mut decide: F) -> usize
     where
         F: FnMut(&EntryFacts) -> SweepAction,
@@ -2798,6 +3191,7 @@ impl SharedStore {
         let clock = Clock::now();
         let mut changed = 0usize;
         let mut removed_primaries: Vec<Vec<u8>> = Vec::new();
+        let mut doomed: DoomedFiles = Vec::new();
         for index in 0..self.shards {
             let shard = self.region.shard(index);
             // SAFETY: process-shared mutex; a dead owner's shard is repaired.
@@ -2821,14 +3215,38 @@ impl SharedStore {
                 // SAFETY: the shard lock is held and the offset came from the bucket table.
                 let facts = unsafe {
                     self.entry_at(&arena, bucket.offset)
-                        .and_then(|(_, stored_key, blob)| {
-                            let decoded = crate::disk::decode_blob(blob, self.plan.fingerprint)?;
-                            let metadata = decoded.metadata.clone();
-                            Some(EntryFacts {
-                                primary_bytes: Self::primary_prefix(stored_key).to_vec(),
-                                primary: decoded.key.primary().clone(),
-                                metadata,
-                            })
+                        .and_then(|(_, stored_key, payload)| {
+                            if self.is_disk() {
+                                let path = self.file_path(payload)?;
+                                let (header, _body, _mapping) = match crate::disk::map_hit(
+                                    &path,
+                                    self.plan.fingerprint,
+                                    SystemTime::now(),
+                                ) {
+                                    Ok(mapped) => mapped,
+                                    Err(crate::disk::ReadMiss::Invalid) => {
+                                        self.counters()
+                                            .disk_corrupt
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        return None;
+                                    }
+                                    Err(crate::disk::ReadMiss::Missing)
+                                    | Err(crate::disk::ReadMiss::Expired) => return None,
+                                };
+                                Some(EntryFacts {
+                                    primary_bytes: Self::primary_prefix(stored_key).to_vec(),
+                                    primary: header.key.primary().clone(),
+                                    metadata: header.metadata,
+                                })
+                            } else {
+                                let decoded =
+                                    crate::disk::decode_blob(payload, self.plan.fingerprint)?;
+                                Some(EntryFacts {
+                                    primary_bytes: Self::primary_prefix(stored_key).to_vec(),
+                                    primary: decoded.key.primary().clone(),
+                                    metadata: decoded.metadata.clone(),
+                                })
+                            }
                         })
                 };
                 let Some(facts) = facts else {
@@ -2841,6 +3259,7 @@ impl SharedStore {
                             slot,
                             bucket.offset,
                             &mut removed_primaries,
+                            &mut doomed,
                         );
                     }
                     changed += 1;
@@ -2857,6 +3276,7 @@ impl SharedStore {
                                 slot,
                                 bucket.offset,
                                 &mut removed_primaries,
+                                &mut doomed,
                             );
                         }
                         changed += 1;
@@ -2892,6 +3312,9 @@ impl SharedStore {
             }
             drop(guard);
         }
+        for path in doomed {
+            let _ = std::fs::remove_file(path);
+        }
         if !removed_primaries.is_empty() {
             self.adjust_vary(&removed_primaries, None);
         }
@@ -2908,6 +3331,7 @@ impl SharedStore {
         };
         let clock = Clock::now();
         self.record_purge(&selector, epoch, Self::forget_after(&clock));
+        self.journal(JournalRecord::HardUrl(selector, epoch));
         self.sweep(|facts| {
             if facts.primary_bytes == primary.as_bytes() {
                 SweepAction::Remove
@@ -2921,6 +3345,7 @@ impl SharedStore {
         let epoch = self.advance_invalidation();
         let clock = Clock::now();
         self.record_purge(selector, epoch, Self::forget_after(&clock));
+        self.journal(JournalRecord::HardUrl(selector.clone(), epoch));
         self.sweep(|facts| {
             if facts.primary.url().matches(selector) {
                 SweepAction::Remove
@@ -2940,6 +3365,7 @@ impl SharedStore {
         };
         let clock = Clock::now();
         self.record_purge(&selector, epoch, Self::forget_after(&clock));
+        self.journal(JournalRecord::SoftUrl(selector, epoch));
         self.sweep(|facts| {
             if facts.primary_bytes == primary.as_bytes() {
                 SweepAction::MarkStale
@@ -2953,6 +3379,7 @@ impl SharedStore {
         let epoch = self.advance_invalidation();
         let clock = Clock::now();
         self.record_purge(selector, epoch, Self::forget_after(&clock));
+        self.journal(JournalRecord::SoftUrl(selector.clone(), epoch));
         self.sweep(|facts| {
             if facts.primary.url().matches(selector) {
                 SweepAction::MarkStale
@@ -2975,6 +3402,7 @@ impl SharedStore {
             epoch,
             Self::forget_after(&clock),
         );
+        self.journal(JournalRecord::StaleAll(epoch));
         self.sweep(|_| SweepAction::MarkStale)
     }
 
@@ -2997,6 +3425,10 @@ impl SharedStore {
             epoch,
             Self::forget_after(&clock),
         );
+        self.journal(JournalRecord::HardTags(
+            tags.iter().map(|tag| tag.as_ref().to_string()).collect(),
+            epoch,
+        ));
         self.sweep(|facts| {
             if facts.metadata.matches_any_tag(tags) {
                 SweepAction::Remove
@@ -3024,6 +3456,10 @@ impl SharedStore {
                 epoch,
                 forget_after,
             );
+            self.journal(JournalRecord::HardPrefix(
+                prefix.as_ref().to_string(),
+                epoch,
+            ));
         }
         self.sweep(|facts| {
             if prefixes
@@ -3039,6 +3475,7 @@ impl SharedStore {
 
     pub(crate) fn clear(&self) -> usize {
         self.advance_invalidation();
+        let epoch = self.invalidation();
         // Take the purge lock to empty the table, so a concurrent `record_purge` cannot lose its
         // slot to the store below or leave a half-cleared record behind.
         let ptr = self.region.purge_lock();
@@ -3051,7 +3488,9 @@ impl SharedStore {
             }
             self.counters().purged_len.store(0, Ordering::Relaxed);
         }
+        self.journal(JournalRecord::Clear(epoch));
         let mut removed = 0usize;
+        let mut doomed: DoomedFiles = Vec::new();
         for index in 0..self.shards {
             let shard = self.region.shard(index);
             // SAFETY: process-shared mutex; a dead owner's shard is repaired.
@@ -3065,12 +3504,22 @@ impl SharedStore {
             }
             // SAFETY: the shard lock is held and `shard` points inside the live mapping.
             removed += unsafe { (*shard).entries.load(Ordering::Relaxed) as usize };
-            // Clearing the tables and restarting the arenas is the whole of a clear: nothing is
-            // reachable that was not in the index, so the arenas need no walk.
             let (buckets, bucket_count) = unsafe { self.buckets(shard) };
+            let arena = unsafe { self.entry_arena(shard) };
             for slot in 0..bucket_count as usize {
-                // SAFETY: inside this shard's bucket table, under its lock.
-                unsafe { *buckets.add(slot) = empty_bucket() };
+                // SAFETY: inside this shard's bucket table, under its lock. A disk entry's file is
+                // collected so it can be unlinked after the lock is released.
+                unsafe {
+                    let bucket = *buckets.add(slot);
+                    if bucket.offset != 0 {
+                        if let Some((_, _, payload)) = self.entry_at(&arena, bucket.offset) {
+                            if let Some(path) = self.doomed_name(payload) {
+                                doomed.push(path);
+                            }
+                        }
+                    }
+                    *buckets.add(slot) = empty_bucket();
+                }
             }
             let (vary_buckets, vary_count) = unsafe { self.vary_buckets(shard) };
             for slot in 0..vary_count as usize {
@@ -3089,6 +3538,9 @@ impl SharedStore {
                 (*shard).vary_entries.store(0, Ordering::Relaxed);
             }
             drop(guard);
+        }
+        for path in doomed {
+            let _ = std::fs::remove_file(path);
         }
         self.counters().used_bytes.store(0, Ordering::Relaxed);
         self.counters().entries.store(0, Ordering::Relaxed);
@@ -3144,6 +3596,256 @@ impl SharedStore {
 
     pub(crate) fn tracked_purges_public(&self) -> usize {
         self.tracked_purges()
+    }
+
+    // --- startup scan for a shared disk pool --------------------------------------------------
+
+    /// Walk the pool's directory and admit every servable cache file into the region.
+    ///
+    /// Called by the supervisor right after it creates the region and before it forks: the region is
+    /// private to this process then, so there is no lock contention and no scan-versus-purge race —
+    /// every worker inherits a warm index. The journal is replayed here ([`crate::disk::read_journal`])
+    /// and compacted down to its floor epoch afterwards.
+    ///
+    /// Returns how many files were admitted. Files that are corrupt or from another policy are
+    /// deleted; files a purge record names are deleted; entries a clear predates are deleted; files
+    /// past their last servable instant are deleted. A file that does not fit its shard's share is
+    /// left on disk (a later restart may admit it) and not admitted.
+    pub(crate) fn scan_disk(&self) -> usize {
+        let Some(root) = self.root.clone() else {
+            return 0;
+        };
+        let clock = Clock::now();
+        let (records, epoch_floor, clear_floor) = crate::disk::read_journal(&root);
+        let mut paths = Vec::new();
+        crate::disk::collect_files(&root, &mut paths);
+        let mut admitted = 0usize;
+        for path in paths {
+            let Ok(relative) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let Some(name) = relative.to_str() else {
+                continue;
+            };
+            let scanned = match crate::disk::scan_file(&path, self.plan.fingerprint) {
+                Ok(scanned) => scanned,
+                Err(crate::disk::LoadError::Invalid) => {
+                    self.counters().disk_corrupt.fetch_add(1, Ordering::Relaxed);
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                Err(crate::disk::LoadError::Expired) => {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                Err(crate::disk::LoadError::Io) => continue,
+            };
+            let header = scanned.header;
+            let now_wall = SystemTime::now();
+            let age_offset = now_wall
+                .duration_since(header.stored_wall)
+                .unwrap_or(Duration::ZERO);
+            let stale_window = header
+                .metadata
+                .stale_while_revalidate
+                .unwrap_or_default()
+                .max(header.metadata.stale_if_error.unwrap_or_default());
+            // The entry the journal's decision is made about: a throwaway with no body, because
+            // `journal_decision` reads only the stamp, the tags and the URL.
+            let probe = Entry {
+                response: crate::value::StoredResponse {
+                    status: header.status,
+                    headers: Vec::new(),
+                    body: bytes::Bytes::new(),
+                },
+                timing: crate::freshness::EntryTiming {
+                    stored_at: Instant::now(),
+                    stored_wall: header.stored_wall,
+                    date: header.date,
+                    age_offset,
+                },
+                metadata: header.metadata.clone(),
+                lifetime: header.lifetime,
+                tags: header.tags.clone(),
+                epoch: header.epoch,
+            };
+            let stale_marked = match crate::disk::journal_decision(
+                &records,
+                clear_floor,
+                &probe,
+                header.key.primary().url(),
+            ) {
+                crate::disk::JournalDecision::Keep => false,
+                crate::disk::JournalDecision::Stale => {
+                    if stale_window.is_zero() {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    true
+                }
+                crate::disk::JournalDecision::Drop => {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            };
+            let life = header.lifetime.as_nanos() as i128 - age_offset.as_nanos() as i128;
+            let (expires_at, dead_at) = if stale_marked {
+                // A soft purge zeroes the lifetime: the entry is servable only while one request
+                // refreshes it, so its servable window is the stale window from now.
+                (
+                    to_stored(clock.mono),
+                    to_stored(clock.mono + stale_window.as_nanos() as i128),
+                )
+            } else {
+                (
+                    to_stored(clock.mono + life),
+                    to_stored(clock.mono + life + stale_window.as_nanos() as i128),
+                )
+            };
+            if dead_at as i128 <= clock.mono {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let key_bytes = header.key.as_bytes().to_vec();
+            let hash = Self::hash(&key_bytes);
+            let index = self.shard_of(hash);
+            let share = self.share_of(index);
+            let accounted = scanned.file_len as u64;
+            let payload_len = name.len() as u64;
+            let payload =
+                std::mem::size_of::<EntryMeta>() as u64 + key_bytes.len() as u64 + payload_len;
+            let shard = self.region.shard(index);
+            // SAFETY: process-shared mutex; the region is private to this process during the scan.
+            let Some((guard, recovered)) =
+                (unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) })
+            else {
+                continue;
+            };
+            if recovered {
+                unsafe { self.repair(shard) };
+            }
+            let arena = unsafe { self.entry_arena(shard) };
+            let (buckets, count) = unsafe { self.buckets(shard) };
+            let existing = unsafe { self.bucket_find(buckets, count, &arena, hash, &key_bytes) };
+            if let Some((bucket_index, offset)) = existing {
+                // A newer file for the same key wins; a tie keeps the one already admitted. The
+                // wall-clock store time is in the file header, not in the block, so the admitted
+                // block's file is read (the directory is private during the scan).
+                // SAFETY: the bucket named a live block under the lock.
+                let admitted_wall = unsafe { self.admitted_wall(&arena, offset) };
+                match admitted_wall {
+                    Some(wall) if wall >= header.stored_wall => {
+                        // The index keeps the newer file; this older copy is a leftover from a
+                        // replacement that was killed before it could unlink it.
+                        drop(guard);
+                        if wall > header.stored_wall {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        continue;
+                    }
+                    _ => {
+                        let mut removed_primaries = Vec::new();
+                        let mut doomed = Vec::new();
+                        // SAFETY: the shard lock is held and the bucket names a live block.
+                        unsafe {
+                            self.remove_entry(
+                                shard,
+                                &arena,
+                                (buckets, count),
+                                bucket_index,
+                                offset,
+                                &mut removed_primaries,
+                                &mut doomed,
+                            );
+                        }
+                        for old in doomed {
+                            // The older file is replaced by the one being admitted under a new
+                            // name; remove it unless it is the file being admitted (impossible,
+                            // names are unique, but a same-name rescan must not delete it).
+                            if old != path {
+                                let _ = std::fs::remove_file(old);
+                            }
+                        }
+                    }
+                }
+            }
+            let bytes = unsafe { (*shard).bytes.load(Ordering::Relaxed) };
+            if bytes + accounted > share {
+                drop(guard);
+                continue;
+            }
+            let Some(offset) =
+                (unsafe { arena.alloc(&(*shard).entry_bump, &(*shard).entry_free_head, payload) })
+            else {
+                drop(guard);
+                continue;
+            };
+            if !unsafe { self.bucket_insert_new(buckets, count, hash, offset) } {
+                unsafe {
+                    arena.free(offset, &(*shard).entry_free_head);
+                }
+                drop(guard);
+                continue;
+            }
+            let tick = unsafe { (*shard).tick.fetch_add(1, Ordering::Relaxed) + 1 };
+            let sequence = self.counters().sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            // SAFETY: `offset` is a fresh block with room for the record, key and file name.
+            unsafe {
+                let meta_ptr = arena.raw(offset + BLOCK_HEADER) as *mut EntryMeta;
+                std::ptr::write(
+                    meta_ptr,
+                    EntryMeta {
+                        hash,
+                        key_len: key_bytes.len() as u64,
+                        blob_len: payload_len,
+                        accounted,
+                        epoch: header.epoch,
+                        expires_at,
+                        dead_at,
+                        last_used: tick,
+                        stale: u64::from(stale_marked),
+                        sequence,
+                    },
+                );
+                let key_at =
+                    arena.raw(offset + BLOCK_HEADER + std::mem::size_of::<EntryMeta>() as u64);
+                std::ptr::copy_nonoverlapping(key_bytes.as_ptr(), key_at, key_bytes.len());
+                let payload_at = key_at.add(key_bytes.len());
+                std::ptr::copy_nonoverlapping(name.as_ptr(), payload_at, name.len());
+                (*shard).bytes.fetch_add(accounted, Ordering::Relaxed);
+                (*shard).entries.fetch_add(1, Ordering::Relaxed);
+            }
+            let vary = header.metadata.vary.clone();
+            let primary = header.key.primary().clone();
+            drop(guard);
+            self.counters().disk_loaded.fetch_add(1, Ordering::Relaxed);
+            self.counters()
+                .used_bytes
+                .fetch_add(accounted, Ordering::Relaxed);
+            self.counters().entries.fetch_add(1, Ordering::Relaxed);
+            self.adjust_vary(&[], Some((&primary, vary)));
+            admitted += 1;
+        }
+        if crate::disk::compact_journal_at(&root, epoch_floor).is_err() {
+            self.counters()
+                .disk_write_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        admitted
+    }
+
+    /// The wall-clock store time of the entry already admitted for a bucket, read from its file's
+    /// header while the shard lock is held.
+    ///
+    /// # Safety
+    ///
+    /// `offset` names a live block in `arena` under the shard lock.
+    unsafe fn admitted_wall(&self, arena: &Arena, offset: u64) -> Option<SystemTime> {
+        let (_, _, payload) = self.entry_at(arena, offset)?;
+        let path = self.file_path(payload)?;
+        let (header, _body, _mapping) =
+            crate::disk::map_hit(&path, self.plan.fingerprint, SystemTime::now()).ok()?;
+        Some(header.stored_wall)
     }
 }
 

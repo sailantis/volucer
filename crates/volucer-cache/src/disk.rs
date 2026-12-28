@@ -227,6 +227,74 @@ pub enum JournalRecord {
     StaleAll(u64),
 }
 
+/// Replay one cache directory's invalidation journal from disk.
+///
+/// Returns the records still in force, the newest epoch any record states (the counter a restart
+/// resumes at), and the newest `clear` epoch (entries older than it are dropped whatever their URL).
+/// Read by the supervisor's shared-index scan and by [`DiskBacking::open`].
+pub fn read_journal(root: &Path) -> (Vec<JournalRecord>, u64, u64) {
+    let journal_path = root.join(".journal");
+    let mut records = Vec::new();
+    let mut epoch_floor = 0u64;
+    let mut clear_floor = 0u64;
+    let Ok(text) = fs::read_to_string(&journal_path) else {
+        return (records, epoch_floor, clear_floor);
+    };
+    for line in text.lines() {
+        let Some(record) = parse_journal_line(line) else {
+            continue;
+        };
+        match &record {
+            JournalRecord::Floor(epoch) => epoch_floor = epoch_floor.max(*epoch),
+            JournalRecord::Clear(epoch) => {
+                epoch_floor = epoch_floor.max(*epoch);
+                clear_floor = clear_floor.max(*epoch);
+                records.clear();
+            }
+            JournalRecord::HardUrl(_, epoch)
+            | JournalRecord::HardPrefix(_, epoch)
+            | JournalRecord::HardTags(_, epoch)
+            | JournalRecord::SoftUrl(_, epoch)
+            | JournalRecord::StaleAll(epoch) => epoch_floor = epoch_floor.max(*epoch),
+        }
+        records.push(record);
+    }
+    (records, epoch_floor, clear_floor)
+}
+
+/// Compact one cache directory's journal down to the floor epoch.
+pub fn compact_journal_at(root: &Path, floor: u64) -> io::Result<()> {
+    let journal_path = root.join(".journal");
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut journal = options.open(&journal_path)?;
+    rewrite_journal(&mut journal, &format!("epoch {floor}\n"))
+}
+
+/// Append one record to a cache directory's journal with a single whole-line write.
+///
+/// The shared-index store appends from multiple worker processes; each append is one `write_all` on
+/// an `O_APPEND` descriptor, so two workers' lines cannot interleave.
+pub fn append_journal_at(root: &Path, record: &JournalRecord) -> io::Result<()> {
+    let journal_path = root.join(".journal");
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut journal = options.open(&journal_path)?;
+    let line = journal_line(record);
+    journal.write_all(line.as_bytes())?;
+    journal.flush()
+}
+
 /// The journal, its in-memory record list, and the disk backing a store uses.
 pub struct DiskBacking {
     pub root: PathBuf,
@@ -316,6 +384,11 @@ impl DiskBacking {
     /// The newest epoch the journal states, so a restart does not reset the invalidation counter.
     pub fn restored_epoch(&self) -> u64 {
         self.epoch_floor.load(Ordering::Acquire)
+    }
+
+    /// The newest `clear` epoch; entries older than it are dropped whatever their URL.
+    pub fn clear_floor(&self) -> u64 {
+        self.clear_floor.load(Ordering::Acquire)
     }
 
     /// The records a scan must apply to each loaded entry.
@@ -507,19 +580,19 @@ impl DiskBacking {
     }
 }
 
-enum LoadError {
+pub(crate) enum LoadError {
     Invalid,
     Expired,
     Io,
 }
 
-enum JournalDecision {
+pub(crate) enum JournalDecision {
     Keep,
     Stale,
     Drop,
 }
 
-fn journal_decision(
+pub(crate) fn journal_decision(
     records: &[JournalRecord],
     floor: u64,
     entry: &Entry,
@@ -637,18 +710,18 @@ fn read_entry(path: &Path, expected_fingerprint: u64) -> Result<LoadedEntry, Loa
     })
 }
 
-struct ParsedHeader {
-    key: VariantKey,
-    status: u16,
-    headers: Vec<(HeaderName, HeaderValue)>,
-    metadata: CachingMetadata,
-    tags: Vec<String>,
-    stored_wall: SystemTime,
-    date: SystemTime,
-    lifetime: Duration,
-    epoch: u64,
-    body_len: usize,
-    body_offset: usize,
+pub(crate) struct ParsedHeader {
+    pub(crate) key: VariantKey,
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
+    pub(crate) metadata: CachingMetadata,
+    pub(crate) tags: Vec<String>,
+    pub(crate) stored_wall: SystemTime,
+    pub(crate) date: SystemTime,
+    pub(crate) lifetime: Duration,
+    pub(crate) epoch: u64,
+    pub(crate) body_len: usize,
+    pub(crate) body_offset: usize,
 }
 
 fn parse_header(bytes: &[u8], expected_fingerprint: u64) -> Result<ParsedHeader, LoadError> {
@@ -877,6 +950,161 @@ pub fn write_entry(plan: &WritePlan, header: &[u8], body: &[u8]) -> io::Result<u
     result
 }
 
+/// Map a published cache file read-only and parse it into a [`ParsedHeader`] and its body bytes.
+///
+/// Shared by the shared-index store's hits and by the supervisor's startup scan, which only needs
+/// the header and must not keep the mapping alive past the scan.
+#[allow(unsafe_code)]
+#[cfg(target_os = "linux")]
+pub(crate) fn map_file(
+    path: &Path,
+    expected_fingerprint: u64,
+) -> std::result::Result<(ParsedHeader, Bytes, DiskMapping), LoadError> {
+    let file = File::open(path).map_err(|_| LoadError::Io)?;
+    let file_len = file.metadata().map_err(|_| LoadError::Io)?.len() as usize;
+    if file_len < PREFIX_LEN {
+        return Err(LoadError::Invalid);
+    }
+    // SAFETY: the file was published by a rename and is never mutated afterwards; the mapping stays
+    // alive inside the `Bytes` owner.
+    let map = unsafe { MmapOptions::new().map(&file) }.map_err(|_| LoadError::Invalid)?;
+    let header = parse_header(&map, expected_fingerprint)?;
+    let remove_on_drop = Arc::new(AtomicBool::new(false));
+    let owner = MappedFile {
+        map: Some(map),
+        path: path.to_path_buf(),
+        remove_on_drop: Arc::clone(&remove_on_drop),
+    };
+    let all = Bytes::from_owner(owner);
+    let body = all.slice(header.body_offset..header.body_offset + header.body_len);
+    Ok((
+        header,
+        body,
+        DiskMapping {
+            remove_on_drop,
+            keep_files: Arc::new(AtomicBool::new(false)),
+            path: path.to_path_buf(),
+        },
+    ))
+}
+
+/// The relative path a cache file was published at, from a [`WritePlan`]: `xx/yy/<name>.cache`.
+#[cfg(target_os = "linux")]
+pub fn relative_path(plan: &WritePlan, root: &Path) -> Option<PathBuf> {
+    plan.final_path
+        .strip_prefix(root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Reject a relative file name that could walk out of its cache directory.
+///
+/// The index is shared memory that a killed worker could leave half-written, so a filename read back
+/// out of it is never trusted as a path: only `xx/yy/<name>.cache` with no `.`/`..` component is
+/// resolved under `root`.
+pub fn under_root(root: &Path, relative: &str) -> Option<PathBuf> {
+    let candidate = Path::new(relative);
+    if candidate.is_absolute() {
+        return None;
+    }
+    let mut parts = 0usize;
+    for component in candidate.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part.to_str().is_none_or(|text| text.is_empty()) {
+                    return None;
+                }
+                parts += 1;
+            }
+            _ => return None,
+        }
+    }
+    (parts == 3).then(|| root.join(candidate))
+}
+
+/// Everything a startup scan needs to admit one existing file into a fresh shared region.
+#[cfg(target_os = "linux")]
+pub(crate) struct ScannedEntry {
+    pub header: ParsedHeader,
+    pub file_len: usize,
+}
+
+/// Parse one cache file for the supervisor's startup scan, without keeping its mapping.
+#[allow(unsafe_code)]
+#[cfg(target_os = "linux")]
+pub(crate) fn scan_file(
+    path: &Path,
+    expected_fingerprint: u64,
+) -> std::result::Result<ScannedEntry, LoadError> {
+    let file = File::open(path).map_err(|_| LoadError::Io)?;
+    let file_len = file.metadata().map_err(|_| LoadError::Io)?.len() as usize;
+    if file_len < PREFIX_LEN {
+        return Err(LoadError::Invalid);
+    }
+    // SAFETY: the cache directory is locked for the deployment's lifetime while the scan runs; the
+    // mapping is dropped when this function returns.
+    let map = unsafe { MmapOptions::new().map(&file) }.map_err(|_| LoadError::Invalid)?;
+    let header = parse_header(&map, expected_fingerprint)?;
+    let now_wall = SystemTime::now();
+    let age_offset = now_wall
+        .duration_since(header.stored_wall)
+        .unwrap_or(Duration::ZERO);
+    let stale = header
+        .metadata
+        .stale_while_revalidate
+        .unwrap_or_default()
+        .max(header.metadata.stale_if_error.unwrap_or_default());
+    if age_offset > header.lifetime + stale {
+        return Err(LoadError::Expired);
+    }
+    Ok(ScannedEntry { header, file_len })
+}
+
+/// Why a file read back for a shared-index hit was not usable.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMiss {
+    /// The file is gone (unlinked by a removal) or unreadable.
+    Missing,
+    /// The file failed validation: corrupt header, wrong policy, or truncated.
+    Invalid,
+    /// The entry is past its last servable instant.
+    Expired,
+}
+
+/// Map one file for a shared-index hit and verify it is servable at `now_wall`.
+///
+/// The body `Bytes` handed to the caller is a slice of the mapping's owner, so a hit serves the page
+/// cache zero-copy. Expiry is the caller's call (the shared index keeps its own monotonic `dead_at`),
+/// but a file whose age already exceeds its lifetime plus stale window can never be served and is
+/// reported as [`ReadMiss::Expired`] so the caller can drop its index entry.
+#[cfg(target_os = "linux")]
+pub(crate) fn map_hit(
+    path: &Path,
+    expected_fingerprint: u64,
+    now_wall: SystemTime,
+) -> std::result::Result<(ParsedHeader, Bytes, DiskMapping), ReadMiss> {
+    let mapped = match map_file(path, expected_fingerprint) {
+        Ok(mapped) => mapped,
+        Err(LoadError::Invalid) => return Err(ReadMiss::Invalid),
+        Err(LoadError::Expired) => return Err(ReadMiss::Expired),
+        Err(LoadError::Io) => return Err(ReadMiss::Missing),
+    };
+    let (header, body, mapping) = mapped;
+    let age_offset = now_wall
+        .duration_since(header.stored_wall)
+        .unwrap_or(Duration::ZERO);
+    let stale = header
+        .metadata
+        .stale_while_revalidate
+        .unwrap_or_default()
+        .max(header.metadata.stale_if_error.unwrap_or_default());
+    if age_offset > header.lifetime + stale {
+        return Err(ReadMiss::Expired);
+    }
+    Ok((header, body, mapping))
+}
+
 /// Map the freshly written file and return the body bytes, keeping the mapping alive in their owner.
 #[allow(unsafe_code)]
 pub fn map_written(
@@ -921,7 +1149,7 @@ fn rewrite_journal(journal: &mut File, line: &str) -> io::Result<()> {
     journal.flush()
 }
 
-fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -1132,7 +1360,7 @@ fn opt_unescape(text: &str) -> Option<Option<String>> {
     }
 }
 
-fn journal_line(record: &JournalRecord) -> String {
+pub(crate) fn journal_line(record: &JournalRecord) -> String {
     match record {
         JournalRecord::Floor(epoch) => format!("epoch {epoch}\n"),
         JournalRecord::Clear(epoch) => format!("clear {epoch}\n"),

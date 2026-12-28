@@ -95,27 +95,57 @@ impl Pools {
             if !pool.is_used() {
                 continue;
             }
-            let store = if pool.driver.is_disk() {
-                let relative = pool.path.as_deref().ok_or_else(|| {
-                    format!(
-                        "cache pool {}: driver is \"disk\" but no path reached the plan",
-                        pool.name
-                    )
-                })?;
-                let root = volucer_core::config::resolve_cache_path(relative, config_dir);
-                Store::open_disk(pool, root)?
-            } else {
+            let store = {
                 // SAFETY of scope: a shared pool is one region its supervisor created and named in the
                 // environment before forking, so every process that builds this pool maps the same pages.
+                // A shared disk pool attaches that region as its index and resolves the file names it
+                // carries under the pool's configured directory; the supervisor holds the directory
+                // lock, so the workers do not open it themselves.
                 #[cfg(target_os = "linux")]
                 if pool.scope.is_shared() {
+                    let root = if pool.driver.is_disk() {
+                        let relative = pool.path.as_deref().ok_or_else(|| {
+                            format!(
+                                "cache pool {}: driver is \"disk\" but no path reached the plan",
+                                pool.name
+                            )
+                        })?;
+                        Some(volucer_core::config::resolve_cache_path(
+                            relative, config_dir,
+                        ))
+                    } else {
+                        None
+                    };
                     let region = crate::shared::SharedRegion::attach(pool)?;
-                    region.store(pool)
+                    match root.as_deref() {
+                        Some(root) => region.store_at(pool, root),
+                        None => region.store(pool),
+                    }
+                } else if pool.driver.is_disk() {
+                    let relative = pool.path.as_deref().ok_or_else(|| {
+                        format!(
+                            "cache pool {}: driver is \"disk\" but no path reached the plan",
+                            pool.name
+                        )
+                    })?;
+                    let root = volucer_core::config::resolve_cache_path(relative, config_dir);
+                    Store::open_disk(pool, root)?
                 } else {
                     Store::new(pool)
                 }
                 #[cfg(not(target_os = "linux"))]
-                Store::new(pool)
+                if pool.driver.is_disk() {
+                    let relative = pool.path.as_deref().ok_or_else(|| {
+                        format!(
+                            "cache pool {}: driver is \"disk\" but no path reached the plan",
+                            pool.name
+                        )
+                    })?;
+                    let root = volucer_core::config::resolve_cache_path(relative, config_dir);
+                    Store::open_disk(pool, root)?
+                } else {
+                    Store::new(pool)
+                }
             };
             stores.insert(pool.name.clone(), store);
         }
@@ -219,11 +249,27 @@ impl Pools {
             if !pool.is_used() || !pool.scope.is_shared() {
                 continue;
             }
-            // A shared pool is memory only (validation refuses disk under shared scope), so no path
-            // resolution and no per-worker directory applies.
-            let _ = config_dir;
+            let root = if pool.driver.is_disk() {
+                let relative = pool.path.as_deref().ok_or_else(|| {
+                    format!(
+                        "cache pool {}: driver is \"disk\" but no path reached the plan",
+                        pool.name
+                    )
+                })?;
+                Some(volucer_core::config::resolve_cache_path(
+                    relative, config_dir,
+                ))
+            } else {
+                None
+            };
             let region = crate::shared::SharedRegion::attach(pool)?;
-            stores.insert(pool.name.clone(), region.store(pool));
+            stores.insert(
+                pool.name.clone(),
+                match root.as_deref() {
+                    Some(root) => region.store_at(pool, root),
+                    None => region.store(pool),
+                },
+            );
         }
         let mut by_site = BTreeMap::new();
         for (site, policy) in cache.iter() {

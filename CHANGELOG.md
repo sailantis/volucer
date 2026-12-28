@@ -28,9 +28,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   same pages, so a fill in one worker is a hit in every other, `max_bytes` bounds the deployment and
   a purge, ban or clear reaches every worker at once. Each shard holds a process-shared, robust
   pthread mutex; a worker killed while holding one is recovered by the next locker, which repairs
-  the shard's index and arena rather than losing the cache. Memory driver only, and refused beside
-  `epoch.driver = "redis"` (the region carries its own invalidation counter). `scope = "worker"`
-  stays the default. A shared pool is spread over up to 64 shards (a worker pool over 16), capped at
+  the shard's index and arena rather than losing the cache. Refused beside `epoch.driver = "redis"`
+  (the region carries its own invalidation counter). `scope = "worker"` stays the default. A shared
+  pool is spread over up to 64 shards (a worker pool over 16), capped at
   `max_bytes / max_object_bytes` so an allowed object still fits a shard's share, and each worker
   keeps a bounded memo of decoded entries keyed by the block's region-wide sequence number so a
   repeated hit pays the shard lock rather than a copy and a decode. Measured against per-worker
@@ -39,6 +39,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   routes across c=64–384 (96–101% on pure hits, no bypass), with p99 within about 5–12% and the
   same resident memory. `volucer check` and the status listener's cache document report each pool's
   scope.
+- **`scope = "shared"` works with `driver = "disk"`.** The shared region is the index — metadata,
+  the `Vary` table, purge records and the shard locks — and the bodies stay one
+  `xx/yy/<name>.cache` file per variant under the pool's `path`, mapped read-only and sliced
+  zero-copy on a hit. The supervisor holds the directory lock, scans the directory and replays the
+  invalidation journal into a fresh index before forking, and compacts the journal; `max_bytes`
+  counts file bytes and eviction and stale marks unlink the files after the shard lock is released.
+  The region header now records its payload kind (memory blob or disk file name), so an attach
+  refuses a policy or driver change rather than misreading a block.
+- **Cache invalidation reaches every worker under `embedded_prefork`.** The supervisor creates a
+  private control socket the sidecar and every worker connect to; `GET /cache` merges shared and
+  per-worker reports and `POST /cache/purge`, `/cache/ban` and `/cache/clear` broadcast to every
+  worker (summing `matched`, reporting the highest generation; a mutation that reaches no worker
+  answers `502`). `[server.cache.purge] on_roll` is now applied after a completed prefork roll — a
+  shared pool directly, a worker-scope pool through the same fan-out — so a disk worker pool no
+  longer serves pre-roll entries after a reload. A prefork reload with a `scope = "worker"` disk
+  pool also stops the old manager before forking the new one: each worker holds `worker-<index>`'s
+  exclusive lock for its life, so a replacement worker could not open its directory while the old
+  one was still running (a reload used to be refused for that reason).
 - **ACME works under `embedded_prefork` through a sidecar challenge relay.** The sidecar forked by
   the supervisor owns the ACME engines (one per table) and binds a challenge-only TLS listener on a
   private unix socket. A worker that receives an `acme-tls/1` validation handshake forwards the

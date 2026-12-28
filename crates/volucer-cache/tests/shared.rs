@@ -6,7 +6,8 @@
 
 #![cfg(target_os = "linux")]
 
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -14,11 +15,65 @@ use hyper::header::{HeaderName, HeaderValue};
 
 use volucer_cache::{
     CachingMetadata, Entry, EntryTiming, KeyRequest, Lookup, MethodClass, PrimaryKey, Refusal,
-    SharedRegion, Store, VariantKey, UNSTAMPED,
+    SharedRegion, Store, UrlSelector, VariantKey, UNSTAMPED,
 };
 use volucer_core::cache::CachePoolPlan;
 use volucer_core::config::{CacheDriver, CacheEviction, CacheScope};
 use volucer_core::quantity::{ByteSize, TimeSpan};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One private directory for a shared disk pool, removed when the test ends.
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-shared-disk-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
+        Fixture(dir)
+    }
+
+    fn dir(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn shared_disk_plan(root: &Path, max_bytes: usize) -> CachePoolPlan {
+    let mut plan = plan(max_bytes, 1 << 20, CacheEviction::Lru);
+    plan.driver = CacheDriver::Disk;
+    plan.path = Some(root.to_path_buf());
+    plan
+}
+
+fn cache_files(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("cache") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    files
+}
 
 fn plan(max_bytes: usize, max_object_bytes: usize, eviction: CacheEviction) -> CachePoolPlan {
     CachePoolPlan {
@@ -381,6 +436,303 @@ fn an_attach_with_a_different_policy_is_refused() {
     );
     drop(region);
     drop(other);
+}
+
+/// A shared disk pool built the way the supervisor builds it: one directory lock, one region whose
+/// index is scanned from the directory, and stores over it as the workers hold them.
+struct SharedDisk {
+    plan: CachePoolPlan,
+    region: SharedRegion,
+    _lock: volucer_cache::DirLock,
+}
+
+impl SharedDisk {
+    fn new(fixture: &Fixture, max_bytes: usize) -> SharedDisk {
+        let plan = shared_disk_plan(fixture.dir(), max_bytes);
+        let lock = SharedRegion::lock_directory(fixture.dir()).expect("directory lock");
+        let epoch = SharedRegion::journal_floors(fixture.dir()).0;
+        let region = SharedRegion::create_with(&plan, epoch).expect("region");
+        region.scan_disk(&plan, fixture.dir());
+        SharedDisk {
+            plan,
+            region,
+            _lock: lock,
+        }
+    }
+
+    fn store(&self) -> std::sync::Arc<Store> {
+        self.region.store_at(&self.plan, &self._path())
+    }
+
+    fn _path(&self) -> PathBuf {
+        self.plan.path.clone().expect("disk plan has a path")
+    }
+}
+
+#[test]
+fn a_shared_disk_entry_is_one_file_and_a_zero_copy_hit_in_a_second_store() {
+    let fixture = Fixture::new("hit");
+    let shared = SharedDisk::new(&fixture, 1 << 20);
+    let first = shared.store();
+    let second = shared.store();
+    let variant = key("/shared-disk/hit");
+    fill(&first, &variant, 128, Duration::from_secs(60));
+
+    let files = cache_files(fixture.dir());
+    assert_eq!(files.len(), 1, "one cache file per variant");
+    let file_len = std::fs::metadata(&files[0]).expect("stat").len() as usize;
+    assert_eq!(first.used_bytes(), file_len, "accounted is the file length");
+    assert_eq!(first.recount().entries, 1);
+    assert_eq!(first.recount().bytes, file_len);
+    assert_eq!(second.len(), 1);
+    assert!(
+        first.is_disk(),
+        "a shared disk store reports itself as disk"
+    );
+    assert_eq!(
+        first.disk_root(),
+        Some(fixture.dir()),
+        "the configured directory is the disk root"
+    );
+    assert_eq!(
+        first.report().disk_path.as_deref(),
+        Some(fixture.dir().to_string_lossy().as_ref())
+    );
+    assert_eq!(first.report().disk_loading, Some(false));
+    assert_eq!(first.report().disk_loaded, Some(0));
+
+    match second.lookup(&variant, Instant::now()) {
+        Lookup::Hit(entry) => {
+            assert_eq!(entry.response.body.len(), 128);
+            assert_eq!(&entry.response.body[..8], b"xxxxxxxx");
+        }
+        other => panic!("expected a hit through the second store, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_shared_disk_purge_reaches_both_stores_and_unlinks_the_file() {
+    let fixture = Fixture::new("purge");
+    let shared = SharedDisk::new(&fixture, 1 << 20);
+    let first = shared.store();
+    let second = shared.store();
+    let variant = key("/shared-disk/purge");
+    fill(&first, &variant, 64, Duration::from_secs(60));
+    assert_eq!(cache_files(fixture.dir()).len(), 1);
+
+    assert_eq!(first.purge_primary(variant.primary()), 1);
+    assert!(
+        cache_files(fixture.dir()).is_empty(),
+        "a purge unlinks the variant's file"
+    );
+    assert!(
+        matches!(second.lookup(&variant, Instant::now()), Lookup::Miss),
+        "the other worker sees the purge"
+    );
+    assert_eq!(second.len(), 0);
+    assert_eq!(second.used_bytes(), 0);
+}
+
+#[test]
+fn a_shared_disk_soft_purge_marks_the_entry_stale_and_keeps_the_file() {
+    let fixture = Fixture::new("soft");
+    let shared = SharedDisk::new(&fixture, 1 << 20);
+    let first = shared.store();
+    let second = shared.store();
+    let variant = key("/shared-disk/soft");
+    let mut cached = entry(64, Duration::from_secs(60));
+    cached.metadata.stale_while_revalidate = Some(Duration::from_secs(30));
+    cached.metadata.stale_if_error = Some(Duration::from_secs(30));
+    first
+        .insert(&variant, cached, Instant::now())
+        .expect("insert");
+
+    assert_eq!(first.expire_primary(variant.primary()), 1);
+    assert_eq!(cache_files(fixture.dir()).len(), 1, "the file stays");
+    match second.lookup(&variant, Instant::now()) {
+        Lookup::Hit(entry) => assert_eq!(entry.lifetime, Duration::ZERO),
+        other => panic!("a soft-purged entry is servable as stale, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_shared_disk_clear_and_ban_unlink_their_files() {
+    let fixture = Fixture::new("clear-ban");
+    let shared = SharedDisk::new(&fixture, 1 << 20);
+    let first = shared.store();
+    let second = shared.store();
+    fill(
+        &first,
+        &key("/shared-disk/ban/a"),
+        64,
+        Duration::from_secs(60),
+    );
+    fill(
+        &first,
+        &key("/shared-disk/ban/b"),
+        64,
+        Duration::from_secs(60),
+    );
+    fill(
+        &first,
+        &key("/shared-disk/keep/c"),
+        64,
+        Duration::from_secs(60),
+    );
+    assert_eq!(cache_files(fixture.dir()).len(), 3);
+
+    assert_eq!(second.ban_prefixes(&["/shared-disk/ban/"]), 2);
+    assert_eq!(cache_files(fixture.dir()).len(), 1);
+    assert!(matches!(
+        first.lookup(&key("/shared-disk/keep/c"), Instant::now()),
+        Lookup::Hit(_)
+    ));
+
+    assert_eq!(first.clear(), 1);
+    assert!(cache_files(fixture.dir()).is_empty());
+    assert_eq!(second.len(), 0);
+    assert!(matches!(
+        second.lookup(&key("/shared-disk/keep/c"), Instant::now()),
+        Lookup::Miss
+    ));
+}
+
+#[test]
+fn a_missing_or_corrupt_shared_disk_file_is_a_miss_and_drops_the_index_entry() {
+    let fixture = Fixture::new("missing-corrupt");
+    let shared = SharedDisk::new(&fixture, 1 << 20);
+    let first = shared.store();
+    let second = shared.store();
+    let gone = key("/shared-disk/gone");
+    let bad = key("/shared-disk/bad");
+    fill(&first, &gone, 64, Duration::from_secs(60));
+    // Delete the file behind the index's back: the lookup must not serve it or panic, and must
+    // drop the index entry.
+    let files = cache_files(fixture.dir());
+    assert_eq!(files.len(), 1);
+    std::fs::remove_file(&files[0]).expect("remove");
+    assert!(matches!(second.lookup(&gone, Instant::now()), Lookup::Miss));
+    assert_eq!(second.len(), 0, "the index entry was dropped on the miss");
+
+    fill(&first, &bad, 64, Duration::from_secs(60));
+    let files = cache_files(fixture.dir());
+    assert_eq!(files.len(), 1);
+    // Corrupt the checksummed header: the parser rejects it.
+    let mut bytes = std::fs::read(&files[0]).expect("read");
+    assert!(bytes.len() > 20);
+    bytes[20] ^= 0xff;
+    std::fs::write(&files[0], &bytes).expect("write");
+    assert!(matches!(second.lookup(&bad, Instant::now()), Lookup::Miss));
+    assert_eq!(second.len(), 0, "the corrupt index entry was dropped");
+    assert_eq!(second.recount().entries, 0);
+    assert_eq!(second.report().disk_corrupt, Some(1));
+}
+
+#[test]
+fn a_startup_scan_rebuilds_the_index_and_replays_the_journal() {
+    let fixture = Fixture::new("scan");
+    let kept = key("/shared-disk/kept");
+    let purged = key("/shared-disk/purged");
+    let cleared_after = key("/shared-disk/after-clear");
+    let soft = key("/shared-disk/soft");
+    {
+        let shared = SharedDisk::new(&fixture, 1 << 20);
+        let store = shared.store();
+        fill(&store, &kept, 64, Duration::from_secs(120));
+        fill(&store, &purged, 64, Duration::from_secs(120));
+        let selector = UrlSelector::parse("/shared-disk/purged").expect("selector");
+        assert_eq!(store.purge_matching(&selector), 1);
+        store
+            .insert(
+                &cleared_after,
+                entry(64, Duration::from_secs(120)),
+                Instant::now(),
+            )
+            .expect("insert");
+        let mut stale = entry(64, Duration::from_secs(120));
+        stale.metadata.stale_while_revalidate = Some(Duration::from_secs(60));
+        store.insert(&soft, stale, Instant::now()).expect("insert");
+        assert_eq!(store.expire_primary(soft.primary()), 1);
+        let kept_files = cache_files(fixture.dir()).len();
+        assert_eq!(kept_files, 3, "kept, after-clear and soft stay on disk");
+    }
+
+    // A restart: a fresh region over the same directory, scanned and with the journal replayed.
+    let restarted = SharedDisk::new(&fixture, 1 << 20);
+    let store = restarted.store();
+    assert_eq!(store.len(), 3, "three files admitted");
+    assert_eq!(store.report().disk_loaded, Some(3));
+    assert!(
+        store.invalidation() >= 2,
+        "the epoch resumes from the journal's floor: {}",
+        store.invalidation()
+    );
+    assert!(matches!(
+        store.lookup(&kept, Instant::now()),
+        Lookup::Hit(_)
+    ));
+    assert!(matches!(
+        store.lookup(&cleared_after, Instant::now()),
+        Lookup::Hit(_)
+    ));
+    match store.lookup(&soft, Instant::now()) {
+        Lookup::Hit(entry) => assert_eq!(
+            entry.lifetime,
+            Duration::ZERO,
+            "a soft purge is remembered across a restart"
+        ),
+        other => panic!("the soft-purged entry is loaded as stale, got {other:?}"),
+    }
+    assert!(
+        matches!(store.lookup(&purged, Instant::now()), Lookup::Miss),
+        "a purged file is not loaded"
+    );
+    // A fill for a URL purged before the restart is served stale (its epoch predates the purge).
+    let now = Instant::now();
+    let seen = store.invalidation();
+    store
+        .insert_at_generation(&purged, entry(8, Duration::from_secs(60)), now, seen)
+        .expect("a fill after the purge is stored");
+    assert!(matches!(store.lookup(&purged, now), Lookup::Hit(_)));
+}
+
+#[test]
+fn a_shared_disk_attach_with_a_different_driver_is_refused() {
+    let fixture = Fixture::new("attach");
+    let disk_plan = shared_disk_plan(fixture.dir(), 1 << 20);
+    let region = SharedRegion::create(&disk_plan).expect("region");
+    let mut memory_plan = disk_plan.clone();
+    memory_plan.driver = CacheDriver::Memory;
+    memory_plan.path = None;
+    let error = match SharedRegion::attach(&memory_plan) {
+        Ok(_) => panic!("a memory payload cannot attach to a disk-payload region"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("payload") || error.contains("driver"),
+        "the refusal names the payload mismatch: {error}"
+    );
+    drop(region);
+}
+
+#[test]
+fn an_expired_file_is_a_miss_and_removed() {
+    let fixture = Fixture::new("expired");
+    let shared = SharedDisk::new(&fixture, 1 << 20);
+    let store = shared.store();
+    let variant = key("/shared-disk/expired");
+    fill(&store, &variant, 64, Duration::from_millis(20));
+    assert_eq!(cache_files(fixture.dir()).len(), 1);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(matches!(
+        store.lookup(&variant, Instant::now()),
+        Lookup::Miss
+    ));
+    assert!(
+        cache_files(fixture.dir()).is_empty(),
+        "the file is unlinked"
+    );
+    assert_eq!(store.len(), 0);
 }
 
 /// The test that needs a second process: a fill in a forked child is a hit in the parent.

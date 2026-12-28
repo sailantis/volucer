@@ -706,7 +706,10 @@ impl CacheControlGate {
 ///
 /// **Every method is infallible in the sense that matters**: a purge of a URL that was never cached is `0`, not an
 /// error, because "nothing to remove" is the answer rather than a failure. What each returns is the count it actually
-/// removed or marked, so the operation's answer is a fact rather than a claim.
+/// removed or marked, so the operation's answer is a fact rather than a claim. `Err` is reserved for a deployment
+/// whose invalidation could not reach a cache at all — under `embedded_prefork` the sidecar fans a worker-scope
+/// pool's invalidation out to every worker, and a request that reached none of them is reported rather than counted
+/// as zero.
 ///
 /// The trait is here rather than in `volucer-server` because the cache is an HTTP front-end concern — unlike
 /// [`WorkerControl`], whose pools are built by the server and whose handle the listener only borrows.
@@ -718,19 +721,19 @@ pub trait CacheControl: Send + Sync {
     ///
     /// `soft` leaves the entry in place and makes the next request revalidate it, which is what
     /// `[server.cache.purge] soft_purge = true` — or an explicit `"mode": "soft"` — asks for.
-    fn purge(&self, url: &str, soft: bool) -> CacheOutcome;
+    fn purge(&self, url: &str, soft: bool) -> std::result::Result<CacheOutcome, String>;
 
     /// Remove every entry carrying one of `tags`.
-    fn ban_tags(&self, tags: &[String]) -> CacheOutcome;
+    fn ban_tags(&self, tags: &[String]) -> std::result::Result<CacheOutcome, String>;
 
     /// Remove every entry whose path starts with one of `prefixes`.
-    fn ban_prefixes(&self, prefixes: &[String]) -> CacheOutcome;
+    fn ban_prefixes(&self, prefixes: &[String]) -> std::result::Result<CacheOutcome, String>;
 
     /// Empty the HTTP cache namespace, across every pool.
     ///
     /// **Only this namespace**, never `volucer-kv`: the two are different stores with different lifetimes, and a
     /// `cache.ban` grant is not authority over an application's sessions.
-    fn clear(&self) -> CacheOutcome;
+    fn clear(&self) -> std::result::Result<CacheOutcome, String>;
 
     /// Mark every entry in every pool for revalidation, without dropping one.
     ///
@@ -741,11 +744,11 @@ pub trait CacheControl: Send + Sync {
     ///
     /// The default is a no-op and returns zero, which is the honest answer for a double that has nothing to
     /// mark; a deployment that never enabled the cache has no `CacheControl` at all.
-    fn soft_purge_all(&self) -> CacheOutcome {
-        CacheOutcome {
+    fn soft_purge_all(&self) -> std::result::Result<CacheOutcome, String> {
+        Ok(CacheOutcome {
             matched: 0,
             generation: 0,
-        }
+        })
     }
 
     /// Publish the epoch an operation produced, so a fleet sees it before the answer is sent.
@@ -869,50 +872,50 @@ impl CacheControl for PoolCacheControl {
         serde_json::json!({ "pools": pools })
     }
 
-    fn purge(&self, url: &str, soft: bool) -> CacheOutcome {
+    fn purge(&self, url: &str, soft: bool) -> std::result::Result<CacheOutcome, String> {
         let Some(selector) = volucer_cache::UrlSelector::parse(url) else {
-            return CacheOutcome {
+            return Ok(CacheOutcome {
                 matched: 0,
                 generation: 0,
-            };
+            });
         };
         let (matched, generation) = self.pools.purge_selector(&selector, soft);
-        CacheOutcome {
+        Ok(CacheOutcome {
             matched,
             generation,
-        }
+        })
     }
 
-    fn ban_tags(&self, tags: &[String]) -> CacheOutcome {
+    fn ban_tags(&self, tags: &[String]) -> std::result::Result<CacheOutcome, String> {
         let (matched, generation) = self.pools.ban_tags(tags);
-        CacheOutcome {
+        Ok(CacheOutcome {
             matched,
             generation,
-        }
+        })
     }
 
-    fn ban_prefixes(&self, prefixes: &[String]) -> CacheOutcome {
+    fn ban_prefixes(&self, prefixes: &[String]) -> std::result::Result<CacheOutcome, String> {
         let (matched, generation) = self.pools.ban_prefixes(prefixes);
-        CacheOutcome {
+        Ok(CacheOutcome {
             matched,
             generation,
-        }
+        })
     }
 
-    fn clear(&self) -> CacheOutcome {
+    fn clear(&self) -> std::result::Result<CacheOutcome, String> {
         let (matched, generation) = self.pools.clear();
-        CacheOutcome {
+        Ok(CacheOutcome {
             matched,
             generation,
-        }
+        })
     }
 
-    fn soft_purge_all(&self) -> CacheOutcome {
+    fn soft_purge_all(&self) -> std::result::Result<CacheOutcome, String> {
         let (matched, generation) = self.pools.mark_all_stale();
-        CacheOutcome {
+        Ok(CacheOutcome {
             matched,
             generation,
-        }
+        })
     }
 
     fn publish<'a>(
@@ -1013,7 +1016,10 @@ async fn cache_route(
                     )))
                 }
             };
-            let outcome = control.purge(url, soft);
+            let outcome = match control.purge(url, soft) {
+                Ok(outcome) => outcome,
+                Err(reason) => return Some(cache_unreachable(&reason)),
+            };
             // **Published before the answer, like a ban.** `generation` is this process's new counter, and with a
             // shared epoch that number is what tells every other instance an entry it holds was named — so a purge
             // that returned here without publishing would be a purge that reached one node, which is the exact
@@ -1087,6 +1093,10 @@ async fn cache_route(
                     ))
                 }
             };
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(reason) => return Some(cache_unreachable(&reason)),
+            };
             if let Err(reason) = control.publish(&outcome).await {
                 return Some(fleet_unreachable(&reason));
             }
@@ -1110,7 +1120,10 @@ async fn cache_route(
                     "a clear empties every pool, so it must be confirmed: {\"confirm\": true}",
                 ));
             }
-            let outcome = control.clear();
+            let outcome = match control.clear() {
+                Ok(outcome) => outcome,
+                Err(reason) => return Some(cache_unreachable(&reason)),
+            };
             // **Published, for the same reason a purge is.** A clear that stopped at this process would leave every
             // peer serving the entries the operator just emptied — and it is the operation an operator is most likely
             // to run from one node and expect everywhere.
@@ -1807,17 +1820,27 @@ async fn sweep_response(
                 volucer_core::config::CacheOnRoll::Stale
                 | volucer_core::config::CacheOnRoll::None => cache.soft_purge_all(),
             };
-            // **A failed publish is reported in the body rather than made a `502`.** The roll has already
-            // happened and there is nobody to retry it; the caller needs to know that the news did not reach
-            // the fleet, and that is a fact about the answer rather than a reason to deny that the deploy ran.
-            let published = cache.publish(&outcome).await;
-            Some(serde_json::json!({
-                "policy": effective.as_str(),
-                "matched": outcome.matched,
-                "generation": outcome.generation,
-                "fleet_notified": published.is_ok(),
-                "fleet_error": published.err(),
-            }))
+            match outcome {
+                Ok(outcome) => {
+                    // **A failed publish is reported in the body rather than made a `502`.** The roll has already
+                    // happened and there is nobody to retry it; the caller needs to know that the news did not reach
+                    // the fleet, and that is a fact about the answer rather than a reason to deny that the deploy ran.
+                    let published = cache.publish(&outcome).await;
+                    Some(serde_json::json!({
+                        "policy": effective.as_str(),
+                        "matched": outcome.matched,
+                        "generation": outcome.generation,
+                        "fleet_notified": published.is_ok(),
+                        "fleet_error": published.err(),
+                    }))
+                }
+                // The sweep completed but the cache invalidation reached no worker. Reported the same way a
+                // failed publish is — the deploy happened, the invalidation did not.
+                Err(reason) => Some(serde_json::json!({
+                    "policy": effective.as_str(),
+                    "error": reason,
+                })),
+            }
         }
         // Reported explicitly, because "the cache was left alone" and "the cache was forgotten" look the same
         // from a client that only sees the sweep's answer.
@@ -2034,6 +2057,22 @@ fn fleet_unreachable(reason: &str) -> Response<Full<Bytes>> {
             "error": reason,
             "applied": "in this process only",
             "retry": "the operation is idempotent: send it again once the epoch's server answers",
+        }),
+    )
+}
+
+/// `502` for a mutation that reached no cache at all.
+///
+/// Under `embedded_prefork` a worker-scope pool's invalidation is fanned out to the workers; a
+/// request that reached none of them did not happen, and answering `200` with `"matched": 0` would
+/// tell a deploy script the purge succeeded. `502` is the same status [`fleet_unreachable`] uses:
+/// a dependency the operation needed was unreachable.
+fn cache_unreachable(reason: &str) -> Response<Full<Bytes>> {
+    json(
+        StatusCode::BAD_GATEWAY,
+        &serde_json::json!({
+            "error": reason,
+            "retry": "the operation is idempotent: send it again once a worker is reachable",
         }),
     )
 }

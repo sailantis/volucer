@@ -49,6 +49,7 @@ pub mod store;
 pub(crate) mod value;
 
 pub use collapse::{Collapse, Flight, Waited};
+pub use disk::DirLock;
 #[cfg(feature = "redis")]
 pub use epoch::EpochReader;
 pub use freshness::{age_value, Entry, EntryTiming, Freshness, StaleCause};

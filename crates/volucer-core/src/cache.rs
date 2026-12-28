@@ -1106,8 +1106,8 @@ pub struct CachePoolPlan {
     /// Whether this pool is one per worker or one shared by the whole deployment.
     ///
     /// Carried on the plan so the store, `check` and the status listener all answer from one word
-    /// rather than re-reading the configuration. A shared pool is memory-only: [`crate::config::CacheScope`]
-    /// documents why.
+    /// rather than re-reading the configuration. See [`crate::config::CacheScope`] for what a shared
+    /// pool means for each driver.
     pub scope: crate::config::CacheScope,
     /// The directory a disk pool stores its files in, relative to the configuration file, with a named
     /// pool's own subdirectory appended. `None` for a memory pool, or for a disk pool whose path the
@@ -1374,15 +1374,18 @@ impl CachePools {
         self.pools.iter().map(|pool| pool.shards).sum()
     }
 
-    /// Give every disk pool a private subdirectory for one forked worker.
+    /// Give every per-worker disk pool a private subdirectory for one forked worker.
     ///
-    /// A disk pool takes an exclusive lock on its directory for the life of the process, and a
-    /// forked worker is its own process; the same directory cannot be held by both. So each worker
-    /// gets `worker-<index>` beneath the configured path, which keeps the single-process
+    /// A per-worker disk pool takes an exclusive lock on its directory for the life of the process,
+    /// and a forked worker is its own process; the same directory cannot be held by both. So each
+    /// worker gets `worker-<index>` beneath the configured path, which keeps the single-process
     /// invariant the disk driver is written for while letting one deployment use the disk driver.
+    ///
+    /// A `scope = "shared"` disk pool is exempt: its directory is one for the whole deployment, the
+    /// supervisor holds its lock, and the region every worker maps is the shared index over it.
     pub fn assign_worker_directories(&mut self, worker_index: usize) {
         for pool in &mut self.pools {
-            if pool.driver.is_disk() {
+            if pool.driver.is_disk() && !pool.scope.is_shared() {
                 if let Some(path) = &mut pool.path {
                     *path = path.join(format!("worker-{worker_index}"));
                 }

@@ -557,42 +557,42 @@ impl volucer_http::CacheControl for FakeCache {
         serde_json::json!({ "pools": [{ "name": "default", "entries": 0 }] })
     }
 
-    fn purge(&self, url: &str, soft: bool) -> volucer_http::CacheOutcome {
+    fn purge(&self, url: &str, soft: bool) -> Result<volucer_http::CacheOutcome, String> {
         self.purges
             .lock()
             .expect("not poisoned")
             .push((url.to_string(), soft));
-        volucer_http::CacheOutcome {
+        Ok(volucer_http::CacheOutcome {
             matched: 1,
             generation: 7,
-        }
+        })
     }
 
-    fn ban_tags(&self, tags: &[String]) -> volucer_http::CacheOutcome {
+    fn ban_tags(&self, tags: &[String]) -> Result<volucer_http::CacheOutcome, String> {
         self.tags.lock().expect("not poisoned").push(tags.to_vec());
-        volucer_http::CacheOutcome {
+        Ok(volucer_http::CacheOutcome {
             matched: 2,
             generation: 8,
-        }
+        })
     }
 
-    fn ban_prefixes(&self, prefixes: &[String]) -> volucer_http::CacheOutcome {
+    fn ban_prefixes(&self, prefixes: &[String]) -> Result<volucer_http::CacheOutcome, String> {
         self.prefixes
             .lock()
             .expect("not poisoned")
             .push(prefixes.to_vec());
-        volucer_http::CacheOutcome {
+        Ok(volucer_http::CacheOutcome {
             matched: 3,
             generation: 9,
-        }
+        })
     }
 
-    fn clear(&self) -> volucer_http::CacheOutcome {
+    fn clear(&self) -> Result<volucer_http::CacheOutcome, String> {
         *self.clears.lock().expect("not poisoned") += 1;
-        volucer_http::CacheOutcome {
+        Ok(volucer_http::CacheOutcome {
             matched: 4,
             generation: 10,
-        }
+        })
     }
 
     fn publish<'a>(

@@ -1421,12 +1421,27 @@ scope = "worker"
         );
     }
 
-    // Shared scope is memory only: a disk pool already gives each worker its own directory.
+    // Shared scope works with either driver, given a platform with the shared region.
     let shared_disk = format!("{shared}\ndriver = \"disk\"\npath = \"var/cache\"\n");
-    let disk_error = refuse(&shared_disk);
+    if cfg!(target_os = "linux") {
+        let config = Config::from_toml(&shared_disk).expect("parses");
+        config
+            .validate()
+            .expect("shared scope validates with the disk driver");
+    } else {
+        let shared_error = refuse(&shared_disk);
+        assert!(
+            shared_error.contains("shared") && shared_error.contains("Linux"),
+            "the refusal names the platform the region needs: {shared_error}"
+        );
+    }
+
+    // A shared disk pool still needs `path`: that is where the bodies live.
+    let shared_disk_no_path = format!("{shared}\ndriver = \"disk\"\n");
+    let path_error = refuse(&shared_disk_no_path);
     assert!(
-        disk_error.contains("driver = \"memory\"") && disk_error.contains("scope"),
-        "the refusal names memory as what a shared pool needs: {disk_error}"
+        path_error.contains("path"),
+        "the refusal names the missing path: {path_error}"
     );
 
     // Absent is `worker`, so a prefork deployment that never wrote the key validates the same way.

@@ -334,6 +334,15 @@ pub struct PoolReport {
     pub disk_write_failures: Option<u64>,
 }
 
+/// The disk-specific fields of a [`PoolReport`], gathered so the report builder keeps one shape.
+struct DiskFields {
+    path: Option<String>,
+    loading: Option<bool>,
+    loaded: Option<u64>,
+    corrupt: Option<u64>,
+    write_failures: Option<u64>,
+}
+
 impl PoolReport {
     /// How many evictions of any kind this reading records.
     pub fn evictions(&self) -> u64 {
@@ -590,12 +599,13 @@ impl Store {
     pub(crate) fn open_shared(
         plan: &CachePoolPlan,
         region: Arc<crate::shared::SharedMapping>,
+        root: Option<std::path::PathBuf>,
     ) -> Arc<Self> {
         let shards = (0..plan.shards.max(1))
             .map(|_| RwLock::new(Shard::default()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let shared = crate::shared::SharedStore::from_region(plan, region);
+        let shared = crate::shared::SharedStore::from_region(plan, region, root);
         Arc::new(Store {
             plan: plan.clone(),
             shards,
@@ -658,7 +668,14 @@ impl Store {
     }
 
     /// Whether this store's entries live in files on disk.
+    ///
+    /// True for a per-worker disk pool and for a shared pool whose driver is `disk` (a shared index
+    /// over cache files under the pool's directory).
     pub fn is_disk(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.is_disk();
+        }
         self.disk.is_some()
     }
 
@@ -684,6 +701,10 @@ impl Store {
 
     /// The disk directory, when this is a disk pool.
     pub fn disk_root(&self) -> Option<&std::path::Path> {
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared {
+            return shared.disk_root();
+        }
         self.disk.as_ref().map(|disk| disk.root.as_path())
     }
 
@@ -816,6 +837,26 @@ impl Store {
         };
         #[cfg(not(target_os = "linux"))]
         let stats = &self.stats;
+        #[cfg(target_os = "linux")]
+        let shared_disk = self.shared.as_ref().filter(|shared| shared.is_disk());
+        let disk = {
+            #[cfg(target_os = "linux")]
+            if let Some(shared) = shared_disk {
+                let (loaded, corrupt, write_failures) = shared.disk_counters();
+                DiskFields {
+                    path: shared.disk_root().map(|root| root.display().to_string()),
+                    // The supervisor's startup scan finished before any worker was forked.
+                    loading: Some(false),
+                    loaded: Some(loaded),
+                    corrupt: Some(corrupt),
+                    write_failures: Some(write_failures),
+                }
+            } else {
+                self.disk_fields()
+            }
+            #[cfg(not(target_os = "linux"))]
+            self.disk_fields()
+        };
         PoolReport {
             name: self.plan.name.clone(),
             driver: self.plan.driver.as_str(),
@@ -840,23 +881,34 @@ impl Store {
             refused_too_large: stats.refused_too_large.load(Ordering::Relaxed),
             refused_eviction_budget: stats.refused_eviction_budget.load(Ordering::Relaxed),
             refused_invalidated: stats.refused_invalidated.load(Ordering::Relaxed),
-            disk_path: self
+            disk_path: disk.path,
+            disk_loading: disk.loading,
+            disk_loaded: disk.loaded,
+            disk_corrupt: disk.corrupt,
+            disk_write_failures: disk.write_failures,
+        }
+    }
+
+    /// The disk fields of a per-worker disk pool, or `None` for a memory pool.
+    fn disk_fields(&self) -> DiskFields {
+        DiskFields {
+            path: self
                 .disk
                 .as_ref()
                 .map(|disk| disk.root.display().to_string()),
-            disk_loading: self
+            loading: self
                 .disk
                 .as_ref()
                 .map(|disk| disk.loading.load(Ordering::Acquire)),
-            disk_loaded: self
+            loaded: self
                 .disk
                 .as_ref()
                 .map(|disk| disk.loaded.load(Ordering::Relaxed)),
-            disk_corrupt: self
+            corrupt: self
                 .disk
                 .as_ref()
                 .map(|disk| disk.corrupt_files.load(Ordering::Relaxed)),
-            disk_write_failures: self
+            write_failures: self
                 .disk
                 .as_ref()
                 .map(|disk| disk.write_failures.load(Ordering::Relaxed)),

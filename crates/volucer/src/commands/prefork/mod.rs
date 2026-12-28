@@ -22,6 +22,8 @@
 //! that do, after the fork.
 #![cfg(unix)]
 
+mod fanout;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
@@ -129,7 +131,7 @@ pub(crate) fn serve(
             "  cache:            enabled ({} driver, {})",
             config.server.cache.driver.as_str(),
             if scope.is_shared() {
-                "one shared region for every worker"
+                "one shared index for every worker"
             } else {
                 "one cache per worker process"
             }
@@ -177,7 +179,15 @@ pub(crate) fn serve(
     // published in the environment, so the sidecar, the manager and every worker map the same
     // pages. Held for the supervisor's lifetime: dropping it unmaps this process's view, and the
     // pages live while any child still maps the descriptor.
-    let mut shared_cache = SharedCache::create(&config)?;
+    let config_dir = source.dir();
+    let mut shared_cache = SharedCache::create(&config, &config_dir, &[])?;
+    // The sidecar's cache-control fan-out reaches every worker over one private socket path per
+    // worker, created (the directory, not the sockets, which the workers bind) before any fork so
+    // every child inherits the path in its environment.
+    let cache_ctl = fanout::control_socket_path().map_err(|err| ServerError::Listener {
+        reason: format!("could not create the cache control socket directory: {err}"),
+    })?;
+    fanout::publish_control_socket(&cache_ctl);
 
     let mut sidecar = spawn_sidecar(
         &config,
@@ -207,8 +217,8 @@ pub(crate) fn serve(
 
     loop {
         tick_reload_watchers(&mut watchers, &reload, &roll);
-        if (reload.swap(false, Ordering::SeqCst) || roll.swap(false, Ordering::SeqCst)) && !stopping
-        {
+        let rolled = roll.swap(false, Ordering::SeqCst);
+        if (reload.swap(false, Ordering::SeqCst) || rolled) && !stopping {
             match source.load() {
                 Ok(new_config) => match validate_shape(&new_config) {
                     Ok(()) => {
@@ -237,7 +247,8 @@ pub(crate) fn serve(
                             let candidate_shared = if shared_cache.matches(&new_config) {
                                 None
                             } else {
-                                match SharedCache::create(&new_config) {
+                                let held = shared_cache.held_locks();
+                                match SharedCache::create(&new_config, &config_dir, &held) {
                                     Ok(created) => Some(created),
                                     Err(err) => {
                                         tracing::error!("prefork reload refused: {err}");
@@ -256,6 +267,22 @@ pub(crate) fn serve(
                                 wait_for_exit(old_sidecar, Duration::from_secs(5));
                             }
                             sidecar = 0;
+                            // **A per-worker disk pool locks `worker-<index>` for the worker's
+                            // life.** A replacement generation that forked a new worker before the
+                            // old one of the same index had exited would fail to open its directory
+                            // ("already in use by another process") and the whole reload would be
+                            // refused. So a reload that has a worker-scope disk pool stops the old
+                            // manager (and its workers) and waits for it to exit *before* spawning
+                            // the new one; every other deployment keeps the zero-downtime swap.
+                            let worker_disk = has_worker_scope_disk_pool(&new_config);
+                            if worker_disk && manager > 0 {
+                                terminate(manager, SIGTERM);
+                                wait_for_exit(
+                                    manager,
+                                    config.server.shutdown_timeout() + Duration::from_secs(5),
+                                );
+                                manager = 0;
+                            }
                             match spawn_sidecar(
                                 &new_config,
                                 &sockets,
@@ -293,6 +320,20 @@ pub(crate) fn serve(
                                                 cleanup_acme_relay(old_relay.as_deref());
                                             }
                                             acme_relay = new_relay;
+                                            // The generation swap is complete: when it was a
+                                            // *roll* (SIGUSR2, a `[reload]` watcher with
+                                            // `on_change = "roll"`), apply
+                                            // `[server.cache.purge] on_roll` the way the
+                                            // single-process roll does. A plain config reload
+                                            // (SIGHUP) is not a roll and must not invalidate a
+                                            // cache entry for unchanged code.
+                                            if rolled {
+                                                apply_prefork_on_roll(
+                                                    &config,
+                                                    &config_dir,
+                                                    &cache_ctl,
+                                                );
+                                            }
                                         }
                                         Err(err) => {
                                             terminate(new_sidecar, SIGTERM);
@@ -389,6 +430,7 @@ pub(crate) fn serve(
         if stopping {
             if manager <= 0 && sidecar <= 0 {
                 cleanup_acme_relay(acme_relay.as_deref());
+                fanout::cleanup_control_socket(&cache_ctl);
                 println!("stopped");
                 return Ok(());
             }
@@ -401,6 +443,7 @@ pub(crate) fn serve(
                     reap_blocking(sidecar);
                 }
                 cleanup_acme_relay(acme_relay.as_deref());
+                fanout::cleanup_control_socket(&cache_ctl);
                 println!("stopped");
                 return Ok(());
             }
@@ -522,14 +565,25 @@ struct SharedCache {
     /// the mapping (not the destructor) is what keeps the environment's descriptor valid.
     #[cfg(target_os = "linux")]
     regions: Vec<(String, volucer_cache::SharedRegion)>,
+    /// The exclusive directory locks this supervisor holds for its shared disk pools, keyed by
+    /// resolved directory, dropped only when the deployment stops. Shared through an `Arc` so a
+    /// reload that recreates a region over the same directory keeps the one lock rather than trying
+    /// to take it a second time.
     #[cfg(target_os = "linux")]
-    policies: Vec<(String, u64, u64, usize)>,
+    locks: Vec<(std::path::PathBuf, Arc<volucer_cache::DirLock>)>,
+    #[cfg(target_os = "linux")]
+    policies: Vec<(String, u64, u64, usize, bool)>,
 }
 
 impl SharedCache {
     #[cfg(target_os = "linux")]
-    fn create(config: &Config) -> Result<SharedCache> {
+    fn create(
+        config: &Config,
+        config_dir: &Path,
+        inherited_locks: &[(std::path::PathBuf, Arc<volucer_cache::DirLock>)],
+    ) -> Result<SharedCache> {
         let mut regions = Vec::new();
+        let mut locks = Vec::new();
         let mut policies = Vec::new();
         let cache = volucer_core::cache::SiteCache::from_config(config).map_err(|reason| {
             ServerError::Misconfigured {
@@ -541,21 +595,80 @@ impl SharedCache {
             if !pool.is_used() || !pool.scope.is_shared() {
                 continue;
             }
-            let region = volucer_cache::SharedRegion::create(pool).map_err(|reason| {
-                ServerError::Misconfigured {
-                    backend: "<server.cache>".to_string(),
-                    reason,
+            let root = if pool.driver.is_disk() {
+                let relative = pool
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| ServerError::Misconfigured {
+                        backend: "<server.cache>".to_string(),
+                        reason: format!(
+                            "cache pool {}: driver is \"disk\" but no path is configured",
+                            pool.name
+                        ),
+                    })?;
+                Some(volucer_core::config::resolve_cache_path(
+                    relative, config_dir,
+                ))
+            } else {
+                None
+            };
+            // A shared disk pool is one index over one directory: the supervisor takes the
+            // exclusive directory lock for the deployment's lifetime, so a second deployment on the
+            // same path is refused and no worker opens it as its own process-private directory.
+            // A reload that rebuilds the region over a directory this supervisor already locked
+            // reuses that lock instead of taking it twice.
+            if let Some(root) = &root {
+                let lock = match inherited_locks.iter().find(|(path, _)| path == root) {
+                    Some((_, held)) => Arc::clone(held),
+                    None => Arc::new(volucer_cache::SharedRegion::lock_directory(root).map_err(
+                        |err| ServerError::Misconfigured {
+                            backend: "<server.cache>".to_string(),
+                            reason: format!(
+                                "cache pool {}: cannot lock disk directory {}: {err}",
+                                pool.name,
+                                root.display()
+                            ),
+                        },
+                    )?),
+                };
+                locks.push((root.clone(), lock));
+            }
+            let epoch = root
+                .as_deref()
+                .map(|root| volucer_cache::SharedRegion::journal_floors(root).0)
+                .unwrap_or(0);
+            let region =
+                volucer_cache::SharedRegion::create_with(pool, epoch).map_err(|reason| {
+                    ServerError::Misconfigured {
+                        backend: "<server.cache>".to_string(),
+                        reason,
+                    }
+                })?;
+            if let Some(root) = &root {
+                let admitted = region.scan_disk(pool, root);
+                if admitted > 0 || pool.driver.is_disk() {
+                    tracing::info!(
+                        pool = %pool.name,
+                        path = %root.display(),
+                        admitted,
+                        "shared disk cache index built from the pool directory"
+                    );
                 }
-            })?;
+            }
             policies.push((
                 pool.name.clone(),
                 pool.fingerprint,
                 pool.max_bytes.as_u64(),
                 pool.shards.max(1),
+                pool.driver.is_disk(),
             ));
             regions.push((pool.name.clone(), region));
         }
-        Ok(SharedCache { regions, policies })
+        Ok(SharedCache {
+            regions,
+            locks,
+            policies,
+        })
     }
 
     /// Republish every region this supervisor owns in the environment.
@@ -574,21 +687,37 @@ impl SharedCache {
     fn publish(&self) {}
 
     #[cfg(not(target_os = "linux"))]
-    fn create(_config: &Config) -> Result<SharedCache> {
+    fn create(
+        _config: &Config,
+        _config_dir: &Path,
+        _inherited_locks: &[(std::path::PathBuf, Arc<volucer_cache::DirLock>)],
+    ) -> Result<SharedCache> {
         Ok(SharedCache {})
+    }
+
+    /// The directory locks this supervisor holds, so a reload that rebuilds a region can reuse one.
+    #[cfg(target_os = "linux")]
+    fn held_locks(&self) -> Vec<(std::path::PathBuf, Arc<volucer_cache::DirLock>)> {
+        self.locks.clone()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn held_locks(&self) -> Vec<(std::path::PathBuf, Arc<volucer_cache::DirLock>)> {
+        Vec::new()
     }
 
     /// Whether the regions this supervisor holds already match `config`'s shared pools.
     ///
     /// If they do, a reload generation keeps mapping the same pages, so the cache survives a
-    /// reload. If they do not — a shared pool was added, resized or dropped — the supervisor
-    /// creates a fresh set, because a region's layout and policy are fixed at creation.
+    /// reload. If they do not — a shared pool was added, resized, dropped, or its driver changed —
+    /// the supervisor creates a fresh set, because a region's layout, policy and payload kind are
+    /// fixed at creation.
     #[cfg(target_os = "linux")]
     fn matches(&self, config: &Config) -> bool {
         let Ok(cache) = volucer_core::cache::SiteCache::from_config(config) else {
             return false;
         };
-        let wanted: Vec<(String, u64, u64, usize)> = cache
+        let wanted: Vec<(String, u64, u64, usize, bool)> = cache
             .pools()
             .iter()
             .filter(|pool| pool.is_used() && pool.scope.is_shared())
@@ -598,6 +727,7 @@ impl SharedCache {
                     pool.fingerprint,
                     pool.max_bytes.as_u64(),
                     pool.shards.max(1),
+                    pool.driver.is_disk(),
                 )
             })
             .collect();
@@ -1218,6 +1348,137 @@ fn spawn_sidecar(
     }
 }
 
+/// Whether the configuration has a per-worker disk cache pool.
+///
+/// A `driver = "disk"` pool under `scope = "worker"` takes an exclusive lock on its
+/// `worker-<index>` directory for the life of the worker, so a replacement generation can only fork
+/// its workers after the old generation's workers have exited. A shared disk pool's directory is
+/// held by the supervisor itself, and a memory pool has no directory at all.
+fn has_worker_scope_disk_pool(config: &Config) -> bool {
+    let cache = &config.server.cache;
+    if !cache.is_enabled() || cache.scope().is_shared() {
+        return false;
+    }
+    let default_driver = cache.driver;
+    default_driver.is_disk()
+        || cache.pools.values().any(|pool| {
+            pool.resolved_against(cache)
+                .driver
+                .unwrap_or(default_driver)
+                .is_disk()
+        })
+}
+
+/// Apply `[server.cache.purge] on_roll` after a completed prefork generation swap.
+///
+/// The single-process `serve` path applies it from `Roller::invalidate_after_roll`; under prefork
+/// the supervisor is the process that owns the swap and the cache-control fan-out, so it applies
+/// the policy itself:
+///
+/// - `scope = "shared"`: the region is the supervisor's own (`SharedCache`), so a fresh attach over
+///   the same pages clears or marks every entry in one call;
+/// - `scope = "worker"`: the sidecar's fan-out over the per-worker control sockets broadcasts the
+///   same operation, so a worker's `worker-<index>` disk directory does not keep serving entries
+///   stored before the roll.
+///
+/// **Best-effort**, exactly as the single-process roll is: the deploy has already landed, so a
+/// fan-out that cannot reach a worker is a warning that names the consequence, never a refusal of
+/// the reload.
+fn apply_prefork_on_roll(config: &Config, config_dir: &Path, cache_ctl: &Path) {
+    let policy = config.server.cache.purge.on_roll;
+    if !policy.invalidates() || !config.server.cache.is_enabled() {
+        return;
+    }
+    let control: Option<Arc<dyn volucer_http::CacheControl>> =
+        if config.server.cache.scope().is_shared() {
+            // A shared pool is the region this supervisor created; attach it and clear or mark
+            // stale. The attach maps the same pages the workers hold, so a sweep reaches every
+            // worker's view of the cache.
+            #[cfg(target_os = "linux")]
+            match volucer_cache::Pools::from_config_shared(config, config_dir) {
+                Ok((_site_cache, pools)) => volucer_http::PoolCacheControl::new(&pools)
+                    .map(|control| Arc::new(control) as Arc<dyn volucer_http::CacheControl>),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "prefork roll: the shared cache could not be attached to apply on_roll"
+                    );
+                    None
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            None
+        } else {
+            let worker_count = prefork_backend(config)
+                .map(|(_, embedded)| embedded.processes as usize)
+                .unwrap_or(0);
+            let control = fanout::FanOutCacheControl::new(None, cache_ctl, worker_count);
+            control
+                .has_any()
+                .then(|| Arc::new(control) as Arc<dyn volucer_http::CacheControl>)
+        };
+    let Some(control) = control else {
+        tracing::warn!(
+            on_roll = policy.as_str(),
+            "prefork roll: on_roll asked for an invalidation but no cache control could be built"
+        );
+        return;
+    };
+    let outcome = match policy {
+        volucer_core::config::CacheOnRoll::Clear => control.clear(),
+        volucer_core::config::CacheOnRoll::Stale | volucer_core::config::CacheOnRoll::None => {
+            control.soft_purge_all()
+        }
+    };
+    match outcome {
+        Ok(outcome) => tracing::info!(
+            on_roll = policy.as_str(),
+            matched = outcome.matched,
+            generation = outcome.generation,
+            "prefork roll: invalidated the cache, because the code behind every URL changed"
+        ),
+        Err(reason) => tracing::warn!(
+            on_roll = policy.as_str(),
+            %reason,
+            "prefork roll: the cache invalidation did not reach every worker; a worker may serve \
+             an entry stored before the roll until max_ttl"
+        ),
+    }
+}
+
+/// The cache-control surface the prefork sidecar serves.
+///
+/// A shared pool is acted on directly against the region (`cache_pools` maps it). A worker-scope
+/// pool is fanned out over the per-worker control sockets (`fanout`), because the sidecar owns none
+/// of those pools. `None` for a deployment that configured no cache at all, which is what makes
+/// `GET /cache` and the mutation routes `404` rather than reporting an empty cache.
+fn build_sidecar_cache_control(
+    config: &Config,
+    cache_pools: &Arc<volucer_cache::Pools>,
+) -> Option<Arc<dyn volucer_http::CacheControl>> {
+    let shared = volucer_http::PoolCacheControl::new(cache_pools)
+        .map(|control| Arc::new(control) as Arc<dyn volucer_http::CacheControl>);
+    // A worker-scope pool is one each worker owns. The fan-out is needed whenever the deployment has
+    // any pool (shared or worker): the shared ones are reported and mutated through `shared`, and
+    // the worker ones through the sockets. A shared deployment has no worker socket to dial (a
+    // shared pool is never counted per worker), so the fan-out is built only for worker scope.
+    let worker_scope = config.server.cache.is_enabled() && !config.server.cache.scope().is_shared();
+    match (&shared, worker_scope) {
+        (None, false) => None,
+        (Some(shared), false) => Some(Arc::clone(shared)),
+        (shared, true) => {
+            let worker_count = prefork_backend(config)
+                .map(|(_, embedded)| embedded.processes as usize)
+                .unwrap_or(0);
+            let base = fanout::control_socket_from_env()?;
+            let control = fanout::FanOutCacheControl::new(shared.clone(), &base, worker_count);
+            control
+                .has_any()
+                .then(|| Arc::new(control) as Arc<dyn volucer_http::CacheControl>)
+        }
+    }
+}
+
 /// Whether a prefork deployment needs a sidecar for the process-wide services.
 fn sidecar_needed(config: &Config) -> bool {
     config.status.is_some()
@@ -1286,7 +1547,9 @@ fn sidecar_main(
         };
     // A worker-scope pool is one each worker owns, so a copy here would be a second, empty cache
     // that describes nothing; a shared-scope pool is the same region every worker maps, so the
-    // status routes and purges reach the live cache.
+    // status routes and purges reach the live cache. For a worker-scope pool the sidecar's cache
+    // control is a fan-out over the workers' control sockets; the shared pools are part of that
+    // same control so a mutation is applied to a shared pool once, never once per worker.
     #[cfg(target_os = "linux")]
     let cache_pools = match volucer_cache::Pools::from_config_shared(config, config_dir) {
         Ok((_site_cache, pools)) => pools,
@@ -1306,13 +1569,15 @@ fn sidecar_main(
     let cache_gate = Arc::new(volucer_http::CacheControlGate::open(cache_settings(config)));
     let pair_gates = crate::runtime::PairGates::new(config.status.as_ref());
 
-    let status = match crate::runtime::build_status(
+    let cache_control = build_sidecar_cache_control(config, &cache_pools);
+    let status = match crate::runtime::build_status_with_cache(
         config,
         &dispatcher,
         &reset_gate,
         &cache_gate,
         &pair_gates,
         &cache_pools,
+        cache_control,
     ) {
         Ok(status) => status,
         Err(err) => {
@@ -1870,6 +2135,45 @@ fn worker_main(
         })?;
     let site_cache = Arc::new(site_cache);
     let cache_pools: Arc<volucer_cache::Pools> = cache_pools;
+
+    // The sidecar's cache-control fan-out reaches this worker over its own socket; it answers using
+    // the same store methods the single-process cache routes call. A worker-scope pool is one this
+    // worker owns, so this is the only path a purge has to it under `embedded_prefork`. A shared
+    // pool is the one region the sidecar maps itself, so no per-worker socket is bound for it.
+    // The socket is bound **here**, synchronously, before the worker reports ready, so the
+    // supervisor's `on_roll` fan-out cannot race the listener thread's bind.
+    if !cache_pools.is_empty() && !config.server.cache.scope().is_shared() {
+        match fanout::control_socket_from_env() {
+            Some(base) => {
+                let path = fanout::worker_socket_path(&base, index);
+                match fanout::bind_worker_control(&path) {
+                    Ok(listener) => {
+                        let pools = Arc::clone(&cache_pools);
+                        let stopping = Arc::clone(&stop);
+                        if let Err(err) = std::thread::Builder::new()
+                            .name(format!("cache-ctl-{index}"))
+                            .spawn(move || fanout::serve_worker_control(listener, pools, stopping))
+                        {
+                            tracing::warn!(
+                                %err,
+                                "the worker cache control listener thread could not start"
+                            );
+                        }
+                    }
+                    Err(err) => tracing::warn!(
+                        path = %path.display(),
+                        %err,
+                        "the worker cache control socket could not bind; this worker's cache cannot \
+                         be invalidated from the sidecar"
+                    ),
+                }
+            }
+            None => tracing::warn!(
+                "the prefork cache control socket path is not set; this worker's cache cannot be \
+                 invalidated from the sidecar"
+            ),
+        }
+    }
 
     // The worker's single-threaded runtime is also what keeps a shared cache epoch's connection
     // manager alive: a `ConnectionManager` spawns its reconnect listener onto the runtime current

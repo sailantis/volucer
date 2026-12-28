@@ -766,11 +766,16 @@ pub(crate) fn check(
             println!(
                 "      cache:             {}",
                 if !config.server.cache.is_enabled() {
-                    "disabled"
+                    "disabled".to_string()
                 } else if config.server.cache.scope().is_shared() {
-                    "shared (one region every worker maps)"
+                    if config.server.cache.driver.is_disk() {
+                        "shared (one index over the cache files, one region every worker maps)"
+                            .to_string()
+                    } else {
+                        "shared (one region every worker maps)".to_string()
+                    }
                 } else {
-                    "per worker (memory driver only)"
+                    "per worker (one cache per worker process)".to_string()
                 }
             );
         }
@@ -1408,7 +1413,11 @@ pub(crate) fn check(
                 "      scope:           {} ({})",
                 pool.scope.as_str(),
                 if pool.scope.is_shared() {
-                    "one shared-memory region every worker maps"
+                    if pool.driver.is_disk() {
+                        "one shared index over the cache files, mapped by every worker"
+                    } else {
+                        "one shared-memory region every worker maps"
+                    }
                 } else {
                     "one cache per worker process"
                 }

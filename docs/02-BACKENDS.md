@@ -2687,11 +2687,17 @@ TLS-ALPN-01 validation handshakes through a private challenge relay that every w
 `acme-tls/1` handshakes to. The issued certificate reaches each worker through the shared ACME
 cache.)
 
-**Cache pools are per worker.** `driver = "memory"` and `driver = "disk"` both work: a disk pool
-gives each worker its own `worker-<index>` subdirectory so the driver's exclusive directory lock is
-uncontended, and a shared cache epoch is dialled per worker after the fork. Each worker has its own
-cache, so expect at most `processes` misses on a cold entry; `[server.cache] scope = "shared"` is
-reserved for a single shared cache and is refused until it has been measured and implemented.
+**Cache pools are per worker by default, or one shared pool.** With `scope = "worker"` (the default)
+`driver = "memory"` and `driver = "disk"` both work: a disk pool gives each worker its own
+`worker-<index>` subdirectory so the driver's exclusive directory lock is uncontended, and a shared
+cache epoch is dialled per worker after the fork. Each worker has its own cache, so expect at most
+`processes` misses on a cold entry, and the status listener's cache routes fan a purge, ban or clear
+out to every worker. `[server.cache] scope = "shared"` makes the pool **one** for the deployment, with
+either driver: the supervisor creates one shared-memory region before it forks and maps it into every
+worker (a memory pool holds the entries in the region, a disk pool holds the index there and one
+`xx/yy/<name>.cache` file per variant under `path`, which the supervisor locks and scans to rebuild the
+index on startup). A fill in one worker is then a hit in every other, `max_bytes` bounds the
+deployment, and an invalidation reaches everyone at once. See `docs/15-HTTP-CACHE.md`.
 
 Unlike `embedded_language`, a crash here costs one worker rather than the listener — which is the
 reason to choose this kind over `embedded_language` when extensions are not trustworthy or when
