@@ -82,7 +82,7 @@ pub(crate) fn serve(
     let sites = Arc::new(Sites::from_config_with(
         &config,
         &document_root,
-        front_controller.as_deref(),
+        front_controller_flag,
     ));
     let http_address = config.server.http.clone();
     let fastcgi_address = config.server.fastcgi.clone();

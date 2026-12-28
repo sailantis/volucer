@@ -164,7 +164,7 @@ pub(crate) fn serve(
         &config,
         &source.dir(),
         &document_root,
-        front_controller.as_deref(),
+        front_controller_flag,
     )?;
 
     // One call-plane secret for this generation, minted once so the sidecar (which derives the
@@ -194,7 +194,7 @@ pub(crate) fn serve(
         &sockets,
         &source.dir(),
         &document_root,
-        front_controller.as_deref(),
+        front_controller_flag,
         rpc_secret.as_deref(),
         acme_relay.as_deref(),
     )?;
@@ -204,7 +204,7 @@ pub(crate) fn serve(
         &sockets,
         &source.dir(),
         &document_root,
-        front_controller.as_deref(),
+        front_controller_flag,
         max_connections,
         rpc_secret.as_deref(),
         acme_relay.as_deref(),
@@ -228,9 +228,6 @@ pub(crate) fn serve(
                                  restart; keeping the bound sockets"
                             );
                         } else {
-                            let new_controller = new_config
-                                .server
-                                .resolve_front_controller(front_controller_flag);
                             let new_secret = prefork_rpc_secret(&new_config);
                             let new_relay =
                                 match acme_relay_path(&new_config, acme_relay.as_deref()) {
@@ -288,7 +285,7 @@ pub(crate) fn serve(
                                 &sockets,
                                 &source.dir(),
                                 &document_root,
-                                new_controller.as_deref(),
+                                front_controller_flag,
                                 new_secret.as_deref(),
                                 new_relay.as_deref(),
                             ) {
@@ -298,7 +295,7 @@ pub(crate) fn serve(
                                         &sockets,
                                         &source.dir(),
                                         &document_root,
-                                        new_controller.as_deref(),
+                                        front_controller_flag,
                                         max_connections,
                                         new_secret.as_deref(),
                                         new_relay.as_deref(),
@@ -400,7 +397,7 @@ pub(crate) fn serve(
                 &sockets,
                 &source.dir(),
                 &document_root,
-                front_controller.as_deref(),
+                front_controller_flag,
                 max_connections,
                 rpc_secret.as_deref(),
                 acme_relay.as_deref(),

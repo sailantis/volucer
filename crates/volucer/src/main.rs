@@ -2413,10 +2413,11 @@ impl Reloader {
             Some(root) => absolute_document_root(root),
             None => absolute_document_root(&resolve_document_root(None, &config)),
         };
-        let front_controller = config
-            .server
-            .resolve_front_controller(self.front_controller_flag.as_deref());
-        let sites = Sites::from_config_with(&config, &document_root, front_controller.as_deref());
+        let sites = Sites::from_config_with(
+            &config,
+            &document_root,
+            self.front_controller_flag.as_deref(),
+        );
 
         let generation = self.registry.generation() + 1;
         // The gRPC grants are rebuilt from the same file and installed in the same swap as the site

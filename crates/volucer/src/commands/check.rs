@@ -242,7 +242,7 @@ pub(crate) fn check(
     let limits = volucer_core::RouteLimits::from_sites(&volucer_core::Sites::from_config_with(
         &config,
         &document_root,
-        front_controller.as_deref(),
+        front_controller_flag,
     ))
     .map_err(volucer_core::Error::Config)?;
     if !limits.is_empty() {
@@ -1169,7 +1169,7 @@ pub(crate) fn check(
     // than reading `[server]` directly, so a site that widened the list is reported against the
     // list that site will actually route with.
     let sites =
-        volucer_core::Sites::from_config_with(&config, &document_root, front_controller.as_deref());
+        volucer_core::Sites::from_config_with(&config, &document_root, front_controller_flag);
 
     // The `Strict-Transport-Security` policy, and where it applies. The *resolved* value is printed
     // rather than the keys as written, because a site that inherits is the ordinary case and an

@@ -866,6 +866,71 @@ fn the_command_line_document_root_overrides_the_one_in_the_file() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `--front-controller=` really serves only real files, with a non-PHP path answered 404.
+///
+/// The empty flag is the documented spelling for "only real files" (`--fcgi` implies it too).
+/// It used to be resolved twice: `serve` mapped the empty flag to `None`, then `Sites` resolved
+/// `None` back to `index.php`, so `/nope.txt` reached the front controller despite the banner
+/// saying there was none.
+#[test]
+fn an_empty_front_controller_flag_answers_non_files_with_404() {
+    require_binary!(binary);
+    require_php_cgi!(php_cgi);
+    let Some(base_port) = free_port_run(2) else {
+        eprintln!("skipping: no free port");
+        return;
+    };
+
+    let root = std::env::temp_dir().join(format!("volucer-fc-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the document root");
+    std::fs::write(root.join("index.php"), "<?php echo 'APP';")
+        .expect("write the front controller");
+
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\ndefault_backend = \"cgi\"\nhttp = \"127.0.0.1:{port}\"\ndocument_root = {root}\n\n\
+         [backends.cgi]\nkind = \"spawn_cgi\"\nbinary = {cgi}\nworkers = 1\nbind_host = \"127.0.0.1\"\nbase_port = {base_port}\n",
+        port = base_port + 1,
+        root = toml_string(&root.display().to_string()),
+        cgi = toml_string(&php_cgi.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let Some(server) = Server::start_with(&binary, &config_path, &["--front-controller="]) else {
+        eprintln!("skipping: the server did not start");
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the configuration asked for an HTTP listener");
+    assert!(
+        server
+            .banner()
+            .contains("(none: only real .php files are served)"),
+        "the banner must say there is no front controller: {}",
+        server.banner()
+    );
+
+    let missing = http_get(&address, "/nope.txt");
+    assert_eq!(
+        missing.status, 404,
+        "a path naming no file must 404 when the front controller is empty: {missing:?}"
+    );
+
+    let real = http_get(&address, "/index.php");
+    assert_eq!(
+        real.status, 200,
+        "the real script is still served: {real:?}"
+    );
+    assert_eq!(real.text(), "APP");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A relative document root must survive a *second* request.
 ///
 /// This drives the **HTTP** listener on purpose. The FastCGI tests build their
