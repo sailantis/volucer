@@ -2192,7 +2192,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "volucer"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "clap",
  "ctrlc",
@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-acme"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "futures",
  "rustls",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-cache"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "bytes",
  "httpdate",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-core"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-fcgi"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-http"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-jobs"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "amqp_serde",
  "amqprs",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-kv"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "redis",
  "thiserror 2.0.21",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-lock"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "getrandom 0.4.3",
  "redis",
@@ -2357,14 +2357,14 @@ dependencies = [
 
 [[package]]
 name = "volucer-metrics"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "volucer-module"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "libloading",
  "serde",
@@ -2375,11 +2375,11 @@ dependencies = [
 
 [[package]]
 name = "volucer-module-fixture"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 
 [[package]]
 name = "volucer-observe"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "getrandom 0.4.3",
  "httpdate",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-otlp"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-reload"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "volucer-core",
  "volucer-testkit",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-server"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "bytes",
  "futures",
@@ -2447,11 +2447,11 @@ dependencies = [
 
 [[package]]
 name = "volucer-testkit"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 
 [[package]]
 name = "volucer-upstream"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "bytes",
  "h2",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-watch"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "arc-swap",
  "volucer-cache",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-websocket"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "bytes",
  "http",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "volucer-worker"
-version = "0.10.0-rc.7"
+version = "0.10.0-rc.8"
 dependencies = [
  "crc32c",
  "serde",

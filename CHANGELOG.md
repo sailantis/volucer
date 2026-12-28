@@ -7,6 +7,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0-rc.8] - 2026-12-28
+
+Eighth release candidate for 0.10.0: `embedded_prefork` gains a sidecar process (status, RPC,
+jobs, ACME relay and a private cache-control socket), `scope = "shared"` works for both the memory
+and disk drivers, and cache invalidation and `on_roll` now reach every prefork worker instead of
+leaving per-worker caches stale. The defaults are unchanged: `scope = "worker"` and
+`driver = "memory"`. Measured on a 10-worker prefork deployment across the four benchmark routes at
+c=64–384, a shared disk pool runs at 98–102% of a shared memory pool, and a shared pool at 96–100%
+of a per-worker pool in the 85% hit / 15% origin mix.
+
 ### Added
 
 - **`embedded_prefork` gains a sidecar process and lifts several startup restrictions.** A prefork
