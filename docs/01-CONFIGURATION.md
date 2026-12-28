@@ -117,9 +117,10 @@ Use zero-based indexes to address array-of-table entries:
 
 Values must use TOML syntax, not PHP array syntax or JSON. Inline table keys use `=`.
 
-`server.front_controller` cannot be set with `-o`: its empty string means “serve only real
-files,” but is treated as a missing value for this key. Use
-`volucer serve --front-controller ''`.
+`server.front_controller` cannot be set with `-o` to the empty value: its empty string means
+"serve only real files," but is treated as a missing value for this key. Setting it to a
+script path, e.g. `-o server.front_controller=app.php`, works. Use
+`volucer serve --front-controller ''` to serve only real files.
 
 `include` paths are relative to the file that names them. Paths for
 `server.tls.certificate`, `server.tls.key`, `server.acme.cache`, file KV storage, and
@@ -585,7 +586,9 @@ Paths that do not name a file are passed to this script with `PATH_INFO` set. Fo
 `index.php` can handle `/users/42`.
 
 Use `--front-controller ''` to disable it and serve only existing files. An empty TOML value
-is treated as if the key were absent.
+is refused by validation rather than treated as an absent key: TOML cannot tell `""` from the
+key being absent, so the meaning is reserved for the flag. A site states `front_controller = false`
+instead (see [Routing and Sites](03-ROUTING-AND-SITES.md#front_controller--false)).
 
 ## `[server.static_files]`
 
@@ -1344,7 +1347,7 @@ unmatched sites and cannot itself be bound to an address.
 
 ## `[backends.<name>]`
 
-A backend is one of five types, selected with `kind`. See
+A backend is one of seven types, selected with `kind`. See
 [Backends](02-BACKENDS.md) for what each one does.
 
 ```toml

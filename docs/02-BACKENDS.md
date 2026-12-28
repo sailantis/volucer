@@ -855,7 +855,7 @@ assumption does not apply to arbitrary commands.
 
 ```toml
 [server]
-front_controller = "app.py"        # your entry point, or "" for only real files
+front_controller = "app.py"        # your entry point (use --front-controller '' for only real files)
 script_extensions = ["py"]
 ```
 

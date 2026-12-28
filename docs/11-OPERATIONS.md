@@ -755,7 +755,7 @@ The `[status]` listener provides separate liveness and readiness probes:
 
 ```toml
 [status]
-address = "127.0.0.1:2114"
+listen = "127.0.0.1:2114"
 ```
 
 ```sh

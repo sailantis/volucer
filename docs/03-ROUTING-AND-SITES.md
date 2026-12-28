@@ -276,7 +276,8 @@ redirect to allow cleartext. See
 
 `front_controller = false` makes a site serve only real `.php` files, without a front
 controller. For the default site, use `--front-controller ''`; an empty TOML string is
-treated as an absent key. Individual sites can set `front_controller = false`.
+refused by validation rather than treated as an absent key. Individual sites can set
+`front_controller = false`.
 
 ### `serve_only`
 

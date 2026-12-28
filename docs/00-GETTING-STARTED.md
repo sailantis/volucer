@@ -4,9 +4,10 @@ Install Volucer, connect it to an application, and serve requests over HTTP or F
 
 ## What Volucer does
 
-Volucer is a cross-platform application server distributed as one binary. It does not
-embed a language runtime: it starts and supervises application processes, connects to
-existing backends, and serves applications over HTTP or FastCGI.
+Volucer is a cross-platform application server distributed as one binary. It starts and
+supervises application processes, connects to existing backends, can load a PHP interpreter
+into its own process through the `embedded_language` and `embedded_prefork` backends, and
+serves applications over HTTP or FastCGI.
 
 Choose a backend for each route:
 
@@ -15,6 +16,7 @@ Choose a backend for each route:
 | **Worker**        | The app starts once and stays resident. The app resets request-scoped state between requests. | You use a Volucer worker SDK or implement the worker protocol, and want to avoid repeated startup. |
 | **FastCGI**       | A FastCGI backend handles requests and resets request state.                                  | You want to keep an existing FastCGI application and its request lifecycle.                        |
 | **HTTP upstream** | Volucer routes requests to an HTTP server.                                                    | Your application already runs its own HTTP server.                                                 |
+| **Embedded**      | A native module loads the PHP interpreter into the Volucer process.                           | You want one fewer process and socket at no cost in throughput.                                    |
 
 All routes use the same listener. For example, one Volucer process can serve `/api` with
 a worker and `/admin` through FastCGI.
@@ -131,9 +133,12 @@ adjacent `.sha256` file, and put the binary on your `PATH`.
 ### From the package repository
 
 Volucer, its PHP plugin (NTS and ZTS) and the matching PHP stack are published for Ubuntu,
-Debian, Fedora, openSUSE, SLES 16 and EL 9, on amd64 and arm64, at
-`https://repo.volucer.dev/<family>/<release>/`. The metadata is signed; pick the path for
-your distribution:
+Debian, Fedora, openSUSE, SLES 16, EL 9 and Alpine, on amd64 and arm64, at
+`https://repo.volucer.dev/<family>/<release>/`. The metadata and every RPM package are signed
+with our own key (`Volucer Repository Signing Key <repo@volucer.dev>`), also published as
+`https://repo.volucer.dev/volucer.asc` and in every repository as `Release.key` /
+`repodata/repomd.xml.key`; the Alpine repository is built in GitHub Actions and signed with our
+abuild key at `alpine/alpine-keys/volucer.rsa.pub`. Pick the path for your distribution:
 
 | Distribution | Repository path |
 | --- | --- |
@@ -172,11 +177,15 @@ EOF
 sudo dnf install volucer
 ```
 
+On EL 9, replace `fedora/44` with `el/9`. `volucer` installs on its own; the PHP plugin packages
+need `epel-release` first (`libargon2.so.1` and `libsodium.so.23` come from EPEL), and
+`php8.5-memcached` needs `libmemcached.so.11` from CRB (`sudo dnf config-manager --set-enabled crb`).
+
 zypper (openSUSE, SLES; `opensuse/tumbleweed` shown):
 
 ```sh
 sudo rpm --import https://repo.volucer.dev/opensuse/tumbleweed/repodata/repomd.xml.key
-sudo zypper addrepo -G https://repo.volucer.dev/opensuse/tumbleweed/ volucer
+sudo zypper addrepo https://repo.volucer.dev/opensuse/tumbleweed/ volucer
 sudo zypper refresh
 sudo zypper install volucer
 ```
@@ -189,13 +198,23 @@ echo "https://repo.volucer.dev/alpine/3.23" | sudo tee -a /etc/apk/repositories
 sudo apk add --update-cache volucer
 # embedded_language needs the thread-safe stack; Alpine itself ships only NTS PHP:
 sudo apk add volucer-php85-zts php85-zts-embed php85-zts-openssl
+# embedded_prefork and the isolated host run against Alpine's own php85:
+sudo apk add volucer-php85-nts
 ```
 
 The repository path names the distribution release, so after a release upgrade (for
 example Ubuntu 24.04 to 26.04) update the URL in the repository configuration to the new
 release's path. APT and DNF cannot substitute the release automatically: Ubuntu's
 `do-release-upgrade` also disables third-party sources, and Debian leaves the file pointing at
-the old release, which would keep installing its packages.
+the old release, which would keep installing its packages. Packages live in a content-addressed
+pool, so a package URL never changes its bytes; each repository is published by swapping in a
+complete new tree, and the previous generation stays available for clients that already fetched
+older metadata. Clients that trusted the old OBS key must import the key above once.
+
+The repository signing key is `Volucer Repository Signing Key <repo@volucer.dev>`, RSA 4096,
+fingerprint `3A2B EE8B 01DD 1A61 A3C3 72C3 EE7A 98E1 2F5A C17C`. APT and RPM metadata and
+every RPM package are signed with it; the Alpine repository has its own abuild key at
+`https://repo.volucer.dev/alpine/alpine-keys/volucer.rsa.pub`.
 
 ## Check your setup
 
@@ -216,18 +235,28 @@ configuration: volucer.toml
     https:   (disabled)
     fastcgi: (disabled)
     max body: 33554432 (32 MiB; bounds both front-ends, not an upstream)
+    shutdown: 30000 ms drain budget (0 = do not wait; must be under the supervisor's kill timeout)
+    stream above:     1048576 bytes (1024 KiB; larger CGI responses are relayed uncompressed, with no Content-Length; a larger measured origin answer is passed through as it arrives)
+    compression:      off
+    max connections:  512
+    http threads:     6 (default: half of 12 available cores)
     rate limit: none (server.rate_limit is unset; nothing is throttled)
+    access list: none (server.access is unset; every address is admitted)
+    sendfile: none (server.sendfile is unset; X-Sendfile is refused rather than honoured)
   tls:              (disabled)
+  http3:            (disabled)
   acme:             (disabled)
   document root: /srv/app/public
     exists:           yes
     front controller: index.php
       present:        yes
   backends:
+    default_backend: app (inferred — it is the only backend; write `default_backend = "app"` to state it, which several backends require)
     app: worker (default)
       per-request reset: no (application-scoped worker)
+      services:          none (this backend may call nothing)
       concurrency:       `workers` connections
-      transport:         pipe
+      request timeout:   30000 ms (the default; a request that outlasts it is killed and answered 502)
   routes:
     (none: every request goes to the default backend)
   sites:
@@ -239,13 +268,20 @@ configuration: volucer.toml
       directory index: index.html, with a redirect from the bare path
       dotfiles:        Deny
       cache-control:   public, max-age=3600
+    <default>: off, though the file enables it — /srv/app/public holds no asset a file could be served from
+  cache:
+    (disabled: server.cache.enabled is false or the table is absent; nothing is stored, and no request is delayed)
   access log: none (server.access_log is unset)
-  trace context: W3C traceparent is read, continued, and forwarded to backends
+  trace context: extract (inbound traceparent is read and continued)
+    backend:     receives the client's traceparent unchanged, so its spans are siblings
   telemetry: none (telemetry is unset)
-  status:           (disabled: no /health, no /ready, and no worker routes)
+  rpc: none (no FastCGI application can reach the call plane)
+  status:           (disabled: no /health, no /ready, no /metrics, and no worker routes)
   PHP binaries:
-    cgi  PHP 8.3.33 unknown  /usr/bin/php-cgi
-    cli  PHP 8.3.33 NTS      /usr/bin/php
+    cgi  PHP 8.3.37 unknown  /usr/bin/php-cgi
+    cli  PHP 8.3.37 NTS      /usr/bin/php
+  warnings:
+    - server.static_files is on and a front controller is configured, but the document root holds no asset a file could be served from, so the static layer is off for that site — it would answer the same requests, without a stat
 configuration OK
 ```
 
@@ -267,14 +303,16 @@ This shows the value Volucer will pass to the program: `concurrency = 0` is trea
 one, so the command receives `1`. `{address}` remains unchanged in this output because
 the pool assigns a separate address to each slot at runtime.
 
-`volucer check` requires a configuration file. If you do not have one yet, create the
-minimal file shown below first.
+`volucer check` accepts the same command-line options as `volucer serve` and, like
+`serve`, works without a configuration file. Without a file, give it a listener such as
+`--listen 127.0.0.1:8080` and any backend options; `volucer check` with no listener and no
+configuration file stops with a message saying so.
 
 If Volucer cannot find your PHP installation, provide the directory containing its
 binaries:
 
 ```sh
-volucer check --php-dir /usr/local/php/bin
+volucer check --php-dir /usr/local/php/bin --listen 127.0.0.1:8080
 ```
 
 ## Write a configuration file
@@ -363,7 +401,8 @@ volucer serve --listen 127.0.0.1:8080 --root public --php-cgi
 This starts Volucer without a configuration file or `-o` overrides. `--php-cgi` configures
 a `spawn_cgi` backend named `cgi`, sets its binary to `php-cgi`, and makes it the default
 backend. Volucer does not infer an application backend from the working directory; without
-a backend in the file or on the command line, it reports the missing configuration.
+a backend in the file or on the command line, it warns at startup and serves only paths that
+name a real file.
 
 With no value, `--php-cgi` looks for `php-cgi` using the same search order as
 `volucer check`: `PATH` first, then conventional installation directories. On Windows,
@@ -479,12 +518,14 @@ To override fields in an **array of tables**, include the element's index:
 volucer serve --listen 0.0.0.0:8080 \
     -o server.routes[0].path_prefix=/api \
     -o server.routes[0].backend=app \
-    -o server.routes[1].path_prefix=/admin
+    -o server.routes[1].path_prefix=/admin \
+    -o server.routes[1].policy=static
 ```
 
 An index updates that element; using the next index appends an element. Skipped indices are
-rejected rather than filled with empty entries. To replace the entire array instead, provide an
-inline TOML value, such as
+rejected rather than filled with empty entries. Every route that can reach a backend must name
+one (`policy = "static"` is the only policy that may omit `backend`). To replace the entire
+array instead, provide an inline TOML value, such as
 `-o 'server.routes=[{ path_prefix = "/api", backend = "app" }]'`. Override values use TOML
 syntax, not PHP array syntax (`['k' => 'v']`) or JSON.
 
@@ -513,24 +554,30 @@ This prints the version and capabilities of your build. Include this output when
 reporting a problem:
 
 ```
-volucer 0.1.0
+volucer 0.10.0-rc.8
   front-ends:       HTTP/1.1, HTTP/2 (cleartext), FastCGI, TLS (rustls)
   worker protocol:  1
   php floor:        8.2
-  backends:         worker, attach, external fpm, spawn_cgi, upstream
+  backends:         worker, attach, external fpm, spawn_cgi, upstream, embedded_language, embedded_prefork
   certificates:     ACME (RFC 8555), the tls-alpn-01 challenge
   observability:    access log (combined or json), W3C tracecontext
   traces:           OTLP/HTTP export (POST /v1/traces, default port 4318)
 ```
+
+`embedded_prefork` appears on Unix builds only; Windows builds cannot fork and omit it.
 
 ## Check whether a running server is healthy
 
 ```sh
 volucer health --config volucer.toml          # /health: is the process alive?
 volucer health --config volucer.toml --ready  # /ready: should traffic be sent here?
-volucer health                                # the default names, then VOLUCER_CONFIG
+volucer health                                # VOLUCER_HEALTH_CONFIG, VOLUCER_CONFIG, then the default names
 volucer health --url http://127.0.0.1:2114/health
 ```
+
+`--config` reads the probe address from `[status] listen`; a configuration without `[status]`
+has no `/health` or `/ready` to probe and `volucer health` exits with an error naming that.
+Provide the address with `--url` when the deployment has no status listener.
 
 The command exits with `0` when the check passes and a nonzero status when it fails; it
 prints failure details to stderr. This makes it suitable for a Docker `HEALTHCHECK`, even
@@ -540,6 +587,6 @@ for details.
 ## What to read next
 
 - **[Configuration](01-CONFIGURATION.md)** — all configuration keys and their defaults.
-- **[Backends](02-BACKENDS.md)** — the five backend types and how to choose between them.
+- **[Backends](02-BACKENDS.md)** — the seven backend types and how to choose between them.
 - **[Operations](11-OPERATIONS.md)** — deployment with nginx, systemd, or Docker, plus
   reloads without dropping connections.

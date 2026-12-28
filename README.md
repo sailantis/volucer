@@ -200,7 +200,7 @@ how relative paths are resolved when no file is present.
 The [documentation guide](docs/README.md) links to the full reference. Start with
 [Getting Started](docs/00-GETTING-STARTED.md), or browse the topics below:
 
-- [Backends](docs/02-BACKENDS.md) — the five backend types and when to use them
+- [Backends](docs/02-BACKENDS.md) — the seven backend types and when to use them
 - [Configuration](docs/01-CONFIGURATION.md) — every key, with its default
 - [Routing and Sites](docs/03-ROUTING-AND-SITES.md) — many applications, one process
 - [Static Files](docs/04-STATIC-FILES.md) — serve files from the document root

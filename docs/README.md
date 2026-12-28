@@ -1,8 +1,9 @@
 # Volucer Documentation
 
-Volucer is a cross-platform application server for PHP, Python and Ruby. It does not embed a
-runtime: for PHP it starts `php` or `php-cgi` as external processes, or connects to an
-existing `php-fpm` process; for Python and Ruby it speaks the worker protocol over the
+Volucer is a cross-platform application server for PHP, Python and Ruby. For PHP it
+starts `php` or `php-cgi` as external processes, connects to an existing `php-fpm` process,
+or loads the interpreter into the Volucer process itself with the `embedded_language` and
+`embedded_prefork` backends; for Python and Ruby it speaks the worker protocol over the
 child's standard streams; and it runs **any FastCGI server** — `php-fpm`, `gunicorn`, `flup`,
 a Rack adapter — because FastCGI is a protocol rather than a PHP feature.
 
@@ -15,9 +16,10 @@ This guide explains how to configure, run, and maintain Volucer.
 
 ## Running your application
 
-- **[Backends](02-BACKENDS.md)** — The five ways Volucer can run an application: a persistent
-  worker, an attached worker pool, an existing FastCGI server, a spawned FastCGI pool, or
-  an HTTP origin. Which one to pick, and why the choice matters.
+- **[Backends](02-BACKENDS.md)** — The seven ways Volucer can run an application: a persistent
+  worker, an attached worker pool, an existing FastCGI server, a spawned FastCGI pool, an
+  HTTP origin, or an interpreter embedded through `embedded_language` or `embedded_prefork`.
+  Which one to pick, and why the choice matters.
 - **[Routing and Sites](03-ROUTING-AND-SITES.md)** — Send different paths to different
   backends, and serve several applications from one process.
 - **[Static Files](04-STATIC-FILES.md)** — Serve assets, directories and precompressed
