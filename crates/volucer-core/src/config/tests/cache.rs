@@ -1436,13 +1436,16 @@ scope = "worker"
         );
     }
 
-    // A shared disk pool still needs `path`: that is where the bodies live.
-    let shared_disk_no_path = format!("{shared}\ndriver = \"disk\"\n");
-    let path_error = refuse(&shared_disk_no_path);
-    assert!(
-        path_error.contains("path"),
-        "the refusal names the missing path: {path_error}"
-    );
+    // A shared disk pool still needs `path`: that is where the bodies live. Only Linux reaches
+    // this rule — elsewhere the platform refusal above fires first.
+    if cfg!(target_os = "linux") {
+        let shared_disk_no_path = format!("{shared}\ndriver = \"disk\"\n");
+        let path_error = refuse(&shared_disk_no_path);
+        assert!(
+            path_error.contains("path"),
+            "the refusal names the missing path: {path_error}"
+        );
+    }
 
     // Absent is `worker`, so a prefork deployment that never wrote the key validates the same way.
     let config = Config::from_toml(&prefork.replace("scope = \"worker\"\n", "")).expect("parses");
