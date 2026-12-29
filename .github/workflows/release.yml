@@ -528,3 +528,30 @@ jobs:
               *) echo "::error::${tag} has no linux/arm64 image" >&2; exit 1 ;;
             esac
           done <"${{ runner.temp }}/tags.txt"
+
+  # Once every publish job (the release assets and both Docker image tags) succeeded, hand the
+  # tag to volucer-packaging, whose upstream-release workflow bumps the OBS and Alpine recipes.
+  # The dispatch uses a GitHub App installation token: GITHUB_TOKEN cannot write to another
+  # repository. PACKAGING_CLIENT_ID / PACKAGING_APP_KEY are the app's credentials; the app is
+  # installed on sailantis/volucer-packaging only.
+  packaging:
+    name: Trigger packaging
+    needs: [publish, docker-publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ secrets.PACKAGING_CLIENT_ID }}
+          private-key: ${{ secrets.PACKAGING_APP_KEY }}
+          owner: sailantis
+          repositories: volucer-packaging
+
+      - name: Dispatch the packaging workflow
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -eu
+          gh api repos/sailantis/volucer-packaging/dispatches --input - <<EOF
+          {"event_type":"upstream-release","client_payload":{"repo":"volucer","tag":"${GITHUB_REF_NAME}"}}
+          EOF
