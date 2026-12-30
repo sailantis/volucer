@@ -546,7 +546,9 @@ fastcgi = "127.0.0.1:9080"
 # [server.static_files]
 # enabled = true
 # precompressed = false        # serve file.br / file.gz when the client accepts them
-# directory_index = true       # index.html, with a 301 from /docs to /docs/
+# directory_index = true       # try index_files for a directory, with a 301 from /docs to /docs/
+# index_files = ["index.html"] # plain single file names, tried in order; not script extensions
+# directory_listing = false    # opt-in: list a directory with no index as generated HTML
 # cache_control = "public, max-age=3600"
 # max_multirange = "1MiB"          # a multi-range answer is buffered, so it is capped
 #

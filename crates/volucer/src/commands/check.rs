@@ -1209,6 +1209,9 @@ pub(crate) fn check(
         if let Some(root) = &route.root {
             println!("{indent}  root: {}", root.display());
         }
+        if let Some(listing) = route.directory_listing {
+            println!("{indent}  directory listing: {listing}");
+        }
         // What a redirect will actually send, expanded with a plausible request: the token is not
         // obvious from the template alone, and printing it is cheaper than a `curl -I` on a live host.
         if let Some(redirect) = &route.redirect {
@@ -1397,18 +1400,27 @@ pub(crate) fn check(
                 "no"
             }
         );
+        let server_statics = config.server.statics();
         println!(
             "      directory index: {}",
-            if config.server.statics().directory_index {
-                "index.html, with a redirect from the bare path"
+            if server_statics.directory_index {
+                format!(
+                    "{} (first existing, with a redirect from the bare path)",
+                    server_statics.index_files.join(", ")
+                )
+            } else {
+                "no".to_string()
+            }
+        );
+        println!(
+            "      directory listing: {}",
+            if server_statics.directory_listing {
+                "yes (directories with no index serve a generated listing)"
             } else {
                 "no"
             }
         );
-        println!(
-            "      cache-control:   {}",
-            config.server.statics().cache_control
-        );
+        println!("      cache-control:   {}", server_statics.cache_control);
     } else {
         println!("    (disabled: every request goes to a backend)");
     }
@@ -1467,6 +1479,29 @@ pub(crate) fn check(
         println!("    {}: mime types", site.name);
         for (extension, value) in &site.static_files.mime_types {
             println!("      .{extension}: {value}");
+        }
+    }
+
+    // Per-site directory settings, printed when they differ from the server's resolved values.
+    let default_static = sites.default_site().static_files.clone();
+    for site in sites.every() {
+        if site.static_files.index_files != default_static.index_files {
+            println!(
+                "    {}: index files: {}",
+                site.name,
+                site.static_files.index_files.join(", ")
+            );
+        }
+        if site.static_files.directory_listing != default_static.directory_listing {
+            println!(
+                "    {}: directory listing: {}",
+                site.name,
+                if site.static_files.directory_listing {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
         }
     }
 

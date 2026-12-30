@@ -23,11 +23,29 @@ pub struct StaticConfig {
     #[serde(default)]
     pub precompressed: bool,
 
-    /// Serve `index.html` for a directory, with a redirect when the URL has no
-    /// trailing slash. When off, a directory is not a file and so goes to PHP —
-    /// which is what an application with no static build wants.
+    /// Serve an index file for a directory, with a redirect when the URL has no
+    /// trailing slash. When off, no index is tried; a directory is not a file and so goes to PHP
+    /// (or to the directory listing when `directory_listing` is on) — which is what an application
+    /// with no static build wants.
     #[serde(default = "default_true")]
     pub directory_index: bool,
+
+    /// The index file names tried, in order, for a directory when `directory_index` is on.
+    ///
+    /// Each entry must be a single plain path segment (no `/`, `\`, `%`, `..`, NUL or leading dot)
+    /// and must not be a script extension of the site: the static layer never serves scripts, so
+    /// such a name could never be tried. Refused at `check`.
+    #[serde(default = "default_index_files")]
+    pub index_files: Vec<String>,
+
+    /// Answer a directory that has no index file with a generated HTML listing.
+    ///
+    /// Off by default: publishing a directory's contents is opt-in. The list contains what the
+    /// static layer would serve — dotfiles (except a leading `.well-known` when `well_known` is on),
+    /// scripts, `deny`/`skip`/`only`-excluded extensions are left out. A route may override this
+    /// with `directory_listing`.
+    #[serde(default)]
+    pub directory_listing: bool,
 
     /// `Cache-Control` for files served from here.
     ///
@@ -155,6 +173,8 @@ impl Default for StaticConfig {
             directory_index: true,
             cache_control: default_cache_control(),
             max_multirange: default_max_multirange(),
+            index_files: default_index_files(),
+            directory_listing: false,
             mime_types: BTreeMap::new(),
             extensions: ExtensionOverrides::default(),
             forbid: None,
@@ -340,6 +360,63 @@ impl ExtensionOverrides {
 
 fn default_cache_control() -> String {
     "public, max-age=3600".to_string()
+}
+
+/// The index file names tried when configuration says nothing: `index.html`.
+pub fn default_index_files() -> Vec<String> {
+    vec!["index.html".to_string()]
+}
+
+/// Validate `index_files`: non-empty list of plain single path segments that are not script
+/// extensions of the site.
+pub(crate) fn validate_index_files(
+    index_files: &[String],
+    scripts: &crate::script::ScriptExtensions,
+    where_: &str,
+) -> Result<()> {
+    if index_files.is_empty() {
+        return Err(Error::Config(format!(
+            "{where_}.index_files is empty; set directory_index = false to serve no index, or \
+             list at least one file name such as \"index.html\""
+        )));
+    }
+    for name in index_files {
+        if name.is_empty() {
+            return Err(Error::Config(format!(
+                "{where_}.index_files contains an empty name"
+            )));
+        }
+        if name.starts_with('.') {
+            return Err(Error::Config(format!(
+                "{where_}.index_files contains {name:?}, which starts with a dot; dotfiles are \
+                 never served by the static layer"
+            )));
+        }
+        if name.contains('/') || name.contains('\\') {
+            return Err(Error::Config(format!(
+                "{where_}.index_files contains {name:?}, which names a path rather than one file \
+                 name; use a single path segment such as \"index.html\""
+            )));
+        }
+        if name.contains('%') || name.contains("..") || name.contains('\0') {
+            return Err(Error::Config(format!(
+                "{where_}.index_files contains {name:?}, which has `%`, `..` or a NUL byte; write \
+                 the plain file name such as \"index.html\""
+            )));
+        }
+        if name.chars().any(|character| character.is_control()) {
+            return Err(Error::Config(format!(
+                "{where_}.index_files contains {name:?}, which has a control character"
+            )));
+        }
+        if scripts.matches(name) {
+            return Err(Error::Config(format!(
+                "{where_}.index_files contains {name:?}, which is a script extension for this \
+                 site; the static layer never serves scripts, so it could never be tried"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn default_max_multirange() -> ByteSize {

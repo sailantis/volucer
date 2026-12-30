@@ -147,12 +147,13 @@ impl Config {
             // facts. `validate_tls` holds the ones about the deployment's listeners.
             validate_hsts(name, site, &self.server)?;
 
-            if let Some(extensions) = &site.script_extensions {
-                crate::script::ScriptExtensions::from_config(
+            let resolved_scripts = match &site.script_extensions {
+                Some(extensions) => crate::script::ScriptExtensions::from_config(
                     extensions,
                     &format!("sites.{name}.script_extensions"),
-                )?;
-            }
+                )?,
+                None => self.server.script_extensions(),
+            };
 
             if let Some(routes) = &site.routes {
                 for (index, route) in routes.iter().enumerate() {
@@ -181,6 +182,18 @@ impl Config {
                 let own = statics.applied_to(&StaticConfig::default());
                 validate_statics(&own, &format!("sites.{name}.static_files"))?;
             }
+            // `index_files` is checked against this site's resolved scripts, because a site can
+            // widen `script_extensions` and an inherited index name would then name a script the
+            // static layer refuses to serve.
+            let resolved_statics = match &site.static_files {
+                Some(setting) => setting.applied_to(&self.server.statics()),
+                None => self.server.statics(),
+            };
+            crate::config::static_files::validate_index_files(
+                &resolved_statics.index_files,
+                &resolved_scripts,
+                &format!("sites.{name}.static_files"),
+            )?;
             // A site's reload table is resolved over the server's before it is checked, because a
             // site may legitimately state only its own `dirs` and inherit the rest — and the
             // resolved value is what the watcher will actually run with.

@@ -887,13 +887,13 @@ impl Config {
         }
         // The extension lists are checked through the same function a site's are, so the two
         // spellings and the one refused overlap cannot be enforced at one level and not the other.
-        self.server
-            .static_files
-            .applied_to(&StaticConfig {
-                enabled: true,
-                ..StaticConfig::default()
-            })
-            .validate_extensions("server.static_files")?;
+        let server_statics = self.server.statics();
+        server_statics.validate_extensions("server.static_files")?;
+        crate::config::static_files::validate_index_files(
+            &server_statics.index_files,
+            &self.server.script_extensions(),
+            "server.static_files",
+        )?;
         // A `[reload]` table is checked where it was written, so a typo is a startup failure rather
         // than a watcher that starts and does nothing. The resolved form is validated, because that
         // is what the watcher runs with — but resolution is per site, so it happens here for the

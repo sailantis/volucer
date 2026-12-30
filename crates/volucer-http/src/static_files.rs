@@ -108,7 +108,7 @@ pub async fn respond(
     request: Request<'_>,
     files: &StaticFiles,
 ) -> Option<Result<StaticResponse, HttpError>> {
-    respond_with_root(request, files, None).await
+    respond_with_root(request, files, None, None).await
 }
 
 /// [`respond`] for a request whose route states its own `root`.
@@ -120,6 +120,7 @@ pub async fn respond_with_root(
     request: Request<'_>,
     files: &StaticFiles,
     route_root: Option<(&Path, &str)>,
+    route_directory_listing: Option<bool>,
 ) -> Option<Result<StaticResponse, HttpError>> {
     if !files.config.enabled {
         return None;
@@ -135,7 +136,7 @@ pub async fn respond_with_root(
         return None;
     }
 
-    let plan = decide(&request, files, route_root).await;
+    let plan = decide(&request, files, route_root, route_directory_listing).await;
     Some(match plan {
         Plan::NotAFile => return None,
         Plan::NotFound => Ok(status_only(StatusCode::NOT_FOUND)),
@@ -147,6 +148,10 @@ pub async fn respond_with_root(
             .body(body_of(Bytes::new()))
             .expect("a redirect is a valid response")),
         Plan::File(file) => answer(&request, files, file).await,
+        Plan::Listing(listing) => listing_response(&request, listing),
+        // `decide` turns the pending marker into `Listing` before returning; reaching here means
+        // the blocking task itself could not be joined, which has no directory contents to show.
+        Plan::PendingListing(_) => Ok(status_only(StatusCode::INTERNAL_SERVER_ERROR)),
     })
 }
 
@@ -166,6 +171,34 @@ struct ServeFile {
     open: Option<File>,
 }
 
+/// One entry in a generated directory listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListingEntry {
+    name: String,
+    is_dir: bool,
+}
+
+/// A directory listing ready to render.
+#[derive(Debug)]
+struct Listing {
+    /// The request path, shown as the title and heading.
+    path: String,
+    /// Whether a parent `../` link belongs at the top (not at the document or route root).
+    show_parent: bool,
+    /// Entries already filtered and sorted: directories first, then files, by name.
+    entries: Vec<ListingEntry>,
+}
+
+/// A directory whose listing must be read off the runtime thread.
+#[derive(Debug)]
+struct ListingRequest {
+    directory: PathBuf,
+    path: String,
+    show_parent: bool,
+    /// Whether a leading `.well-known` entry is published in this listing.
+    allow_well_known: bool,
+}
+
 /// What the blocking half decided.
 ///
 /// Returning a plan is what keeps every `stat` off the runtime thread while
@@ -181,6 +214,11 @@ enum Plan {
     Redirect(String),
     /// A real file, with the handle it was measured through when there is one.
     File(ServeFile),
+    /// A generated directory listing, read inside `spawn_blocking` by [`read_listing`].
+    Listing(Listing),
+    /// The synchronous decision reached a directory that needs a listing read; [`decide`] turns
+    /// this marker into [`Plan::Listing`] on the blocking pool.
+    PendingListing(ListingRequest),
 }
 
 /// The values the decision needs, borrowed from the request.
@@ -234,6 +272,7 @@ async fn decide(
     request: &Request<'_>,
     files: &StaticFiles,
     route_root: Option<(&Path, &str)>,
+    route_directory_listing: Option<bool>,
 ) -> Plan {
     let owned = Owned {
         path: request.path,
@@ -266,7 +305,19 @@ async fn decide(
     // files behind the backend — see `docs/04-STATIC-FILES.md`. Detecting it here
     // would cost a `statfs` per request; the right place for that check is where
     // the listener is built, where it can be decided once instead.
-    plan(&owned, files, route_root)
+    let planned = plan(&owned, files, route_root, route_directory_listing);
+    match planned {
+        Plan::PendingListing(request) => {
+            // `read_dir` and per-entry metadata are blocking filesystem calls; the listing is
+            // assembled inside the blocking pool and never on the runtime thread.
+            let files = files.clone();
+            match tokio::task::spawn_blocking(move || read_listing(request, &files)).await {
+                Ok(plan) => plan,
+                Err(_) => Plan::Forbidden,
+            }
+        }
+        other => other,
+    }
 }
 
 /// What `decide` and its helpers read: the request's own path, host and headers.
@@ -287,7 +338,12 @@ struct Owned<'a> {
 /// It stands in only for the *file* lookup: the script guard below still asks the site's list, so a
 /// `.php` under a route root is refused rather than executed — a route root is a mount, not a second
 /// application root.
-fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan {
+fn plan(
+    owned: &Owned,
+    files: &StaticFiles,
+    root: Option<(&Path, &str)>,
+    route_directory_listing: Option<bool>,
+) -> Plan {
     let path = owned.path;
     if path.contains('\0') {
         return Plan::BadRequest("the path contains a NUL byte".to_string());
@@ -304,6 +360,7 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
     };
     // A route's own `root` is matched after its prefix, where no segment is the URL's first.
     let well_known = files.well_known && root == files.document_root.as_path();
+    let listing_enabled = route_directory_listing.unwrap_or(files.config.directory_listing);
     let resolved = match resolve_under_root(root, path, well_known) {
         Resolution::Path(path) => path,
         // A dotfile is reported as missing rather than forbidden, matching how
@@ -355,33 +412,47 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
         // wildcarded so a future variant cannot be silently treated as "serve it".
         ExtensionVerdict::Deny => return Plan::Forbidden,
         // Skipped and outside-an-allowlist both hand the request on. They differ only in *why*,
-        // which is what a log line needs and a response does not.
+        // which is what a log line needs and a response does not. A directory URL is the exception:
+        // its own path has no extension, so `directory_index`/`directory_listing` still get a say.
         ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => {
-            if !(files.config.directory_index && path.ends_with('/')) {
+            if !((files.config.directory_index || listing_enabled) && path.ends_with('/')) {
                 return Plan::NotAFile;
             }
         }
         ExtensionVerdict::NotListed => {}
     }
 
-    // A directory URL is answered before anything else is stat-ed, because the
-    // only file it can name is its own index.
-    if files.config.directory_index && path.ends_with('/') {
-        let index = resolved.join("index.html");
-        // The index is a file with its own extension, so it is judged by that extension rather
-        // than by the directory's (absent) one. `only = [".css"]` therefore does not serve
-        // `index.html`, which is the predictable answer, and `deny = [".html"]` refuses it.
-        match files.extensions.decide("index.html") {
-            ExtensionVerdict::Deny => return Plan::Forbidden,
-            ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => return Plan::NotAFile,
-            ExtensionVerdict::NotListed => {}
+    // A directory URL is answered before anything else is stat-ed, because the only file it can
+    // name is one of its index files. The index is a file with its own extension, so it is judged
+    // by that extension rather than by the directory's (absent) one: `only = [".css"]` therefore
+    // does not serve `index.html`, and `deny = [".html"]` refuses it.
+    if path.ends_with('/') {
+        if files.config.directory_index {
+            let mut denied = false;
+            for name in &files.config.index_files {
+                match files.extensions.decide(name) {
+                    ExtensionVerdict::Deny => {
+                        denied = true;
+                        break;
+                    }
+                    ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => continue,
+                    ExtensionVerdict::NotListed => {}
+                }
+                let index = resolved.join(name);
+                if let Some((file, metadata)) = measure(&index, owned.wanted.revalidating()) {
+                    return describe(index, metadata, file, owned, files);
+                }
+            }
+            if denied {
+                return Plan::Forbidden;
+            }
         }
-        return match measure(&index, owned.wanted.revalidating()) {
-            Some((file, metadata)) => describe(index, metadata, file, owned, files),
-            // A directory with no index is not a file, so PHP gets it — an
-            // application may well have a route for it.
-            None => Plan::NotAFile,
-        };
+        if listing_enabled {
+            return listing_request(&resolved, owned, root, well_known);
+        }
+        // A directory with no index is not a file, so PHP gets it — an application may well have a
+        // route for it.
+        return Plan::NotAFile;
     }
 
     // One measurement, and it is the only one. What it costs depends on the
@@ -391,12 +462,21 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
         return describe(resolved, metadata, file, owned, files);
     }
 
-    // Not a regular file. A directory without its trailing slash redirects;
-    // anything else is the application's business.
-    if files.config.directory_index && resolved.join("index.html").is_file() {
-        // A directory without its trailing slash: `docs` becomes `docs/`, so
-        // relative links inside the page resolve against it.
-        return Plan::Redirect(directory_location(owned, files.server_port));
+    // Not a regular file. A directory without its trailing slash redirects when it has an index
+    // file to serve (with `directory_index`) or a listing to show; anything else is the
+    // application's business.
+    if std::fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_dir()) {
+        let has_index = files.config.directory_index
+            && files
+                .config
+                .index_files
+                .iter()
+                .any(|name| resolved.join(name).is_file());
+        if has_index || listing_enabled {
+            // `docs` becomes `docs/`, so relative links inside the page or listing resolve
+            // against it.
+            return Plan::Redirect(directory_location(owned, files.server_port));
+        }
     }
 
     // Not there, or not something this layer serves. `NotAFile` rather than a
@@ -404,6 +484,151 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
     // layer's job is to get out of the way rather than to shadow a route that
     // exists.
     Plan::NotAFile
+}
+
+/// A pending listing for `resolved`, with its parent rule decided against `root`.
+fn listing_request(resolved: &Path, owned: &Owned<'_>, root: &Path, well_known: bool) -> Plan {
+    let at_root = resolved == root;
+    Plan::PendingListing(ListingRequest {
+        directory: resolved.to_path_buf(),
+        path: owned.path.to_string(),
+        show_parent: !at_root,
+        // `.well-known` is published only in the document root's own listing, with `well_known`.
+        allow_well_known: well_known && at_root,
+    })
+}
+
+/// How a `read_dir` failure maps to a plan: a missing path is not a file (the application's
+/// business), while an existing directory that cannot be read is a `403`.
+fn listing_error_plan(kind: std::io::ErrorKind) -> Plan {
+    match kind {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Plan::NotAFile,
+        _ => Plan::Forbidden,
+    }
+}
+
+/// Read and filter a directory listing inside `spawn_blocking`.
+///
+/// Only what the static layer would serve is listed: dotfiles (except a leading `.well-known` when
+/// allowed), script extensions, and entries the extension policy denies, skips or excludes with
+/// `only`. Directories sort before files, each group by name.
+fn read_listing(request: ListingRequest, files: &StaticFiles) -> Plan {
+    let read = match std::fs::read_dir(&request.directory) {
+        Ok(read) => read,
+        Err(err) => return listing_error_plan(err.kind()),
+    };
+    let mut entries = Vec::new();
+    for entry in read {
+        let Ok(entry) = entry else {
+            return Plan::Forbidden;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            // A name that is not UTF-8 cannot be addressed by a UTF-8 URL path; leaving it out
+            // avoids a link no client could follow.
+            continue;
+        };
+        if name.starts_with('.') && !(name == ".well-known" && request.allow_well_known) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        let is_dir = metadata.is_dir();
+        if !is_dir && !metadata.is_file() {
+            continue;
+        }
+        // A directory link ends in `/`, so the static layer's request path ends with `/` too —
+        // its extension policy and script guard do not match it, and the directory stays listed
+        // even with `only`/`deny`/`skip` configured. Files are filtered by the same rules the
+        // static layer would apply to a request for them.
+        if !is_dir {
+            if files.script_extensions.matches(&name) {
+                continue;
+            }
+            match files.extensions.decide(&name) {
+                ExtensionVerdict::NotListed => {}
+                ExtensionVerdict::Deny | ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => {
+                    continue
+                }
+            }
+        }
+        entries.push(ListingEntry { name, is_dir });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Plan::Listing(Listing {
+        path: request.path,
+        show_parent: request.show_parent,
+        entries,
+    })
+}
+
+/// Escape text for HTML element content and a double-quoted attribute.
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Render a listing as the generated HTML page.
+fn render_listing(listing: &Listing) -> String {
+    let title = escape_html(&listing.path);
+    let mut out = String::new();
+    out.push_str("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str(&format!(
+        "<title>Index of {title}</title>\n</head>\n<body>\n"
+    ));
+    out.push_str(&format!("<h1>Index of {title}</h1>\n<ul>\n"));
+    if listing.show_parent {
+        out.push_str("<li><a href=\"../\">../</a></li>\n");
+    }
+    for entry in &listing.entries {
+        let mut encoded = volucer_core::path::percent_encode_path(&entry.name);
+        if entry.is_dir {
+            encoded.push('/');
+        }
+        let display = if entry.is_dir {
+            format!("{}/", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        out.push_str(&format!(
+            "<li><a href=\"{}\">{}</a></li>\n",
+            escape_html(&encoded),
+            escape_html(&display)
+        ));
+    }
+    out.push_str("</ul>\n</body>\n</html>\n");
+    out
+}
+
+/// Answer a generated directory listing: HTML, no-store, and a HEAD/OPTIONS without the body.
+fn listing_response(request: &Request<'_>, listing: Listing) -> Result<StaticResponse, HttpError> {
+    let body = render_listing(&listing);
+    let mut builder = build(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store");
+    if request.method == Method::OPTIONS {
+        builder = builder.header(ALLOW, "GET, HEAD, OPTIONS");
+    }
+    let length = body.len();
+    let body = if matches!(*request.method, Method::HEAD | Method::OPTIONS) {
+        body_of(Bytes::new())
+    } else {
+        body_of(Bytes::from(body))
+    };
+    builder
+        .header(CONTENT_LENGTH, length)
+        .body(body)
+        .map_err(|err| HttpError::BadGateway(err.to_string()))
 }
 /// Measure `path`, opening it only when the response will need the bytes.
 ///
@@ -1495,6 +1720,7 @@ mod tests {
             Plan::BadRequest(_) => "bad request",
             Plan::Redirect(_) => "redirect",
             Plan::File { .. } => "a file",
+            Plan::Listing(_) | Plan::PendingListing(_) => "a listing",
         }
     }
 
@@ -1812,7 +2038,7 @@ mod tests {
         let headers = no_headers();
 
         for path in ["/a.txt", "/b.txt"] {
-            match plan(&owned(path, &headers), &files, None) {
+            match plan(&owned(path, &headers), &files, None, None) {
                 Plan::File(file) => {
                     #[cfg(windows)]
                     assert!(file.open.is_some(), "{path} lost its handle");
@@ -1846,7 +2072,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_ENCODING, "br".parse().unwrap());
 
-        match plan(&owned("/a.txt", &headers), &files, None) {
+        match plan(&owned("/a.txt", &headers), &files, None, None) {
             Plan::File(file) => {
                 assert_eq!(file.encoding, Some("br"));
                 assert_eq!(file.length, 16, "the length must be the variant's");
@@ -1891,7 +2117,7 @@ mod tests {
 
         let files = layer(&root, true);
         // If this hangs, `plan` opened the FIFO: the test is the assertion.
-        let outcome = plan(&owned("/pipe", &no_headers()), &files, None);
+        let outcome = plan(&owned("/pipe", &no_headers()), &files, None, None);
         assert_eq!(name_of(&outcome), "not a file");
 
         let _ = fs::remove_file(&fifo);
@@ -2025,28 +2251,28 @@ mod tests {
         // A directory with no index reaches the backend, not a redirect to nothing.
         fs::create_dir_all(root.join("empty")).expect("create the directory");
         assert_eq!(
-            name_of(&plan(&owned("/empty", &headers), &files, None)),
+            name_of(&plan(&owned("/empty", &headers), &files, None, None)),
             "not a file"
         );
         assert_eq!(
-            name_of(&plan(&owned("/empty/", &headers), &files, None)),
+            name_of(&plan(&owned("/empty/", &headers), &files, None, None)),
             "not a file"
         );
 
         // A directory *with* an index still gets its redirect, from the same stat.
         assert_eq!(
-            name_of(&plan(&owned("/docs", &headers), &files, None)),
+            name_of(&plan(&owned("/docs", &headers), &files, None, None)),
             "redirect"
         );
 
         // A path that exists nowhere.
         assert_eq!(
-            name_of(&plan(&owned("/about", &headers), &files, None)),
+            name_of(&plan(&owned("/about", &headers), &files, None, None)),
             "not a file"
         );
 
         // And a real file is still served, from the metadata the plan already had.
-        match plan(&owned("/file.txt", &headers), &files, None) {
+        match plan(&owned("/file.txt", &headers), &files, None, None) {
             Plan::File(file) => {
                 assert_eq!(file.length, 1);
                 // The handle travels with the plan on the platform that opens it
@@ -2074,16 +2300,16 @@ mod tests {
 
         // Not a file: PHP's business, which is how a front controller survives.
         for path in ["/about", "/api/users"] {
-            let outcome = plan(&owned(path, &headers), &files, None);
+            let outcome = plan(&owned(path, &headers), &files, None, None);
             assert_eq!(name_of(&outcome), "not a file", "{path}");
         }
 
         // A real file: this layer's.
-        let outcome = plan(&owned("/assets/logo.svg", &headers), &files, None);
+        let outcome = plan(&owned("/assets/logo.svg", &headers), &files, None, None);
         assert_eq!(name_of(&outcome), "a file");
 
         // A directory with an index is served through the index.
-        match plan(&owned("/assets/", &headers), &files, None) {
+        match plan(&owned("/assets/", &headers), &files, None, None) {
             Plan::NotAFile => {}
             Plan::File(file) => {
                 assert!(file.path.ends_with("index.html"), "{}", file.path.display())
@@ -2093,13 +2319,13 @@ mod tests {
 
         // A directory with no index is not a file, so PHP gets it.
         fs::create_dir_all(root.join("empty")).expect("create the directory");
-        let outcome = plan(&owned("/empty/", &headers), &files, None);
+        let outcome = plan(&owned("/empty/", &headers), &files, None, None);
         assert_eq!(name_of(&outcome), "not a file");
 
         // And the refusals.
-        let outcome = plan(&owned("/../secret", &headers), &files, None);
+        let outcome = plan(&owned("/../secret", &headers), &files, None, None);
         assert_eq!(name_of(&outcome), "forbidden");
-        let outcome = plan(&owned("/.env", &headers), &files, None);
+        let outcome = plan(&owned("/.env", &headers), &files, None, None);
         assert_eq!(name_of(&outcome), "not found");
 
         let _ = fs::remove_dir_all(&root);
@@ -2129,19 +2355,24 @@ mod tests {
         let headers = no_headers();
 
         for path in ["/index.php", "/app.php", "/legacy.phtml", "/old.php3"] {
-            let outcome = plan(&owned(path, &headers), &files, None);
+            let outcome = plan(&owned(path, &headers), &files, None, None);
             assert_eq!(name_of(&outcome), "not a file", "{path} must go to PHP");
         }
 
         // Extension matching is case-insensitive, like the routing layer's.
         assert_eq!(
-            name_of(&plan(&owned("/INDEX.PHP", &headers), &files, None)),
+            name_of(&plan(&owned("/INDEX.PHP", &headers), &files, None, None)),
             "not a file"
         );
 
         // A plain file with a misleading name is still a file.
         assert_eq!(
-            name_of(&plan(&owned("/public/style.css", &headers), &files, None)),
+            name_of(&plan(
+                &owned("/public/style.css", &headers),
+                &files,
+                None,
+                None
+            )),
             "a file"
         );
 
@@ -2173,29 +2404,34 @@ mod tests {
         let headers = no_headers();
 
         assert_eq!(
-            name_of(&plan(&owned("/app.py", &headers), &files, None)),
+            name_of(&plan(&owned("/app.py", &headers), &files, None, None)),
             "not a file",
             "a Python script must go to the backend, never to the client"
         );
         assert_eq!(
-            name_of(&plan(&owned("/APP.PY", &headers), &files, None)),
+            name_of(&plan(&owned("/APP.PY", &headers), &files, None, None)),
             "not a file",
             "the comparison is case-insensitive, like the router's"
         );
         // The list is the whole list: naming `py` stops `.php` being a script, which is what lets
         // a site say "this tree is Python and nothing else".
         assert_eq!(
-            name_of(&plan(&owned("/worker.rb", &headers), &files, None)),
+            name_of(&plan(&owned("/worker.rb", &headers), &files, None, None)),
             "a file",
             "an extension the site did not name is an ordinary file"
         );
         assert_eq!(
-            name_of(&plan(&owned("/index.php", &headers), &files, None)),
+            name_of(&plan(&owned("/index.php", &headers), &files, None, None)),
             "a file",
             "the site replaced the list rather than adding to it"
         );
         assert_eq!(
-            name_of(&plan(&owned("/public/app.js", &headers), &files, None)),
+            name_of(&plan(
+                &owned("/public/app.js", &headers),
+                &files,
+                None,
+                None
+            )),
             "a file"
         );
 
@@ -2208,7 +2444,7 @@ mod tests {
         let files = layer(&root, true);
         let headers = no_headers();
 
-        match plan(&owned("/docs", &headers), &files, None) {
+        match plan(&owned("/docs", &headers), &files, None, None) {
             Plan::Redirect(location) => assert_eq!(location, "//example.test/docs/"),
             other => panic!("expected a redirect, got {}", name_of(&other)),
         }
@@ -2235,9 +2471,9 @@ mod tests {
 
         // Without the feature the path is not a file at all, so there is nothing
         // to redirect to and nothing to serve.
-        let outcome = plan(&owned("/docs", &headers), &files, None);
+        let outcome = plan(&owned("/docs", &headers), &files, None, None);
         assert_eq!(name_of(&outcome), "not a file");
-        let outcome = plan(&owned("/docs/", &headers), &files, None);
+        let outcome = plan(&owned("/docs/", &headers), &files, None, None);
         assert_eq!(name_of(&outcome), "not a file");
 
         let _ = fs::remove_dir_all(&root);
@@ -2464,5 +2700,176 @@ mod tests {
 
             let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[test]
+    fn a_listing_filters_and_sorts_what_the_static_layer_would_serve() {
+        let root = fixture(
+            "listing-filter",
+            &[
+                ("a.txt", "a"),
+                ("z.txt", "z"),
+                ("only.css", "css"),
+                ("app.js", "js"),
+                ("skip.bin", "bin"),
+                ("bad.sql", "sql"),
+                ("index.php", "php"),
+                (".hidden", "hidden"),
+                (".well-known/acme.txt", "acme"),
+                ("sub/nested.txt", "nested"),
+            ],
+        );
+        let deny = volucer_core::extensions::Extensions::from_config(&[".sql".to_string()], "deny")
+            .expect("valid");
+        let skip = volucer_core::extensions::Extensions::from_config(&[".bin".to_string()], "skip")
+            .expect("valid");
+        let only = volucer_core::extensions::Extensions::from_config(
+            &[".txt".to_string(), ".css".to_string()],
+            "only",
+        )
+        .expect("valid");
+        let files = StaticFiles {
+            config: StaticConfig {
+                enabled: true,
+                directory_listing: true,
+                ..StaticConfig::default()
+            },
+            document_root: root.clone(),
+            server_port: Some(8080),
+            script_extensions: volucer_core::ScriptExtensions::default(),
+            well_known: false,
+            extensions: volucer_core::ExtensionPolicy {
+                deny,
+                skip,
+                only: Some(only),
+            },
+        };
+
+        let hidden = read_listing(
+            ListingRequest {
+                directory: root.clone(),
+                path: "/".to_string(),
+                show_parent: false,
+                allow_well_known: false,
+            },
+            &files,
+        );
+        let Plan::Listing(listing) = hidden else {
+            panic!("expected a listing, got {}", name_of(&hidden));
+        };
+        let names: Vec<(String, bool)> = listing
+            .entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.is_dir))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("sub".to_string(), true),
+                ("a.txt".to_string(), false),
+                ("only.css".to_string(), false),
+                ("z.txt".to_string(), false),
+            ],
+            "directories first, then files the static layer would serve; \
+             dotfiles, scripts, denied, skipped and only-excluded files are left out"
+        );
+        assert!(!listing.show_parent);
+
+        let published = read_listing(
+            ListingRequest {
+                directory: root.clone(),
+                path: "/".to_string(),
+                show_parent: false,
+                allow_well_known: true,
+            },
+            &files,
+        );
+        let Plan::Listing(listing) = published else {
+            panic!("expected a listing");
+        };
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|entry| entry.name == ".well-known" && entry.is_dir),
+            "a leading .well-known is published when well_known is on"
+        );
+
+        // A path that is not a directory falls through, not a 403.
+        assert_eq!(
+            name_of(&read_listing(
+                ListingRequest {
+                    directory: root.join("does-not-exist"),
+                    path: "/does-not-exist/".to_string(),
+                    show_parent: false,
+                    allow_well_known: false,
+                },
+                &files,
+            )),
+            "not a file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_directory_is_not_a_file_but_an_unreadable_one_is_forbidden() {
+        assert_eq!(
+            name_of(&listing_error_plan(std::io::ErrorKind::NotFound)),
+            "not a file"
+        );
+        assert_eq!(
+            name_of(&listing_error_plan(std::io::ErrorKind::NotADirectory)),
+            "not a file"
+        );
+        assert_eq!(
+            name_of(&listing_error_plan(std::io::ErrorKind::PermissionDenied)),
+            "forbidden"
+        );
+    }
+
+    #[test]
+    fn render_listing_escapes_names_and_percent_encodes_hrefs() {
+        let listing = Listing {
+            path: "/docs/ <&>".to_string(),
+            show_parent: true,
+            entries: vec![
+                ListingEntry {
+                    name: "sub".to_string(),
+                    is_dir: true,
+                },
+                ListingEntry {
+                    name: "a b&<\"'>#.txt".to_string(),
+                    is_dir: false,
+                },
+            ],
+        };
+        let html = render_listing(&listing);
+        assert!(html.starts_with("<!doctype html>\n"));
+        assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(
+            html.contains("<title>Index of /docs/ &lt;&amp;&gt;</title>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<h1>Index of /docs/ &lt;&amp;&gt;</h1>"),
+            "{html}"
+        );
+        assert!(html.contains("<li><a href=\"../\">../</a></li>"));
+        assert!(
+            html.contains("<li><a href=\"sub/\">sub/</a></li>"),
+            "directory links end in a slash: {html}"
+        );
+        let encoded = "a%20b&amp;%3C%22&#39;%3E%23.txt";
+        let display = "a b&amp;&lt;&quot;&#39;&gt;#.txt";
+        assert!(
+            html.contains(&format!("<li><a href=\"{encoded}\">{display}</a></li>")),
+            "href encoded and escaped, name escaped: {html}"
+        );
+
+        let mut rootless = listing;
+        rootless.show_parent = false;
+        let html = render_listing(&rootless);
+        assert!(!html.contains("href=\"../\""), "no parent link at the root");
     }
 }

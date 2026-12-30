@@ -1256,3 +1256,384 @@ css = "text/x-site-css"
     drop(server);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn listing_config(listing: bool) -> volucer_core::config::StaticConfig {
+    volucer_core::config::StaticConfig {
+        enabled: true,
+        directory_listing: listing,
+        ..Default::default()
+    }
+}
+
+fn write_listing_file(root: &Path, relative: &str, body: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent");
+    }
+    std::fs::write(path, body).expect("write file");
+}
+
+#[test]
+fn listing_is_off_by_default_and_a_directory_falls_through() {
+    let root = static_root("listing-off");
+    std::fs::create_dir_all(root.join("empty")).expect("create empty dir");
+    let Some(server) = static_server(&root, listing_config(false)) else {
+        return;
+    };
+
+    for path in ["/empty/", "/empty"] {
+        let response = get(&server.address, path);
+        assert_eq!(
+            response.status, 502,
+            "{path} must reach the backend when listing is off: {response:?}"
+        );
+        assert!(!response.text().contains("Index of"), "{response:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_enabled_listing_answers_with_html_headers_and_sorted_links() {
+    let root = static_root("listing-on");
+    write_listing_file(&root, "docs/b.txt", "b");
+    write_listing_file(&root, "docs/a.txt", "a");
+    write_listing_file(&root, "docs/sub/nested.txt", "nested");
+    let Some(server) = static_server(&root, listing_config(true)) else {
+        return;
+    };
+
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.status, 200, "{response:?}");
+    assert_eq!(
+        response.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        response.header("content-length"),
+        Some(response.body.len().to_string().as_str())
+    );
+    let body = response.text();
+    assert!(body.starts_with("<!doctype html>"), "{body}");
+    assert!(body.contains("<meta charset=\"utf-8\">"), "{body}");
+    assert!(body.contains("<title>Index of /docs/</title>"), "{body}");
+    assert!(body.contains("<h1>Index of /docs/</h1>"), "{body}");
+    assert!(body.contains("<li><a href=\"../\">../</a></li>"), "{body}");
+    let sub = body
+        .find("<li><a href=\"sub/\">sub/</a></li>")
+        .expect("sub dir");
+    let a = body
+        .find("<li><a href=\"a.txt\">a.txt</a></li>")
+        .expect("a.txt");
+    let b = body
+        .find("<li><a href=\"b.txt\">b.txt</a></li>")
+        .expect("b.txt");
+    assert!(
+        sub < a && a < b,
+        "directories first then files by name: {body}"
+    );
+
+    let bare = get(&server.address, "/docs");
+    assert_eq!(bare.status, 301, "{bare:?}");
+    assert_eq!(bare.header("location"), Some("//example.test/docs/"));
+
+    let head = crate::harness::exchange(
+        &server.address,
+        b"HEAD /docs/ HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(head.status, 200, "{head:?}");
+    assert_eq!(
+        head.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(head.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        head.header("content-length"),
+        Some(response.body.len().to_string().as_str()),
+        "HEAD keeps the length of the listing it would send"
+    );
+    assert!(head.body.is_empty(), "HEAD sends no listing body");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_listing_escapes_names_and_percent_encodes_hrefs() {
+    let root = static_root("listing-escape");
+    write_listing_file(&root, "docs/a & b.txt", "x");
+    write_listing_file(&root, "docs/100% #1.txt", "x");
+    write_listing_file(&root, "docs/caf\u{e9}.txt", "x");
+    let Some(server) = static_server(&root, listing_config(true)) else {
+        return;
+    };
+
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.status, 200, "{response:?}");
+    let body = response.text();
+    assert!(
+        body.contains("<a href=\"a%20&amp;%20b.txt\">a &amp; b.txt</a>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<a href=\"100%25%20%231.txt\">100% #1.txt</a>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<a href=\"caf%C3%A9.txt\">caf\u{e9}.txt</a>"),
+        "{body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_listing_leaves_out_what_the_static_layer_would_not_serve() {
+    let root = static_root("listing-filter");
+    write_listing_file(&root, "docs/.secret", "hidden");
+    write_listing_file(&root, "docs/index.php", "<?php");
+    write_listing_file(&root, "docs/bad.sql", "sql");
+    write_listing_file(&root, "docs/skip.bin", "bin");
+    write_listing_file(&root, "docs/app.js", "js");
+    write_listing_file(&root, "docs/only.css", "css");
+    write_listing_file(&root, "docs/ok.txt", "txt");
+    write_listing_file(&root, "docs/sub/nested.txt", "nested");
+    let text = format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.static_files]
+enabled = true
+directory_listing = true
+
+[server.static_files.extensions]
+deny = [".sql"]
+skip = [".bin"]
+only = [".txt", ".css"]
+"#,
+        root = root.to_string_lossy()
+    );
+    let Some(server) = start_from_toml(&text) else {
+        return;
+    };
+
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.status, 200, "{response:?}");
+    let body = response.text();
+    for present in ["sub/", "only.css", "ok.txt"] {
+        assert!(body.contains(present), "{present} should be listed: {body}");
+    }
+    for absent in [".secret", "index.php", "bad.sql", "skip.bin", "app.js"] {
+        assert!(
+            !body.contains(absent),
+            "{absent} must not be listed: {body}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_index_file_wins_over_listing_and_the_names_are_tried_in_order() {
+    let root = static_root("index-order");
+    write_listing_file(&root, "docs/index.htm", "from-htm");
+    write_listing_file(&root, "docs/index.html", "from-html");
+    write_listing_file(&root, "docs/other.txt", "other");
+
+    let first = volucer_core::config::StaticConfig {
+        enabled: true,
+        directory_listing: true,
+        index_files: vec!["index.htm".to_string(), "index.html".to_string()],
+        ..Default::default()
+    };
+    let Some(server) = static_server(&root, first) else {
+        return;
+    };
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.status, 200, "{response:?}");
+    assert_eq!(response.text(), "from-htm", "the first existing index wins");
+    drop(server);
+
+    let second = volucer_core::config::StaticConfig {
+        enabled: true,
+        directory_listing: true,
+        index_files: vec!["index.html".to_string(), "index.htm".to_string()],
+        ..Default::default()
+    };
+    let Some(server) = static_server(&root, second) else {
+        return;
+    };
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.text(), "from-html", "the listed order decides");
+    drop(server);
+
+    let missing_first = volucer_core::config::StaticConfig {
+        enabled: true,
+        directory_listing: true,
+        index_files: vec!["missing.html".to_string(), "index.htm".to_string()],
+        ..Default::default()
+    };
+    let Some(server) = static_server(&root, missing_first) else {
+        return;
+    };
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.text(), "from-htm", "a missing index is skipped");
+    drop(server);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn directory_index_off_serves_the_listing_and_a_root_listing_has_no_parent_link() {
+    let root = static_root("listing-noindex");
+    write_listing_file(&root, "docs/index.html", "the index page");
+    write_listing_file(&root, "docs/file.txt", "file");
+    let config = volucer_core::config::StaticConfig {
+        enabled: true,
+        directory_index: false,
+        directory_listing: true,
+        ..Default::default()
+    };
+    let Some(server) = static_server(&root, config) else {
+        return;
+    };
+
+    let docs = get(&server.address, "/docs/");
+    assert_eq!(docs.status, 200, "{docs:?}");
+    let body = docs.text();
+    assert!(body.contains("Index of /docs/"), "{body}");
+    assert!(
+        body.contains("href=\"index.html\"") && body.contains("href=\"file.txt\""),
+        "index.html is listed as an ordinary file when directory_index is off: {body}"
+    );
+    assert!(
+        body.contains("<li><a href=\"../\">../</a></li>"),
+        "a subdirectory listing has a parent link: {body}"
+    );
+
+    let bare = get(&server.address, "/docs");
+    assert_eq!(
+        bare.status, 301,
+        "a listable directory redirects to its slash"
+    );
+    assert_eq!(bare.header("location"), Some("//example.test/docs/"));
+
+    let root_listing = get(&server.address, "/");
+    assert_eq!(root_listing.status, 200, "{root_listing:?}");
+    let body = root_listing.text();
+    assert!(body.contains("Index of /"), "{body}");
+    assert!(
+        !body.contains("href=\"../\""),
+        "the document root listing has no parent link: {body}"
+    );
+    assert!(body.contains("href=\"assets/\""), "{body}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_route_can_turn_listing_off_or_on_for_its_subtree() {
+    let root = static_root("listing-route");
+    write_listing_file(&root, "private/secret.txt", "secret");
+    write_listing_file(&root, "open/visible.txt", "visible");
+
+    // The site has listing on, and the route turns it off for `/private`.
+    let off_text = format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.static_files]
+enabled = true
+directory_listing = true
+
+[[server.routes]]
+path_prefix = "/private"
+policy = "static"
+directory_listing = false
+"#,
+        root = root.to_string_lossy()
+    );
+    let Some(server) = start_from_toml(&off_text) else {
+        return;
+    };
+    let private = get(&server.address, "/private/");
+    assert_eq!(
+        private.status, 404,
+        "the route override turns listing off; policy = static answers 404: {private:?}"
+    );
+    assert!(!private.text().contains("secret.txt"), "{private:?}");
+    let open = get(&server.address, "/open/");
+    assert_eq!(
+        open.status, 200,
+        "listing still applies outside the route: {open:?}"
+    );
+    assert!(open.text().contains("visible.txt"), "{open:?}");
+    drop(server);
+
+    // The site has listing off, and the route turns it on for `/open`.
+    let on_text = format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.static_files]
+enabled = true
+
+[[server.routes]]
+path_prefix = "/open"
+policy = "static"
+directory_listing = true
+"#,
+        root = root.to_string_lossy()
+    );
+    let Some(server) = start_from_toml(&on_text) else {
+        return;
+    };
+    let open = get(&server.address, "/open/");
+    assert_eq!(open.status, 200, "{open:?}");
+    assert!(open.text().contains("visible.txt"), "{open:?}");
+    let bare = get(&server.address, "/open");
+    assert_eq!(
+        bare.status, 301,
+        "a route-listed directory redirects too: {bare:?}"
+    );
+    assert_eq!(bare.header("location"), Some("//example.test/open/"));
+    drop(server);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_answers_403_with_no_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = static_root("listing-unreadable");
+    write_listing_file(&root, "locked/secret.txt", "secret");
+    let locked = root.join("locked");
+    let Some(server) = static_server(&root, listing_config(true)) else {
+        return;
+    };
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+        .expect("make the directory unreadable");
+    // Root (the Linux CI container) ignores permission bits; there is nothing to assert there.
+    if std::fs::read_dir(&locked).is_ok() {
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    let response = get(&server.address, "/locked/");
+    let status = response.status;
+    let cache_control = response.header("cache-control").map(str::to_string);
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    assert_eq!(status, 403, "{response:?}");
+    assert_eq!(cache_control.as_deref(), Some("no-store"));
+    assert!(!response.text().contains("secret.txt"), "{response:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

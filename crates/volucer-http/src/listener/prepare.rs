@@ -837,7 +837,14 @@ async fn static_answer(
     // `None` is the ordinary case: the site's own `document_root`, where the prefix is part of the path.
     let route_root =
         route.and_then(|route| route.root.as_deref().zip(route.path_prefix.as_deref()));
-    let Some(answer) = static_files::respond_with_root(static_request, statics, route_root).await
+    let route_directory_listing = route.and_then(|route| route.directory_listing);
+    let Some(answer) = static_files::respond_with_root(
+        static_request,
+        statics,
+        route_root,
+        route_directory_listing,
+    )
+    .await
     else {
         return Ok(None);
     };

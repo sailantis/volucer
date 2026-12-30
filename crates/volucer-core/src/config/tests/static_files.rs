@@ -858,3 +858,196 @@ document_root = "/srv/corp"
         "{message}"
     );
 }
+
+/// `index_files` defaults to `index.html`, `directory_listing` to off, and both inherit or override
+/// per site like every other static setting.
+#[test]
+fn index_files_and_directory_listing_default_parse_and_inherit() {
+    let defaults = Config::from_toml("[server]\nhttp = \"127.0.0.1:8080\"\n").expect("parses");
+    let statics = defaults.server.statics();
+    assert_eq!(statics.index_files, vec!["index.html".to_string()]);
+    assert!(!statics.directory_listing);
+
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[server.static_files]
+enabled = true
+index_files = ["index.htm", "index.html"]
+directory_listing = true
+
+[sites.inherit]
+hosts = ["inherit.test"]
+document_root = "/srv/inherit"
+
+[sites.override]
+hosts = ["override.test"]
+document_root = "/srv/override"
+
+[sites.override.static_files]
+index_files = ["home.html"]
+directory_listing = false
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config.validate().expect("valid");
+    let sites = crate::sites::Sites::from_config(&config, Path::new("/srv/app"));
+
+    let inherited = sites.resolve_str("inherit.test");
+    assert_eq!(
+        inherited.static_files.index_files,
+        vec!["index.htm".to_string(), "index.html".to_string()]
+    );
+    assert!(inherited.static_files.directory_listing);
+
+    let overridden = sites.resolve_str("override.test");
+    assert_eq!(
+        overridden.static_files.index_files,
+        vec!["home.html".to_string()]
+    );
+    assert!(!overridden.static_files.directory_listing);
+}
+
+/// A malformed `index_files` list is refused at `check`, naming the table and why; a name that is a
+/// script extension of the site is refused too, including an inherited name beside a site that
+/// widened `script_extensions`.
+#[test]
+fn invalid_index_files_are_refused_by_name() {
+    let cases: &[(&str, &str)] = &[
+        ("index_files = []\n", "is empty"),
+        ("index_files = [\"\"]\n", "empty name"),
+        ("index_files = [\".index.html\"]\n", "starts with a dot"),
+        ("index_files = [\"a/b\"]\n", "path rather than one file"),
+        ("index_files = [\"a\\\\b\"]\n", "path rather than one file"),
+        ("index_files = [\"a%20b\"]\n", "`%`"),
+        ("index_files = [\"a..b\"]\n", "`..`"),
+        ("index_files = [\"a\\u0000b\"]\n", "NUL"),
+        ("index_files = [\"a\\nb\"]\n", "control character"),
+        ("index_files = [\"index.php\"]\n", "script extension"),
+    ];
+    for (line, needle) in cases {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\ndocument_root = \"/srv/app\"\n\n\
+             [server.static_files]\n{line}"
+        );
+        let config = Config::from_toml(&text).expect("TOML parses");
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("server.static_files.index_files") && message.contains(needle),
+            "{line}: expected {needle:?}: {message}"
+        );
+    }
+
+    // A site's default/inherited index name conflicts when the site treats that extension as a
+    // script: the static layer could never serve the index.
+    let widened = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[sites.corp]
+hosts = ["corp.internal"]
+document_root = "/srv/corp"
+script_extensions = [".html"]
+"#;
+    let config = Config::from_toml(widened).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("inherited index.html is a script here");
+    let message = err.to_string();
+    assert!(
+        message.contains("sites.corp.static_files.index_files")
+            && message.contains("script extension"),
+        "{message}"
+    );
+
+    // A site's own list is checked too.
+    let own = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[sites.corp]
+hosts = ["corp.internal"]
+document_root = "/srv/corp"
+
+[sites.corp.static_files]
+index_files = ["default.py"]
+"#;
+    let config = Config::from_toml(own).expect("parses");
+    config
+        .validate()
+        .expect("py is neither the default script list nor a malformed name");
+}
+
+/// A route's `directory_listing` override is accepted on a route that serves files, and refused
+/// beside a redirect or a backend-only policy where the static layer is never consulted.
+#[test]
+fn a_route_directory_listing_override_is_accepted_and_refused_beside_inert_keys() {
+    let accepted = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[[server.routes]]
+path_prefix = "/docs"
+policy = "static"
+directory_listing = true
+
+[[server.routes]]
+path_prefix = "/private"
+policy = "static"
+directory_listing = false
+"#;
+    Config::from_toml(accepted)
+        .expect("parses")
+        .validate()
+        .expect("a listing override on a files-serving route is valid");
+
+    let beside_redirect = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[[server.routes]]
+path_prefix = "/old"
+redirect = { status = 301, to = "/new" }
+directory_listing = true
+"#;
+    let err = Config::from_toml(beside_redirect)
+        .expect("parses")
+        .validate()
+        .expect_err("a redirect never serves a directory");
+    let message = err.to_string();
+    assert!(
+        message.contains("directory_listing") && message.contains("redirect"),
+        "{message}"
+    );
+
+    let backend_only = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+
+[[server.routes]]
+path_prefix = "/app"
+backend = "app"
+policy = "backend"
+directory_listing = true
+"#;
+    let err = Config::from_toml(backend_only)
+        .expect("parses")
+        .validate()
+        .expect_err("a backend-only route never consults the static layer");
+    let message = err.to_string();
+    assert!(
+        message.contains("directory_listing") && message.contains("backend"),
+        "{message}"
+    );
+}

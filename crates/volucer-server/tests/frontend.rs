@@ -292,6 +292,7 @@ fn a_route_selects_the_backend_for_a_fastcgi_request_too() {
                 backend: Some("api_pool".to_string()),
                 redirect: None,
                 root: None,
+                directory_listing: None,
                 rate_limit: None,
                 strip_prefix: false,
             }],

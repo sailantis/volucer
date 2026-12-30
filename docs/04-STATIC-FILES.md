@@ -145,8 +145,10 @@ site can add `skip` for an extension denied by `[server]`.
 
 ### `only` and the directory index
 
-`only` also applies to directory indexes. With `only = [".css"]`, `/docs/` is passed to the
-application instead of serving `index.html`. Include `.html` to serve directory indexes.
+`only` also applies to directory indexes, judged against each index file name. With
+`only = [".css"]`, `/docs/` does not serve `index.html` (it falls through to the application, or
+to the [directory listing](#directory-listing) when that is enabled). Include `.html` — or the
+extension of the configured index files — to serve directory indexes.
 
 ### Flat syntax and RoadRunner aliases
 
@@ -170,6 +172,86 @@ extensions literally, so `"php"` is not equivalent to `".php"` there.
 > (`volucer_fcgi::cgi::Routing::forbidden_extensions`), which protects `SCRIPT_FILENAME` on the
 > FastCGI front end and is not configurable.
 
+## Directory indexes
+
+A request for a directory is redirected from `/docs` to `/docs/` (301) and then served from an
+index file. The names tried, in order, default to `["index.html"]` and are configurable:
+
+```toml
+[server.static_files]
+directory_index = true                    # the switch for index files (default true)
+index_files = ["index.htm", "index.html"] # tried in this order; the first regular file wins
+```
+
+`directory_index = false` serves no index file at all (directories then fall through to the
+application, or to a directory listing when that is enabled). A site's
+`[sites.<name>.static_files]` inherits `index_files` and `directory_index`, and overrides them when
+stated.
+
+Each entry in `index_files` must be a single plain file name — no `/`, `\`, `%`, `..`, NUL, control
+characters or leading dot — and must not match the site's `script_extensions`: the static layer
+never serves scripts, so such an index could never be tried. Both are refused at `check`; an
+inherited index name is also checked against a site that widened its `script_extensions`.
+`index_files = []` is refused; use `directory_index = false` to serve no index.
+
+The `deny`, `skip` and `only` extension lists apply to each index file as they do to a direct
+request: a denied index answers 403, and a skipped or `only`-excluded index is not served.
+`X-Sendfile` is unaffected by directory settings.
+
+## Directory listing
+
+Directory listing is **off by default**: a directory with no index falls through to the
+application. Enable it to answer such a directory with a generated HTML index instead:
+
+```toml
+[server.static_files]
+directory_listing = true
+```
+
+With it on and no index file found, `GET` (and `HEAD`, which returns headers only) answers with:
+
+- `200`, `Content-Type: text/html; charset=utf-8`, `Content-Length`, and `Cache-Control: no-store`;
+- a page starting `<!doctype html>` with `<meta charset="utf-8">`, `<title>Index of <path></title>`
+  and `<h1>Index of <path></h1>`;
+- a `<ul>` of entries sorted by name, **directories first**, with directory links ending in `/`;
+- entry hrefs percent-encoded for the URL path, and names/attribute values HTML-escaped
+  (`& < > " '`);
+- a parent `../` link unless the listing is of the document root or a route `root` itself (never
+  above it).
+
+`/docs` still redirects to `/docs/` (301) when the directory is listable, so relative links work.
+`directory_index = false` with `directory_listing = true` lists directories with their index-like
+files shown as ordinary entries. A listing of a directory that cannot be read answers `403` with
+`Cache-Control: no-store` (the same refusal as other static-layer refusals); a path that does not
+exist is not listed and falls through as before.
+
+What is listed is what the static layer would serve:
+
+- dotfiles are left out, except a leading `.well-known` in the document root's own listing when
+  [`well_known`](#well-known) is on;
+- files matching the site's `script_extensions` are left out;
+- files excluded by `extensions.deny`, `extensions.skip` or `extensions.only` are left out;
+- directories stay listed (their URL ends in `/`, which the extension policy does not match).
+
+The directory is read and its entries are filtered inside a blocking task, never on the runtime
+thread, and the generated body is capped only by the directory itself — there is no pagination.
+
+### Route override
+
+A route may override the site's setting for its subtree:
+
+```toml
+[[server.routes]]
+path_prefix = "/downloads"
+root = "/srv/files"
+policy = "static"
+directory_listing = true       # or false to turn an inherited listing off here
+```
+
+`directory_listing` beside `redirect` or `policy = "backend"` is refused at `check`, because neither
+consults the static layer. `volucer check` prints the resolved setting per site and the route
+override.
+
 ## Security rules
 
 These protections apply even when static serving is disabled:
@@ -188,7 +270,8 @@ These protections apply even when static serving is disabled:
 | Validators | Sends `ETag` (based on file length and modification time) and `Last-Modified`; supports 304 responses for `If-None-Match` and `If-Modified-Since`. |
 | Ranges | Supports single and multiple byte ranges, such as `bytes=0-99`, `bytes=100-`, and `bytes=-500`. Returns 416 for ranges beyond the file and supports `If-Range`. |
 | Precompressed files | Tries `file.br`, then `file.gz`, when requested by the client. Disabled by default; the requested file must exist. |
-| Directory indexes | Serves `index.html` for directories and redirects `/docs` to `/docs/` with a 301 response. |
+| Directory indexes | Serves the first existing `index_files` entry (default `index.html`) for directories and redirects `/docs` to `/docs/` with a 301 response. |
+| Directory listing | Opt-in HTML listing of a directory with no index file (`directory_listing = true` on `static_files` or a route). Off by default. |
 | Caching | Applies the configured `Cache-Control` value to all served files. |
 | Refusals | Returns 404 for dotfiles and 403 for paths containing a `..` segment. Both carry `Cache-Control: no-store`, so a refusal is never heuristically cached. |
 | Scripts | Never serves `.php`, `.php3`, or `.phtml` files from disk, preventing source disclosure. |
@@ -304,10 +387,13 @@ larger.
 |---|---|---|---|
 | `enabled` | bool | `true` | Serve files from the document root. |
 | `precompressed` | bool | `false` | Serve `file.br` or `file.gz` when the client accepts that encoding. |
-| `directory_index` | bool | `true` | Serve `index.html` for a directory. |
+| `directory_index` | bool | `true` | Serve an index file for a directory. |
+| `index_files` | array of strings | `["index.html"]` | Index file names tried in order; each must be a plain single file name and not a script extension. See [Directory indexes](#directory-indexes). |
+| `directory_listing` | bool | `false` | Answer a directory with no index file with a generated HTML listing. See [Directory listing](#directory-listing). |
 | `cache_control` | string | `"public, max-age=3600"` | Set the `Cache-Control` response header for served files. |
 | `max_multirange` | integer | `1048576` | Limit the total size requested by a multi-range request. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists; see [above](#which-extensions-may-be-served). |
+| `mime_types` | table of strings | *(empty)* | Extension-to-`Content-Type` overrides; see [Content types](#content-types). |
 
 Requests for dotfiles always return 404 rather than 403, so a client cannot learn whether one
 exists. There is no setting that serves them; the one published exception is `.well-known`, below.

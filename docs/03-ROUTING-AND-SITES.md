@@ -34,6 +34,7 @@ backend = "fpm"
 | `host` | Matches the request's `Host` header. |
 | `policy` | Selects `"all"`, `"backend"`, or `"static"` behavior. Defaults to `"all"`. |
 | `backend` | Selects the backend for matching requests. Required unless `policy = "static"`. |
+| `directory_listing` | Overrides the site's `static_files.directory_listing` for this subtree (refused beside `redirect` or `policy = "backend"`). See [Directory listing](04-STATIC-FILES.md#directory-listing). |
 
 `path_prefix` matches on a **segment boundary**, not as a substring: `path_prefix = "/private"`
 matches `/private`, `/private/a` and `/private?a=1`, but not `/privatex`. A trailing slash on

@@ -359,6 +359,7 @@ binary = "/usr/bin/php-cgi"
             backend: Some(name.to_string()),
             redirect: None,
             root: None,
+            directory_listing: None,
             rate_limit: None,
             strip_prefix: false,
         };
@@ -497,6 +498,7 @@ fn skip_stat_reads_the_sites_list_rather_than_a_constant() {
         backend: Some("app".to_string()),
         redirect: None,
         root: None,
+        directory_listing: None,
         rate_limit: None,
         strip_prefix: false,
     };

@@ -464,6 +464,12 @@ pub struct StaticOverrides {
     pub precompressed: Option<bool>,
     #[serde(default)]
     pub directory_index: Option<bool>,
+    /// The index file names tried, in order; inherited by a site when omitted.
+    #[serde(default)]
+    pub index_files: Option<Vec<String>>,
+    /// Answer directories without an index with a generated listing.
+    #[serde(default)]
+    pub directory_listing: Option<bool>,
     #[serde(default)]
     pub cache_control: Option<String>,
     #[serde(default)]
@@ -573,6 +579,11 @@ impl StaticOverrides {
             enabled: self.enabled.unwrap_or(base.enabled),
             precompressed: self.precompressed.unwrap_or(base.precompressed),
             directory_index: self.directory_index.unwrap_or(base.directory_index),
+            index_files: self
+                .index_files
+                .clone()
+                .unwrap_or_else(|| base.index_files.clone()),
+            directory_listing: self.directory_listing.unwrap_or(base.directory_listing),
             cache_control: self
                 .cache_control
                 .clone()
@@ -865,6 +876,14 @@ pub struct RouteConfig {
     /// from, never a way out of one.
     #[serde(default)]
     pub root: Option<PathBuf>,
+
+    /// Override the site's `static_files.directory_listing` for this route's subtree.
+    ///
+    /// `true` answers a directory with no index file with a generated HTML listing; `false` turns
+    /// an inherited listing off for the subtree. Refused beside `redirect` and beside
+    /// `policy = "backend"`, where the static layer is never consulted.
+    #[serde(default)]
+    pub directory_listing: Option<bool>,
 
     /// A rate limit for the requests this route selects, in addition to `[server.rate_limit]`.
     ///

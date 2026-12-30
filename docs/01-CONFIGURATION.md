@@ -674,7 +674,9 @@ This section can also be set to a plain `true` or `false`, as shorthand for `ena
 |---|---|---|---|
 | `enabled` | bool | `true` | Serve files from the document root. |
 | `precompressed` | bool | `false` | Serve `file.gz` or `file.br` when the client accepts that encoding. |
-| `directory_index` | bool | `true` | Serve `index.html` for a directory. |
+| `directory_index` | bool | `true` | Serve an index file for a directory. |
+| `index_files` | array of strings | `["index.html"]` | Index file names tried in order; each must be a plain single file name and not a script extension of the site. Refused when empty. See [Directory indexes](04-STATIC-FILES.md#directory-indexes). |
+| `directory_listing` | bool | `false` | Answer a directory with no index file with a generated HTML listing (opt-in). See [Directory listing](04-STATIC-FILES.md#directory-listing). |
 | `cache_control` | string | `"public, max-age=3600"` | The `Cache-Control` header on served files. |
 | `max_multirange` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists. See [Static files](04-STATIC-FILES.md#which-extensions-may-be-served). |
@@ -1312,6 +1314,7 @@ Volucer strips these headers from every backend response, even when the feature 
 | `backend` | string | absent | The backend for matched requests. Required unless `policy = "static"` or `redirect` is set. |
 | `redirect` | table | absent | Answer the matched requests with a redirect: `{ status = 301, to = "/new{path}" }`. |
 | `root` | path | absent | Serve this route's files from an absolute directory instead of the site's `document_root`. See [`root`](#root). |
+| `directory_listing` | bool | inherited | Override the site's `static_files.directory_listing` for this subtree. Refused beside `redirect` or `policy = "backend"`. See [Directory listing](04-STATIC-FILES.md#directory-listing). |
 
 `[[server.routes]]` defines routes for the unnamed site. A named site's `routes` list
 replaces, rather than extends, this list.
@@ -1416,6 +1419,13 @@ not a directory, is **refused at startup** rather than skipped, and `root` besid
 A root is a mount *at* a prefix, so it is refused without a `path_prefix`: the prefix is
 what is stripped before the path is joined, and a root with no mount point would silently
 fall back to the site's `document_root`.
+
+### `directory_listing`
+
+A route may set `directory_listing = true|false` to override the site's
+`static_files.directory_listing` for its subtree, including for a route with `root`. It is refused
+beside `redirect` and `policy = "backend"`, where the static layer is never consulted; see
+[Directory listing](04-STATIC-FILES.md#directory-listing).
 
 
 **Configuration changed in 0.3.0:** `[[routes]]` and the top-level `default_backend`

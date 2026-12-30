@@ -9,6 +9,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Configurable directory index files and opt-in directory listing.**
+  `[server.static_files]` and `[sites.<name>.static_files]` gain `index_files` (default
+  `["index.html"]`, tried in order; names must be plain single file segments and not script
+  extensions of the site, refused empty) and `directory_listing` (default `false`).
+  `[[routes]] directory_listing = true|false` overrides the site for that subtree (refused beside
+  `redirect` or `policy = "backend"`). With listing on and no index found, `GET`/`HEAD` answer a
+  generated `text/html; charset=utf-8` page (`Cache-Control: no-store`, `Content-Length`) with
+  entries sorted directories-first, percent-encoded hrefs, HTML-escaped names, a parent `../` link
+  except at the document/route root, and only entries the static layer would serve (no dotfiles,
+  scripts or `deny`/`skip`/`only`-excluded files); the directory is read in a blocking task and an
+  unreadable directory answers `403` with `no-store`. `volucer check` prints the resolved index
+  files, listing setting and route override. See
+  [Static files](docs/04-STATIC-FILES.md#directory-listing).
 - **Operator-defined MIME types.** `[server.static_files.mime_types]` and
   `[sites.<name>.static_files.mime_types]` map extensions to `Content-Type` values, checked before
   the built-in table (overriding a built-in or supplying an unknown extension). Keys accept an

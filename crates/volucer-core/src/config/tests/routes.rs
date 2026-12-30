@@ -224,6 +224,7 @@ fn a_files_only_route_never_skips_the_stat() {
         backend: None,
         redirect: None,
         root: None,
+        directory_listing: None,
         rate_limit: None,
         strip_prefix: false,
     };

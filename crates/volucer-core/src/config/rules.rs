@@ -230,6 +230,22 @@ pub(super) fn validate_route(
     if let Some(root) = &route.root {
         validate_route_root(root, where_, index, route)?;
     }
+    if route.directory_listing.is_some() {
+        if route.redirect.is_some() {
+            return Err(Error::Config(format!(
+                "{where_}[{index}] has both `directory_listing` and `redirect`. A redirect answers \
+                 the request itself and never serves a file, so `directory_listing` would do \
+                 nothing; remove one of them"
+            )));
+        }
+        if route.policy == RoutePolicy::Backend {
+            return Err(Error::Config(format!(
+                "{where_}[{index}] has both `directory_listing` and policy \"backend\". The static \
+                 layer is not consulted for a backend-only route, so `directory_listing` would do \
+                 nothing; remove the policy, or the key"
+            )));
+        }
+    }
     // A limit on this route. Built here so a `rate = 0` is a startup message naming the entry rather
     // than a limit that silently throttles nobody - or everybody.
     if let Some(limit) = &route.rate_limit {
