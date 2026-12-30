@@ -107,7 +107,7 @@ Message type numbers are part of the protocol. Do not reorder or reuse them.
 |---|---|---|---|---|
 | 1 | `HELLO` | server → worker | no | Protocol version, for the handshake |
 | 2 | `HELLO_ACK` | worker → server | no | `protocol_version`, `php_version`, `sapi`, `pid`, `runtime` |
-| 3 | `REQUEST` | server → worker | yes | Request metadata (JSON). The body follows in `BODY` frames |
+| 3 | `REQUEST` | server → worker | yes | Request metadata (JSON). `remote_user` is present only when the server authenticated the request; `client_cert` (`{ subject, cn }`) only when a TLS listener verified a client certificate. The body follows in `BODY` frames |
 | 4 | `RESPONSE` | worker → server | yes | Response head: `status`, `headers`, `body_len` |
 | 5 | `BODY` | either direction | yes | Raw bytes of the request or response body |
 | 6 | `EVENT` | worker → server | no | Application-level telemetry |

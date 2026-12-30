@@ -356,6 +356,8 @@ mod tests {
                 ca: None,
                 sni: Some("node.internal".to_string()),
                 http2: true,
+                certificate: None,
+                key: None,
             }),
         )
         .expect("builds");
@@ -375,6 +377,8 @@ mod tests {
                 ca: Some(PathBuf::from("/etc/ssl/internal-ca.pem")),
                 sni: None,
                 http2: true,
+                certificate: None,
+                key: None,
             }),
         )
         .expect("builds");

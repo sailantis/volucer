@@ -84,6 +84,25 @@ impl Config {
             }
         }
 
+        // Client-certificate verification: a CA to verify against, and whether a certificate is
+        // required. Requiring one without a CA names no policy, so it is refused rather than read
+        // as "ask for one and accept anything".
+        if let Some(client_ca) = &tls.client_ca {
+            if client_ca.as_os_str().is_empty() {
+                return Err(Error::Config(
+                    "server.tls.client_ca is empty; name the PEM file holding the CAs a client \
+                     certificate must chain to"
+                        .to_string(),
+                ));
+            }
+        } else if tls.require_client_cert {
+            return Err(Error::Config(
+                "server.tls.require_client_cert is set but server.tls.client_ca is not; name the \
+                 PEM file holding the CAs a client certificate must chain to"
+                    .to_string(),
+            ));
+        }
+
         for protocol in &tls.alpn {
             if protocol.is_empty() {
                 return Err(Error::Config(

@@ -920,20 +920,81 @@ pub fn server_config(
         MinTlsVersion::V1_3 => &[&rustls::version::TLS13],
     };
 
-    let mut server = rustls::ServerConfig::builder_with_protocol_versions(versions)
-        // Deliberate, and documented rather than merely absent: no key asks for a client
-        // certificate, so adding `with_client_cert_verifier` here means adding a configuration
-        // surface that decides who can connect. See docs/05-TLS-AND-ACME.md.
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
+    let builder = rustls::ServerConfig::builder_with_protocol_versions(versions);
+    let builder = match client_cert_verifier(tls, config_dir, "server.tls")? {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let mut server = builder.with_cert_resolver(resolver);
 
     // ALPN decided the protocol, so it must be exactly what the config asks for — `h2` first,
     // and `http/1.1` present unless someone deliberately removed it. `validate` has already
     // refused an unknown name, so passing them through cannot advertise something unroutable.
     server.alpn_protocols = tls.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
 
-    let _ = config_dir;
     Ok(Arc::new(server))
+}
+
+/// The client-certificate verifier `[server.tls].client_ca` names, or `None` when no client
+/// certificate is asked for.
+///
+/// `require_client_cert` chooses between verifying a presented certificate and requiring one;
+/// without `client_ca` the listener does not send a `CertificateRequest` at all. Shared by the TCP
+/// and HTTP/3 listeners so the two cannot disagree about who may connect — the same reason
+/// [`server_config`] is not duplicated for QUIC.
+pub fn client_cert_verifier(
+    tls: &volucer_core::config::TlsConfig,
+    config_dir: &Path,
+    where_: &str,
+) -> Result<Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>, TlsError> {
+    let Some(client_ca) = &tls.client_ca else {
+        return Ok(None);
+    };
+    let path = resolve(config_dir, client_ca);
+    let path_text = path.display().to_string();
+    let bad = |reason: String| TlsError::ClientCa {
+        where_: where_.to_string(),
+        path: path_text.clone(),
+        reason,
+    };
+    let file = std::fs::File::open(&path).map_err(|source| bad(source.to_string()))?;
+    let chain = read_certs(file).map_err(|source| bad(source.to_string()))?;
+    if chain.is_empty() {
+        return Err(bad("the file contains no certificate".to_string()));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in chain {
+        roots.add(certificate).map_err(|source| {
+            bad(format!(
+                "a certificate cannot be used as a trust anchor: {source}"
+            ))
+        })?;
+    }
+    let builder = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots));
+    let verifier = if tls.require_client_cert {
+        builder.build()
+    } else {
+        builder.allow_unauthenticated().build()
+    }
+    .map_err(|source| bad(format!("the verifier could not be built: {source}")))?;
+    Ok(Some(verifier))
+}
+
+/// Read a presented client certificate's identity: the subject and its common name.
+///
+/// The DER comes from the TLS handshake (`peer_certificates`). A certificate that cannot be parsed
+/// is reported as no identity rather than as a string nobody can trust; the handshake has already
+/// verified the chain, so the only way here is a certificate shape `x509-parser` does not read.
+pub fn parse_client_cert(der: &[u8]) -> Option<volucer_worker::message::ClientCert> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
+    let subject = certificate.subject().to_string();
+    let cn = certificate
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map(str::to_string);
+    Some(volucer_worker::message::ClientCert { subject, cn })
 }
 
 /// Resolve a certificate path against the config file's directory.
@@ -1044,6 +1105,13 @@ pub enum TlsError {
         where_: String,
         #[source]
         source: rustls::Error,
+    },
+
+    #[error("{where_}: cannot use the client CA {path}: {reason}")]
+    ClientCa {
+        where_: String,
+        path: String,
+        reason: String,
     },
 
     #[error(

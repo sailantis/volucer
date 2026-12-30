@@ -663,6 +663,8 @@ fn http2_is_on_by_default_on_an_https_hop_and_can_be_turned_off() {
             ca: None,
             sni: None,
             http2: false,
+            certificate: None,
+            key: None,
         }),
     )
     .expect("an https origin");
@@ -1485,4 +1487,55 @@ fn a_backend_level_reload_beside_a_pair_is_refused_because_it_could_not_apply() 
         .to_string();
     assert!(message.contains("reload"), "{message}");
     assert!(message.contains("per side"), "{message}");
+}
+
+#[test]
+fn an_upstream_client_certificate_is_a_pair() {
+    let valid = upstream_config(
+        "origin = \"https://127.0.0.1:8443\"\n\
+         [backends.node.tls]\n\
+         certificate = \"certs/client.crt\"\n\
+         key = \"certs/client.key\"\n",
+    );
+    let config = Config::from_toml(&valid).expect("parses");
+    config.validate().expect("both halves are valid");
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("the fixture is an upstream backend");
+    };
+    let tls = upstream.tls.as_ref().expect("tls");
+    assert_eq!(
+        tls.certificate.as_deref(),
+        Some(std::path::Path::new("certs/client.crt"))
+    );
+    assert_eq!(
+        tls.key.as_deref(),
+        Some(std::path::Path::new("certs/client.key"))
+    );
+
+    for (body, needle) in [
+        (
+            "certificate = \"certs/client.crt\"\n",
+            "backends.node.tls.key is not",
+        ),
+        (
+            "key = \"certs/client.key\"\n",
+            "backends.node.tls.certificate is not",
+        ),
+        (
+            "certificate = \"\"\nkey = \"certs/client.key\"\n",
+            "backends.node.tls.certificate is empty",
+        ),
+        (
+            "certificate = \"certs/client.crt\"\nkey = \"\"\n",
+            "backends.node.tls.key is empty",
+        ),
+    ] {
+        let text = upstream_config(&format!(
+            "origin = \"https://127.0.0.1:8443\"\n[backends.node.tls]\n{body}"
+        ));
+        let config = Config::from_toml(&text).expect("parses");
+        let err = config.validate().expect_err("a half pair is refused");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{body:?}: {message}");
+    }
 }

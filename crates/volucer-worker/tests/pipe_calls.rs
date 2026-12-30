@@ -111,6 +111,7 @@ fn request() -> RequestHeader {
         headers: vec![("Accept".to_string(), "text/html".to_string())],
         remote_addr: "127.0.0.1".to_string(),
         remote_user: None,
+        client_cert: None,
         body_len: Some(0),
         script_filename: "/srv/app/public/index.php".to_string(),
         https: false,

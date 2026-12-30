@@ -43,6 +43,7 @@ impl Dispatcher {
         headers: &[(String, String)],
         protocol: Option<&str>,
         remote_user: Option<&str>,
+        client_cert: Option<&volucer_worker::message::ClientCert>,
         payload: Option<bytes::Bytes>,
     ) -> std::result::Result<Option<volucer_websocket::Frame>, String> {
         let Some(Backend::Worker { pool, .. }) = self.backends.get(backend) else {
@@ -61,6 +62,7 @@ impl Dispatcher {
             headers,
             protocol,
             remote_user,
+            client_cert,
             payload,
         )
         .await

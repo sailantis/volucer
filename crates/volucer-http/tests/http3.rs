@@ -879,7 +879,16 @@ fn a_quic_config_is_built_tls_13_only() {
     let resolver =
         Arc::new(volucer_http::SniResolver::from_config(&config, cert.dir()).expect("resolver"));
 
-    let built = volucer_http::http3::server_config(resolver).expect("a QUIC config");
+    let built = volucer_http::http3::server_config(
+        resolver,
+        config
+            .server
+            .tls
+            .as_ref()
+            .expect("the fixture configures [server.tls]"),
+        cert.dir(),
+    )
+    .expect("a QUIC config");
     assert_eq!(
         built.alpn_protocols,
         vec![b"h3".to_vec()],
@@ -1463,4 +1472,152 @@ where
         .build()
         .expect("test runtime");
     runtime.block_on(body);
+}
+
+/// A CA and a client certificate it signed, written to `certs/clients.pem`.
+fn client_ca_fixture(
+    cert: &Cert,
+) -> (
+    Vec<quinn::rustls::pki_types::CertificateDer<'static>>,
+    quinn::rustls::pki_types::PrivateKeyDer<'static>,
+) {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let ca_key = rcgen::KeyPair::generate().expect("a CA key");
+    let ca = ca_params.self_signed(&ca_key).expect("a self-signed CA");
+    std::fs::write(cert.dir().join("certs/clients.pem"), ca.pem()).expect("write the CA");
+
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "quic-client");
+    let key = rcgen::KeyPair::generate().expect("a client key");
+    let client = params
+        .signed_by(&key, &ca, &ca_key)
+        .expect("a client certificate signed by the CA");
+    let chain = vec![client.der().clone()];
+    let key_der = quinn::rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der())
+        .expect("a private key");
+    (chain, key_der)
+}
+
+/// The QUIC client configuration, with or without a client certificate.
+fn client_config_with_identity(
+    cert: &Cert,
+    identity: Option<(
+        Vec<quinn::rustls::pki_types::CertificateDer<'static>>,
+        quinn::rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
+) -> quinn::ClientConfig {
+    let mut roots = quinn::rustls::RootCertStore::empty();
+    roots
+        .add(quinn::rustls::pki_types::CertificateDer::from(
+            cert.leaf().to_vec(),
+        ))
+        .expect("trust the fixture certificate");
+    let builder = quinn::rustls::ClientConfig::builder_with_protocol_versions(&[
+        &quinn::rustls::version::TLS13,
+    ])
+    .with_root_certificates(roots);
+    let mut tls = match identity {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .expect("a client auth configuration"),
+        None => builder.with_no_client_auth(),
+    };
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .expect("a TLS 1.3 client config converts");
+    quinn::ClientConfig::new(Arc::new(crypto))
+}
+
+/// **The mTLS rule reaches QUIC too.** An HTTP/3 listener without the client-certificate verifier
+/// would be an endpoint that is authenticated over TCP and anonymous over UDP.
+#[test]
+fn http3_requires_a_trusted_client_certificate_when_mutual_tls_is_required() {
+    with_runtime(async {
+        let cert = Cert::new("h3-mtls", "a.test");
+        let identity = client_ca_fixture(&cert);
+        let text = format!(
+            r#"
+[server]
+http = "127.0.0.1:0"
+document_root = '{}'
+serve_only = "static"
+
+[server.tls]
+certificate = "certs/server.crt"
+key = "certs/server.key"
+client_ca = "certs/clients.pem"
+require_client_cert = true
+
+[server.http3]
+listen = "127.0.0.1:0"
+"#,
+            cert.dir().display()
+        );
+        std::fs::write(cert.dir().join("volucer.toml"), &text).expect("write config");
+        let config = Config::from_toml(&text).expect("config parses");
+        config.validate().expect("config validates");
+        let running = start(&config, &cert);
+        let server = running.local_addr();
+
+        // Without a certificate the QUIC handshake is refused.
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().expect("a loopback address"))
+            .expect("client endpoint");
+        let connecting = endpoint
+            .connect_with(client_config_with_identity(&cert, None), server, "a.test")
+            .expect("connect");
+        // In TLS 1.3 the client can finish its half of the handshake before the server has looked
+        // at the client's (absent) certificate, so the refusal arrives either as a failed handshake
+        // or as the server closing the connection straight afterwards.
+        if let Ok(connection) = connecting.await {
+            let error =
+                tokio::time::timeout(std::time::Duration::from_secs(5), connection.closed())
+                    .await
+                    .expect("the server closes the connection after refusing the handshake");
+            assert!(
+                matches!(error, quinn::ConnectionError::ConnectionClosed(_)),
+                "the refusal must arrive as a connection close from the server: {error:?}"
+            );
+        }
+        endpoint.close(0u32.into(), b"");
+
+        // With the trusted certificate the handshake completes and the request is answered.
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().expect("a loopback address"))
+            .expect("client endpoint");
+        let connection = endpoint
+            .connect_with(
+                client_config_with_identity(&cert, Some(identity)),
+                server,
+                "a.test",
+            )
+            .expect("connect")
+            .await
+            .expect("the handshake with a trusted certificate completes");
+        let (_h3, mut send_request) =
+            h3::client::new(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .expect("h3 client");
+        let mut stream = send_request
+            .send_request(
+                hyper::Request::builder()
+                    .method("GET")
+                    .uri("https://a.test/")
+                    .body(())
+                    .expect("a valid request"),
+            )
+            .await
+            .expect("send the request head");
+        stream.finish().await.expect("finish the request");
+        let response = stream.recv_response().await.expect("a response head");
+        assert_eq!(
+            response.status().as_u16(),
+            404,
+            "the listener answered only after the verified handshake"
+        );
+        connection.close(0u32.into(), b"");
+        endpoint.close(0u32.into(), b"");
+    });
 }

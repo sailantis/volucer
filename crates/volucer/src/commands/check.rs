@@ -355,6 +355,7 @@ pub(crate) fn check(
                 }
             );
             println!("    alpn:             {}", tls.alpn.join(", "));
+            print_client_cert_tls(tls, &config_dir);
             if tls.plain {
                 println!(
                     "    plain:            true (cleartext and TLS share the http port — \
@@ -387,6 +388,7 @@ pub(crate) fn check(
                 }
             );
             println!("    alpn:             {}", tls.alpn.join(", "));
+            print_client_cert_tls(tls, &config_dir);
             if config.server.redirect_to_https {
                 println!("    redirect_to_https: true");
             }
@@ -655,6 +657,20 @@ pub(crate) fn check(
                 println!(
                     "      http/2:            no (ALPN offers `http/1.1` alone, and every \
                      ordinary request to this origin is HTTP/1.1 too)"
+                );
+            }
+            // The certificate this hop presents, only when one is named: an https origin that
+            // requires mutual TLS refuses every connection without it, and the path as written is
+            // the one the client opens.
+            if let Some(certificate) = upstream
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.certificate.as_ref())
+            {
+                println!(
+                    "      client cert:       {} (and its private key, presented to an https \
+                     origin that asks for one)",
+                    certificate.display()
                 );
             }
             // **The blue/green pair, printed whole**, because a `check` that reported only the active
@@ -2422,6 +2438,24 @@ fn print_basic_auth(config: &volucer_core::config::Config, sites: &volucer_core:
         if !table.except.is_empty() {
             println!("      except: {}", table.except.join(", "));
         }
+    }
+}
+
+/// `[server.tls]`'s client-certificate settings, when any are set.
+fn print_client_cert_tls(tls: &volucer_core::config::TlsConfig, config_dir: &std::path::Path) {
+    if let Some(client_ca) = &tls.client_ca {
+        println!(
+            "    client_ca:        {} (presented client certificates are verified against it)",
+            resolve_tls_path(client_ca, config_dir).display()
+        );
+        println!(
+            "    require_client_cert: {}",
+            if tls.require_client_cert {
+                "true (a handshake without a verified certificate fails)"
+            } else {
+                "false (a certificate is verified when offered, not required)"
+            }
+        );
     }
 }
 

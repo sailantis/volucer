@@ -150,7 +150,7 @@ request, and the headers named in `copy_headers` are passed on to the backend.
 | Key | Default | Meaning |
 |---|---|---|
 | `origin` | — | The auth service: `http://host:port`, `https://host:port` or `unix:/path/to.sock`. Required. |
-| `tls` | none | How to verify an `https://` origin: `ca`, `sni` (the same table an upstream backend's `tls` has). |
+| `tls` | none | How to reach an `https://` origin: `ca`, `sni`, and the client-certificate `certificate`/`key` (the same table an upstream backend's `tls` has). |
 | `path` | — | The path the subrequest asks for, e.g. `"/verify"`. Required, starts with `/`. |
 | `paths` | every path | The paths that are checked. Same matching as under [basic authentication](#protecting-some-paths). |
 | `except` | none | Paths inside those that are not checked. Matches strictly, as above. |

@@ -1984,3 +1984,207 @@ async fn challenge_handshake(addr: SocketAddr, server_name: &str) -> Vec<u8> {
         .map(|cert| cert.as_ref().to_vec())
         .expect("the challenge listener presents a certificate")
 }
+
+// ------------------------------------------------------------ mutual TLS
+
+/// A CA and a client certificate it signed, written to `cert`'s directory.
+///
+/// The CA's PEM goes to `certs/<label>-ca.pem` for the server's `client_ca`, and the client's chain
+/// and key are returned for a rustls client to present.
+fn client_ca_fixture(
+    cert: &Cert,
+    label: &str,
+) -> (
+    String,
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("Client CA {label}"));
+    let ca_key = rcgen::KeyPair::generate().expect("a CA key");
+    let ca = ca_params.self_signed(&ca_key).expect("a self-signed CA");
+    let ca_file = format!("{label}-ca.pem");
+    std::fs::write(cert.dir().join("certs").join(&ca_file), ca.pem()).expect("write the CA");
+
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CountryName, "DE");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, "Example");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "alice");
+    let key = rcgen::KeyPair::generate().expect("a client key");
+    let client = params
+        .signed_by(&key, &ca, &ca_key)
+        .expect("a client certificate signed by the CA");
+    let chain = vec![client.der().clone()];
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).expect("a private key");
+    (ca_file, chain, key_der)
+}
+
+/// A FastCGI backend that reports the `SSL_CLIENT_*` variables it was given.
+fn ssl_client_backend() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a backend port");
+    let address = listener.local_addr().expect("address").to_string();
+    std::thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stream);
+                while let Ok(Some(request)) =
+                    volucer_server::frontend::read_request(&mut reader, 1 << 20)
+                {
+                    let param = |name: &str| {
+                        String::from_utf8_lossy(request.param(name).unwrap_or_default())
+                            .into_owned()
+                    };
+                    let answer = format!(
+                        "Status: 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n\
+                         verify={} dn={} cn={}",
+                        param("SSL_CLIENT_VERIFY"),
+                        param("SSL_CLIENT_S_DN"),
+                        param("SSL_CLIENT_S_DN_CN"),
+                    );
+                    // `write_response` frames a CGI answer; the body after the blank line is what
+                    // the listener relays to the HTTP client.
+                    let written = volucer_server::frontend::write_response(
+                        reader.get_mut(),
+                        1,
+                        answer.as_bytes(),
+                        b"",
+                        true,
+                    );
+                    if written.is_err() || !request.keep_conn {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+/// Connect over TLS, optionally presenting a client certificate, and read the response.
+///
+/// Returns `Err` for a failed handshake so the negative cases (no certificate, wrong CA) can be
+/// asserted without panicking.
+async fn fetch_mtls(
+    addr: SocketAddr,
+    server_name: &str,
+    client: Option<(
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
+) -> Result<Vec<u8>, String> {
+    use rustls::pki_types::ServerName;
+
+    let builder = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny));
+    let mut config = match client {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .map_err(|err| err.to_string())?,
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|err| err.to_string())?;
+    let name = ServerName::try_from(server_name.to_string()).expect("server name");
+    let mut tls = connector
+        .connect(name, stream)
+        .await
+        .map_err(|err| err.to_string())?;
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut response = Vec::new();
+    // **The alert for a refused certificate arrives after the client's handshake completes**, in
+    // TLS 1.3, so the read — not the connect — is where the refusal surfaces.
+    tls.read_to_end(&mut response)
+        .await
+        .map_err(|err| err.to_string())?;
+    let _ = tls.shutdown().await;
+    Ok(response)
+}
+
+fn backend_server(backend: &str) -> String {
+    format!(
+        "default_backend = \"echo\"\n\n[backends.echo]\nkind = \"external\"\nsocket = \"{backend}\"\n"
+    )
+}
+
+#[tokio::test]
+async fn mutual_tls_requires_a_trusted_client_certificate_when_required() {
+    let cert = Cert::new("mtls-required", "localhost");
+    let (ca_file, chain, key) = client_ca_fixture(&cert, "trusted");
+    let (_other_ca, other_chain, other_key) = client_ca_fixture(&cert, "other");
+    let backend = ssl_client_backend();
+    let config = write_config_with(
+        &cert,
+        &backend_server(&backend),
+        &format!("client_ca = \"certs/{ca_file}\"\nrequire_client_cert = true\n"),
+    );
+    let addr = start(config, cert.dir()).await;
+
+    assert!(
+        fetch_mtls(addr, "localhost", None).await.is_err(),
+        "an origin that requires a client certificate must refuse a client that presents none"
+    );
+    assert!(
+        fetch_mtls(addr, "localhost", Some((other_chain, other_key)))
+            .await
+            .is_err(),
+        "a certificate signed by a CA the listener does not trust must be refused"
+    );
+
+    let response = fetch_mtls(addr, "localhost", Some((chain, key)))
+        .await
+        .expect("the trusted certificate is accepted");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(text.contains("verify=SUCCESS"), "{text}");
+    assert!(text.contains("CN=alice"), "{text}");
+    assert!(text.contains("cn=alice"), "{text}");
+}
+
+#[tokio::test]
+async fn an_optional_client_certificate_is_verified_when_offered() {
+    let cert = Cert::new("mtls-optional", "localhost");
+    let (ca_file, chain, key) = client_ca_fixture(&cert, "trusted");
+    let backend = ssl_client_backend();
+    let config = write_config_with(
+        &cert,
+        &backend_server(&backend),
+        &format!("client_ca = \"certs/{ca_file}\"\n"),
+    );
+    let addr = start(config, cert.dir()).await;
+
+    let anonymous = fetch_mtls(addr, "localhost", None)
+        .await
+        .expect("a client without a certificate is admitted when none is required");
+    let text = String::from_utf8_lossy(&anonymous);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(
+        text.contains("verify= dn= cn="),
+        "no certificate means no SSL_CLIENT_* identity: {text}"
+    );
+
+    let presented = fetch_mtls(addr, "localhost", Some((chain, key)))
+        .await
+        .expect("a certificate is verified when offered");
+    let text = String::from_utf8_lossy(&presented);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(text.contains("verify=SUCCESS"), "{text}");
+    assert!(text.contains("cn=alice"), "{text}");
+}

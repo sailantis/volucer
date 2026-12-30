@@ -18,6 +18,10 @@ pub enum UpstreamError {
     #[error("{path}: cannot read the CA certificate: {reason}")]
     Ca { path: String, reason: String },
 
+    /// A client certificate or key named for an `https:` origin could not be used.
+    #[error("{path}: cannot use the client certificate: {reason}")]
+    ClientCert { path: String, reason: String },
+
     /// Nothing answered, or the connection failed. This is the 502.
     #[error("the origin is unreachable: {0}")]
     Unreachable(String),

@@ -123,7 +123,7 @@ script path, e.g. `-o server.front_controller=app.php`, works. Use
 `volucer serve --front-controller ''` to serve only real files.
 
 `include` paths are relative to the file that names them. Paths for
-`server.tls.certificate`, `server.tls.key`, `server.acme.cache`, file KV storage, and
+`server.tls.certificate`, `server.tls.key`, `server.tls.client_ca`, `server.acme.cache`, file KV storage, and
 `server.access_log.path` are relative to the main configuration file, even when specified in
 a drop-in. Without a file, these paths are relative to the working directory.
 
@@ -889,14 +889,14 @@ are detected, what it costs, and the opcache caveat.
 | `min_version` | string | `"1.2"` | `"1.2"` or `"1.3"`. A floor, not a cap. |
 | `alpn` | array of strings | `["h2", "http/1.1"]` | The protocols offered. |
 | `plain` | bool | `false` | Also accept cleartext on the TLS port. |
+| `client_ca` | path | absent | PEM file of the CAs a client certificate must chain to. Absent means no certificate is requested. |
+| `require_client_cert` | bool | `false` | Require a verified client certificate (mutual TLS). Refused without `client_ca`. |
 
-Relative certificate and key paths are resolved from the configuration file's directory,
-not the process's working directory. `volucer check` prints the resolved paths.
-
-**There is no key for a client certificate.** The listener never requests one, so mTLS is
-not available here; `client_ca` and `require_client_cert` are refused as unknown fields
-rather than ignored. See [TLS and ACME](05-TLS-AND-ACME.md#a-client-certificate-is-never-requested)
-for what to use instead.
+Relative `certificate`, `key` and `client_ca` paths are resolved from the configuration
+file's directory, not the process's working directory. `volucer check` prints the resolved
+paths and the client-certificate settings. See
+[TLS and ACME](05-TLS-AND-ACME.md#mutual-tls-client-certificates) for the handshake rules and
+what the application receives.
 
 See [TLS and ACME](05-TLS-AND-ACME.md) for deployment examples and details about `plain`.
 
@@ -1739,6 +1739,8 @@ See [Backends](02-BACKENDS.md#request-deadlines).
 | `ca` | path | absent | A CA bundle. Public roots are used when absent. |
 | `sni` | string | absent | The server name to send. |
 | `http2` | boolean | `true` | Whether ALPN may negotiate HTTP/2. `false` offers `http/1.1` alone. |
+| `certificate` | path | absent | PEM client certificate chain presented to an origin that requires one. |
+| `key` | path | absent | PEM private key for `certificate`; the two are a pair. |
 
 `http2 = false` offers only HTTP/1.1 for this TLS connection. WebSocket proxying offers
 HTTP/1.1 and HTTP/2 by default. HTTP/2-only origins are unsupported because RFC 8441 extended

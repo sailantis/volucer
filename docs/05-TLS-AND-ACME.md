@@ -37,38 +37,60 @@ independent of where the process was started. `volucer check` displays the resol
 Keep `http/1.1` in `alpn`. Volucer supports both HTTP/2 and HTTP/1.1, and some clients
 offer only HTTP/1.1.
 
-### A client certificate is never requested
+### Mutual TLS (client certificates)
 
-Volucer's TLS listener asks every client for **nothing** but its offer of protocols. There
-is no `[server.tls].client_ca` and no `require_client_cert`, and `volucer check` refuses
-both by name:
-
-```text
-unknown field `client_ca`, expected one of `certificate`, `key`, `min_version`, `alpn`, `plain`
+```toml
+[server.tls]
+client_ca = "certs/clients.pem"     # the CAs a client certificate must chain to
+require_client_cert = true          # a handshake without a valid one fails
 ```
 
-The verification is therefore one-sided: the client authenticates the server, and the
-server authenticates nobody. A connection with **no certificate at all** is accepted and
-served normally, which is the only behaviour worth stating plainly, because an operator
-who expects a mutual handshake would otherwise read its absence as a misconfiguration on
-the client's side. HTTP/3 is the same: QUIC's mutual TLS is an extension rather than a
-handshake field, and nothing configures one there either.
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `client_ca` | path | absent | PEM file of the CAs a presented client certificate must chain to. Absent means no client certificate is requested. |
+| `require_client_cert` | bool | `false` | `true`: a handshake without a verified client certificate fails. `false`: a certificate is verified when offered, and a client without one is admitted. Refused without `client_ca`. |
 
-Use a different mechanism for service-to-service authentication. In order of cost:
+`client_ca` resolves from the configuration file's directory like `certificate` and `key`.
+Verification is listener-wide, because the certificate is presented during the handshake,
+before any request or SNI-selected site exists, and it covers both the TCP listener and
+HTTP/3 over QUIC. A certificate signed by another CA, or none when one is required, fails
+the handshake.
 
-| Mechanism | Where it is checked | Configurable today |
+Once a certificate verifies, its identity reaches the application:
+
+- **CGI/FastCGI** (`$_SERVER` in PHP, and every CGI backend): `SSL_CLIENT_VERIFY=SUCCESS`,
+  `SSL_CLIENT_S_DN` (the subject DN) and `SSL_CLIENT_S_DN_CN` (the common name, when present)
+  — the names nginx writes.
+- **Workers**: the request head's optional `client_cert: { subject, cn }` field, exposed by
+  the SDKs as `Request::$clientCertSubject` / `$clientCertCn` (PHP),
+  `Request.client_cert_subject` / `client_cert_cn` (Python) and
+  `Request#client_cert_subject` / `client_cert_cn` (Ruby), and the same values on every
+  WebSocket event of the connection. They are read by the unreleased SDK versions after
+  0.7.0 (PHP) and 0.4.0 (Python and Ruby); an older SDK ignores the field.
+
+Behind a web server that speaks FastCGI to Volucer, nginx terminates TLS and Volucer cannot
+verify the chain itself; nginx's `SSL_CLIENT_*` parameters are relayed to the backend and
+populate the worker head's `client_cert` when `SSL_CLIENT_VERIFY` is `SUCCESS`.
+
+Mutual TLS authenticates the connection, not the request: authorization (which paths, which
+users) stays in the application or in an authenticator — see
+[Access Control](16-ACCESS-CONTROL.md). To reach an origin that requires a client
+certificate, give the upstream backend its own certificate (`[backends.<n>.tls] certificate`
+and `key`, see [Backends](02-BACKENDS.md#tls-to-an-upstream-origin)); the same `tls` table
+is available on `[server.forward_auth]`.
+
+For service-to-service authentication between other components, these remain available:
+
+| Mechanism | Where it is checked | Configurable |
 |---|---|---|
 | A shared secret in a header | the application, or `[[server.routes]]` | yes, by the application |
 | A source address | `[server.access]` | yes, as CIDR rules |
+| A client certificate | this listener (`[server.tls].client_ca`) | yes, above |
 | An `upstream` in front of a service that needs mTLS | that proxy terminates it and forwards a verified header | yes, via [`[server.proxy]`](01-CONFIGURATION.md#serverproxy) |
-| A client certificate | this listener | **no** |
 
-The last row is a deliberate omission rather than a missing key: it changes *who can
-connect*, so it arrives as a decision with a deployment asking for it, not as a flag added
-beside `plain`. Note also that `[server.proxy].trusted_headers` is only as good as
-`trusted_subnets` — a forwarded identity header from an untrusted peer is a claim, not a
-fact, so a header-based scheme behind an mTLS proxy must restrict the subnets that proxy
-occupies.
+`[server.proxy].trusted_headers` is only as good as `trusted_subnets` — a forwarded identity
+header from an untrusted peer is a claim, not a fact, so a header-based scheme behind an mTLS
+proxy must restrict the subnets that proxy occupies.
 
 ## Plain HTTP and TLS together
 

@@ -1,6 +1,5 @@
 //! One backend, checked against the kind it declares.
 
-use super::rules::is_dns_name;
 use super::rules::is_header_name;
 use super::upstream::{
     default_upstream_ready_timeout, default_upstream_restart_backoff,
@@ -398,33 +397,8 @@ impl Config {
                 }
 
                 if let Some(tls) = origin.tls() {
-                    if let Some(ca) = &tls.ca {
-                        if ca.as_os_str().is_empty() {
-                            return bad(format!(
-                                "backends.{name}.tls.ca is empty; name the PEM file, or remove \
-                                 the key to use the public roots"
-                            ));
-                        }
-                    }
-                    if let Some(sni) = &tls.sni {
-                        // The verification name is checked at startup, not at connect time: a typo
-                        // in `sni` is a configuration mistake, and a configuration mistake belongs
-                        // where the file is read rather than in a 502 on the first request.
-                        let sni = sni.trim();
-                        if sni.is_empty() {
-                            return bad(format!(
-                                "backends.{name}.tls.sni is empty; name the host the certificate \
-                                 carries, or remove the key to verify against the origin's own host"
-                            ));
-                        }
-                        // `host:port` and a trailing dot are both refused by this, which is right:
-                        // a verification name is a DNS name, and a port is not part of one.
-                        if sni.parse::<std::net::IpAddr>().is_err() && !is_dns_name(sni) {
-                            return bad(format!(
-                                "backends.{name}.tls.sni {sni:?} is not a host name or IP address"
-                            ));
-                        }
-                    }
+                    tls.check(&format!("backends.{name}.tls"))
+                        .map_err(Error::Config)?;
                 }
             }
             BackendConfig::EmbeddedLanguage(e) => {

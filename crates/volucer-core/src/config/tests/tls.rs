@@ -718,3 +718,49 @@ key = "c.key"
 // -----------------------------------------------------------------------
 // The upstream backend's configuration surface.
 // -----------------------------------------------------------------------
+
+#[test]
+fn a_client_ca_is_optional_and_require_client_cert_needs_one() {
+    let config =
+        Config::from_toml(&tls_config("client_ca = \"certs/clients.pem\"")).expect("parses");
+    config.validate().expect("a client CA alone is valid");
+    let tls = config.server.tls.as_ref().expect("tls present");
+    assert_eq!(
+        tls.client_ca,
+        Some(std::path::PathBuf::from("certs/clients.pem"))
+    );
+    assert!(
+        !tls.require_client_cert,
+        "a presented certificate is verified, not required, by default"
+    );
+
+    let config = Config::from_toml(&tls_config(
+        "client_ca = \"certs/clients.pem\"\nrequire_client_cert = true",
+    ))
+    .expect("parses");
+    config
+        .validate()
+        .expect("requiring a verified client certificate is valid");
+    assert!(config.server.tls.as_ref().unwrap().require_client_cert);
+}
+
+#[test]
+fn require_client_cert_without_a_ca_and_an_empty_ca_are_refused() {
+    let config = Config::from_toml(&tls_config("require_client_cert = true")).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("there is nothing to verify a certificate against");
+    let message = err.to_string();
+    assert!(
+        message.contains("server.tls.client_ca") && message.contains("require_client_cert"),
+        "{message}"
+    );
+
+    let config = Config::from_toml(&tls_config("client_ca = \"\"")).expect("parses");
+    let err = config.validate().expect_err("an empty path names no file");
+    let message = err.to_string();
+    assert!(
+        message.contains("server.tls.client_ca") && message.contains("empty"),
+        "{message}"
+    );
+}

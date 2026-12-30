@@ -291,6 +291,10 @@ where
     /// The authenticated user, or absent. See [`crate::message::RequestHeader::remote_user`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_user: Option<&'a str>,
+    /// The verified client certificate, or absent. See
+    /// [`crate::message::RequestHeader::client_cert`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<&'a crate::message::ClientCert>,
     /// The body's declared length, or `None` when it is unknown because it is being streamed.
     ///
     /// Serialized with `skip_serializing_if`, so an unknown length is an **absent** key rather
@@ -2198,6 +2202,10 @@ mod tests {
             ],
             remote_addr: "10.0.0.7".to_string(),
             remote_user: Some("alice".to_string()),
+            client_cert: Some(crate::message::ClientCert {
+                subject: "CN=alice, O=Example".to_string(),
+                cn: Some("alice".to_string()),
+            }),
             body_len: Some(0),
             script_filename: "/srv/app/public/index.php".to_string(),
             https: true,
@@ -2240,6 +2248,11 @@ mod tests {
         assert!(
             !encoded.contains("remote_user"),
             "an unauthenticated request gained a remote_user key: {encoded}"
+        );
+        // And the same for a client certificate: no handshake presented one.
+        assert!(
+            !encoded.contains("client_cert"),
+            "an unauthenticated connection gained a client_cert key: {encoded}"
         );
         // And the owned encoding agrees with the borrowed one that has no length to declare, so
         // `draft` cannot drift from the type it mirrors.

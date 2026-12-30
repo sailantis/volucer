@@ -46,7 +46,7 @@ use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
 use hyper::Response;
 use std::future::Future;
-use volucer_core::config::Http3Config;
+use volucer_core::config::{Http3Config, TlsConfig};
 use volucer_server::Dispatcher;
 
 use crate::error::{HttpError, Result};
@@ -85,6 +85,8 @@ const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// the reload path all reach this listener unchanged.
 pub fn server_config(
     resolver: Arc<crate::tls::SniResolver>,
+    tls: &TlsConfig,
+    config_dir: &std::path::Path,
 ) -> Result<Arc<quinn::rustls::ServerConfig>> {
     // `builder_with_protocol_versions` panics without an installed provider. A missing one is a
     // programming error rather than a configuration one, and defaulting here would silently pick a
@@ -98,14 +100,22 @@ pub fn server_config(
         });
     }
 
-    let mut server = quinn::rustls::ServerConfig::builder_with_protocol_versions(&[
+    // The same client-certificate verifier the TCP listener uses: an mTLS mode on one front end
+    // and not the other would be a deployment that is authenticated over TCP and anonymous over
+    // QUIC.
+    let builder = quinn::rustls::ServerConfig::builder_with_protocol_versions(&[
         &quinn::rustls::version::TLS13,
-    ])
-    // The same deliberate omission as the TCP listener, and the same documentation: nothing
-    // configures a client certificate, so an mTLS mode added to one front end without the other
-    // would be a deployment that is authenticated over TCP and anonymous over QUIC.
-    .with_no_client_auth()
-    .with_cert_resolver(resolver);
+    ]);
+    let builder =
+        match crate::tls::client_cert_verifier(tls, config_dir, "server.tls").map_err(|source| {
+            HttpError::Tls {
+                reason: source.to_string(),
+            }
+        })? {
+            Some(verifier) => builder.with_client_cert_verifier(verifier),
+            None => builder.with_no_client_auth(),
+        };
+    let mut server = builder.with_cert_resolver(resolver);
 
     server.alpn_protocols = vec![ALPN_H3.to_vec()];
     // 0-RTT is deliberately **off**. `quinn` supports it, but replay becomes a property of the
@@ -236,7 +246,21 @@ impl Http3Listener {
                     .to_string(),
             });
         };
+        let Some(tls_settings) = settings.tls else {
+            return Err(HttpError::Tls {
+                reason: "[server.http3] needs [server.tls]: QUIC is TLS 1.3 with no cleartext \
+                         mode, so the listener has no certificate to present"
+                    .to_string(),
+            });
+        };
         let Some(resolver) = handles.tls.clone() else {
+            return Err(HttpError::Tls {
+                reason: "[server.http3] needs [server.tls]: QUIC is TLS 1.3 with no cleartext \
+                         mode, so the listener has no certificate to present"
+                    .to_string(),
+            });
+        };
+        let Some(server_tls) = tls_settings.config.server.tls.as_ref() else {
             return Err(HttpError::Tls {
                 reason: "[server.http3] needs [server.tls]: QUIC is TLS 1.3 with no cleartext \
                          mode, so the listener has no certificate to present"
@@ -248,7 +272,8 @@ impl Http3Listener {
         // fail for the reason the trap describes — which is exactly why it is asserted: it is what
         // turns "somebody edited the version list" into a startup refusal rather than a panic
         // inside `quinn` on the first handshake.
-        let rustls_config = server_config(Arc::clone(&resolver))?;
+        let rustls_config =
+            server_config(Arc::clone(&resolver), server_tls, tls_settings.config_dir)?;
         assert_tls13_usable(&rustls_config)?;
 
         let transport = Arc::new(transport_config(&http3)?);
@@ -600,6 +625,21 @@ async fn serve_connection(
         .h3_connections
         .fetch_add(1, Ordering::Relaxed);
 
+    // The certificate the QUIC handshake verified (mTLS), read before the connection moves into
+    // `h3`: the peer's identity belongs to the connection, every request stream shares it.
+    let client_cert = connection
+        .peer_identity()
+        .and_then(|identity| {
+            identity
+                .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                .ok()
+        })
+        .and_then(|certificates| {
+            certificates
+                .first()
+                .and_then(|der| crate::tls::parse_client_cert(der.as_ref()))
+        });
+
     let mut h3_connection = match h3
         .build::<_, Bytes>(h3_quinn::Connection::new(connection))
         .await
@@ -620,8 +660,17 @@ async fn serve_connection(
             accepted = h3_connection.accept() => match accepted {
                 Ok(Some(resolver)) => {
                     let front_end = Arc::clone(&front_end);
+                    let client_cert = client_cert.clone();
                     requests.spawn(async move {
-                        serve_request(resolver, front_end, max_body_bytes, remote, local).await;
+                        serve_request(
+                            resolver,
+                            front_end,
+                            max_body_bytes,
+                            remote,
+                            local,
+                            client_cert,
+                        )
+                        .await;
                     });
                 }
                 // No more streams will be opened: the connection is closing.
@@ -650,6 +699,7 @@ async fn serve_request(
     max_body_bytes: usize,
     peer: SocketAddr,
     local: Option<std::net::IpAddr>,
+    client_cert: Option<volucer_worker::message::ClientCert>,
 ) {
     let (request, mut stream) = match resolver.resolve_request().await {
         Ok(pair) => pair,
@@ -721,7 +771,14 @@ async fn serve_request(
         }
     };
 
-    let response = handle_http3(request.map(|()| body), Arc::clone(&front_end), peer, local).await;
+    let response = handle_http3(
+        request.map(|()| body),
+        Arc::clone(&front_end),
+        peer,
+        local,
+        client_cert,
+    )
+    .await;
 
     // **A granted switch takes the stream instead of a response.** RFC 8441 over HTTP/3 is a
     // `CONNECT` whose request stream *is* the tunnel, so `h3` has already given this function the

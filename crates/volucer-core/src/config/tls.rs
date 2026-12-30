@@ -67,6 +67,22 @@ pub struct TlsConfig {
     /// fallback to cleartext on a handshake error.
     #[serde(default)]
     pub plain: bool,
+
+    /// PEM file of the CAs a presented client certificate must chain to (mutual TLS).
+    ///
+    /// Absent means the listener does not ask for a client certificate, which is the default.
+    /// Verification is listener-wide, because the certificate is presented during the handshake,
+    /// before any request (or SNI-selected site) exists.
+    #[serde(default)]
+    pub client_ca: Option<PathBuf>,
+
+    /// Whether a client certificate is required rather than merely verified when offered.
+    ///
+    /// Refused without `client_ca`: with nothing to verify against, the key names no policy.
+    /// `false` (the default) means a client without a certificate is admitted and one that
+    /// presents a certificate must still chain to `client_ca`.
+    #[serde(default)]
+    pub require_client_cert: bool,
 }
 
 /// The `[sites.<name>.tls]` override.

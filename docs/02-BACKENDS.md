@@ -1394,6 +1394,20 @@ tls = { ca = "/etc/ssl/internal-ca.pem" }   # absent = the public roots
 `tls.sni` overrides the server name sent in the TLS handshake and defaults to the
 origin's host.
 
+An origin that requires a client certificate is given one with `tls.certificate` and
+`tls.key`:
+
+```toml
+[backends.node]
+kind = "upstream"
+origin = "https://127.0.0.1:3000"
+tls = { ca = "/etc/ssl/internal-ca.pem", certificate = "/etc/ssl/client.crt", key = "/etc/ssl/client.key" }
+```
+
+The two are a pair: one without the other, an empty path, or a key that does not match the
+certificate is refused by `volucer check` or at startup. The same `tls` keys work on
+`[server.forward_auth]`.
+
 Disabling certificate verification would encrypt traffic without verifying the server's
 identity. If an internal deployment intentionally does not use TLS verification, use an
 `http://` origin over a trusted local connection rather than an apparently secure but

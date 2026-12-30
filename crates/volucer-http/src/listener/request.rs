@@ -22,11 +22,17 @@ use super::*;
 /// switch as a future that resolves, and `h3` models it as a stream that already exists.
 #[cfg(feature = "http3")]
 pub(crate) async fn handle_http3(
-    request: Request<Payload>,
+    mut request: Request<Payload>,
     front_end: Arc<FrontEnd>,
     peer: SocketAddr,
     local: Option<std::net::IpAddr>,
+    client_cert: Option<volucer_worker::message::ClientCert>,
 ) -> Response<ResponseBody> {
+    // The certificate the QUIC handshake verified, carried the same way the TCP listener carries
+    // it: a request extension the CGI environment and the worker head read.
+    if let Some(cert) = client_cert {
+        request.extensions_mut().insert(cert);
+    }
     let resolved = front_end
         .client_ip
         .resolve(peer.ip(), &HttpHeaders(request.headers()));

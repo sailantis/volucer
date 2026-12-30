@@ -319,6 +319,8 @@ async fn an_https_origin_signed_by_the_named_ca_is_reached() {
             ca: Some(chain.root_path.clone()),
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }),
     );
     let client: UpstreamClient<Empty<Bytes>> =
@@ -347,6 +349,8 @@ async fn an_https_origin_signed_by_a_different_root_is_refused() {
             ca: Some(chain.other_root_path.clone()),
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }),
     );
     let client: UpstreamClient<Empty<Bytes>> =
@@ -382,6 +386,8 @@ async fn an_https_origin_with_no_ca_named_is_checked_against_the_public_roots() 
             ca: None,
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }),
     );
     let client: UpstreamClient<Empty<Bytes>> =
@@ -405,6 +411,8 @@ async fn a_ca_file_that_cannot_be_read_is_a_startup_error() {
             ca: Some(PathBuf::from("no/such/ca.pem")),
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }),
         h2c: false,
         preserve_host: false,
@@ -434,6 +442,8 @@ async fn a_ca_file_with_no_certificate_in_it_is_a_startup_error() {
             ca: Some(empty.clone()),
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }),
         h2c: false,
         preserve_host: false,
@@ -494,6 +504,8 @@ fn origin_offering(fixture: &Fixture, chain: &Chain, alpn: &[&[u8]]) -> Origin {
             ca: Some(chain.root_path.clone()),
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }),
     )
     .expect("a usable origin");
@@ -621,6 +633,8 @@ async fn http2_false_removes_h2_from_the_handshake() {
             ca: Some(chain.root_path.clone()),
             sni: None,
             http2: false,
+            certificate: None,
+            key: None,
         }),
     )
     .expect("a usable origin");
@@ -637,5 +651,143 @@ async fn http2_false_removes_h2_from_the_handshake() {
         agreed.first().map(|protocol| protocol.as_deref()),
         Some(Some(b"http/1.1".as_ref())),
         "`http2 = false` must not offer `h2`; the origin agreed {agreed:?}"
+    );
+}
+
+/// A CA and a client certificate it signed, written to `dir` for the client table.
+fn client_identity(
+    dir: &std::path::Path,
+    label: &str,
+) -> (PathBuf, PathBuf, CertificateDer<'static>) {
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let ca_key = rcgen::KeyPair::generate().expect("a CA key");
+    let ca = ca_params.self_signed(&ca_key).expect("a self-signed CA");
+
+    let mut client_params = rcgen::CertificateParams::default();
+    client_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("client-{label}"));
+    let client_key = rcgen::KeyPair::generate().expect("a client key");
+    let client = client_params
+        .signed_by(&client_key, &ca, &ca_key)
+        .expect("a client certificate signed by the CA");
+
+    let cert_path = dir.join(format!("client-{label}.crt"));
+    let key_path = dir.join(format!("client-{label}.key"));
+    std::fs::write(&cert_path, client.pem()).expect("write the client certificate");
+    std::fs::write(&key_path, client_key.serialize_pem()).expect("write the client key");
+    (cert_path, key_path, ca.der().clone())
+}
+
+/// An `http/1.1` origin that requires a verified client certificate.
+fn origin_requiring_client_cert(chain: &Chain, client_ca: CertificateDer<'static>) -> SocketAddr {
+    install_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(client_ca).expect("a client CA");
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .expect("a verifier that requires a client certificate");
+    let mut config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain.chain.clone(), chain.key.clone_key())
+        .expect("a server configuration");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = std_listener.local_addr().expect("an address");
+    std_listener
+        .set_nonblocking(true)
+        .expect("a non-blocking listener");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(std_listener).expect("the listener");
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buffer = [0u8; 4096];
+                    let _ = tls.read(&mut buffer).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+    });
+    address
+}
+
+#[tokio::test]
+async fn an_origin_that_requires_a_client_certificate_accepts_only_one_it_trusts() {
+    let chain = chain("mtls");
+    let dir = chain
+        .root_path
+        .parent()
+        .expect("the fixture directory")
+        .to_path_buf();
+    let (cert_path, key_path, ca_der) = client_identity(&dir, "trusted");
+    let address = origin_requiring_client_cert(&chain, ca_der);
+
+    let mut tls = UpstreamTls {
+        ca: Some(chain.root_path.clone()),
+        sni: None,
+        http2: false,
+        certificate: Some(cert_path),
+        key: Some(key_path.clone()),
+    };
+    let build = |tls: UpstreamTls| -> Result<UpstreamClient<Empty<Bytes>>, volucer_upstream::UpstreamError> {
+        let origin = https_origin(address, Some(tls));
+        UpstreamClient::new(origin, Some(Duration::from_secs(30)))
+    };
+
+    let client = build(tls.clone()).expect("a client");
+    let answer = client
+        .request(request())
+        .await
+        .expect("the origin accepts the trusted certificate");
+    assert_eq!(answer.status, hyper::StatusCode::OK);
+
+    // Without a certificate the origin refuses the handshake.
+    tls.certificate = None;
+    tls.key = None;
+    let client = build(tls.clone()).expect("a client");
+    let err = client
+        .request(request())
+        .await
+        .expect_err("an origin requiring a client certificate refuses an anonymous client");
+    assert!(err.is_unreachable(), "{err}");
+
+    // A certificate signed by a CA the origin does not trust is refused too.
+    let (untrusted_cert, untrusted_key, _) = client_identity(&dir, "untrusted");
+    tls.certificate = Some(untrusted_cert);
+    tls.key = Some(untrusted_key);
+    let client = build(tls.clone()).expect("a client");
+    let err = client
+        .request(request())
+        .await
+        .expect_err("an untrusted client certificate is refused");
+    assert!(err.is_unreachable(), "{err}");
+
+    // A certificate path that cannot be read is a startup error naming the file.
+    tls.certificate = Some(dir.join("absent.pem"));
+    tls.key = Some(key_path);
+    let err = build(tls).expect_err("a missing client certificate is refused at startup");
+    let message = err.to_string();
+    assert!(
+        message.contains("client certificate") && message.contains("absent.pem"),
+        "{message}"
     );
 }

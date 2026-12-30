@@ -65,6 +65,8 @@ fn a_ca_that_cannot_be_read_fails_at_startup_not_on_the_first_request() {
                     )),
                     sni: None,
                     http2: true,
+                    certificate: None,
+                    key: None,
                 });
                 upstream
             })),

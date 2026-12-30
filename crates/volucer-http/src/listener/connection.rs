@@ -105,7 +105,7 @@ pub(super) async fn serve_accepted(
 ) {
     let peer = stream.peer();
     let Some(acceptor) = tls else {
-        if let Err(err) = serve_connection(stream, front_end, peer, local, true, stop).await {
+        if let Err(err) = serve_connection(stream, front_end, peer, local, true, None, stop).await {
             tracing::debug!(peer = ?peer, %err, "http connection ended");
         }
         return;
@@ -116,7 +116,7 @@ pub(super) async fn serve_accepted(
             .stats
             .plaintext_on_tls_port
             .fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = serve_connection(stream, front_end, peer, local, true, stop).await {
+        if let Err(err) = serve_connection(stream, front_end, peer, local, true, None, stop).await {
             tracing::debug!(peer = ?peer, %err, "http connection ended");
         }
         return;
@@ -136,9 +136,18 @@ pub(super) async fn serve_accepted(
     match acceptor.accept(stream).await {
         Ok(tls_stream) => {
             front_end.stats.handshakes.fetch_add(1, Ordering::Relaxed);
+            // The certificate the handshake verified, if the listener asked for one. Read from
+            // rustls' session before the stream is handed on, so every request on this connection
+            // carries the same identity.
+            let client_cert = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .and_then(|der| crate::tls::parse_client_cert(der.as_ref()));
             // `false`: this connection is already encrypted, so a redirect would loop it.
             if let Err(err) =
-                serve_connection(tls_stream, front_end, peer, local, false, stop).await
+                serve_connection(tls_stream, front_end, peer, local, false, client_cert, stop).await
             {
                 tracing::debug!(peer = ?peer, %err, "https connection ended");
             }
@@ -214,9 +223,18 @@ async fn serve_tls_with_relay(
     match handshake.into_stream(Arc::clone(acceptor.config())).await {
         Ok(tls_stream) => {
             front_end.stats.handshakes.fetch_add(1, Ordering::Relaxed);
+            // The certificate the handshake verified, if the listener asked for one. Read from
+            // rustls' session before the stream is handed on, so every request on this connection
+            // carries the same identity.
+            let client_cert = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certificates| certificates.first())
+                .and_then(|der| crate::tls::parse_client_cert(der.as_ref()));
             // `false`: this connection is already encrypted, so a redirect would loop it.
             if let Err(err) =
-                serve_connection(tls_stream, front_end, peer, local, false, stop).await
+                serve_connection(tls_stream, front_end, peer, local, false, client_cert, stop).await
             {
                 tracing::debug!(peer = ?peer, %err, "https connection ended");
             }
@@ -655,6 +673,9 @@ async fn serve_connection<S>(
     peer: Option<SocketAddr>,
     local: Option<std::net::IpAddr>,
     cleartext: bool,
+    // The client certificate the TLS handshake verified, when the listener asked for one. Every
+    // request on the connection carries it as an extension; `None` on a plaintext connection.
+    client_cert: Option<volucer_worker::message::ClientCert>,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<()>
 where
@@ -683,15 +704,21 @@ where
     // A handle of its own: `front_end` is moved into the service closure below, and the splice needs
     // the stats, the shutdown token and the registry after the connection future has finished.
     let front_end_for_splice = Arc::clone(&front_end);
-    let service = service_fn(move |request: Request<Incoming>| {
+    let service = service_fn(move |mut request: Request<Incoming>| {
         let front_end = Arc::clone(&front_end);
         // Cloned per request because the closure is `Fn`: it runs once per request on a keep-alive
         // connection, so a captured `Arc` moved out on the first call would not compile — and the
         // clone is a refcount bump.
         let switched = Arc::clone(&switched_for_service);
+        let client_cert = client_cert.clone();
         // Infallible because a failure is turned into an error page, not
         // propagated: a 502 the client can read beats a dropped connection.
         async move {
+            // The handshake's client certificate, when there was one, travels as a request
+            // extension from here to the CGI environment and the worker head.
+            if let Some(cert) = client_cert {
+                request.extensions_mut().insert(cert);
+            }
             // **Resolved here, once, from the request's own headers.** Two readers depend on the
             // answer — `REMOTE_ADDR` for the backend and the access log's `peer` — and resolving them
             // separately is how the two come to disagree, which is a log that contradicts what the

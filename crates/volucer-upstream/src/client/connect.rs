@@ -35,8 +35,8 @@ use std::time::Duration;
 use hyper::Uri;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::pem::{self, PemObject, SectionKind};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -145,9 +145,39 @@ fn client_config(origin: &Origin, tls: &UpstreamTls, offer_h2: bool) -> Result<A
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
 
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let builder = ClientConfig::builder().with_root_certificates(roots);
+    // A client certificate is presented only when the table names one. `with_client_auth_cert`
+    // refuses a key that does not match the chain, which is a configuration mistake and belongs
+    // here, at client construction, rather than as a handshake failure on the first request.
+    let mut config = match (&tls.certificate, &tls.key) {
+        (Some(certificate), Some(key)) => {
+            let chain = read_client_chain(certificate)?;
+            let key = read_client_key(key)?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|source| UpstreamError::ClientCert {
+                    path: certificate.display().to_string(),
+                    reason: format!("the certificate and key were refused: {source}"),
+                })?
+        }
+        // Half a pair names no policy: refusing it here as well as in `validate` means a
+        // configuration built without validation cannot silently present no certificate.
+        (Some(certificate), None) => {
+            return Err(UpstreamError::ClientCert {
+                path: certificate.display().to_string(),
+                reason: "certificate is set but key is not; name both, or leave both out"
+                    .to_string(),
+            })
+        }
+        (None, Some(key)) => {
+            return Err(UpstreamError::ClientCert {
+                path: key.display().to_string(),
+                reason: "key is set but certificate is not; name both, or leave both out"
+                    .to_string(),
+            })
+        }
+        (None, None) => builder.with_no_client_auth(),
+    };
     // `h2` first: an origin that can multiplex should, and one that cannot picks `http/1.1`. Both
     // are offered, because offering only `h2` makes an HTTP/1.1-only origin fail the handshake
     // instead of downgrading.
@@ -181,6 +211,57 @@ fn client_config(origin: &Origin, tls: &UpstreamTls, offer_h2: bool) -> Result<A
         reason: format!("the origin's host is not a name a certificate can carry: {source}"),
     })?;
     Ok(Arc::new(config))
+}
+
+/// Read the client certificate chain `[backends.<n>.tls].certificate` names, leaf first.
+fn read_client_chain(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
+    let named = |reason: String| UpstreamError::ClientCert {
+        path: path.display().to_string(),
+        reason,
+    };
+    let file = std::fs::File::open(path).map_err(|source| named(source.to_string()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut chain = Vec::new();
+    for certificate in CertificateDer::pem_reader_iter(&mut reader) {
+        let certificate = certificate.map_err(|source| named(source.to_string()))?;
+        chain.push(certificate);
+    }
+    if chain.is_empty() {
+        return Err(named("the file contains no certificate".to_string()));
+    }
+    Ok(chain)
+}
+
+/// Read the client private key `[backends.<n>.tls].key` names, accepting PKCS#8, PKCS#1 and SEC1.
+fn read_client_key(path: &std::path::Path) -> Result<PrivateKeyDer<'static>> {
+    let named = |reason: String| UpstreamError::ClientCert {
+        path: path.display().to_string(),
+        reason,
+    };
+    let file = std::fs::File::open(path).map_err(|source| named(source.to_string()))?;
+    let mut reader = std::io::BufReader::new(file);
+    loop {
+        let Some((kind, der)) = pem::from_buf(&mut reader)
+            .map_err(|source| named(format!("the PEM is malformed: {source}")))?
+        else {
+            return Err(named("the file contains no private key".to_string()));
+        };
+        let key = match kind {
+            SectionKind::PrivateKey => {
+                PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(der))
+            }
+            SectionKind::RsaPrivateKey => {
+                PrivateKeyDer::Pkcs1(rustls::pki_types::PrivatePkcs1KeyDer::from(der))
+            }
+            SectionKind::EcPrivateKey => {
+                PrivateKeyDer::Sec1(rustls::pki_types::PrivateSec1KeyDer::from(der))
+            }
+            // A certificate or public key in the same bundle: skip it and keep looking, so a
+            // combined PEM can be pointed at for both keys.
+            _ => continue,
+        };
+        return Ok(key);
+    }
 }
 
 /// Install rustls' default crypto provider, once.

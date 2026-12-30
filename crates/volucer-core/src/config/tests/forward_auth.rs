@@ -119,3 +119,24 @@ http = "127.0.0.1:8080"
         assert!(message.contains(needle), "{keys:?}: {message}");
     }
 }
+
+#[test]
+fn a_forward_auth_tls_table_is_checked_like_an_upstreams() {
+    for (tls, needle) in [
+        (
+            "tls = { certificate = \"certs/client.crt\" }",
+            ".tls.key is not",
+        ),
+        ("tls = { ca = \"\" }", ".tls.ca is empty"),
+    ] {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\n\n\
+             [server.forward_auth]\norigin = \"https://127.0.0.1:9000\"\npath = \"/verify\"\n{tls}\n"
+        );
+        let err = parse(&text)
+            .validate()
+            .expect_err("a bad forward_auth tls table must be refused");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{tls:?}: {message}");
+    }
+}

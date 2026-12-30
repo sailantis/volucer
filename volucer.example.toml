@@ -281,12 +281,13 @@ fastcgi = "127.0.0.1:9080"
 # alpn = ["h2", "http/1.1"]           # h2 preferred; do NOT drop http/1.1
 # plain = false                       # accept cleartext on the TLS port too
 #
-# **There is no client-certificate key, and adding one is refused by name.** The
-# listener never sends a CertificateRequest, so a client presenting no certificate
-# connects normally -- mTLS is not available here. `client_ca` and `require_client_cert`
-# are unknown fields, not ignored ones. For service-to-service authentication use a
-# header behind a proxy ([server.proxy] with a narrow trusted_subnets), a CIDR rule in
-# [server.access], or terminate mTLS in an upstream. See docs/05-TLS-AND-ACME.md.
+# Mutual TLS: verify a client certificate against the CAs in `client_ca`, and with
+# `require_client_cert = true` refuse a handshake that presents none. Verification is
+# listener-wide and covers HTTP/3 too. A verified certificate reaches applications as
+# SSL_CLIENT_VERIFY / SSL_CLIENT_S_DN / SSL_CLIENT_S_DN_CN (CGI) and the worker head's
+# `client_cert` field. See docs/05-TLS-AND-ACME.md.
+# client_ca = "certs/clients.pem"
+# require_client_cert = false
 #
 # HTTP/3 over QUIC, on its own UDP socket. Presence of the table is what turns
 # it on, following [server.tls] and [server.acme]. It needs [server.tls]: QUIC

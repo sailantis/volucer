@@ -50,6 +50,7 @@ pub(crate) async fn dispatch(
     headers: &[(String, String)],
     protocol: Option<&str>,
     remote_user: Option<&str>,
+    client_cert: Option<&volucer_worker::message::ClientCert>,
     payload: Option<Bytes>,
 ) -> std::result::Result<Option<volucer_websocket::Frame>, String> {
     // `build_request` stamps the event onto the request itself, which is what the pool's translation
@@ -58,7 +59,15 @@ pub(crate) async fn dispatch(
     // makes this request *be* an event rather than an HTTP request describing one. Getting only the
     // variable right is the bug a test found: every event arrived as an ordinary `GET`.
     let mut request = build_request(
-        site, connection, kind, binary, uri, headers, protocol, payload,
+        site,
+        connection,
+        kind,
+        binary,
+        uri,
+        headers,
+        protocol,
+        client_cert,
+        payload,
     );
     // Who the handshake authenticated, on every event: the handler has no other way to learn it
     // short of decoding the password again.
@@ -139,6 +148,7 @@ fn build_request(
     uri: &str,
     headers: &[(String, String)],
     protocol: Option<&str>,
+    client_cert: Option<&volucer_worker::message::ClientCert>,
     payload: Option<Bytes>,
 ) -> Request {
     let mut params: Params = Vec::with_capacity(12 + headers.len());
@@ -171,6 +181,19 @@ fn build_request(
     ));
     if let Some(protocol) = protocol {
         params.push((b"WEBSOCKET_PROTOCOL".to_vec(), protocol.as_bytes().to_vec()));
+    }
+    // The certificate the handshake verified travels with every event of the connection, the same
+    // two CGI variables a request would carry, so a handler can authorize a message the way it
+    // authorized the `Open`.
+    if let Some(cert) = client_cert {
+        params.push((b"SSL_CLIENT_VERIFY".to_vec(), b"SUCCESS".to_vec()));
+        params.push((
+            b"SSL_CLIENT_S_DN".to_vec(),
+            cert.subject.as_bytes().to_vec(),
+        ));
+        if let Some(cn) = &cert.cn {
+            params.push((b"SSL_CLIENT_S_DN_CN".to_vec(), cn.as_bytes().to_vec()));
+        }
     }
     for (name, value) in headers {
         // `HTTP_` and upper case with underscores, because that is the CGI spelling and the one the
@@ -242,6 +265,7 @@ pub(crate) fn request_header(
         ],
         remote_addr: String::new(),
         remote_user: None,
+        client_cert: None,
         body_len: None,
         script_filename: uri.to_string(),
         https: false,
@@ -275,6 +299,7 @@ mod tests {
             "/ws?token=x",
             &[("Authorization".to_string(), "Bearer t".to_string())],
             Some("chat.v1"),
+            None,
             Some(Bytes::from_static(payload)),
         )
     }
@@ -299,7 +324,7 @@ mod tests {
             (WsKind::Message, volucer_fcgi::WebSocketEvent::MESSAGE),
             (WsKind::Close, volucer_fcgi::WebSocketEvent::CLOSE),
         ] {
-            let request = build_request("example.com", 7, kind, true, "/ws", &[], None, None);
+            let request = build_request("example.com", 7, kind, true, "/ws", &[], None, None, None);
             let event = request
                 .websocket()
                 .expect("every event must mark the request, or an SDK has nothing to dispatch on");
@@ -375,7 +400,8 @@ mod tests {
             (WsKind::Message, "message"),
             (WsKind::Close, "close"),
         ] {
-            let request = build_request("example.com", 1, kind, false, "/ws", &[], None, None);
+            let request =
+                build_request("example.com", 1, kind, false, "/ws", &[], None, None, None);
             assert_eq!(
                 param(&request, "WEBSOCKET_EVENT"),
                 Some(expected.as_bytes())
@@ -442,6 +468,7 @@ mod tests {
             false,
             "/ws",
             &[],
+            None,
             None,
             None,
         );

@@ -130,6 +130,21 @@ pub struct HelloAck {
     pub websocket: bool,
 }
 
+/// The client certificate a TLS listener verified (mutual TLS).
+///
+/// Carried in the request head's `client_cert` only when the connection presented a certificate
+/// that verified against `[server.tls].client_ca`; absent otherwise. The same two values are the
+/// CGI variables `SSL_CLIENT_S_DN` and `SSL_CLIENT_S_DN_CN`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCert {
+    /// The subject distinguished name, as `SSL_CLIENT_S_DN` carries it.
+    #[serde(default)]
+    pub subject: String,
+    /// The subject's common name, when the certificate has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cn: Option<String>,
+}
+
 /// What the server tells a worker when asking it to serve a request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestHeader {
@@ -150,6 +165,14 @@ pub struct RequestHeader {
     /// before this field existed, and an SDK that predates it ignores the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_user: Option<String>,
+    /// The client certificate the TLS listener verified, for mutual TLS.
+    ///
+    /// **Absent when no certificate was presented**, so an unauthenticated connection's head is
+    /// byte-for-byte what it was before this field existed. Only a listener that configured
+    /// `[server.tls].client_ca` ever sets it; behind a proxy that terminates TLS itself it is
+    /// populated only when the proxy forwards the `SSL_CLIENT_*` variables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<ClientCert>,
     /// How many body bytes follow in `Body` frames.
     ///
     /// **Absent when the length is not known**, which is what request-body streaming means: the
@@ -276,6 +299,7 @@ impl RequestHeader {
             )),
             remote_addr: &self.remote_addr,
             remote_user: self.remote_user.as_deref(),
+            client_cert: self.client_cert.as_ref(),
             body_len,
             script_filename: &self.script_filename,
             https: self.https,
@@ -910,6 +934,7 @@ mod tests {
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             remote_addr: "127.0.0.1".to_string(),
             remote_user: None,
+            client_cert: None,
             body_len: Some(17),
             script_filename: "/srv/app/public/index.php".to_string(),
             https: true,

@@ -432,6 +432,22 @@ fn build_cgi(
         params.push((b"AUTH_TYPE".to_vec(), remote.auth_type.as_bytes().to_vec()));
         params.push((b"REMOTE_USER".to_vec(), remote.user.as_bytes().to_vec()));
     }
+    // The client certificate the TLS handshake verified, under the variables nginx writes so an
+    // application written for nginx reads the same names. A client cannot write these: its headers
+    // arrive as `HTTP_*`.
+    if let Some(cert) = parts
+        .extensions
+        .get::<volucer_worker::message::ClientCert>()
+    {
+        params.push((b"SSL_CLIENT_VERIFY".to_vec(), b"SUCCESS".to_vec()));
+        params.push((
+            b"SSL_CLIENT_S_DN".to_vec(),
+            cert.subject.as_bytes().to_vec(),
+        ));
+        if let Some(cn) = &cert.cn {
+            params.push((b"SSL_CLIENT_S_DN_CN".to_vec(), cn.as_bytes().to_vec()));
+        }
+    }
 
     Ok(volucer_fcgi::Request {
         params,

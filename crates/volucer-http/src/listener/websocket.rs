@@ -78,6 +78,8 @@ pub struct WebSocketRoute {
     pub protocol: Option<String>,
     /// The user `[basic_auth]` admitted at the handshake, reported with every event.
     pub remote_user: Option<String>,
+    /// The client certificate the TLS handshake verified, when one was presented.
+    pub client_cert: Option<volucer_worker::message::ClientCert>,
     /// This connection's registry id, so an `Open` event can name the connection an application will
     /// later address with `websocket.send`.
     pub connection: volucer_websocket::ConnectionId,
@@ -580,6 +582,7 @@ async fn dispatch_websocket_event(
             &route.headers,
             route.protocol.as_deref(),
             route.remote_user.as_deref(),
+            route.client_cert.as_ref(),
             payload,
         )
         .await
@@ -784,6 +787,10 @@ pub(super) async fn websocket_upgrade(
             .extensions
             .get::<RemoteUser>()
             .map(|remote| remote.user.clone()),
+        client_cert: parts
+            .extensions
+            .get::<volucer_worker::message::ClientCert>()
+            .cloned(),
         connection,
     });
 

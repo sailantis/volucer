@@ -81,6 +81,9 @@ impl ForwardAuthConfig {
     pub fn check(&self, where_: &str) -> std::result::Result<(), String> {
         OriginSpec::parse(&self.origin, self.tls.clone())
             .map_err(|reason| format!("{where_}.origin: {reason}"))?;
+        if let Some(tls) = &self.tls {
+            tls.check(&format!("{where_}.tls"))?;
+        }
         if self.path.is_empty() {
             return Err(format!(
                 "{where_}.path is empty; name the path the subrequest asks for, e.g. \"/verify\""

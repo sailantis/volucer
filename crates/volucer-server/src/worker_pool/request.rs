@@ -24,6 +24,36 @@ fn param_cow<'a>(params: &'a NameValuePairs, name: &str) -> Option<Cow<'a, str>>
         .map(|(_, value)| String::from_utf8_lossy(value))
 }
 
+/// The client certificate the front end verified, when `SSL_CLIENT_*` reports one.
+///
+/// `SSL_CLIENT_VERIFY` must say `SUCCESS`: an nginx `NONE` or `FAILED:...` is not a certificate.
+/// The subject is `SSL_CLIENT_S_DN` and the common name `SSL_CLIENT_S_DN_CN`, the two variables
+/// the HTTP front end writes from the handshake and a FastCGI front end relays from nginx.
+fn client_cert_from_params(params: &NameValuePairs) -> Option<volucer_worker::message::ClientCert> {
+    let verify = param_cow(params, "SSL_CLIENT_VERIFY")?;
+    if !verify.eq_ignore_ascii_case("SUCCESS") {
+        return None;
+    }
+    let subject = param_cow(params, "SSL_CLIENT_S_DN")?.into_owned();
+    let cn = param_cow(params, "SSL_CLIENT_S_DN_CN")
+        .filter(|cn| !cn.is_empty())
+        .map(Cow::into_owned);
+    Some(volucer_worker::message::ClientCert { subject, cn })
+}
+
+/// [`client_cert_from_params`] for the owned translation.
+fn owned_client_cert_from_params(
+    params: &NameValuePairs,
+) -> Option<volucer_worker::message::ClientCert> {
+    let verify = text_param(params, "SSL_CLIENT_VERIFY")?;
+    if !verify.eq_ignore_ascii_case("SUCCESS") {
+        return None;
+    }
+    let subject = text_param(params, "SSL_CLIENT_S_DN")?;
+    let cn = text_param(params, "SSL_CLIENT_S_DN_CN").filter(|cn| !cn.is_empty());
+    Some(volucer_worker::message::ClientCert { subject, cn })
+}
+
 /// The request, read back out of the CGI environment without copying it.
 ///
 /// This is the pool's translation, and the counterpart of [`request_header`]: that one owns
@@ -42,6 +72,9 @@ pub struct BorrowedRequest<'a> {
     protocol: Cow<'a, str>,
     remote_addr: Cow<'a, str>,
     remote_user: Option<Cow<'a, str>>,
+    /// The verified client certificate, when the environment carries one. Owned rather than
+    /// borrowed because the two strings come from separate `SSL_CLIENT_*` values.
+    client_cert: Option<volucer_worker::message::ClientCert>,
     script_filename: Cow<'a, str>,
     https: bool,
     headers: RequestHeaderParams<'a>,
@@ -76,6 +109,7 @@ impl<'a> BorrowedRequest<'a> {
             headers: BorrowedHeaders::new(self.headers.clone()),
             remote_addr: &self.remote_addr,
             remote_user: self.remote_user.as_deref(),
+            client_cert: self.client_cert.as_ref(),
             body_len,
             script_filename: &self.script_filename,
             https: self.https,
@@ -124,6 +158,7 @@ pub fn borrowed_request(request: &Request) -> BorrowedRequest<'_> {
         remote_addr: param_cow(params, "REMOTE_ADDR").unwrap_or(Cow::Borrowed("")),
         // `nginx` sends this empty for a request nobody authenticated, which is not a user.
         remote_user: param_cow(params, "REMOTE_USER").filter(|user| !user.is_empty()),
+        client_cert: client_cert_from_params(params),
         script_filename: param_cow(params, "SCRIPT_FILENAME").unwrap_or(Cow::Borrowed("")),
         https: match params.iter().find(|(key, _)| key.as_slice() == b"HTTPS") {
             // Present means the request arrived over TLS; CGI uses "on" and "off", and
@@ -317,6 +352,7 @@ pub fn request_header(request: &Request) -> RequestHeader {
         headers: headers_from_params(params),
         remote_addr: text_param(params, "REMOTE_ADDR").unwrap_or_default(),
         remote_user: text_param(params, "REMOTE_USER").filter(|user| !user.is_empty()),
+        client_cert: owned_client_cert_from_params(params),
         // Overwritten by `WorkerChannel::request` from the body it frames, so the
         // declared length and the bytes sent cannot disagree.
         body_len: None,
@@ -565,6 +601,49 @@ mod tests {
             assert_eq!(
                 borrowed, owned,
                 "and byte for byte, not merely printed alike"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verified_client_certificate_reaches_the_worker_head() {
+        let request = Request {
+            params: params(&[
+                ("SSL_CLIENT_VERIFY", "SUCCESS"),
+                ("SSL_CLIENT_S_DN", "CN=alice, O=Example"),
+                ("SSL_CLIENT_S_DN_CN", "alice"),
+            ]),
+            ..Request::default()
+        };
+        let header = request_header(&request);
+        let cert = header.client_cert.clone().expect("a client certificate");
+        assert_eq!(cert.subject, "CN=alice, O=Example");
+        assert_eq!(cert.cn.as_deref(), Some("alice"));
+
+        let borrowed = borrowed_request(&request);
+        let borrowed_json = Json::encode(&borrowed.draft(Some(0))).expect("encode");
+        let owned_json = Json::encode(&header.draft(Some(0))).expect("encode");
+        assert!(
+            String::from_utf8_lossy(&borrowed_json).contains("\"client_cert\""),
+            "the borrowed head carries the certificate too"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&borrowed_json),
+            String::from_utf8_lossy(&owned_json),
+            "the two translations agree on client_cert"
+        );
+
+        for verify in ["NONE", "FAILED:unable to verify the first certificate", ""] {
+            let request = Request {
+                params: params(&[
+                    ("SSL_CLIENT_VERIFY", verify),
+                    ("SSL_CLIENT_S_DN", "CN=alice"),
+                ]),
+                ..Request::default()
+            };
+            assert!(
+                request_header(&request).client_cert.is_none(),
+                "SSL_CLIENT_VERIFY={verify:?} is not a verified certificate"
             );
         }
     }

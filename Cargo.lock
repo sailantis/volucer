@@ -2527,6 +2527,7 @@ dependencies = [
  "volucer-watch",
  "volucer-websocket",
  "volucer-worker",
+ "x509-parser",
  "zstd",
 ]
 

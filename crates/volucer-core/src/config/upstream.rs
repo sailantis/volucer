@@ -1,5 +1,6 @@
 //! The `upstream` backend: an HTTP origin reached over the network or a unix socket.
 
+use super::rules::is_dns_name;
 use super::*;
 
 /// An HTTP origin, reached over the network or a unix socket.
@@ -849,6 +850,17 @@ pub struct UpstreamTlsConfig {
         skip_serializing_if = "is_upstream_http2_default"
     )]
     pub http2: bool,
+
+    /// PEM certificate chain presented to an origin that requires a client certificate.
+    ///
+    /// Both `certificate` and `key` or neither, and only on an `https://` origin — the table has
+    /// no handshake to describe on anything else, which `OriginSpec::parse` refuses.
+    #[serde(default)]
+    pub certificate: Option<PathBuf>,
+
+    /// PEM private key for `certificate`.
+    #[serde(default)]
+    pub key: Option<PathBuf>,
 }
 
 /// HTTP/2 over ALPN is on unless a deployment turns it off — see
@@ -873,6 +885,8 @@ impl Default for UpstreamTlsConfig {
             ca: None,
             sni: None,
             http2: true,
+            certificate: None,
+            key: None,
         }
     }
 }
@@ -885,6 +899,67 @@ impl UpstreamTlsConfig {
     /// handshake acts on.
     pub fn http2(&self) -> bool {
         self.http2
+    }
+
+    /// Check the table's own keys. `where_` is the table's path in the configuration
+    /// (`backends.app.tls`, `server.forward_auth.tls`), so a refusal names the line to fix.
+    pub fn check(&self, where_: &str) -> std::result::Result<(), String> {
+        if let Some(ca) = &self.ca {
+            if ca.as_os_str().is_empty() {
+                return Err(format!(
+                    "{where_}.ca is empty; name the PEM file, or remove the key to use the public \
+                     roots"
+                ));
+            }
+        }
+        if let Some(sni) = &self.sni {
+            // The verification name is checked at startup, not at connect time: a typo in `sni` is
+            // a configuration mistake, and a configuration mistake belongs where the file is read
+            // rather than in a 502 on the first request.
+            let sni = sni.trim();
+            if sni.is_empty() {
+                return Err(format!(
+                    "{where_}.sni is empty; name the host the certificate carries, or remove the \
+                     key to verify against the origin's own host"
+                ));
+            }
+            // `host:port` and a trailing dot are both refused by this, which is right: a
+            // verification name is a DNS name, and a port is not part of one.
+            if sni.parse::<std::net::IpAddr>().is_err() && !is_dns_name(sni) {
+                return Err(format!(
+                    "{where_}.sni {sni:?} is not a host name or IP address"
+                ));
+            }
+        }
+        match (&self.certificate, &self.key) {
+            (Some(certificate), Some(key)) => {
+                if certificate.as_os_str().is_empty() {
+                    return Err(format!(
+                        "{where_}.certificate is empty; name the PEM file holding the client \
+                         certificate chain"
+                    ));
+                }
+                if key.as_os_str().is_empty() {
+                    return Err(format!(
+                        "{where_}.key is empty; name the PEM file holding the client private key"
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(format!(
+                    "{where_}.certificate is set but {where_}.key is not; name both, or leave both \
+                     out"
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(format!(
+                    "{where_}.key is set but {where_}.certificate is not; name both, or leave both \
+                     out"
+                ));
+            }
+            (None, None) => {}
+        }
+        Ok(())
     }
 }
 

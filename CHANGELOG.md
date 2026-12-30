@@ -9,6 +9,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Mutual TLS, inbound and to upstreams.** `[server.tls].client_ca` (a PEM of trusted client
+  CAs) and `require_client_cert` make the TLS listener verify — or require — a client
+  certificate, on TCP and HTTP/3; a verified certificate reaches CGI as `SSL_CLIENT_VERIFY`,
+  `SSL_CLIENT_S_DN` and `SSL_CLIENT_S_DN_CN` and workers as the request head's `client_cert`
+  field (`{ subject, cn }`), also on WebSocket events. `[backends.<n>.tls]` and
+  `[server.forward_auth.tls]` accept `certificate` and `key` to present a client certificate to
+  an origin. The PHP, Python and Ruby SDKs read `client_cert`. See
+  [TLS and ACME](docs/05-TLS-AND-ACME.md#mutual-tls-client-certificates).
 - **Forward authentication.** `[server.forward_auth]` and `[sites.<name>.forward_auth]` ask an
   external HTTP auth service about covered requests (`GET <path>?<query>` carrying `Cookie`,
   `Authorization`, `Host`, `X-Forwarded-*` and `X-Original-Method`/`-URI`): a `2xx` admits and
