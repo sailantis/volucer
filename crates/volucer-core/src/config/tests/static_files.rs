@@ -161,6 +161,71 @@ fn a_list_written_flat_and_in_the_table_is_refused() {
     }
 }
 
+/// A site that states one extension list keeps the server's other lists, each key inherited on its
+/// own, as the docs say. Before this, a site's `skip` replaced the server's whole policy, so a site
+/// served `.sql` that the server refused.
+#[test]
+fn a_site_inherits_the_extension_lists_it_does_not_state() {
+    let policy = |server: &str, site: &str| {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\n{server}\n[sites.shop]\nhosts = [\"shop.test\"]\n\
+             document_root = \"/srv/shop\"\n[sites.shop.static_files]\n{site}\n"
+        );
+        let config = Config::from_toml(&text).expect("the configuration parses");
+        config.validate().expect("the configuration validates");
+        config.sites["shop"]
+            .static_files
+            .as_ref()
+            .expect("the site states static_files")
+            .applied_to(&config.server.statics())
+            .extension_policy()
+    };
+
+    let denied = policy(
+        "[server.static_files]\nforbid = [\".sql\"]",
+        "skip = [\".php\"]",
+    );
+    assert_eq!(
+        denied.decide("/dump.sql"),
+        crate::extensions::ExtensionVerdict::Deny,
+        "the server's deny must survive a site's skip"
+    );
+    assert_eq!(
+        denied.decide("/index.php"),
+        crate::extensions::ExtensionVerdict::Skip
+    );
+
+    let allowed = policy(
+        "[server.static_files.extensions]\nonly = [\".css\"]",
+        "skip = [\".php\"]",
+    );
+    assert_eq!(
+        allowed.decide("/app.js"),
+        crate::extensions::ExtensionVerdict::OutsideOnly,
+        "the server's allowlist must survive a site's skip"
+    );
+}
+
+/// A site's own `deny` beside its own `only` is still refused, because that rule is about what the
+/// site wrote, not about what it inherits.
+#[test]
+fn a_site_still_refuses_a_deny_and_only_it_states_itself() {
+    let config = Config::from_toml(
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.shop]\nhosts = [\"shop.test\"]\n\
+         document_root = \"/srv/shop\"\n[sites.shop.static_files.extensions]\n\
+         deny = [\".css\"]\nonly = [\".css\"]\n",
+    )
+    .expect("the configuration parses");
+    let err = config
+        .validate()
+        .expect_err("the site contradicts itself")
+        .to_string();
+    assert!(
+        err.contains("sites.shop") && err.contains("both `deny` and `only`"),
+        "{err}"
+    );
+}
+
 #[test]
 fn rejects_static_content_with_nowhere_to_serve_it() {
     let text = r#"

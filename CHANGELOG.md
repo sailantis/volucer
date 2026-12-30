@@ -44,6 +44,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   docs describe them. They are read as the `extensions` lists they name, `forbid` and `allow` emit
   the startup warning the docs promise, and a list written both flat and under `extensions` is
   refused. See [Static Files](docs/04-STATIC-FILES.md#flat-syntax-and-roadrunner-aliases).
+- **A site keeps the server's extension lists it does not state.** `deny`, `skip` and `only` are
+  inherited one at a time, as the docs say. Before, a site that stated any one of them replaced the
+  server's whole policy, so a site could serve a file the server refused: a site with
+  `skip = [".php"]` lost the server's `deny = [".sql"]`. The rule that `deny` and `only` cannot name
+  the same extension is still checked on what each table states.
 
 ## [0.10.0-rc.8] - 2026-12-28
 

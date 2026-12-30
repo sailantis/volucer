@@ -487,10 +487,9 @@ pub struct StaticOverrides {
 
 impl StaticOverrides {
     /// The extension lists this table states, with its flat keys folded in, or `None` when it
-    /// states none, so the base's lists apply.
+    /// states none.
     ///
-    /// The flat keys are folded into the table rather than kept beside it, so a site's `skip` and
-    /// the server's `deny` are inherited exactly as the table form inherits them.
+    /// The flat keys are folded into the table, so a flat key and a table key mean the same thing.
     fn written_extensions(&self) -> Option<ExtensionOverrides> {
         let flat = self.forbid.is_some() || self.allow.is_some() || self.skip.is_some();
         if self.extensions.is_none() && !flat {
@@ -503,6 +502,26 @@ impl StaticOverrides {
             self.skip.as_ref(),
         );
         Some(written)
+    }
+
+    /// The base's lists, with each of the three keys replaced where `written` states it.
+    ///
+    /// Per key, because the docs promise that a site inherits every list it does not state. Replacing
+    /// the whole table made a site's `skip` drop the server's `deny`, so a site served what the server
+    /// refused.
+    fn overlay_extensions(
+        base: &ExtensionOverrides,
+        written: &ExtensionOverrides,
+    ) -> ExtensionOverrides {
+        ExtensionOverrides {
+            deny: written
+                .deny_list()
+                .or(base.deny_list())
+                .map(<[String]>::to_vec),
+            skip: written.skip.clone().or_else(|| base.skip.clone()),
+            only: written.only.clone().or_else(|| base.only.clone()),
+            forbid: None,
+        }
     }
 
     /// Refuse a list written both flat and in `extensions`, and warn about the RoadRunner spellings.
@@ -543,9 +562,10 @@ impl StaticOverrides {
                 .clone()
                 .unwrap_or_else(|| base.cache_control.clone()),
             max_multirange: self.max_multirange.unwrap_or(base.max_multirange),
-            extensions: self
-                .written_extensions()
-                .unwrap_or_else(|| base.extensions.clone()),
+            extensions: match self.written_extensions() {
+                Some(written) => Self::overlay_extensions(&base.extensions, &written),
+                None => base.extensions.clone(),
+            },
             // The flat aliases were folded into `extensions` above, so a resolved value never carries
             // them — and carrying them forward would let a stale `forbid` outlive the table it was
             // written in.

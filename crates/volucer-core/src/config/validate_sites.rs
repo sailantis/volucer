@@ -173,8 +173,11 @@ impl Config {
                 if let StaticsSetting::Table(overrides) = statics {
                     overrides.validate_legacy_keys(&format!("sites.{name}.static_files"))?;
                 }
-                let resolved = statics.applied_to(&self.server.statics());
-                validate_statics(&resolved, &format!("sites.{name}.static_files"))?;
+                // Checked as the site wrote it, not over the server's lists: a site's `deny` beside its
+                // own `only` is a contradiction, while an inherited list beside one of its own is not.
+                // The server's own values were checked with the server.
+                let own = statics.applied_to(&StaticConfig::default());
+                validate_statics(&own, &format!("sites.{name}.static_files"))?;
             }
             // A site's reload table is resolved over the server's before it is checked, because a
             // site may legitimately state only its own `dirs` and inherit the rest — and the
