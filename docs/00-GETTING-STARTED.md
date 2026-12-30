@@ -266,7 +266,6 @@ configuration: volucer.toml
     enabled for the HTTP listener
       precompressed:   no
       directory index: index.html, with a redirect from the bare path
-      dotfiles:        Deny
       cache-control:   public, max-age=3600
     <default>: off, though the file enables it — /srv/app/public holds no asset a file could be served from
   cache:

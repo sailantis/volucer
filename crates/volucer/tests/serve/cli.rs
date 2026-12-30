@@ -448,9 +448,8 @@ fn check_prints_no_file_list_for_one_file() {
 /// The dotted default is what makes a configuration inside the document root safe to serve.
 ///
 /// A `volucer.toml` written beside `document_root = "."` is a file the static layer would answer
-/// for — which is why `dotfiles = "deny"` exists, and why every fixture in this file keeps its
-/// configuration *outside* the root. With `.volucer.toml` the same deployment is safe by default,
-/// because the default answer for a dotfile is already `404`.
+/// for. Every fixture in this file keeps its configuration *outside* the root. With `.volucer.toml`
+/// the same deployment is safe by default, because the static layer answers `404` for any dotfile.
 ///
 /// Run through `check` rather than `serve`: the resolution rule is what is under test, and a test
 /// that bound a port would fail for a port reason and say nothing about which file was read.

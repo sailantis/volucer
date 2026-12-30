@@ -14,9 +14,8 @@
 #
 # The dotted name exists so a configuration can sit inside the document root: with
 # `document_root = "."`, `volucer.toml` is a file the static layer would answer
-# for, while `.volucer.toml` is a dotfile and `dotfiles = "deny"` -- the default of
-# `[server.static_files]` -- answers 404 for it. Setting `dotfiles = "allow"`
-# removes that, so keep the file outside the root if you need to allow dotfiles.
+# for, while `.volucer.toml` is a dotfile, and the static layer answers 404 for every
+# dotfile. There is no setting that changes that, so the dotted name is safe inside the root.
 #
 # The name and extension are never inspected: every file is parsed as TOML, so a
 # file called `app.yaml` works when `--config` names it. See
@@ -482,7 +481,6 @@ fastcgi = "127.0.0.1:9080"
 # enabled = true
 # precompressed = false        # serve file.br / file.gz when the client accepts them
 # directory_index = true       # index.html, with a 301 from /docs to /docs/
-# dotfiles = "deny"            # or "allow"; a denied dotfile answers 404
 # cache_control = "public, max-age=3600"
 # max_multirange = "1MiB"          # a multi-range answer is buffered, so it is capped
 #

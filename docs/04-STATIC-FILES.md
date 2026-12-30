@@ -270,16 +270,12 @@ larger.
 | `enabled` | bool | `true` | Serve files from the document root. |
 | `precompressed` | bool | `false` | Serve `file.br` or `file.gz` when the client accepts that encoding. |
 | `directory_index` | bool | `true` | Serve `index.html` for a directory. |
-| `dotfiles` | string | `"deny"` | Set to `"deny"` or `"allow"` to control dotfile access. |
 | `cache_control` | string | `"public, max-age=3600"` | Set the `Cache-Control` response header for served files. |
 | `max_multirange` | integer | `1048576` | Limit the total size requested by a multi-range request. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists; see [above](#which-extensions-may-be-served). |
 
-With `dotfiles = "deny"`, requests return 404 rather than 403. This does not reveal
-whether a dotfile exists.
-
-Use `dotfiles = "allow"` only when the document root contains published assets and no
-sensitive dotfiles.
+Requests for dotfiles always return 404 rather than 403, so a client cannot learn whether one
+exists. There is no setting that serves them; the one published exception is `.well-known`, below.
 
 ### `.well-known`
 

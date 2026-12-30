@@ -1318,10 +1318,6 @@ pub(crate) fn check(
             }
         );
         println!(
-            "      dotfiles:        {:?}",
-            config.server.statics().dotfiles
-        );
-        println!(
             "      cache-control:   {}",
             config.server.statics().cache_control
         );

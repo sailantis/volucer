@@ -459,8 +459,6 @@ pub struct StaticOverrides {
     #[serde(default)]
     pub directory_index: Option<bool>,
     #[serde(default)]
-    pub dotfiles: Option<Dotfiles>,
-    #[serde(default)]
     pub cache_control: Option<String>,
     #[serde(default)]
     pub max_multirange: Option<ByteSize>,
@@ -489,7 +487,6 @@ impl StaticOverrides {
             enabled: self.enabled.unwrap_or(base.enabled),
             precompressed: self.precompressed.unwrap_or(base.precompressed),
             directory_index: self.directory_index.unwrap_or(base.directory_index),
-            dotfiles: self.dotfiles.unwrap_or(base.dotfiles),
             cache_control: self
                 .cache_control
                 .clone()

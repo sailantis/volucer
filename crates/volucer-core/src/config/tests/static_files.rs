@@ -13,7 +13,6 @@ fn static_files_are_on_unless_a_deployment_says_otherwise() {
     );
     // A front controller is unaffected by the default: `/about` still reaches it, because
     // what changed is only the answer for a path that names a real, non-script file.
-    assert_eq!(statics.dotfiles, Dotfiles::Deny);
     assert!(statics.directory_index);
     assert_eq!(statics.max_multirange.as_u64(), 1024 * 1024);
 
@@ -57,7 +56,6 @@ http = "127.0.0.1:8080"
 enabled = true
 precompressed = true
 directory_index = false
-dotfiles = "allow"
 cache_control = "public, max-age=31536000, immutable"
 max_multirange = 4096
 "#;
@@ -68,9 +66,21 @@ max_multirange = 4096
     assert!(statics.enabled);
     assert!(statics.precompressed);
     assert!(!statics.directory_index);
-    assert_eq!(statics.dotfiles, Dotfiles::Allow);
     assert_eq!(statics.cache_control, "public, max-age=31536000, immutable");
     assert_eq!(statics.max_multirange.as_u64(), 4096);
+}
+
+/// `dotfiles` was removed: a configuration that still names it fails to load, at the server table
+/// and at a site table alike, rather than being accepted and ignored.
+#[test]
+fn a_dotfiles_key_is_refused_wherever_it_is_written() {
+    for text in [
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\ndotfiles = \"deny\"\n",
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\ndotfiles = \"allow\"\n",
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.a]\nhosts = [\"a.test\"]\n[sites.a.static_files]\ndotfiles = \"allow\"\n",
+    ] {
+        assert!(Config::from_toml(text).is_err(), "a removed key must not load: {text}");
+    }
 }
 
 #[test]

@@ -29,6 +29,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refused as dotfiles. Off by default. See
   [Static Files](docs/04-STATIC-FILES.md#well-known).
 
+### Removed
+
+- **Breaking: `dotfiles` is no longer a setting.** It is removed from `[server.static_files]` and
+  `[sites.<name>.static_files]`. It was accepted with `"allow"` but never honoured, so `.env` and
+  `.git` were never served, and `"deny"` was already the behaviour. A configuration that still
+  names `dotfiles` now fails to load: delete the line. Dotfiles stay
+  refused. To publish `/.well-known/`, use `well_known = true`.
+
 ## [0.10.0-rc.8] - 2026-12-28
 
 Eighth release candidate for 0.10.0: `embedded_prefork` gains a sidecar process (status, RPC,

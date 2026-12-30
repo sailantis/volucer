@@ -29,10 +29,6 @@ pub struct StaticConfig {
     #[serde(default = "default_true")]
     pub directory_index: bool,
 
-    /// What to do with a dotfile such as `.git/config` or `.env`.
-    #[serde(default)]
-    pub dotfiles: Dotfiles,
-
     /// `Cache-Control` for files served from here.
     ///
     /// One value for everything, deliberately: a per-extension policy is a
@@ -149,7 +145,6 @@ impl Default for StaticConfig {
             enabled: false,
             precompressed: false,
             directory_index: true,
-            dotfiles: Dotfiles::Deny,
             cache_control: default_cache_control(),
             max_multirange: default_max_multirange(),
             extensions: ExtensionOverrides::default(),
@@ -254,19 +249,6 @@ impl ExtensionOverrides {
         }
         Ok(())
     }
-}
-
-/// What to do when a request path contains a dotfile component.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Dotfiles {
-    /// 404, matching how nginx treats a hidden file by default. Not 403: which
-    /// files exist is not something a client needs to learn.
-    #[default]
-    Deny,
-    /// Treat them like any other file. Only sensible when the document root
-    /// holds nothing but published assets.
-    Allow,
 }
 
 fn default_cache_control() -> String {

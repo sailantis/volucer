@@ -33,8 +33,8 @@ volucer serve --config /etc/volucer/app.toml   # the flag wins over the variable
 
 An empty variable is treated as unset; `VOLUCER_CONFIG=""` is not a path.
 
-`.volucer.toml` can store configuration inside the document root, where the default
-`dotfiles = "deny"` setting prevents it from being served. `volucer.toml` is checked first,
+`.volucer.toml` can store configuration inside the document root, where the static layer
+answers `404` for any dotfile, so it is not served. `volucer.toml` is checked first,
 so deployments containing both keep using the existing file.
 
 Configuration files are optional. If no file is selected or found, configure the server with
@@ -605,7 +605,6 @@ This section can also be set to a plain `true` or `false`, as shorthand for `ena
 | `enabled` | bool | `true` | Serve files from the document root. |
 | `precompressed` | bool | `false` | Serve `file.gz` or `file.br` when the client accepts that encoding. |
 | `directory_index` | bool | `true` | Serve `index.html` for a directory. |
-| `dotfiles` | string | `"deny"` | `"deny"` or `"allow"`. |
 | `cache_control` | string | `"public, max-age=3600"` | The `Cache-Control` header on served files. |
 | `max_multirange` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists. See [Static files](04-STATIC-FILES.md#which-extensions-may-be-served). |
@@ -631,8 +630,9 @@ cache_control = "public, max-age=60"
 Use `static_files = false` as a one-key opt-out, or `static_files = true` to enable
 serving while retaining the other inherited settings.
 
-With `dotfiles = "deny"`, requests for hidden files return **404**, not 403. This avoids
-revealing whether a hidden file exists.
+Requests for hidden files (dotfiles such as `/.env`) always return **404**, not 403. This
+avoids revealing whether a hidden file exists. There is no setting that serves them; see
+[`.well-known`](04-STATIC-FILES.md#well-known) for the one published exception.
 
 ## `[server.cache]`
 
