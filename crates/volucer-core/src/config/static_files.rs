@@ -238,6 +238,21 @@ impl ExtensionOverrides {
                 )));
             }
         }
+        self.set_flat(forbid, allow, skip);
+        Ok(())
+    }
+
+    /// Lay the flat keys over this table, without checking them.
+    ///
+    /// [`ExtensionOverrides::fold_legacy`] is the checked form and is what validation calls. Resolution
+    /// calls this directly, because a configuration that reached it has already been refused for a
+    /// key written both ways.
+    pub fn set_flat(
+        &mut self,
+        forbid: Option<&Vec<String>>,
+        allow: Option<&Vec<String>>,
+        skip: Option<&Vec<String>>,
+    ) {
         if let Some(values) = forbid {
             self.deny = Some(values.clone());
         }
@@ -247,7 +262,6 @@ impl ExtensionOverrides {
         if let Some(values) = skip {
             self.skip = Some(values.clone());
         }
-        Ok(())
     }
 }
 

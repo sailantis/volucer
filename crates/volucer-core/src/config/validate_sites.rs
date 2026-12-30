@@ -170,6 +170,9 @@ impl Config {
             }
 
             if let Some(statics) = &site.static_files {
+                if let StaticsSetting::Table(overrides) = statics {
+                    overrides.validate_legacy_keys(&format!("sites.{name}.static_files"))?;
+                }
                 let resolved = statics.applied_to(&self.server.statics());
                 validate_statics(&resolved, &format!("sites.{name}.static_files"))?;
             }

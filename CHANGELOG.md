@@ -37,6 +37,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names `dotfiles` is refused when it loads, and the error names the key and where it was written:
   delete the line. Dotfiles stay refused. To publish `/.well-known/`, use `well_known = true`.
 
+### Fixed
+
+- **The flat RoadRunner list keys load again.** `forbid`, `allow` and `skip` written directly on
+  `[server.static_files]` or a site's `static_files` were refused with a generic error, although the
+  docs describe them. They are read as the `extensions` lists they name, `forbid` and `allow` emit
+  the startup warning the docs promise, and a list written both flat and under `extensions` is
+  refused. See [Static Files](docs/04-STATIC-FILES.md#flat-syntax-and-roadrunner-aliases).
+
 ## [0.10.0-rc.8] - 2026-12-28
 
 Eighth release candidate for 0.10.0: `embedded_prefork` gains a sidecar process (status, RPC,

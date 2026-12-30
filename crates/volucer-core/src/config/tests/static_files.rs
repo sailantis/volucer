@@ -99,6 +99,68 @@ fn a_dotfiles_key_is_refused_by_name_wherever_it_is_written() {
     }
 }
 
+/// The flat RoadRunner keys mean what the `extensions` table they name means, at the server and at a
+/// site, so the same policy cannot be answered two ways depending on its spelling.
+#[test]
+fn flat_extension_lists_mean_what_the_table_form_means() {
+    let server_flat = "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\n\
+        forbid = [\".sql\"]\nallow = [\".css\", \".js\"]\nskip = [\".php\"]\n";
+    let server_table = "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files.extensions]\n\
+        deny = [\".sql\"]\nonly = [\".css\", \".js\"]\nskip = [\".php\"]\n";
+    let flat = Config::from_toml(server_flat).expect("the flat keys parse");
+    flat.validate().expect("the flat keys validate");
+    let table = Config::from_toml(server_table).expect("the table form parses");
+    table.validate().expect("the table form validates");
+    assert_eq!(
+        flat.server.statics().extension_policy(),
+        table.server.statics().extension_policy(),
+        "the flat keys must be read as the table they name"
+    );
+
+    let site_flat = "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.shop]\nhosts = [\"shop.test\"]\n\
+        document_root = \"/srv/shop\"\n[sites.shop.static_files]\nforbid = [\".bak\"]\n";
+    let site_table = "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.shop]\nhosts = [\"shop.test\"]\n\
+        document_root = \"/srv/shop\"\n[sites.shop.static_files.extensions]\ndeny = [\".bak\"]\n";
+    let policy = |text: &str| {
+        let config = Config::from_toml(text).expect("the site parses");
+        config.validate().expect("the site validates");
+        config.sites["shop"]
+            .static_files
+            .as_ref()
+            .expect("the site states static_files")
+            .resolved()
+            .extension_policy()
+    };
+    assert_eq!(
+        policy(site_flat),
+        policy(site_table),
+        "a site's flat keys must be read as the table they name"
+    );
+}
+
+/// A list written both flat and in `extensions` is refused, at the server and at a site, as the
+/// docs state: the two spellings would otherwise be two answers to one question.
+#[test]
+fn a_list_written_flat_and_in_the_table_is_refused() {
+    for text in [
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\nforbid = [\".sql\"]\n\
+         [server.static_files.extensions]\ndeny = [\".bak\"]\n",
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\nskip = [\".php\"]\n\
+         [server.static_files.extensions]\nskip = [\".phtml\"]\n",
+        "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.shop]\nhosts = [\"shop.test\"]\n\
+         document_root = \"/srv/shop\"\n[sites.shop.static_files]\nallow = [\".css\"]\n\
+         [sites.shop.static_files.extensions]\n\
+         only = [\".js\"]\n",
+    ] {
+        let config = Config::from_toml(text).expect("the keys parse");
+        let err = config
+            .validate()
+            .expect_err("a list written twice must not validate")
+            .to_string();
+        assert!(err.contains("write it once"), "{text}: {err}");
+    }
+}
+
 #[test]
 fn rejects_static_content_with_nowhere_to_serve_it() {
     let text = r#"

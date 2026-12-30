@@ -369,8 +369,9 @@ pub enum StaticsSetting {
     /// The key was not written. On, by default — see `Default` — but *not* an explicit
     /// request, which is what lets a FastCGI-only deployment leave it out and still validate.
     Unspecified,
-    /// A tuning table, naming only the keys it changes.
-    Table(StaticOverrides),
+    /// A tuning table, naming only the keys it changes. Boxed because it is much the largest variant,
+    /// and the two others are a unit and a bool.
+    Table(Box<StaticOverrides>),
     /// `false` disables the layer; `true` enables it with the defaults.
     Switch(bool),
 }
@@ -473,9 +474,59 @@ pub struct StaticOverrides {
     /// inheritance a site's `skip` can legitimately land beside the server's `deny`.
     #[serde(default)]
     pub extensions: Option<ExtensionOverrides>,
+    /// The RoadRunner `forbid` list, written flat beside `extensions`: read as `deny`.
+    #[serde(default)]
+    pub forbid: Option<Vec<String>>,
+    /// The RoadRunner `allow` list, written flat beside `extensions`: read as `only`.
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+    /// The `skip` list, written flat beside `extensions`.
+    #[serde(default)]
+    pub skip: Option<Vec<String>>,
 }
 
 impl StaticOverrides {
+    /// The extension lists this table states, with its flat keys folded in, or `None` when it
+    /// states none, so the base's lists apply.
+    ///
+    /// The flat keys are folded into the table rather than kept beside it, so a site's `skip` and
+    /// the server's `deny` are inherited exactly as the table form inherits them.
+    fn written_extensions(&self) -> Option<ExtensionOverrides> {
+        let flat = self.forbid.is_some() || self.allow.is_some() || self.skip.is_some();
+        if self.extensions.is_none() && !flat {
+            return None;
+        }
+        let mut written = self.extensions.clone().unwrap_or_default();
+        written.set_flat(
+            self.forbid.as_ref(),
+            self.allow.as_ref(),
+            self.skip.as_ref(),
+        );
+        Some(written)
+    }
+
+    /// Refuse a list written both flat and in `extensions`, and warn about the RoadRunner spellings.
+    ///
+    /// Validation, not parsing, because the refusal is a rule about values: `forbid` beside `deny`
+    /// names one list twice, and the message says which. A warning rather than a refusal for
+    /// `forbid` and `allow`, because they are accepted for migration, and the docs say so.
+    pub fn validate_legacy_keys(&self, where_: &str) -> Result<()> {
+        let mut written = self.extensions.clone().unwrap_or_default();
+        written.fold_legacy(
+            self.forbid.as_ref(),
+            self.allow.as_ref(),
+            self.skip.as_ref(),
+            where_,
+        )?;
+        if let Some(name) = written.legacy_key(self.forbid.is_some(), self.allow.is_some()) {
+            tracing::warn!(
+                "{where_} uses the RoadRunner spelling {name}; it is accepted for migration, and \
+                 its behaviour differs from RoadRunner's, see docs/04-STATIC-FILES.md"
+            );
+        }
+        Ok(())
+    }
+
     /// The base settings with these overrides applied.
     ///
     /// `enabled` is the field whose default differs from [`StaticOverrides::default`]: a
@@ -493,12 +544,11 @@ impl StaticOverrides {
                 .unwrap_or_else(|| base.cache_control.clone()),
             max_multirange: self.max_multirange.unwrap_or(base.max_multirange),
             extensions: self
-                .extensions
-                .clone()
+                .written_extensions()
                 .unwrap_or_else(|| base.extensions.clone()),
-            // The legacy aliases have already been folded into `extensions` by validation, so a
-            // resolved value never carries them — and carrying them forward would let a stale
-            // `forbid` outlive the table it was written in.
+            // The flat aliases were folded into `extensions` above, so a resolved value never carries
+            // them — and carrying them forward would let a stale `forbid` outlive the table it was
+            // written in.
             forbid: None,
             allow: None,
             skip: None,
