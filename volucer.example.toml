@@ -1026,6 +1026,28 @@ fastcgi = "127.0.0.1:9080"
 # `[sites.<name>.basic_auth]`, or turns it off with `basic_auth = false`. The
 # application sees REMOTE_USER and AUTH_TYPE. See docs/16-ACCESS-CONTROL.md.
 # ---------------------------------------------------------------------------
+# Ask an external HTTP authentication service about the request, the way nginx's
+# auth_request or Caddy's forward_auth does. The subrequest is
+# `GET <path>?<original query>` with the client's Cookie and Authorization and
+# X-Forwarded-* / X-Original-* headers; a 2xx admits, 401/403/429 keep their
+# meanings, and anything else fails closed with 502.
+#
+# ```toml
+# [server.forward_auth]
+# origin       = "http://127.0.0.1:9000"    # https:// with tls = { ca, sni } too
+# path         = "/verify"
+# paths        = ["/admin"]                 # omit to check the whole site
+# except       = ["/admin/health"]
+# timeout      = "5s"
+# copy_headers = ["X-Auth-User"]            # response headers copied to the backend
+# user_header  = "X-Auth-User"              # its value becomes REMOTE_USER (AUTH_TYPE = Forward)
+# ```
+#
+# A site inherits this table, replaces it as a whole with
+# `[sites.<name>.forward_auth]`, or turns it off with `forward_auth = false`.
+# When a path has both basic_auth and forward_auth, both must admit the request.
+# See docs/16-ACCESS-CONTROL.md.
+# ---------------------------------------------------------------------------
 # Restrict the site, or some of its paths, to address ranges. `[server.access]`
 # above refuses an address everything; this refuses it these paths, with a 403,
 # before any password is asked for.

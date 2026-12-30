@@ -185,6 +185,8 @@ pub struct FastCgiListener {
     /// list does here is honour a backend's own `strip_headers` — a CDN header a client can send to
     /// nginx is exactly as forged when it reaches a worker.
     stripped_headers: Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    /// Forward-auth clients, one per `[forward_auth]` policy, built on first use.
+    forward_auth: Arc<crate::forward_auth::ForwardAuthPool>,
 }
 
 impl FastCgiListener {
@@ -258,6 +260,7 @@ impl FastCgiListener {
             access: None,
             client_ip: Arc::new(volucer_core::ClientIpPolicy::off()),
             stripped_headers: Arc::new(std::collections::BTreeMap::new()),
+            forward_auth: Arc::new(crate::forward_auth::ForwardAuthPool::new()),
         })
     }
 
@@ -423,12 +426,14 @@ impl FastCgiListener {
                     let access = self.access.clone();
                     let client_ip = Arc::clone(&self.client_ip);
                     let stripped_headers = Arc::clone(&self.stripped_headers);
+                    let forward_auth = Arc::clone(&self.forward_auth);
                     let shared = Shared {
                         dispatcher,
                         state,
                         stats,
                         shutdown,
                         observe,
+                        forward_auth,
                     };
                     handlers.retain(|handle: &std::thread::JoinHandle<()>| !handle.is_finished());
                     handlers.push(std::thread::spawn(move || {
@@ -1154,6 +1159,7 @@ struct Shared {
     stats: Arc<Stats>,
     shutdown: Arc<AtomicBool>,
     observe: Arc<volucer_observe::Observability>,
+    forward_auth: Arc<crate::forward_auth::ForwardAuthPool>,
 }
 
 /// The client-address decisions, grouped so a connection carries them as one value.
@@ -1191,6 +1197,7 @@ fn serve_connection(
         stats,
         shutdown,
         observe,
+        forward_auth,
     } = shared;
     // On Windows an accepted socket inherits the listener's non-blocking mode,
     // so this must be reset explicitly. Without it every read returns
@@ -1638,6 +1645,173 @@ fn serve_connection(
             }
         };
 
+        // **External authentication**, after the password and before the redirect and dispatch —
+        // the same position as the HTTP front end, so a path covered on one protocol is covered on
+        // both. The subrequest runs synchronously here, on the small runtime created for it the
+        // first time a FastCGI request needs one.
+        let mut restricted = restricted;
+        let mut remote_user = remote_user;
+        let mut auth_type = "Basic";
+        let mut copied_headers: Vec<(String, hyper::header::HeaderValue)> = Vec::new();
+        if let Some(forward) = &site.site.forward_auth {
+            if forward.covers_any(&paths.target, &paths.others(), &site.site.script_extensions) {
+                restricted = true;
+                let mut headers = hyper::header::HeaderMap::new();
+                for (param_name, header_name) in [
+                    (b"HTTP_COOKIE".as_slice(), hyper::header::COOKIE),
+                    (
+                        b"HTTP_AUTHORIZATION".as_slice(),
+                        hyper::header::AUTHORIZATION,
+                    ),
+                ] {
+                    if let Some(value) = param(request.params.as_slice(), param_name) {
+                        if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                            headers.insert(header_name, value);
+                        }
+                    }
+                }
+                let https = param(request.params.as_slice(), b"HTTPS")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("on"));
+                let method = param(request.params.as_slice(), b"REQUEST_METHOD").unwrap_or("GET");
+                let client = forward_auth.client_for(forward);
+                let decision = client.check_blocking(&crate::forward_auth::ForwardAuthContext {
+                    headers: &headers,
+                    method,
+                    target: &paths.target,
+                    host: host.as_deref(),
+                    peer: resolved_peer,
+                    cleartext: !https,
+                });
+                match decision {
+                    crate::forward_auth::ForwardAuthDecision::Admitted { user, copied } => {
+                        copied_headers = copied;
+                        if let Some(user) = user {
+                            remote_user = Some(user);
+                            auth_type = "Forward";
+                        }
+                    }
+                    crate::forward_auth::ForwardAuthDecision::Unauthorized { challenge } => {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        if observe.is_active() {
+                            record_fastcgi(
+                                &observe,
+                                &context,
+                                &request,
+                                resolved_peer,
+                                401,
+                                0,
+                                started.elapsed(),
+                            );
+                        }
+                        let page = error_page_for(pages, 401);
+                        fastcgi::write_unauthorized(
+                            stream.get_mut(),
+                            request_id,
+                            challenge.as_deref().unwrap_or(""),
+                            as_page(page.as_ref()),
+                            &site.site.headers,
+                        )?;
+                        if !keep_conn {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    crate::forward_auth::ForwardAuthDecision::Forbidden { reason } => {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        let reason = if reason.is_empty() {
+                            "forbidden by the auth service".to_string()
+                        } else {
+                            reason
+                        };
+                        tracing::debug!(%reason, "refusing a request");
+                        if observe.is_active() {
+                            record_fastcgi(
+                                &observe,
+                                &context,
+                                &request,
+                                resolved_peer,
+                                403,
+                                0,
+                                started.elapsed(),
+                            );
+                        }
+                        let page = error_page_for(pages, 403);
+                        fastcgi::write_forbidden_page(
+                            stream.get_mut(),
+                            request_id,
+                            &reason,
+                            as_page(page.as_ref()),
+                            &site.site.headers,
+                        )?;
+                        if !keep_conn {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    crate::forward_auth::ForwardAuthDecision::Limited { retry_after } => {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        let retry_after = retry_after.unwrap_or(1);
+                        let reason = format!(
+                            "the auth service rate-limited this request; retry in {retry_after}s"
+                        );
+                        tracing::debug!(%reason, "refusing a request");
+                        if observe.is_active() {
+                            record_fastcgi(
+                                &observe,
+                                &context,
+                                &request,
+                                resolved_peer,
+                                429,
+                                0,
+                                started.elapsed(),
+                            );
+                        }
+                        fastcgi::write_rate_limited(
+                            stream.get_mut(),
+                            request_id,
+                            &reason,
+                            retry_after,
+                            &site.site.headers,
+                        )?;
+                        if !keep_conn {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    crate::forward_auth::ForwardAuthDecision::Unavailable { reason } => {
+                        stats.failed.fetch_add(1, Ordering::Relaxed);
+                        let reason = format!("forward auth: {reason}");
+                        tracing::warn!(%reason, "refusing a request");
+                        if observe.is_active() {
+                            record_fastcgi(
+                                &observe,
+                                &context,
+                                &request,
+                                resolved_peer,
+                                502,
+                                0,
+                                started.elapsed(),
+                            );
+                        }
+                        let page = error_page_for(pages, 502);
+                        fastcgi::write_error_page(
+                            stream.get_mut(),
+                            request_id,
+                            &reason,
+                            ServerErrorKind::Backend,
+                            None,
+                            as_page(page.as_ref()),
+                            &site.site.headers,
+                        )?;
+                        if !keep_conn {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
         // **The context this front-end minted is what a backend must be told about**, when
         // propagation is on. Behind nginx the params carry whatever *nginx* put in
         // `HTTP_TRACEPARENT`, and relaying it verbatim would make this hop's span a sibling of the
@@ -1645,16 +1819,22 @@ fn serve_connection(
         // hop further down. `begin` above has already decided whether the caller's header was read
         // at all, so this cannot disagree with it.
         let mut request = request;
-        // Over whatever `nginx` sent: this server checked the password, so this is who it is. On a
-        // site with `basic_auth`, a path it did not check has no user — `nginx`'s `$remote_user` is
-        // whatever name the client claimed.
+        // Over whatever `nginx` sent: this server checked the credential, so this is who it is. On
+        // a site with `basic_auth` or `forward_auth`, a path neither checked has no user —
+        // `nginx`'s `$remote_user` is whatever name the client claimed.
         if let Some(user) = &remote_user {
-            set_param(&mut request, b"AUTH_TYPE", b"Basic");
+            set_param(&mut request, b"AUTH_TYPE", auth_type.as_bytes());
             set_param(&mut request, b"REMOTE_USER", user.as_bytes());
-        } else if site.site.basic_auth.is_some() {
+        } else if site.site.basic_auth.is_some() || site.site.forward_auth.is_some() {
             request
                 .params
                 .retain(|(key, _)| key != b"AUTH_TYPE" && key != b"REMOTE_USER");
+        }
+        // Headers the auth service named travel to the backend as CGI headers, the same spelling
+        // nginx would give them.
+        for (name, value) in &copied_headers {
+            let key = format!("HTTP_{}", name.to_ascii_uppercase().replace('-', "_"));
+            set_param(&mut request, key.as_bytes(), value.as_bytes());
         }
         if let Some(traceparent) = observe.outbound_traceparent(&context) {
             match request

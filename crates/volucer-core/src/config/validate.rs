@@ -948,6 +948,21 @@ impl Config {
                     .map_err(Error::Config)?;
             }
         }
+        // Every `forward_auth` table. Its check is pure — no file is read — so validation is the
+        // whole answer for it.
+        let tables = std::iter::once(("server".to_string(), self.server.forward_auth.as_ref()))
+            .chain(
+                self.sites
+                    .iter()
+                    .map(|(name, site)| (format!("sites.{name}"), site.forward_auth.as_ref())),
+            );
+        for (where_, setting) in tables {
+            if let Some(ForwardAuthSetting::Table(table)) = setting {
+                table
+                    .check(&format!("{where_}.forward_auth"))
+                    .map_err(Error::Config)?;
+            }
+        }
         let tables = std::iter::once(("server".to_string(), self.server.path_access.as_ref()))
             .chain(
                 self.sites

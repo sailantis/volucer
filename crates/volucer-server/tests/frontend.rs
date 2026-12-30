@@ -2667,9 +2667,11 @@ fn user_echo_backend() -> String {
                     };
                     let answer = format!(
                         "Status: 200 OK\r\nContent-Type: text/plain\r\n\
-                         Cache-Control: public, max-age=60\r\n\r\nuser={} type={}",
+                         Cache-Control: public, max-age=60\r\n\r\nuser={} type={} xuser={} xrole={}",
                         param("REMOTE_USER"),
                         param("AUTH_TYPE"),
+                        param("HTTP_X_AUTH_USER"),
+                        param("HTTP_X_AUTH_ROLE"),
                     );
                     let written = volucer_server::frontend::write_response(
                         reader.get_mut(),
@@ -2795,6 +2797,206 @@ socket = "{backend}"
         &[("REQUEST_URI", "/elsewhere"), ("REMOTE_USER", "mallory")],
     );
     assert!(claimed.contains("user= type="), "{claimed}");
+
+    drop(connection);
+    stop();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------ forward auth
+
+/// A stub HTTP auth service answering `GET /verify?case=<case>` and recording each request head.
+///
+/// The case rides on the query string, which the front-end appends to the configured path, so the
+/// same listener can play every outcome and the test can still assert what it received.
+fn auth_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a stub auth port");
+    let address = listener.local_addr().expect("address").to_string();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_loop = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let seen = Arc::clone(&seen_loop);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                // Read to the end of the request head; the subrequest is a GET with no body.
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    raw.push(byte[0]);
+                    if raw.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(head.clone());
+                let first = head.lines().next().unwrap_or_default();
+                let (status, extra): (&str, &str) = if first.contains("case=challenge") {
+                    (
+                        "401 Unauthorized",
+                        "WWW-Authenticate: Bearer realm=\"auth\"\r\n",
+                    )
+                } else if first.contains("case=deny") {
+                    ("403 Forbidden", "")
+                } else if first.contains("case=limited") {
+                    ("429 Too Many Requests", "Retry-After: 7\r\n")
+                } else if first.contains("case=boom") {
+                    ("500 Internal Server Error", "")
+                } else {
+                    ("200 OK", "X-Auth-User: bob\r\nX-Auth-Role: admin\r\n")
+                };
+                let out = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (address, seen)
+}
+
+#[test]
+fn forward_auth_holds_behind_nginx_too() {
+    // Forward auth runs in the FastCGI listener as well as in the HTTP one: a deployment behind
+    // nginx has no other gate, so a check that only lived in `prepare.rs` would leave every path
+    // open.
+    let root =
+        std::env::temp_dir().join(format!("volucer-fcgi-forward-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let (stub, seen) = auth_stub();
+    let text = format!(
+        r#"
+[server]
+default_backend = "echo"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.forward_auth]
+origin = "http://{stub}"
+path = "/verify"
+paths = ["/admin"]
+copy_headers = ["X-Auth-User", "X-Auth-Role"]
+user_header = "X-Auth-User"
+
+[backends.echo]
+kind = "external"
+socket = "{backend}"
+"#,
+        root = root.to_string_lossy(),
+        backend = user_echo_backend(),
+    );
+    let (address, stop) = fastcgi_server(&text, &root);
+    let mut connection = fastcgi_connection(address);
+    let heads = |seen: &Arc<std::sync::Mutex<Vec<String>>>| -> Vec<String> {
+        seen.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    };
+
+    // Admitted: the subrequest carries the caller's credentials and this server's statement about
+    // the request; the copied headers and the user reach the backend, and the answer is private.
+    let admitted = request_with(
+        &mut connection,
+        1,
+        &[
+            ("REQUEST_URI", "/admin/users?case=ok"),
+            ("REQUEST_METHOD", "GET"),
+            ("SERVER_PROTOCOL", "HTTP/1.1"),
+            ("HTTP_HOST", "example.test"),
+            ("REMOTE_ADDR", "127.0.0.1"),
+            ("HTTP_COOKIE", "session=abc"),
+            ("HTTP_AUTHORIZATION", "Bearer tok"),
+        ],
+    );
+    assert!(admitted.contains("Status: 200 OK"), "{admitted}");
+    assert!(
+        admitted.contains("user=bob type=Forward xuser=bob xrole=admin"),
+        "{admitted}"
+    );
+    assert!(
+        admitted.contains("Cache-Control: private, max-age=60"),
+        "{admitted}"
+    );
+    assert!(!admitted.contains("public"), "{admitted}");
+    let sent = heads(&seen);
+    assert_eq!(sent.len(), 1, "one subrequest for the checked path");
+    let head = &sent[0];
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("GET /verify?case=ok HTTP/1.1\r\n"),
+        "{head}"
+    );
+    for expected in [
+        "cookie: session=abc",
+        "authorization: bearer tok",
+        "host: example.test",
+        "x-forwarded-host: example.test",
+        "x-forwarded-for: 127.0.0.1",
+        "x-forwarded-proto: http",
+        "x-original-method: get",
+        "x-original-uri: /admin/users?case=ok",
+    ] {
+        assert!(lower.contains(expected), "missing {expected:?}: {head}");
+    }
+
+    // 401 keeps the auth service's challenge.
+    let challenged = request_with(
+        &mut connection,
+        2,
+        &[("REQUEST_URI", "/admin/users?case=challenge")],
+    );
+    assert!(
+        challenged.contains("Status: 401 Unauthorized"),
+        "{challenged}"
+    );
+    assert!(
+        challenged.contains("WWW-Authenticate: Bearer realm=\"auth\""),
+        "{challenged}"
+    );
+    assert!(!challenged.contains("user=bob"), "{challenged}");
+
+    // 403 is forbidden and the backend is not reached.
+    let denied = request_with(
+        &mut connection,
+        3,
+        &[("REQUEST_URI", "/admin/users?case=deny")],
+    );
+    assert!(denied.contains("Status: 403"), "{denied}");
+    assert!(!denied.contains("user=bob"), "{denied}");
+
+    // 429 keeps its Retry-After.
+    let limited = request_with(
+        &mut connection,
+        4,
+        &[("REQUEST_URI", "/admin/users?case=limited")],
+    );
+    assert!(limited.contains("Status: 429"), "{limited}");
+    assert!(limited.contains("Retry-After: 7"), "{limited}");
+
+    // Anything else fails closed: 502, never an admitted request.
+    let failed = request_with(
+        &mut connection,
+        5,
+        &[("REQUEST_URI", "/admin/users?case=boom")],
+    );
+    assert!(failed.contains("Status: 502"), "{failed}");
+    assert!(!failed.contains("user=bob"), "{failed}");
+
+    // Outside `paths` the check does not run at all.
+    let open = request_with(&mut connection, 6, &[("REQUEST_URI", "/elsewhere")]);
+    assert!(open.contains("Status: 200 OK"), "{open}");
+    assert!(open.contains("user= type="), "{open}");
+    assert!(open.contains("Cache-Control: public, max-age=60"), "{open}");
+    assert_eq!(
+        heads(&seen).len(),
+        5,
+        "an uncovered path sends no subrequest"
+    );
 
     drop(connection);
     stop();

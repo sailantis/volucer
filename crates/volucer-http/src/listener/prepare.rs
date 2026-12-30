@@ -197,10 +197,43 @@ pub(super) async fn prepare(
         if auth.covers_any(parts.uri.path(), &[], &site.script_extensions) {
             admission.restricted = true;
             let user = authenticate(auth, &parts.headers, resolved_peer).await?;
-            parts.extensions.insert(RemoteUser(user.clone()));
+            parts.extensions.insert(RemoteUser {
+                user: user.clone(),
+                auth_type: "Basic",
+            });
             admission.user = Some(user);
         }
     }
+
+    // **External authentication, after the password and before anything that answers.** A path
+    // covered by both `basic_auth` and `forward_auth` must pass both; a subrequest that fails,
+    // times out or answers anything but `2xx` fails closed.
+    if let Some(forward) = &site.forward_auth {
+        if forward.covers_any(parts.uri.path(), &[], &site.script_extensions) {
+            admission.restricted = true;
+            let (user, copied) =
+                forward_authenticate(front_end, forward, &parts, host, resolved_peer, cleartext)
+                    .await?;
+            // The headers the service named travel with the request to every backend: CGI sees
+            // them as `HTTP_*`, an upstream as headers, and a worker in its request head.
+            for (name, value) in copied {
+                if let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
+                    parts.headers.insert(name, value);
+                }
+            }
+            if let Some(user) = user {
+                parts.extensions.insert(RemoteUser {
+                    user: user.clone(),
+                    auth_type: "Forward",
+                });
+                admission.user = Some(user);
+            }
+        }
+    }
+    // The gate above may have inserted headers copied from the auth service. `host` is looked up
+    // again, so the borrow of `parts.headers` the gate read ends before the insertion and the rest
+    // of `prepare` sees the request as it now stands.
+    let host = request_host(&parts.headers, &parts.uri);
 
     // A redirect answers the request here and reaches neither layer below. It is placed **after
     // the route is selected and before the static layer**, which is the only position that makes

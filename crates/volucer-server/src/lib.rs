@@ -12,6 +12,7 @@ pub mod embedded;
 pub mod error;
 pub mod external_pool;
 pub mod fdtable;
+pub mod forward_auth;
 pub mod frontend;
 pub mod jobs;
 pub mod lifecycle;
@@ -41,6 +42,9 @@ pub use dispatch::PreforkRole;
 pub use dispatch::describe_collected;
 pub use error::{Result, ServerError};
 pub use external_pool::{DialPool, ExternalSlots};
+pub use forward_auth::{
+    ForwardAuthClient, ForwardAuthContext, ForwardAuthDecision, ForwardAuthPool,
+};
 pub use frontend::fastcgi::{self, IncomingRequest};
 pub use jobs::Consumers;
 pub use lifecycle::LifecycleGuard;

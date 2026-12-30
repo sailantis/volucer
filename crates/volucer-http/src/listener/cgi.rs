@@ -428,9 +428,9 @@ fn build_cgi(
     let mut params = cgi::build_params_for(&info, routing, &route).map_err(map_cgi_error)?;
     // Only when this server checked the password. A client cannot write either name: its headers
     // arrive as `HTTP_*`.
-    if let Some(RemoteUser(user)) = parts.extensions.get::<RemoteUser>() {
-        params.push((b"AUTH_TYPE".to_vec(), b"Basic".to_vec()));
-        params.push((b"REMOTE_USER".to_vec(), user.as_bytes().to_vec()));
+    if let Some(remote) = parts.extensions.get::<RemoteUser>() {
+        params.push((b"AUTH_TYPE".to_vec(), remote.auth_type.as_bytes().to_vec()));
+        params.push((b"REMOTE_USER".to_vec(), remote.user.as_bytes().to_vec()));
     }
 
     Ok(volucer_fcgi::Request {

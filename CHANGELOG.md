@@ -9,6 +9,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Forward authentication.** `[server.forward_auth]` and `[sites.<name>.forward_auth]` ask an
+  external HTTP auth service about covered requests (`GET <path>?<query>` carrying `Cookie`,
+  `Authorization`, `Host`, `X-Forwarded-*` and `X-Original-Method`/`-URI`): a `2xx` admits and
+  copies the named response headers toward the backend, `401`/`403`/`429` keep their meanings, and
+  anything else fails closed with `502`. `user_header` sets `REMOTE_USER` (`AUTH_TYPE = "Forward"`)
+  and the worker head's `remote_user`; covered answers are marked `Cache-Control: private`. Works
+  on the HTTP and FastCGI front ends; `paths`/`except` scope the check, and a site inherits,
+  replaces or turns off the server's table. `volucer check` lists the tables. See
+  [Access Control](docs/16-ACCESS-CONTROL.md#external-authentication).
 - **A password and TLS for the `[status]` listener.** `[status.basic_auth]` reuses the
   `basic_auth` table (bcrypt/argon2id hashes, `users_file`, `paths`/`except`, `max_attempts`),
   checked before every status route with `except = ["/health", "/ready"]` to keep an orchestrator's

@@ -196,6 +196,10 @@ pub struct ResolvedSite {
     /// Shared between the sites that inherit `[server]`'s table, so they share what it has verified
     /// and one client's attempts.
     pub basic_auth: Option<std::sync::Arc<crate::basic_auth::BasicAuth>>,
+    /// External authentication this site asks for, with inheritance applied. `None` asks for none.
+    ///
+    /// Shared between the sites that inherit `[server]`'s table, so they share one policy value.
+    pub forward_auth: Option<std::sync::Arc<crate::forward_auth::ForwardAuth>>,
     /// Which addresses may reach which of this site's paths.
     pub path_access: Option<std::sync::Arc<crate::access::PathAccess>>,
     /// Whether a leading `.well-known` segment is published rather than hidden as a dotfile.
@@ -315,6 +319,11 @@ impl Sites {
             None,
             "server.basic_auth",
         );
+        let default_forward_auth = crate::config::site_forward_auth(
+            config.server.forward_auth.as_ref(),
+            None,
+            "server.forward_auth",
+        );
         let default_access = crate::config::site_path_access(
             config.server.path_access.as_ref(),
             None,
@@ -358,6 +367,7 @@ impl Sites {
             // second bucket for every client.
             rate_limit: None,
             basic_auth: default_auth.clone(),
+            forward_auth: default_forward_auth.clone(),
             path_access: default_access.clone(),
             headers: default_headers.clone(),
             well_known: config.server.well_known,
@@ -391,6 +401,7 @@ impl Sites {
                 config.server.redirect_to_https,
                 default.hsts.as_ref(),
                 default_auth.as_ref(),
+                default_forward_auth.as_ref(),
                 default_access.as_ref(),
                 &default_headers,
                 config.server.well_known,
@@ -738,6 +749,7 @@ fn resolve_site(
     default_redirect_to_https: bool,
     default_hsts: Option<&crate::config::HstsPolicy>,
     default_auth: Option<&std::sync::Arc<crate::basic_auth::BasicAuth>>,
+    default_forward_auth: Option<&std::sync::Arc<crate::forward_auth::ForwardAuth>>,
     default_access: Option<&std::sync::Arc<crate::access::PathAccess>>,
     default_headers: &crate::headers::ResponseHeaders,
     default_well_known: bool,
@@ -858,6 +870,11 @@ fn resolve_site(
             site.basic_auth.as_ref(),
             default_auth,
             &format!("sites.{name}.basic_auth"),
+        ),
+        forward_auth: crate::config::site_forward_auth(
+            site.forward_auth.as_ref(),
+            default_forward_auth,
+            &format!("sites.{name}.forward_auth"),
         ),
         // Not inherited, like the rate limit above and for a related reason: an endpoint names a
         // *path and a backend*, so a site that stated none cannot borrow another's and still mean

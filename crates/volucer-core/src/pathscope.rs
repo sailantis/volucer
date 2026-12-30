@@ -1,11 +1,13 @@
-//! Which URL paths a protection applies to: `[server.basic_auth]` and `[server.path_access]`.
+//! Which URL paths a protection applies to: `[server.basic_auth]`, `[server.forward_auth]` and
+//! `[server.path_access]`.
 //!
 //! # Why this is not the route matcher
 //!
-//! A route compares the **raw** path, because what it decides is which backend answers. A protection
-//! cannot: the file that gets served or run is chosen after percent-decoding, on filesystems that may
-//! ignore case, and by applications that read a path their own way. A rule that only matched the raw
-//! text would ask for a password at `/admin` and hand the same resource over at `/%61dmin`.
+//! A route matches the canonical request path (see [`crate::path`]), because what it decides is
+//! which backend answers. A protection cannot stop there: the file that gets served or run is chosen
+//! on filesystems that may ignore case or use short names, and by applications that read a path
+//! their own way. A rule that only matched the plainest spelling would ask for a password at
+//! `/admin` and hand the same resource over at `/Admin` or `/%61dmin`.
 //!
 //! # The two directions are deliberately unequal
 //!

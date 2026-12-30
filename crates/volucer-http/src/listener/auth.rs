@@ -5,10 +5,14 @@ use volucer_core::{AuthStep, BasicAuth, KeyMode};
 
 use super::*;
 
-/// The user `[basic_auth]` admitted, carried in the request's extensions to the CGI environment and
-/// the WebSocket events.
+/// The user an authenticator admitted, carried in the request's extensions to the CGI environment
+/// and the WebSocket events.
 #[derive(Clone)]
-pub(super) struct RemoteUser(pub(super) String);
+pub(super) struct RemoteUser {
+    pub(super) user: String,
+    /// `AUTH_TYPE`: `"Basic"` for `[basic_auth]`, `"Forward"` for `[forward_auth]`.
+    pub(super) auth_type: &'static str,
+}
 
 /// What the access rules made of one request, for the parts of `handle_over` that come after it.
 #[derive(Default)]
@@ -73,6 +77,99 @@ pub(super) async fn authenticate(
             }
         }
     })
+}
+
+/// Ask the site's `[forward_auth]` service about a request, admitting it or returning the refusal.
+///
+/// Returns the authenticated user (from `user_header`, when the service sent it) and the response
+/// headers to copy onto the request toward the backend. The policy has already said this path is
+/// covered; the caller marks the request restricted.
+pub(super) async fn forward_authenticate(
+    front_end: &FrontEnd,
+    auth: &Arc<volucer_core::forward_auth::ForwardAuth>,
+    parts: &hyper::http::request::Parts,
+    host: Option<&str>,
+    resolved_peer: Option<std::net::IpAddr>,
+    cleartext: bool,
+) -> Result<(Option<String>, Vec<(String, HeaderValue)>)> {
+    let client = front_end.forward_auth.client_for(auth);
+    let target = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(parts.uri.path());
+    let decision = client
+        .check(&volucer_server::ForwardAuthContext {
+            headers: &parts.headers,
+            method: parts.method.as_str(),
+            target,
+            host,
+            peer: resolved_peer,
+            cleartext,
+        })
+        .await;
+    match decision {
+        volucer_server::ForwardAuthDecision::Admitted { user, copied } => Ok((user, copied)),
+        volucer_server::ForwardAuthDecision::Unauthorized { challenge } => Err(answer_refusal(
+            &parts.headers,
+            HttpError::Unauthorized {
+                challenge: challenge.unwrap_or_default(),
+            },
+            volucer_upstream::GrpcStatus::Unauthenticated,
+            "authentication required",
+        )),
+        volucer_server::ForwardAuthDecision::Forbidden { reason } => {
+            let reason = if reason.is_empty() {
+                "forbidden by the auth service".to_string()
+            } else {
+                reason
+            };
+            Err(answer_refusal(
+                &parts.headers,
+                HttpError::Forbidden(reason.clone()),
+                volucer_upstream::GrpcStatus::PermissionDenied,
+                &reason,
+            ))
+        }
+        volucer_server::ForwardAuthDecision::Limited { retry_after } => {
+            let retry_after = std::time::Duration::from_secs(retry_after.unwrap_or(0));
+            Err(answer_refusal(
+                &parts.headers,
+                HttpError::RateLimited {
+                    key: KeyMode::Ip,
+                    retry_after,
+                },
+                volucer_upstream::GrpcStatus::ResourceExhausted,
+                "the auth service rate-limited this request",
+            ))
+        }
+        volucer_server::ForwardAuthDecision::Unavailable { reason } => {
+            let reason = format!("forward auth: {reason}");
+            Err(answer_refusal(
+                &parts.headers,
+                HttpError::BadGateway(reason.clone()),
+                volucer_upstream::GrpcStatus::Unavailable,
+                &reason,
+            ))
+        }
+    }
+}
+
+/// A refusal on the protocol the request spoke: a gRPC client cannot read an HTTP status.
+fn answer_refusal(
+    headers: &hyper::HeaderMap,
+    http: HttpError,
+    status: volucer_upstream::GrpcStatus,
+    reason: &str,
+) -> HttpError {
+    if volucer_upstream::is_grpc(headers) {
+        HttpError::Grpc {
+            status,
+            reason: reason.to_string(),
+        }
+    } else {
+        http
+    }
 }
 
 /// Keep the answer to a restricted path out of shared caches, whatever the producer said.

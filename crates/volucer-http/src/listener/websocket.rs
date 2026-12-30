@@ -783,7 +783,7 @@ pub(super) async fn websocket_upgrade(
         remote_user: parts
             .extensions
             .get::<RemoteUser>()
-            .map(|user| user.0.clone()),
+            .map(|remote| remote.user.clone()),
         connection,
     });
 

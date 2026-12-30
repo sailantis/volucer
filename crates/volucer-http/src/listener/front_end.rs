@@ -214,6 +214,12 @@ pub(crate) struct FrontEnd {
     /// Set by whichever runtime thread logs the shutdown summary, so N threads print one line.
     pub(super) stop_reported: AtomicBool,
     pub(super) shutdown_timeout: Duration,
+    /// Forward-auth clients, one per `[forward_auth]` policy, built on first use.
+    ///
+    /// On the listener rather than in a request: a client owns a connection pool, so building one
+    /// per request would dial the auth service's socket every time. Entries whose policy no site
+    /// holds after a reload are pruned when the next client is added.
+    pub(super) forward_auth: volucer_server::ForwardAuthPool,
 }
 
 impl FrontEnd {
@@ -258,6 +264,7 @@ impl FrontEnd {
             stop: tokio_util::sync::CancellationToken::new(),
             stop_reported: AtomicBool::new(false),
             shutdown_timeout,
+            forward_auth: volucer_server::ForwardAuthPool::new(),
         }
     }
 

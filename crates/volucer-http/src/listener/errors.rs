@@ -69,7 +69,11 @@ fn plain_error_page(status: u16, err: Option<&HttpError>) -> Response<ResponseBo
         builder = builder.header(hyper::header::RETRY_AFTER, retry_after.as_secs().max(1));
     }
     if let Some(HttpError::Unauthorized { challenge }) = err {
-        builder = builder.header(hyper::header::WWW_AUTHENTICATE, challenge);
+        // An empty challenge is a bare 401 — a `[forward_auth]` service that sent no
+        // `WWW-Authenticate` — and an empty header would be worse than none.
+        if !challenge.is_empty() {
+            builder = builder.header(hyper::header::WWW_AUTHENTICATE, challenge);
+        }
     }
     builder
         .body(body_of(Bytes::from(body)))

@@ -33,6 +33,7 @@ mod harness;
 mod basic_auth;
 mod cache;
 mod extension_lists;
+mod forward_auth;
 mod headers;
 mod path_access;
 mod rate_limits;

@@ -1196,6 +1196,7 @@ pub(crate) fn check(
     }
 
     print_basic_auth(&config, &sites);
+    print_forward_auth(&config, &sites);
     print_path_access(&config, &sites);
 
     println!("  sites:");
@@ -2420,6 +2421,46 @@ fn print_basic_auth(config: &volucer_core::config::Config, sites: &volucer_core:
         println!("      paths:  {}", listed_paths(&table.paths));
         if !table.except.is_empty() {
             println!("      except: {}", table.except.join(", "));
+        }
+    }
+}
+
+/// Which sites ask an external auth service, where it is and which paths are checked.
+fn print_forward_auth(config: &volucer_core::config::Config, sites: &volucer_core::Sites) {
+    let tables = site_tables(config, sites, config.server.forward_auth.as_ref(), |site| {
+        site.forward_auth.as_ref()
+    });
+    let checked: Vec<_> = tables
+        .into_iter()
+        .filter_map(|(site, table)| Some((&site.name, site.forward_auth.as_ref()?, table)))
+        .collect();
+    if checked.is_empty() {
+        println!("  forward auth: none (no external auth service is asked)");
+        return;
+    }
+
+    println!("  forward auth:");
+    for (name, auth, table) in checked {
+        let origin = match auth.origin() {
+            volucer_core::config::OriginSpec::Network {
+                scheme, host, port, ..
+            } => format!("{scheme}://{host}:{port}"),
+            #[cfg(unix)]
+            volucer_core::config::OriginSpec::Socket { path, .. } => {
+                format!("unix:{}", path.display())
+            }
+        };
+        println!("    {name}: {origin}{}", auth.path());
+        println!("      timeout:  {} ms", auth.timeout().as_millis());
+        println!("      paths:    {}", listed_paths(&table.paths));
+        if !table.except.is_empty() {
+            println!("      except:   {}", table.except.join(", "));
+        }
+        if !auth.copy_headers().is_empty() {
+            println!("      copy_headers: {}", auth.copy_headers().join(", "));
+        }
+        if let Some(user) = auth.user_header() {
+            println!("      user_header:  {user}");
         }
     }
 }

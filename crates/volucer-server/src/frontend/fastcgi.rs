@@ -519,13 +519,16 @@ pub fn write_unauthorized<W: Write>(
     page: Option<Page<'_>>,
     headers: &ResponseHeaders,
 ) -> Result<()> {
+    // An empty challenge is no challenge: a `401` from `[forward_auth]` whose auth service sent no
+    // `WWW-Authenticate` must not carry an empty header, and a bare `401` is a valid answer.
+    let challenge = (!challenge.is_empty()).then_some(challenge);
     write_error_with(
         writer,
         request_id,
         "authentication required",
         ServerErrorKind::Unauthorized,
         None,
-        Some(challenge),
+        challenge,
         page,
         headers,
     )

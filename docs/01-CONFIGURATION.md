@@ -395,6 +395,7 @@ Some features are enabled by declaring their table, even when it is empty:
 | `[server.rate_limit]` | Rate limiting |
 | `[server.access]` | IP allow/deny lists |
 | `[server.basic_auth]` | A password prompt (it must name users) |
+| `[server.forward_auth]` | An external authentication service (it must name `origin` and `path`) |
 | `[server.path_access]` | Address rules for a site or some of its paths (it must refuse somebody) |
 | `[server.sendfile]` | `X-Sendfile` / `X-Accel-Redirect` |
 | `[status]` | The status listener, and therefore `/health` and `/ready` |
@@ -447,6 +448,7 @@ cache](#servercache).
 | `rate_limit` | table | absent | The rate limiter. Presence enables it. |
 | `access` | table | absent | IP allow/deny rules. Presence enables them. See [`[server.access]`](#serveraccess). |
 | `basic_auth` | table or `false` | absent | A password in front of the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#basic-authentication). |
+| `forward_auth` | table or `false` | absent | Ask an external authentication service about the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#external-authentication). |
 | `path_access` | table or `false` | absent | Which addresses may reach the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#restricting-paths-by-address). |
 | `headers` | table | absent | Headers added to, replaced on or taken from every response. Per site too. See [`[server.headers]`](#serverheaders). |
 | `sendfile` | table | absent | Directories a backend may serve a file from. Presence enables `X-Sendfile`. |

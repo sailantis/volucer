@@ -8,6 +8,7 @@ mod basic_auth;
 mod cache;
 mod endpoints;
 mod external;
+mod forward_auth;
 mod grpc;
 mod grpc_proto;
 mod headers;

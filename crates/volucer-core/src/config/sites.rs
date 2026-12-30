@@ -106,6 +106,11 @@ pub struct SiteConfig {
     #[serde(default)]
     pub basic_auth: Option<BasicAuthSetting>,
 
+    /// This site's external authentication, replacing `[server.forward_auth]` as a whole, or
+    /// `false` for none. Unset inherits `[server]`. See [`ForwardAuthConfig`].
+    #[serde(default)]
+    pub forward_auth: Option<ForwardAuthSetting>,
+
     /// Which addresses may reach this site, or some of its paths. Absent inherits `[server]`'s,
     /// `false` turns it off, a table replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

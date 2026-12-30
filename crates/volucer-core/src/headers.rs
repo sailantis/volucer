@@ -39,22 +39,34 @@ pub struct ResponseHeaders {
     rules: BTreeMap<String, (String, HeaderRule)>,
 }
 
+/// Whether `name` is a header a table may name: an RFC 9110 token that does not frame the
+/// response or the connection.
+///
+/// Shared by `[server.headers]` and the forward-auth `copy_headers`/`user_header` lists, which copy
+/// a response header into a request and must refuse the same framing headers a response rule may
+/// not touch.
+pub fn check_configurable_header(name: &str) -> Result<(), String> {
+    let is_token = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    if !is_token {
+        return Err(format!("{name:?} is not a header name"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if REFUSED.contains(&lower.as_str()) {
+        return Err(format!(
+            "{name} frames the response or the connection and is not configurable"
+        ));
+    }
+    Ok(())
+}
+
 impl ResponseHeaders {
     /// Add one rule, refusing a name or value that cannot be sent and a second rule for a name.
     pub fn add(&mut self, name: &str, rule: HeaderRule) -> Result<(), String> {
-        let is_token = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
-        if !is_token {
-            return Err(format!("{name:?} is not a header name"));
-        }
+        check_configurable_header(name)?;
         let lower = name.to_ascii_lowercase();
-        if REFUSED.contains(&lower.as_str()) {
-            return Err(format!(
-                "{name} frames the response or the connection and is not configurable"
-            ));
-        }
         if let HeaderRule::Set(value) | HeaderRule::Default(value) = &rule {
             if !value
                 .bytes()

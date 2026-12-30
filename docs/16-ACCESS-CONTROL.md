@@ -1,8 +1,9 @@
 # Access control
 
-Volucer can ask for a password in front of a site or some of its paths, and restrict a site or some
-of its paths to address ranges. To refuse an address everything, before anything else is looked at,
-see [`[server.access]`](01-CONFIGURATION.md#serveraccess).
+Volucer can ask for a password in front of a site or some of its paths, ask an external
+authentication service about them, and restrict a site or some of its paths to address ranges. To
+refuse an address everything, before anything else is looked at, see
+[`[server.access]`](01-CONFIGURATION.md#serveraccess).
 
 ## Basic authentication
 
@@ -133,6 +134,87 @@ keep a protected file and hand it to anybody. Requests with an `Authorization` h
 ### Error page
 
 `[server.error_pages]` accepts `"401"`.
+
+## External authentication
+
+```toml
+[server.forward_auth]
+origin = "http://127.0.0.1:9000"
+path   = "/verify"
+```
+
+Volucer asks a separate HTTP service about every request, the way nginx's `auth_request` and Caddy's
+`forward_auth` do. The auth service answers with a status code; anything in the `2xx` range admits the
+request, and the headers named in `copy_headers` are passed on to the backend.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `origin` | — | The auth service: `http://host:port`, `https://host:port` or `unix:/path/to.sock`. Required. |
+| `tls` | none | How to verify an `https://` origin: `ca`, `sni` (the same table an upstream backend's `tls` has). |
+| `path` | — | The path the subrequest asks for, e.g. `"/verify"`. Required, starts with `/`. |
+| `paths` | every path | The paths that are checked. Same matching as under [basic authentication](#protecting-some-paths). |
+| `except` | none | Paths inside those that are not checked. Matches strictly, as above. |
+| `timeout` | `"5s"` | How long the auth service has to answer. `0` is refused. |
+| `copy_headers` | empty | Response headers from the auth answer copied onto the request toward the backend. |
+| `user_header` | none | The response header whose value becomes the authenticated user. |
+
+### The subrequest
+
+The auth service receives `GET <path>` with the original query string appended, for example
+`GET /verify?next=/admin`. It carries:
+
+- the client's `Cookie` and `Authorization` headers, and nothing else of the original request;
+- `Host` and `X-Forwarded-Host` (the original host), `X-Forwarded-For` (the client address
+  [`[server.proxy]`](01-CONFIGURATION.md#serverproxy) resolves), `X-Forwarded-Proto` (`http` or
+  `https`), `X-Original-Method` and `X-Original-URI`.
+
+The body and every hop-by-hop header stay with the original request. The exchange is pooled between
+requests and verifies an `https://` origin with the same TLS options an upstream backend has.
+
+### Outcomes
+
+| Auth answer | What the client gets |
+|---|---|
+| `2xx` | Admitted. `copy_headers` are set on the request toward the backend, and `user_header`'s value is the user. |
+| `401` | `401`, with the auth service's `WWW-Authenticate` when it sent one; without one, a `401` with no challenge. |
+| `403` | `403`, with the auth service's body as the reason. |
+| `429` | `429`, with the auth service's `Retry-After` when it sent a number of seconds. |
+| anything else, a connection failure or a timeout | `502`. Fail closed: the backend is not called. |
+
+A gRPC call is answered `UNAUTHENTICATED` (16), `PERMISSION_DENIED` (7), `RESOURCE_EXHAUSTED` (8) or
+`UNAVAILABLE` (14) to match. A `200` answer without the `user_header` header admits the request
+without a user.
+
+### Order and sites
+
+The check runs after the [access list](01-CONFIGURATION.md#serveraccess), the rate limits, the
+redirect to HTTPS, [`path_access`](#restricting-paths-by-address) and `basic_auth`; before route
+redirects, the [HTTP cache](15-HTTP-CACHE.md), static files, WebSocket upgrades and every backend.
+When a path is covered by both `basic_auth` and `forward_auth`, both must admit the request.
+
+A site inherits `[server.forward_auth]`, replaces it as a whole with `[sites.<name>.forward_auth]`,
+or turns it off with `forward_auth = false`:
+
+```toml
+[sites.open]
+forward_auth = false
+
+[sites.own.forward_auth]
+origin = "http://127.0.0.1:9001"
+path   = "/check"
+```
+
+The answer to a checked path is marked `Cache-Control: private`, as [under basic
+authentication](#caching), and the HTTP cache is not consulted.
+
+### What the application sees
+
+The copied headers travel to the backend: as request headers to upstream origins and workers, and as
+`HTTP_*` CGI parameters behind FastCGI (`X-Auth-User` becomes `HTTP_X_AUTH_USER`). `REMOTE_USER` is
+the `user_header` value and `AUTH_TYPE` is `Forward`; a worker receives the name as `remote_user` in
+the request head, [as under basic authentication](#what-the-application-sees). Behind a web server
+that speaks FastCGI to Volucer, what the web server calls `REMOTE_USER` is dropped unless Volucer
+authenticated the request.
 
 ## Restricting paths by address
 

@@ -396,6 +396,13 @@ pub struct ServerConfig {
     #[serde(default)]
     pub basic_auth: Option<BasicAuthSetting>,
 
+    /// External authentication in front of the sites, or some of their paths. **Absent is off.**
+    ///
+    /// A site inherits this table unless it states its own or `forward_auth = false`. See
+    /// [`ForwardAuthConfig`].
+    #[serde(default)]
+    pub forward_auth: Option<ForwardAuthSetting>,
+
     /// Which addresses may reach the sites, or some of their paths. A site's own table replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_access: Option<PathAccessSetting>,
