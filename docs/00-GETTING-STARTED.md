@@ -554,12 +554,12 @@ This prints the version and capabilities of your build. Include this output when
 reporting a problem:
 
 ```
-volucer 0.10.0-rc.8
+volucer 0.10.0
   front-ends:       HTTP/1.1, HTTP/2 (cleartext), FastCGI, TLS (rustls)
   worker protocol:  1
   php floor:        8.2
   backends:         worker, attach, external fpm, spawn_cgi, upstream, embedded_language, embedded_prefork
-  certificates:     ACME (RFC 8555), the tls-alpn-01 challenge
+  certificates:     ACME (RFC 8555), tls-alpn-01 and dns-01 challenges
   observability:    access log (combined, json or custom), W3C tracecontext
   traces:           OTLP/HTTP export (POST /v1/traces, default port 4318)
 ```

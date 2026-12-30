@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
+Tenth minor release and the first stable one of the 0.10 line: access control (basic
+authentication, per-site and per-path address rules with `satisfy = "any"`, forward
+authentication, response headers, and TLS/auth on the status listener), mutual TLS in both
+directions, PROXY protocol v1 and v2, client timeouts and a per-IP connection limit, upstream
+origin pools with passive health checks, and the ACME additions (custom directory, DNS-01 with
+wildcards and external account binding). Static files gain operator MIME types, configurable
+index files, opt-in directory listing (HTML or JSON) and `/.well-known`, and each site can carry
+its own access log with a custom template. Breaking: the never-honoured `dotfiles` setting is
+refused on load, and route matching uses the canonical request path. The PHP, Python and Ruby
+SDKs expose the authenticated user (`REMOTE_USER`) and the verified client certificate.
+
 ### Added
 
 - **Per-site access logs and a custom log format.** `[sites.<name>.access_log]` accepts the same
@@ -1541,7 +1554,8 @@ The first release: one binary that serves PHP without embedding it.
 - **`volucer check`** reports listeners, backends, PHP binaries and selection reasons.
 - **Release archives for six targets**, platform installers and a systemd unit.
 
-[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.7...HEAD
+[Unreleased]: https://github.com/sailantis/volucer/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.8...v0.10.0
 [0.10.0-rc.7]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.6...v0.10.0-rc.7
 [0.10.0-rc.6]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.5...v0.10.0-rc.6
 [0.10.0-rc.5]: https://github.com/sailantis/volucer/compare/v0.10.0-rc.4...v0.10.0-rc.5

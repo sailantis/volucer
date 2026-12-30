@@ -1450,9 +1450,9 @@ fn version() {
     );
     // ACME is advertised only as *available*, because whether it is in use is a property of the
     // configuration rather than of the build — `volucer check` is where a deployment's own answer
-    // is printed. Saying "TLS-ALPN-01" rather than "ACME" matters: it is the one challenge this
+    // is printed. Naming the challenges rather than just "ACME" matters: they are the ones this
     // build can perform, and an operator comparing against another server needs to know that.
-    println!("  certificates:     ACME (RFC 8555), the tls-alpn-01 challenge");
+    println!("  certificates:     ACME (RFC 8555), tls-alpn-01 and dns-01 challenges");
     // The access log and trace propagation are advertised as *available*, exactly as ACME is:
     // whether either is in use is a property of the configuration, and `check` is where a
     // deployment's own answer is printed. Saying "traceparent" by name matters because it is the
