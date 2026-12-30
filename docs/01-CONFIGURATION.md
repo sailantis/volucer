@@ -678,6 +678,7 @@ This section can also be set to a plain `true` or `false`, as shorthand for `ena
 | `cache_control` | string | `"public, max-age=3600"` | The `Cache-Control` header on served files. |
 | `max_multirange` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists. See [Static files](04-STATIC-FILES.md#which-extensions-may-be-served). |
+| `mime_types` | table of strings | *(empty)* | Extension-to-`Content-Type` entries (`"webmanifest"` or `".webmanifest"`, lowercased without the dot) that override the built-in table and unknown extensions; a site's entries overlay the server's by extension. See [Content types](04-STATIC-FILES.md#content-types). |
 
 **Static-file serving is enabled by default.** You do not need to add this section to
 serve files.
@@ -698,7 +699,9 @@ cache_control = "public, max-age=60"
 ```
 
 Use `static_files = false` as a one-key opt-out, or `static_files = true` to enable
-serving while retaining the other inherited settings.
+serving while retaining the other inherited settings. A site's
+`[sites.<name>.static_files.mime_types]` table inherits the server's entries and overrides the
+extensions it names.
 
 Requests for hidden files (dotfiles such as `/.env`) always return **404**, not 403. This
 avoids revealing whether a hidden file exists. There is no setting that serves them; see

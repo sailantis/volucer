@@ -558,6 +558,15 @@ fastcgi = "127.0.0.1:9080"
 # skip = [".php"]                  # handed to the backend, with no status from this layer
 # only = [".css", ".js", ".html"]  # serve these; hand everything else on
 #
+# Operator-defined Content-Type entries, checked before the built-in table. Keys are
+# extensions with an optional leading dot, lowercased without it; a site's
+# [sites.<name>.static_files.mime_types] overlays the server's by extension. Values are
+# printable ASCII header values (no control characters). X-Sendfile uses the same lookup.
+#
+# [server.static_files.mime_types]
+# webmanifest = "application/manifest+json"
+# "x-custom" = "application/x-custom"
+#
 # `deny` refuses at the door, unlike RoadRunner's `forbid`, which forwards to PHP and
 # so protects nothing. `forbid` and `allow` are accepted as aliases with a warning.
 # `deny` beside `only` is refused (one extension cannot be both served and refused);

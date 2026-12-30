@@ -883,6 +883,7 @@ impl Config {
         }
         if let StaticsSetting::Table(overrides) = &self.server.static_files {
             overrides.validate_legacy_keys("server.static_files")?;
+            overrides.validate_mime_types("server.static_files")?;
         }
         // The extension lists are checked through the same function a site's are, so the two
         // spellings and the one refused overlap cannot be enforced at one level and not the other.

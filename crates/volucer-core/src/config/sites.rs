@@ -488,6 +488,9 @@ pub struct StaticOverrides {
     /// The `skip` list, written flat beside `extensions`.
     #[serde(default)]
     pub skip: Option<Vec<String>>,
+    /// Operator-defined MIME types, overlaid on the server's map by extension.
+    #[serde(default)]
+    pub mime_types: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl StaticOverrides {
@@ -551,6 +554,14 @@ impl StaticOverrides {
         Ok(())
     }
 
+    /// Validate `mime_types` as written on this table, before keys are normalised and merged.
+    pub fn validate_mime_types(&self, where_: &str) -> Result<()> {
+        if let Some(map) = &self.mime_types {
+            super::static_files::validate_mime_types(map, where_)?;
+        }
+        Ok(())
+    }
+
     /// The base settings with these overrides applied.
     ///
     /// `enabled` is the field whose default differs from [`StaticOverrides::default`]: a
@@ -567,6 +578,14 @@ impl StaticOverrides {
                 .clone()
                 .unwrap_or_else(|| base.cache_control.clone()),
             max_multirange: self.max_multirange.unwrap_or(base.max_multirange),
+            mime_types: match &self.mime_types {
+                Some(written) => {
+                    let mut merged = base.mime_types.clone();
+                    merged.extend(super::static_files::normalized_mime_types(written));
+                    merged
+                }
+                None => base.mime_types.clone(),
+            },
             extensions: match self.written_extensions() {
                 Some(written) => Self::overlay_extensions(&base.extensions, &written),
                 None => base.extensions.clone(),

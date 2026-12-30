@@ -693,3 +693,168 @@ shutdown_timeout = "0s"
         .expect("zero means do not wait, which is a valid choice");
     assert!(config.server.shutdown_timeout().is_zero());
 }
+
+/// Operator MIME types are normalised (case and optional leading dot), validated, and overlaid per
+/// site: a site replaces the extensions it names and inherits the rest.
+#[test]
+fn operator_mime_types_normalise_validate_and_overlay_per_site() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[server.static_files]
+enabled = true
+
+[server.static_files.mime_types]
+webmanifest = "application/manifest+json"
+".X-Custom" = "application/x-server"
+
+[sites.corp]
+hosts = ["corp.internal"]
+document_root = "/srv/corp"
+
+[sites.corp.static_files.mime_types]
+".WEBMANIFEST" = "application/x-site"
+"#;
+    let config = Config::from_toml(text).expect("config parses");
+    config.validate().expect("valid MIME types");
+
+    let server = config.server.statics();
+    assert_eq!(
+        server.mime_types.get("webmanifest").map(String::as_str),
+        Some("application/manifest+json")
+    );
+    assert_eq!(
+        server.mime_types.get("x-custom").map(String::as_str),
+        Some("application/x-server")
+    );
+    assert!(!server.mime_types.contains_key(".webmanifest"));
+
+    let sites = crate::config::Config::from_toml(text)
+        .map(|config| crate::sites::Sites::from_config(&config, Path::new("/srv/app")))
+        .expect("sites build");
+    let corp = sites.resolve_str("corp.internal");
+    assert_eq!(
+        corp.static_files
+            .mime_types
+            .get("webmanifest")
+            .map(String::as_str),
+        Some("application/x-site"),
+        "the site's entry overrides the server's after normalisation"
+    );
+    assert_eq!(
+        corp.static_files
+            .mime_types
+            .get("x-custom")
+            .map(String::as_str),
+        Some("application/x-server"),
+        "the server's other entries are inherited"
+    );
+    assert!(
+        !corp.static_files.mime_types.contains_key(".webmanifest"),
+        "normalised keys only"
+    );
+}
+
+/// A malformed MIME table is refused at `check`, naming the table and the entry: unsafe keys,
+/// duplicates after normalisation, empty values and control characters.
+#[test]
+fn invalid_operator_mime_types_are_refused_by_name() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            r#"[server.static_files.mime_types]
+"" = "text/plain""#,
+            "empty extension",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+"." = "text/plain""#,
+            "empty extension",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+"..webmanifest" = "text/plain""#,
+            "dot inside",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+"a.b" = "text/plain""#,
+            "dot inside",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+"bad ext" = "text/plain""#,
+            "not an extension",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+"a/b" = "text/plain""#,
+            "not an extension",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+webmanifest = """#,
+            "is empty",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+webmanifest = "   ""#,
+            "is empty",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+webmanifest = "text/html\nX: y""#,
+            "control characters",
+            "server.static_files",
+        ),
+        (
+            r#"[server.static_files.mime_types]
+webmanifest = "application/manifest+json"
+".WEBMANIFEST" = "application/x-other""#,
+            "twice",
+            "server.static_files",
+        ),
+    ];
+    for (table, needle, where_) in cases {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\ndocument_root = \"/srv/app\"\n\n{table}\n"
+        );
+        let config = Config::from_toml(&text).expect("TOML parses");
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains(needle) && message.contains(where_),
+            "{table}: expected {needle:?} and {where_:?}: {message}"
+        );
+    }
+
+    // And the same rules apply to a site's table, with the site named.
+    let site = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[sites.corp]
+hosts = ["corp.internal"]
+document_root = "/srv/corp"
+
+[sites.corp.static_files.mime_types]
+"a.b" = "text/plain"
+"#;
+    let config = Config::from_toml(site).expect("TOML parses");
+    let err = config.validate().expect_err("must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("sites.corp.static_files") && message.contains("dot inside"),
+        "{message}"
+    );
+}

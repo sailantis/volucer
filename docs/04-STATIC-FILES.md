@@ -184,7 +184,7 @@ These protections apply even when static serving is disabled:
 
 | Feature | Detail |
 |---|---|
-| Content types | Uses a built-in table of common web content types. Unknown types use `application/octet-stream`. |
+| Content types | Uses the configured `mime_types` map over a built-in table of common web content types. Unknown types use `application/octet-stream`. |
 | Validators | Sends `ETag` (based on file length and modification time) and `Last-Modified`; supports 304 responses for `If-None-Match` and `If-Modified-Since`. |
 | Ranges | Supports single and multiple byte ranges, such as `bytes=0-99`, `bytes=100-`, and `bytes=-500`. Returns 416 for ranges beyond the file and supports `If-Range`. |
 | Precompressed files | Tries `file.br`, then `file.gz`, when requested by the client. Disabled by default; the requested file must exist. |
@@ -198,6 +198,35 @@ These protections apply even when static serving is disabled:
 The static layer handles `GET`, `HEAD`, and `OPTIONS`. Other methods, including `POST`,
 go to the front controller even when the path names a file. The application can handle
 those requests without exposing the file contents.
+
+## Content types
+
+Volucer maps a served file's final extension to a `Content-Type`: first the operator-configured
+`mime_types` map, then its built-in table of common web types, and otherwise
+`application/octet-stream`. Override or add entries under `static_files.mime_types`:
+
+```toml
+[server.static_files.mime_types]
+webmanifest = "application/manifest+json"
+".x-custom" = "application/x-custom"
+css = "text/css; charset=utf-8"
+```
+
+Keys are extensions with an optional leading dot, normalised to lowercase without the dot
+(`webmanifest` and `.WEBMANIFEST` are the same entry). A configured extension overrides a built-in
+type as well as an unknown one. A site's `[sites.<name>.static_files.mime_types]` overlays the
+server's map: entries it names replace the same extension, and every other entry is inherited.
+
+At `check`/startup Volucer refuses an empty extension, an entry with a dot inside or characters
+outside ASCII letters, digits, `+`, `-` and `_`, duplicate extensions after normalisation, an empty
+value, and a value with control or non-printable characters. The value is sent as the header
+verbatim, so include any `charset` parameter it needs.
+
+`X-Sendfile` answers go through the same static layer and use the same lookup, including the
+site's map. Error pages do **not**: their `Content-Type` comes from the small fixed table in
+`config::error_page_content_type` (`text/html` for `.html`/`.htm` and any other extension,
+`application/json` for `.json`, `text/plain` for `.txt`, `application/xml` for `.xml`), independent
+of `mime_types`; see [Error pages](06-OBSERVABILITY.md#error-pages).
 
 ## Precompressed files
 

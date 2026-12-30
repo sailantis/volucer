@@ -1122,3 +1122,137 @@ document_root = {app:?}
 // with a lowered `HttpLimits` and an origin whose behaviour a test can change — and because an
 // upstream needs no PHP, so unlike most of this file they always run rather than skipping.
 // ---------------------------------------------------------------------------
+
+#[test]
+fn operator_mime_types_apply_to_static_files_and_unknowns_stay_octet_stream() {
+    let root = static_root("mime-types");
+    std::fs::write(root.join("site.webmanifest"), "{}").expect("write manifest");
+    let mut mime_types = std::collections::BTreeMap::new();
+    mime_types.insert(
+        "webmanifest".to_string(),
+        "application/manifest+json".to_string(),
+    );
+    mime_types.insert("css".to_string(), "text/x-custom".to_string());
+    let config = volucer_core::config::StaticConfig {
+        enabled: true,
+        mime_types,
+        ..Default::default()
+    };
+    let Some(server) = static_server(&root, config) else {
+        return;
+    };
+
+    let manifest = get(&server.address, "/site.webmanifest");
+    assert_eq!(manifest.status, 200, "{manifest:?}");
+    assert_eq!(
+        manifest.header("content-type"),
+        Some("application/manifest+json")
+    );
+
+    let css = get(&server.address, "/assets/app.css");
+    assert_eq!(css.header("content-type"), Some("text/x-custom"));
+
+    let js = get(&server.address, "/assets/app.js");
+    assert_eq!(
+        js.header("content-type"),
+        Some("text/javascript; charset=utf-8"),
+        "a built-in the operator did not override stays"
+    );
+
+    let unknown = get(&server.address, "/big.bin");
+    assert_eq!(unknown.status, 200, "{unknown:?}");
+    assert_eq!(
+        unknown.header("content-type"),
+        Some("application/octet-stream")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_site_mime_map_overrides_the_server_map_and_inherits_the_rest() {
+    let base = std::env::temp_dir().join(format!("volucer-mime-sites-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for root in [base.join("default"), base.join("other")] {
+        std::fs::create_dir_all(&root).expect("create a site root");
+        std::fs::write(root.join("site.webmanifest"), "{}").expect("write manifest");
+        std::fs::write(root.join("style.css"), "body{}").expect("write css");
+        std::fs::write(root.join("payload.x-custom"), "x").expect("write custom");
+    }
+    let text = format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = {default:?}
+
+[server.static_files]
+enabled = true
+
+[server.static_files.mime_types]
+webmanifest = "application/manifest+json"
+"x-custom" = "application/x-server"
+
+[sites.other]
+hosts = ["other.test"]
+document_root = {other:?}
+
+[sites.other.static_files.mime_types]
+".WEBMANIFEST" = "application/x-site-override"
+css = "text/x-site-css"
+"#,
+        default = base.join("default").to_string_lossy(),
+        other = base.join("other").to_string_lossy(),
+    );
+    let config = volucer_core::config::Config::from_toml(&text).expect("config parses");
+    config.validate().expect("config validates");
+    let sites = Arc::new(Sites::from_config(&config, &base.join("default")));
+    let routing = Routing {
+        document_root: base.join("default"),
+        front_controller: Some("index.php".to_string()),
+        ..Routing::default()
+    };
+    let dispatcher =
+        Dispatcher::from_config(&unreachable_config(), routing).expect("no process is started");
+    let Some(server) = Server::start_sites(dispatcher, sites, HttpLimits::default()) else {
+        return;
+    };
+    let address = server.address.clone();
+
+    let type_of = |host: &str, path: &str| {
+        let response = get_as(&address, host, path);
+        assert_eq!(response.status, 200, "{host}{path}: {response:?}");
+        response.header("content-type").map(str::to_string)
+    };
+
+    assert_eq!(
+        type_of("example.test", "/site.webmanifest").as_deref(),
+        Some("application/manifest+json")
+    );
+    assert_eq!(
+        type_of("example.test", "/payload.x-custom").as_deref(),
+        Some("application/x-server")
+    );
+    assert_eq!(
+        type_of("example.test", "/style.css").as_deref(),
+        Some("text/css; charset=utf-8"),
+        "the server did not override css, so the built-in remains"
+    );
+
+    assert_eq!(
+        type_of("other.test", "/site.webmanifest").as_deref(),
+        Some("application/x-site-override"),
+        "the site's spelling with a dot and capitals overrides the server's webmanifest"
+    );
+    assert_eq!(
+        type_of("other.test", "/payload.x-custom").as_deref(),
+        Some("application/x-server"),
+        "an extension the site did not mention is inherited from the server map"
+    );
+    assert_eq!(
+        type_of("other.test", "/style.css").as_deref(),
+        Some("text/x-site-css")
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&base);
+}

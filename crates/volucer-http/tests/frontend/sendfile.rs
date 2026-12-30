@@ -299,3 +299,45 @@ fn a_reloaded_access_list_takes_effect_on_the_next_request() {
 // place a deployment can retire a URL without a PHP script. These tests pin the three things that
 // make it safe: it wins over a file that still exists at the old path, `{path}` expands to the
 // request's own path-and-query, and the status decides what a cache may keep.
+
+#[test]
+fn a_sendfile_uses_the_configured_mime_types() {
+    let dir = std::env::temp_dir().join(format!("volucer-sendfile-mime-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the root");
+    let file = dir.join("report.manifest");
+    std::fs::write(&file, b"manifest bytes").expect("write the file");
+    let response: &'static str = Box::leak(
+        format!(
+            "Status: 200 OK\r\nContent-Type: application/octet-stream\r\nX-Sendfile: {}\r\n\r\n",
+            file.display()
+        )
+        .into_boxed_str(),
+    );
+    let mut mime_types = std::collections::BTreeMap::new();
+    mime_types.insert(
+        "manifest".to_string(),
+        "application/manifest+json".to_string(),
+    );
+    let statics = volucer_core::config::StaticConfig {
+        enabled: true,
+        mime_types,
+        ..Default::default()
+    };
+
+    let Some(server) = sendfile_server_with_statics(response, Some(vec![dir.clone()]), statics)
+    else {
+        return;
+    };
+
+    let served = get(&server.address, "/download");
+    assert_eq!(served.status, 200, "{served:?}");
+    let content_type = served
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str());
+    assert_eq!(content_type, Some("application/manifest+json"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

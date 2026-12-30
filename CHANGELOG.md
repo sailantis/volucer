@@ -9,6 +9,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Operator-defined MIME types.** `[server.static_files.mime_types]` and
+  `[sites.<name>.static_files.mime_types]` map extensions to `Content-Type` values, checked before
+  the built-in table (overriding a built-in or supplying an unknown extension). Keys accept an
+  optional leading dot and are normalised to lowercase without it; a site's entries override the
+  same extension and inherit the rest; invalid keys, duplicates after normalisation, empty values
+  and non-printable values are refused at `check`. `X-Sendfile` uses the same lookup; error pages
+  keep their fixed type table. `volucer check` prints the resolved map per site. See
+  [Static files](docs/04-STATIC-FILES.md#content-types).
 - **ACME DNS-01, wildcard certificates and external account binding.** `[server.acme]` and
   `[sites.<name>.acme]` gain `challenge = "tls-alpn-01" | "dns-01"` (default `tls-alpn-01`).
   `dns-01` requires `dns_hook = { command, timeout = "60s" }` (refused beside `tls-alpn-01`),

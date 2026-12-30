@@ -45,6 +45,14 @@ pub struct StaticConfig {
     #[serde(default = "default_max_multirange")]
     pub max_multirange: ByteSize,
 
+    /// Operator-defined `Content-Type` values by extension, overlaying the built-in table.
+    ///
+    /// Keys are normalised to lowercase without the leading dot (`webmanifest` and
+    /// `.webmanifest` are the same extension). A site's entries override the same extension and
+    /// inherit the rest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mime_types: BTreeMap<String, String>,
+
     /// Which extensions this layer may answer for.
     ///
     /// ```toml
@@ -147,12 +155,77 @@ impl Default for StaticConfig {
             directory_index: true,
             cache_control: default_cache_control(),
             max_multirange: default_max_multirange(),
+            mime_types: BTreeMap::new(),
             extensions: ExtensionOverrides::default(),
             forbid: None,
             allow: None,
             skip: None,
         }
     }
+}
+
+/// Normalise one configured MIME extension: strip one optional leading dot and lowercase it.
+///
+/// Validation rejects anything that is not a single safe extension before this is used; this is
+/// deliberately infallible so resolution can overlay a map without a second error path.
+pub(crate) fn normalize_mime_key(raw: &str) -> String {
+    raw.strip_prefix('.').unwrap_or(raw).to_ascii_lowercase()
+}
+
+/// A configured MIME map with every key normalised, later entries winning (validation has already
+/// refused duplicates within one table).
+pub(crate) fn normalized_mime_types(map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.iter()
+        .map(|(extension, value)| (normalize_mime_key(extension), value.clone()))
+        .collect()
+}
+
+/// Validate an operator MIME map: safe single extensions, no duplicates after normalisation, and
+/// printable ASCII `Content-Type` values without control characters.
+pub(crate) fn validate_mime_types(map: &BTreeMap<String, String>, where_: &str) -> Result<()> {
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_key, value) in map {
+        let bare = raw_key.strip_prefix('.').unwrap_or(raw_key);
+        if bare.is_empty() {
+            return Err(Error::Config(format!(
+                "{where_}.mime_types contains an empty extension"
+            )));
+        }
+        if bare.contains('.') {
+            return Err(Error::Config(format!(
+                "{where_}.mime_types names {raw_key:?}, which has a dot inside; the lookup matches \
+                 the final extension, so write it as one extension such as `webmanifest`"
+            )));
+        }
+        if !bare
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'_'))
+        {
+            return Err(Error::Config(format!(
+                "{where_}.mime_types names {raw_key:?}, which is not an extension; use ASCII \
+                 letters, digits, `+`, `-` or `_`, with an optional leading dot"
+            )));
+        }
+        let key = bare.to_ascii_lowercase();
+        if let Some(previous) = seen.insert(key.clone(), raw_key.clone()) {
+            return Err(Error::Config(format!(
+                "{where_}.mime_types names extension {key:?} twice ({previous:?} and {raw_key:?}); \
+                 write it once"
+            )));
+        }
+        if value.trim().is_empty() {
+            return Err(Error::Config(format!(
+                "{where_}.mime_types.{raw_key} is empty; give the Content-Type value, such as \
+                 \"application/manifest+json\""
+            )));
+        }
+        if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            return Err(Error::Config(format!(
+                "{where_}.mime_types.{raw_key} must be printable ASCII without control characters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The keys a `static_files` `extensions` table states, each optional.

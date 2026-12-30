@@ -664,7 +664,8 @@ pub(super) fn validate_statics(statics: &StaticConfig, where_: &str) -> Result<(
              set a value or remove the key"
         )));
     }
-    statics.validate_extensions(where_)
+    statics.validate_extensions(where_)?;
+    super::static_files::validate_mime_types(&statics.mime_types, where_)
 }
 
 impl StaticConfig {

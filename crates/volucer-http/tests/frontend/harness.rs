@@ -544,10 +544,20 @@ pub(crate) fn toml_for(routing: &Routing, statics: &volucer_core::config::Static
     } else {
         format!("\n[server.static_files.extensions]\n{extensions}")
     };
+    let mime_types = if statics.mime_types.is_empty() {
+        String::new()
+    } else {
+        let entries: String = statics
+            .mime_types
+            .iter()
+            .map(|(extension, value)| format!("{extension:?} = {value:?}\n"))
+            .collect();
+        format!("\n[server.static_files.mime_types]\n{entries}")
+    };
     let text = format!(
         "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n{files_only}\
          \n[server.static_files]\nenabled = {enabled}\nprecompressed = {precompressed}\n\
-         directory_index = {directory_index}\n{extensions}{site}",
+         directory_index = {directory_index}\n{extensions}{mime_types}{site}",
         enabled = statics.enabled,
         precompressed = statics.precompressed,
         directory_index = statics.directory_index,
@@ -1253,6 +1263,15 @@ pub(crate) fn sendfile_server(
     response: &'static str,
     roots: Option<Vec<PathBuf>>,
 ) -> Option<Server> {
+    sendfile_server_with_statics(response, roots, static_config())
+}
+
+/// [`sendfile_server`] with an explicit static layer, for tests that configure MIME types.
+pub(crate) fn sendfile_server_with_statics(
+    response: &'static str,
+    roots: Option<Vec<PathBuf>>,
+    statics: volucer_core::config::StaticConfig,
+) -> Option<Server> {
     let socket = one_shot_fastcgi_backend(response);
     let mut config = unreachable_config();
     config.backends.insert(
@@ -1274,7 +1293,7 @@ pub(crate) fn sendfile_server(
     let routing = front_controller_routing();
     let dispatcher = Dispatcher::from_config(&config, routing.clone())
         .expect("a dispatcher that starts no process");
-    let sites = Arc::new(sites_for(&routing, static_config()));
+    let sites = Arc::new(sites_for(&routing, statics));
     let policy = roots.map(|roots| {
         volucer_core::SendfilePolicy::new(
             Some(&volucer_core::SendfileConfig { roots }),

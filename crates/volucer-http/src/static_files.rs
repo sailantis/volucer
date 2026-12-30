@@ -31,6 +31,8 @@
 //!   compressed here, because doing it per request spends a worker thread on work
 //!   the build should have done once.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -572,7 +574,9 @@ async fn answer(
     headers.insert(ETAG, tag.parse().expect("a quoted etag"));
     headers.insert(
         CONTENT_TYPE,
-        content_type(&path).parse().expect("a literal"),
+        content_type(&path, &files.config.mime_types)
+            .parse()
+            .expect("validated at startup"),
     );
     headers.insert(ACCEPT_RANGES, "bytes".parse().expect("a literal"));
     headers.insert(
@@ -647,6 +651,7 @@ async fn answer(
                 length,
                 &headers,
                 files.config.max_multirange.as_u64(),
+                &files.config.mime_types,
             )
             .await
         }
@@ -1263,6 +1268,7 @@ async fn multi_range(
     total: u64,
     headers: &HeaderMap,
     limit: u64,
+    mime_types: &BTreeMap<String, String>,
 ) -> Result<StaticResponse, HttpError> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -1288,7 +1294,9 @@ async fn multi_range(
     let mut buffer = vec![0u8; STREAM_CHUNK];
     for range in &ranges {
         out.extend_from_slice(format!("--{MULTIPART_BOUNDARY}\r\n").as_bytes());
-        out.extend_from_slice(format!("Content-Type: {}\r\n", content_type(path)).as_bytes());
+        out.extend_from_slice(
+            format!("Content-Type: {}\r\n", content_type(path, mime_types)).as_bytes(),
+        );
         out.extend_from_slice(
             format!("Content-Range: {}\r\n\r\n", range.content_range(total)).as_bytes(),
         );
@@ -1334,17 +1342,25 @@ async fn multi_range(
 
 /// The content type for a file, by extension.
 ///
-/// A short table of what a web build actually contains, rather than a dependency
-/// with a thousand entries. Anything not listed is `application/octet-stream`,
-/// which is honest: the client asked the server, and the server does not know.
-fn content_type(path: &Path) -> &'static str {
+/// Operator-configured `static_files.mime_types` entries win over the built-in table, which is a
+/// short list of what a web build actually contains rather than a dependency with a thousand
+/// entries. Anything in neither is `application/octet-stream`, which is honest: the client asked
+/// the server, and the server does not know. Error pages do not go through here; their types
+/// come from `config::error_page_content_type`.
+fn content_type<'a>(path: &Path, configured: &'a BTreeMap<String, String>) -> Cow<'a, str> {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    match extension.as_str() {
+    if !extension.is_empty() {
+        if let Some(value) = configured.get(&extension) {
+            return Cow::Borrowed(value.as_str());
+        }
+    }
+
+    let builtin = match extension.as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
@@ -1374,7 +1390,8 @@ fn content_type(path: &Path) -> &'static str {
         "gz" => "application/gzip",
         "br" => "application/brotli",
         _ => "application/octet-stream",
-    }
+    };
+    Cow::Borrowed(builtin)
 }
 
 /// A `Host` header split into name and port.
@@ -1896,27 +1913,57 @@ mod tests {
 
     #[test]
     fn content_types_cover_what_a_build_produces() {
+        let none = BTreeMap::new();
         assert_eq!(
-            content_type(Path::new("a/b/app.js")),
+            content_type(Path::new("a/b/app.js"), &none),
             "text/javascript; charset=utf-8"
         );
         assert_eq!(
-            content_type(Path::new("style.CSS")),
+            content_type(Path::new("style.CSS"), &none),
             "text/css; charset=utf-8"
         );
         assert_eq!(
-            content_type(Path::new("index.html")),
+            content_type(Path::new("index.html"), &none),
             "text/html; charset=utf-8"
         );
-        assert_eq!(content_type(Path::new("font.woff2")), "font/woff2");
-        assert_eq!(content_type(Path::new("app.wasm")), "application/wasm");
+        assert_eq!(content_type(Path::new("font.woff2"), &none), "font/woff2");
+        assert_eq!(
+            content_type(Path::new("app.wasm"), &none),
+            "application/wasm"
+        );
         // Honest rather than guessed.
         assert_eq!(
-            content_type(Path::new("archive.7z")),
+            content_type(Path::new("archive.7z"), &none),
             "application/octet-stream"
         );
         assert_eq!(
-            content_type(Path::new("LICENSE")),
+            content_type(Path::new("LICENSE"), &none),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn a_configured_mime_type_overrides_a_builtin_and_an_unknown_one() {
+        let mut configured = BTreeMap::new();
+        configured.insert(
+            "webmanifest".to_string(),
+            "application/manifest+json".to_string(),
+        );
+        configured.insert("css".to_string(), "text/x-custom".to_string());
+        assert_eq!(
+            content_type(Path::new("site.WEBMANIFEST"), &configured),
+            "application/manifest+json"
+        );
+        assert_eq!(
+            content_type(Path::new("assets/app.css"), &configured),
+            "text/x-custom"
+        );
+        assert_eq!(
+            content_type(Path::new("assets/app.js"), &configured),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type(Path::new("archive.7z"), &configured),
             "application/octet-stream"
         );
     }

@@ -171,7 +171,9 @@ impl Config {
 
             if let Some(statics) = &site.static_files {
                 if let StaticsSetting::Table(overrides) = statics {
-                    overrides.validate_legacy_keys(&format!("sites.{name}.static_files"))?;
+                    let where_ = format!("sites.{name}.static_files");
+                    overrides.validate_legacy_keys(&where_)?;
+                    overrides.validate_mime_types(&where_)?;
                 }
                 // Checked as the site wrote it, not over the server's lists: a site's `deny` beside its
                 // own `only` is a contradiction, while an inherited list beside one of its own is not.

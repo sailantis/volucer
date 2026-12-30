@@ -1457,6 +1457,19 @@ pub(crate) fn check(
         }
     }
 
+    // Operator-defined MIME types, as resolved per site: a site inherits the server's entries and
+    // overrides the ones it names, so printing the resolved map answers "what will this file get?"
+    // for each host rather than asking the operator to overlay two tables mentally.
+    for site in sites.every() {
+        if site.static_files.mime_types.is_empty() {
+            continue;
+        }
+        println!("    {}: mime types", site.name);
+        for (extension, value) in &site.static_files.mime_types {
+            println!("      .{extension}: {value}");
+        }
+    }
+
     // The HTTP cache: the pools it will allocate, and each site's resolved policy.
     //
     // Printed as *resolved* values rather than as the tables written, for the reason the site table is:
