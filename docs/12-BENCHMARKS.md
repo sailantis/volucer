@@ -16,6 +16,8 @@ shown as `-`, not as zero. The repository includes the method, raw rows, and con
 Measurements were interleaved on the same host using the same harness and PHP build.
 Each chart identifies its host, method, and measured software versions.
 
+All arms ran with the same PHP configuration: OPcache enabled, the JIT enabled, and Xdebug disabled. Cache arms ran behind a disk-backed cache at a fixed 85% hit / 15% origin mix. TLS was off.
+
 ## C1 — Echo — `GET /echo`
 
 A constant handler through the full HTTP path.
@@ -34,12 +36,10 @@ The range is the spread of the comparison: the minimum and maximum of the round-
 
 If a factor range includes 1.0, the measured range includes equal throughput. The table marks that result **tie** to distinguish it from a comparison whose observed range stays above or below 1.0.
 
-### OPcache on
-
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-echo-on-c64.svg?v=bd044d1cd3)
-![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-echo-on-c128.svg?v=041489542c)
-![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-echo-on-c256.svg?v=d237757a54)
-![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-echo-on-c384.svg?v=0ad1601097)
+![GET /echo at c=64](images/benchmarks/benchmarks/benchmarks-echo-on-c64.svg?v=aedbc8f4e8)
+![GET /echo at c=128](images/benchmarks/benchmarks/benchmarks-echo-on-c128.svg?v=98191ad361)
+![GET /echo at c=256](images/benchmarks/benchmarks/benchmarks-echo-on-c256.svg?v=0ac8eb2383)
+![GET /echo at c=384](images/benchmarks/benchmarks/benchmarks-echo-on-c384.svg?v=ff99c5f443)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
@@ -155,12 +155,10 @@ The range is the spread of the comparison: the minimum and maximum of the round-
 
 If a factor range includes 1.0, the measured range includes equal throughput. The table marks that result **tie** to distinguish it from a comparison whose observed range stays above or below 1.0.
 
-### OPcache on
-
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-root-on-c64.svg?v=aab917a184)
-![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-root-on-c128.svg?v=4301b8e499)
-![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-root-on-c256.svg?v=b58b19aaa6)
-![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-root-on-c384.svg?v=f4c3c88357)
+![GET / at c=64](images/benchmarks/benchmarks/benchmarks-root-on-c64.svg?v=266e31f0ca)
+![GET / at c=128](images/benchmarks/benchmarks/benchmarks-root-on-c128.svg?v=dac09b3971)
+![GET / at c=256](images/benchmarks/benchmarks/benchmarks-root-on-c256.svg?v=3947d9e6c7)
+![GET / at c=384](images/benchmarks/benchmarks/benchmarks-root-on-c384.svg?v=8b082c0840)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
@@ -276,12 +274,10 @@ The range is the spread of the comparison: the minimum and maximum of the round-
 
 If a factor range includes 1.0, the measured range includes equal throughput. The table marks that result **tie** to distinguish it from a comparison whose observed range stays above or below 1.0.
 
-### OPcache on
-
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c64.svg?v=3762006307)
-![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c128.svg?v=ffcb7fecbd)
-![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c256.svg?v=1f69d4e452)
-![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c384.svg?v=ddca5199ae)
+![GET /api/items-fast at c=64](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c64.svg?v=2ee6b45ed0)
+![GET /api/items-fast at c=128](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c128.svg?v=6e111db1c5)
+![GET /api/items-fast at c=256](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c256.svg?v=719792f95a)
+![GET /api/items-fast at c=384](images/benchmarks/benchmarks/benchmarks-api-items-fast-on-c384.svg?v=5a096ce8f8)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
@@ -397,12 +393,10 @@ The range is the spread of the comparison: the minimum and maximum of the round-
 
 If a factor range includes 1.0, the measured range includes equal throughput. The table marks that result **tie** to distinguish it from a comparison whose observed range stays above or below 1.0.
 
-### OPcache on
-
-![OPcache on at c=64](images/benchmarks/benchmarks/benchmarks-items-fast-on-c64.svg?v=6f96098c44)
-![OPcache on at c=128](images/benchmarks/benchmarks/benchmarks-items-fast-on-c128.svg?v=2eb71f3499)
-![OPcache on at c=256](images/benchmarks/benchmarks/benchmarks-items-fast-on-c256.svg?v=2e91d7afcf)
-![OPcache on at c=384](images/benchmarks/benchmarks/benchmarks-items-fast-on-c384.svg?v=51c8aa7be3)
+![GET /items-fast at c=64](images/benchmarks/benchmarks/benchmarks-items-fast-on-c64.svg?v=dd91008794)
+![GET /items-fast at c=128](images/benchmarks/benchmarks/benchmarks-items-fast-on-c128.svg?v=1ef14ea5e7)
+![GET /items-fast at c=256](images/benchmarks/benchmarks/benchmarks-items-fast-on-c256.svg?v=e1d3a93d1d)
+![GET /items-fast at c=384](images/benchmarks/benchmarks/benchmarks-items-fast-on-c384.svg?v=32272be6a3)
 
 The **factor** compares each row with the fastest server in the table (`x1.0`). A factor of `x2.5` means about 40% of the reference throughput. The range shows the round-paired comparison; **tie** marks a range that includes 1.0.
 
