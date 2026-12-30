@@ -132,6 +132,7 @@ fn config(endpoint: &str) -> TelemetryConfig {
         // default (`parent_based`) would drop a request that arrived without a sampled parent.
         sample: volucer_core::config::SampleMode::Always,
         sample_ratio: None,
+        metrics: None,
     }
 }
 
@@ -425,4 +426,47 @@ fn a_request_the_caller_marked_unsampled_produces_no_export_at_all() {
     assert_eq!(spans[0]["flags"], 1);
 
     exporter.stop();
+}
+
+/// The metrics exporter posts the registry snapshot to `/v1/metrics`, on the same endpoint.
+#[test]
+fn the_metrics_exporter_posts_a_snapshot_to_v1_metrics() {
+    use volucer_metrics::{Kind, MetricFamily, Sample, SampleValue};
+
+    let (endpoint, received) = collector();
+    let mut telemetry = config(&endpoint);
+    telemetry.metrics = Some(volucer_core::config::TelemetryMetricsConfig {
+        interval: volucer_core::TimeSpan::from_millis(50),
+    });
+    let exporter = volucer_otlp::MetricsExporter::start(
+        &telemetry,
+        Box::new(|| {
+            vec![MetricFamily {
+                name: "app_requests_total".to_string(),
+                help: "Requests".to_string(),
+                kind: Kind::Counter,
+                samples: vec![Sample {
+                    labels: vec![("route".to_string(), "/".to_string())],
+                    value: SampleValue::Counter(7),
+                }],
+            }]
+        }),
+    )
+    .expect("the exporter starts");
+
+    let sent = received
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the collector receives an export");
+    assert!(
+        sent.request_line.contains("/v1/metrics"),
+        "the request line names the metrics path: {}",
+        sent.request_line
+    );
+    let json: Value = serde_json::from_str(&sent.body).expect("valid JSON");
+    let metric = &json["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0];
+    assert_eq!(metric["name"], "app_requests_total");
+    assert_eq!(metric["sum"]["dataPoints"][0]["asInt"], "7");
+
+    exporter.stop();
+    assert!(exporter.counts().exported >= 1);
 }

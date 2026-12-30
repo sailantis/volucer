@@ -44,17 +44,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http_body_util::Full;
-use volucer_core::config::{TelemetryConfig, OTLP_TRACES_PATH};
+use volucer_core::config::{TelemetryConfig, OTLP_METRICS_PATH, OTLP_TRACES_PATH};
+use volucer_metrics::MetricFamily;
 use volucer_observe::span::{Span, SpanRecorder};
 use volucer_upstream::{Origin, UpstreamRequest};
 
 pub mod encode;
 
-use encode::{encode_traces, Resource};
+use encode::{encode_metrics, encode_traces, Resource};
 
 /// How many spans may be queued before `record` starts dropping them.
 ///
@@ -265,6 +266,233 @@ impl std::fmt::Debug for Exporter {
     }
 }
 
+/// Whether metrics are being pushed, and the thread doing it.
+///
+/// A separate type from [`Exporter`] because there is no request-path half: metrics are pulled from
+/// the registry on a timer rather than queued by callers, so it holds no sender and drops nothing.
+pub struct MetricsExporter {
+    thread: Mutex<Option<JoinHandle<()>>>,
+    stopping: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, std::sync::Condvar)>,
+    exported: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    endpoint: String,
+}
+
+/// What the metrics exporter has done, for the shutdown summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsExportCounts {
+    /// Exports the collector accepted.
+    pub exported: u64,
+    /// Exports lost, refused or unreachable.
+    pub failed: u64,
+}
+
+impl MetricsExporter {
+    /// Start the periodic push thread from `[telemetry]` and its `[telemetry.metrics]` table.
+    ///
+    /// `source` is called on every tick from the exporter thread; it should be a read-only snapshot
+    /// of the process registry.
+    pub fn start(
+        config: &TelemetryConfig,
+        source: Box<dyn Fn() -> Vec<MetricFamily> + Send + Sync>,
+    ) -> Result<Self, ExportError> {
+        let origin = build_origin(config)?;
+        let interval = config
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.interval.as_duration())
+            .unwrap_or_else(|| Duration::from_secs(15));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), std::sync::Condvar::new()));
+        let exported = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+
+        let settings = Settings {
+            origin,
+            resource: Resource::new(config.service_name.clone())
+                .with_instance_id(std::process::id().to_string()),
+            headers: config.headers.clone(),
+            timeout: config.timeout.as_duration(),
+            batch_size: 1,
+            interval,
+        };
+        let thread = {
+            let stopping = Arc::clone(&stopping);
+            let wake = Arc::clone(&wake);
+            let exported = Arc::clone(&exported);
+            let failed = Arc::clone(&failed);
+            let endpoint = config.endpoint.clone();
+            std::thread::Builder::new()
+                .name("volucer-otlp-metrics".to_string())
+                .spawn(move || {
+                    run_metrics(
+                        settings, source, &stopping, &wake, &exported, &failed, &endpoint,
+                    )
+                })?
+        };
+
+        Ok(Self {
+            thread: Mutex::new(Some(thread)),
+            stopping,
+            wake,
+            exported,
+            failed,
+            endpoint: config.endpoint.clone(),
+        })
+    }
+
+    /// What this exporter has done so far.
+    #[must_use]
+    pub fn counts(&self) -> MetricsExportCounts {
+        MetricsExportCounts {
+            exported: self.exported.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The endpoint as configured, for a log line and the shutdown summary.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Stop the thread and flush one last snapshot.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        let (lock, condvar) = &*self.wake;
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        condvar.notify_all();
+        drop(_guard);
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for MetricsExporter {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl std::fmt::Debug for MetricsExporter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MetricsExporter")
+            .field("endpoint", &self.endpoint)
+            .field("counts", &self.counts())
+            .finish()
+    }
+}
+
+/// The metrics exporter thread: wait `interval`, snapshot, encode, POST, repeat.
+fn run_metrics(
+    settings: Settings,
+    source: Box<dyn Fn() -> Vec<MetricFamily> + Send + Sync>,
+    stopping: &AtomicBool,
+    wake: &(Mutex<()>, std::sync::Condvar),
+    exported: &AtomicU64,
+    failed: &AtomicU64,
+    endpoint: &str,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(source) => {
+            tracing::error!(
+                %source,
+                "the metrics exporter could not start a runtime; no metrics will be exported"
+            );
+            return;
+        }
+    };
+
+    let start_time = SystemTime::now();
+    let mut reported_failure = false;
+    loop {
+        {
+            let (lock, condvar) = wake;
+            let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+            if !stopping.load(Ordering::Relaxed) {
+                let _ = condvar
+                    .wait_timeout(guard, settings.interval)
+                    .unwrap_or_else(|err| err.into_inner());
+            }
+        }
+        if stopping.load(Ordering::Relaxed) {
+            break;
+        }
+        export_metrics_once(
+            &runtime,
+            &settings,
+            &source,
+            start_time,
+            exported,
+            failed,
+            endpoint,
+            &mut reported_failure,
+        );
+    }
+    // One last snapshot on the way out, so a short-lived process still reports its numbers.
+    export_metrics_once(
+        &runtime,
+        &settings,
+        &source,
+        start_time,
+        exported,
+        failed,
+        endpoint,
+        &mut reported_failure,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_metrics_once(
+    runtime: &tokio::runtime::Runtime,
+    settings: &Settings,
+    source: &(dyn Fn() -> Vec<MetricFamily> + Send + Sync),
+    start_time: SystemTime,
+    exported: &AtomicU64,
+    failed: &AtomicU64,
+    endpoint: &str,
+    reported_failure: &mut bool,
+) {
+    let families = source();
+    if families.is_empty() {
+        return;
+    }
+    let body = encode_metrics(&settings.resource, &families, start_time, SystemTime::now());
+    match runtime.block_on(send(&settings.origin, settings, OTLP_METRICS_PATH, body)) {
+        Ok(()) => {
+            exported.fetch_add(1, Ordering::Relaxed);
+            if *reported_failure {
+                *reported_failure = false;
+                tracing::info!(endpoint, "the metrics exporter reached its collector again");
+            }
+        }
+        Err(err) => {
+            failed.fetch_add(1, Ordering::Relaxed);
+            if !*reported_failure {
+                *reported_failure = true;
+                tracing::warn!(
+                    endpoint,
+                    %err,
+                    "a metrics export was dropped. The collector is unreachable or refusing; this \
+                     is reported once per outage. Requests are unaffected"
+                );
+            }
+        }
+    }
+}
+
 /// Everything the thread needs, owned, so it can outlive the configuration it came from.
 struct Settings {
     origin: Origin,
@@ -403,11 +631,16 @@ fn export(
     spans: &[Span],
 ) -> Result<(), ExportError> {
     let body = encode_traces(&settings.resource, spans);
-    runtime.block_on(send(&settings.origin, settings, body))
+    runtime.block_on(send(&settings.origin, settings, trace_path(), body))
 }
 
 /// The request itself, so the blocking `block_on` above is one line and this is testable directly.
-async fn send(origin: &Origin, settings: &Settings, body: String) -> Result<(), ExportError> {
+async fn send(
+    origin: &Origin,
+    settings: &Settings,
+    path: &'static str,
+    body: String,
+) -> Result<(), ExportError> {
     let client = volucer_upstream::UpstreamClient::<Full<Bytes>>::new(
         origin.clone(),
         Some(volucer_upstream::client::DEFAULT_IDLE_TIMEOUT),
@@ -438,9 +671,7 @@ async fn send(origin: &Origin, settings: &Settings, body: String) -> Result<(), 
         method: hyper::Method::POST,
         // Origin-form, as the client's own documentation requires: the origin is the backend's
         // address and is not part of the request line.
-        uri: trace_path()
-            .parse()
-            .expect("/v1/traces is a constant, valid path"),
+        uri: path.parse().expect("an OTLP path constant is a valid path"),
         version: hyper::Version::HTTP_11,
         headers,
         body: Full::new(Bytes::from(body)),
@@ -503,6 +734,7 @@ mod tests {
             interval: volucer_core::TimeSpan::from_millis(50),
             sample: volucer_core::config::SampleMode::ParentBased,
             sample_ratio: None,
+            metrics: None,
         }
     }
 

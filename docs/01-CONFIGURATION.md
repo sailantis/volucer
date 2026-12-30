@@ -2060,6 +2060,8 @@ certificate or bundle) for an `https://` listener; with `--config` the trust anc
 | `interval` | integer | `5000` | How long a partly-filled batch waits. |
 | `sample` | string | `"parent_based"` | Which traces are exported: `"parent_based"`, `"always"` or `"ratio"`. See [Sampling](06-OBSERVABILITY.md#sampling). |
 | `sample_ratio` | number | absent | The fraction for `sample = "ratio"`, from `2^-56` to `1`. Refused for the other two modes. |
+| `metrics` | table | absent | Writing `[telemetry.metrics]` pushes the process's metric registry to `/v1/metrics` on the same endpoint. |
+| `metrics.interval` | duration | `15s` | How often the registry is snapshotted and posted. `0` is refused. |
 
 `[server].trace_context` configures context sent to backends. See
 [Observability](06-OBSERVABILITY.md#trace-context).

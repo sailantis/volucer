@@ -306,6 +306,9 @@ pub(crate) fn serve(
     if let Some(endpoint) = telemetry.endpoint() {
         println!("  telemetry:        {endpoint}");
     }
+    if telemetry.metrics_enabled() {
+        println!("  telemetry:        metrics pushed to the same collector");
+    }
 
     // The rate limit, when the deployment asked for one. Built here — before either front-end —
     // because one instance has to reach **both**. Two would give a client twice the configured
@@ -1073,6 +1076,12 @@ pub(crate) fn serve(
         println!(
             "telemetry: {} span(s) exported, {} lost to the collector, {} dropped at the queue",
             counts.exported, counts.failed, counts.dropped
+        );
+    }
+    if let Some(counts) = telemetry.metrics_counts() {
+        println!(
+            "telemetry: {} metric export(s) accepted, {} lost to the collector",
+            counts.exported, counts.failed
         );
     }
 

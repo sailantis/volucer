@@ -2851,6 +2851,7 @@ dependencies = [
  "tokio",
  "tracing",
  "volucer-core",
+ "volucer-metrics",
  "volucer-observe",
  "volucer-upstream",
 ]

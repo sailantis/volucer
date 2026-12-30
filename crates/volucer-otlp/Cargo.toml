@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 volucer-core.workspace = true
+volucer-metrics.workspace = true
 volucer-observe.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true

@@ -62,10 +62,16 @@ pub(crate) fn build_observability_with_exporter(
     );
 
     let Some(telemetry) = &config.telemetry else {
-        return Ok((observe, Telemetry { exporter: None }));
+        return Ok((
+            observe,
+            Telemetry {
+                exporter: None,
+                metrics: None,
+            },
+        ));
     };
 
-    match volucer_otlp::Exporter::start(telemetry) {
+    let exporter = match volucer_otlp::Exporter::start(telemetry) {
         Ok(exporter) => {
             let exporter = std::sync::Arc::new(exporter);
             // Attached *before* the exporter so the sampler is in place even if the exporter
@@ -80,15 +86,7 @@ pub(crate) fn build_observability_with_exporter(
                 "trace export enabled"
             );
             observe = observe.with_spans(exporter.recorder());
-            Ok((
-                observe,
-                Telemetry {
-                    // Kept as an `Arc` rather than unwrapped: the recorder the front-ends hold is a
-                    // second reference to this same allocation, so `try_unwrap` would always fail.
-                    // The `Arc` is also what lets `Telemetry::stop(&self)` reach the thread.
-                    exporter: Some(exporter),
-                },
-            ))
+            Some(exporter)
         }
         // **A bad endpoint is reported, not fatal.** The alternative is a server that refuses to
         // start because its telemetry collector is misconfigured — which inverts the priority the
@@ -101,9 +99,47 @@ pub(crate) fn build_observability_with_exporter(
                 "trace export could not start, so no spans will be exported; the server is \
                  unaffected"
             );
-            Ok((observe, Telemetry { exporter: None }))
+            None
         }
-    }
+    };
+
+    let metrics = match &telemetry.metrics {
+        Some(metrics_config) => {
+            let source = Box::new(|| crate::METRICS.snapshot());
+            match volucer_otlp::MetricsExporter::start(telemetry, source) {
+                Ok(metrics) => {
+                    tracing::info!(
+                        endpoint = metrics.endpoint(),
+                        service = %telemetry.service_name,
+                        interval = metrics_config.interval.as_millis(),
+                        "metrics export enabled"
+                    );
+                    Some(std::sync::Arc::new(metrics))
+                }
+                Err(err) => {
+                    tracing::error!(
+                        endpoint = %telemetry.endpoint,
+                        %err,
+                        "metrics export could not start, so no metrics will be exported; the \
+                         server is unaffected"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
+    Ok((
+        observe,
+        Telemetry {
+            // Kept as an `Arc` rather than unwrapped: the recorder the front-ends hold is a
+            // second reference to this same allocation, so `try_unwrap` would always fail.
+            // The `Arc` is also what lets `Telemetry::stop(&self)` reach the thread.
+            exporter,
+            metrics,
+        },
+    ))
 }
 
 /// Open one access log from its configuration: path, format/template and adoption header.

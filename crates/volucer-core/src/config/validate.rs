@@ -417,6 +417,16 @@ impl Config {
                         .to_string(),
                 ));
             }
+            if let Some(metrics) = &telemetry.metrics {
+                if metrics.interval.is_zero() {
+                    return Err(Error::Config(
+                        "telemetry.metrics.interval is 0, which would export on every tick; write \
+                         a span such as \"15s\", or remove [telemetry.metrics] to disable metric \
+                         export"
+                            .to_string(),
+                    ));
+                }
+            }
             if telemetry.service_name.is_empty() {
                 return Err(Error::Config(
                     "telemetry.service_name is empty; it becomes the `service.name` resource \

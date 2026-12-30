@@ -490,3 +490,56 @@ fn record_refuses_an_undeclared_name() {
         vec![("app_never_declared:undeclared".to_string(), 1)]
     );
 }
+
+#[test]
+fn a_snapshot_carries_the_same_series_the_render_does() {
+    use volucer_metrics::SampleValue;
+
+    let registry = Registry::new();
+    registry.describe("c", Kind::Counter, "A counter");
+    registry.describe("g", Kind::Gauge, "A gauge");
+    registry.describe_histogram("h", "A histogram", &[0.5, 1.0]);
+    registry.describe("unused", Kind::Counter, "Never written");
+    registry.counter_add("c", &[("b", "2"), ("a", "1")], 4);
+    registry.gauge_set("g", &[], 1.5);
+    registry.observe("h", &[], 0.25);
+    registry.observe("h", &[], 0.75);
+
+    let families = registry.snapshot();
+    let names: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["c", "g", "h"],
+        "published empty families are omitted"
+    );
+    assert_eq!(
+        families[0].samples[0].labels,
+        vec![
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "2".to_string())
+        ]
+    );
+    assert_eq!(families[0].samples[0].value, SampleValue::Counter(4));
+    assert_eq!(families[1].samples[0].value, SampleValue::Gauge(1.5));
+    let SampleValue::Histogram {
+        bounds,
+        counts,
+        count,
+        ..
+    } = &families[2].samples[0].value
+    else {
+        panic!("a histogram");
+    };
+    assert_eq!(bounds, &vec![0.5, 1.0]);
+    assert_eq!(counts, &vec![1, 2]);
+    assert_eq!(*count, 2);
+
+    // A declared operator metric with no samples is present, like its header in `render`.
+    registry.declare("app_orders", Kind::Counter, "Orders");
+    let declared = registry.snapshot();
+    let family = declared
+        .iter()
+        .find(|f| f.name == "app_orders")
+        .expect("declared");
+    assert!(family.samples.is_empty());
+}

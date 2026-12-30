@@ -140,6 +140,26 @@ pub struct TelemetryConfig {
     /// it as "all traces" is how a tracing bill gets decided by a typo.
     #[serde(default)]
     pub sample_ratio: Option<f64>,
+
+    /// Push metrics to this collector as well, when present.
+    ///
+    /// Enabled by writing `[telemetry.metrics]`, so a deployment that wants traces only leaves the
+    /// table out and one that wants metrics only writes `[telemetry.metrics]` beside the endpoint.
+    /// Same endpoint, headers and timeout as the trace exporter; posts to `/v1/metrics`.
+    #[serde(default)]
+    pub metrics: Option<TelemetryMetricsConfig>,
+}
+
+/// `[telemetry.metrics]`: periodic OTLP push of the process's metric registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryMetricsConfig {
+    /// How often the registry is snapshotted and posted. Defaults to 15s.
+    ///
+    /// `0` is refused: an export on every tick would be a busy loop, and "off" is the absence of the
+    /// table rather than a zero interval.
+    #[serde(default = "default_metrics_interval")]
+    pub interval: TimeSpan,
 }
 
 /// What `[server].trace_context` says, in the configuration model.
@@ -242,12 +262,19 @@ fn default_telemetry_interval() -> TimeSpan {
     TimeSpan::from_secs(5)
 }
 
+fn default_metrics_interval() -> TimeSpan {
+    TimeSpan::from_secs(15)
+}
+
 /// The path the OTLP/HTTP trace service is fixed at by the specification.
 ///
 /// A constant rather than a configuration key, because it is the protocol's rather than the
 /// deployment's: a collector that served traces elsewhere would not be an OTLP collector, and an
 /// operator who needs a path prefix has a reverse proxy for exactly that.
 pub const OTLP_TRACES_PATH: &str = "/v1/traces";
+
+/// The path the OTLP/HTTP metrics service is fixed at by the specification.
+pub const OTLP_METRICS_PATH: &str = "/v1/metrics";
 
 /// The smallest `[telemetry].sample_ratio` that is not zero: `2^-56`.
 ///
@@ -277,7 +304,12 @@ impl TelemetryConfig {
     #[must_use]
     pub fn base_endpoint(&self) -> &str {
         let trimmed = self.endpoint.trim().trim_end_matches('/');
-        let base = trimmed.strip_suffix(OTLP_TRACES_PATH).unwrap_or(trimmed);
+        // Either service path is accepted and stripped: a deployment that pasted the collector's
+        // traces or metrics URL should not get `/v1/traces/v1/metrics` from the other exporter.
+        let base = trimmed
+            .strip_suffix(OTLP_TRACES_PATH)
+            .or_else(|| trimmed.strip_suffix(OTLP_METRICS_PATH))
+            .unwrap_or(trimmed);
         // Trailing slashes again, because `http://host:4318/v1/traces/` is a shape somebody writes.
         base.trim_end_matches('/')
     }

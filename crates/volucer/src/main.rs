@@ -1255,6 +1255,7 @@ fn finish(result: Result<(), ServerError>) -> ExitCode {
 /// whole job is identity.
 pub struct Telemetry {
     exporter: Option<Arc<volucer_otlp::Exporter>>,
+    metrics: Option<Arc<volucer_otlp::MetricsExporter>>,
 }
 
 impl Telemetry {
@@ -1270,19 +1271,34 @@ impl Telemetry {
         self.exporter.as_ref().map(|e| e.endpoint())
     }
 
-    /// What the exporter did, at shutdown.
+    /// Whether metrics are being pushed to the collector.
+    #[must_use]
+    pub fn metrics_enabled(&self) -> bool {
+        self.metrics.is_some()
+    }
+
+    /// What the trace exporter did, at shutdown.
     #[must_use]
     pub fn counts(&self) -> Option<volucer_otlp::ExportCounts> {
         self.exporter.as_ref().map(|e| e.counts())
     }
 
-    /// Stop the exporter and flush the last batch.
+    /// What the metrics exporter did, at shutdown.
+    #[must_use]
+    pub fn metrics_counts(&self) -> Option<volucer_otlp::MetricsExportCounts> {
+        self.metrics.as_ref().map(|e| e.counts())
+    }
+
+    /// Stop the exporters and flush the last batch.
     ///
     /// Called at shutdown *before* the summary is printed, so the summary can report what the
-    /// exporter did — the numbers are only final once the final flush has finished.
+    /// exporters did — the numbers are only final once the final flush has finished.
     pub fn stop(&self) {
         if let Some(exporter) = self.exporter.as_ref() {
             exporter.stop();
+        }
+        if let Some(metrics) = self.metrics.as_ref() {
+            metrics.stop();
         }
     }
 }

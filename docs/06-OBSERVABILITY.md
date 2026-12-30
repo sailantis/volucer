@@ -633,6 +633,28 @@ first export failure and recovery, and reports exported, lost, and queue-dropped
 shutdown. Failed batches are dropped rather than retried, preventing an unbounded retry
 queue from consuming process memory during a collector outage.
 
+## Exporting metrics over OTLP
+
+Metrics are pull-only by default (`[status.metrics]`). To push the same registry to an OTLP/HTTP
+collector, add `[telemetry.metrics]` beside the endpoint:
+
+```toml
+[telemetry]
+endpoint = "http://127.0.0.1:4318"
+service_name = "myapp"
+
+[telemetry.metrics]
+interval = "15s"     # default
+```
+
+Every interval the process snapshots its registry and `POST`s OTLP/JSON to `/v1/metrics` on the
+same collector, with the same `headers` and `timeout` as traces. Counters are cumulative monotonic
+sums, gauges are gauges, and histograms use cumulative temporality with per-bucket counts. The
+resource carries `service.instance.id` (the process id), so forked workers are distinct series.
+Failed exports are logged once per outage and dropped — there is no retry queue — matching the trace
+exporter. A deployment that wants metrics only still needs `[telemetry]` with an `endpoint`;
+`sample_ratio = 0` turns trace export off while leaving the endpoint and headers in place.
+
 ## Sampling
 
 `[telemetry].sample` decides which traces leave the process. It is the cost control that

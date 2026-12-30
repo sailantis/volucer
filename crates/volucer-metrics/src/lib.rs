@@ -678,6 +678,99 @@ impl Registry {
     }
 }
 
+/// One family's current values, read for a push exporter.
+///
+/// The same families and series [`Registry::render`] would write, as plain values rather than
+/// text: sorted by name and labels, published families with no series omitted, a declared-but-empty
+/// family present with no samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricFamily {
+    pub name: String,
+    pub help: String,
+    pub kind: Kind,
+    pub samples: Vec<Sample>,
+}
+
+/// One series in a [`MetricFamily`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    pub labels: Vec<(String, String)>,
+    pub value: SampleValue,
+}
+
+/// A sample's current value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SampleValue {
+    Counter(u64),
+    Gauge(f64),
+    Histogram {
+        /// Upper bounds, sorted, one count each; `+Inf` is implicit.
+        bounds: Vec<f64>,
+        /// Cumulative bucket counts, one per bound.
+        counts: Vec<u64>,
+        sum: f64,
+        count: u64,
+    },
+}
+
+impl Registry {
+    /// Read every family's current values without altering the registry.
+    ///
+    /// Mirrors [`Registry::render`]'s selection and ordering, so a push exporter and a scrape
+    /// describe the same series.
+    pub fn snapshot(&self) -> Vec<MetricFamily> {
+        let mut families: Vec<(String, Arc<Family>)> = {
+            let families = self.families.read().expect("the registry lock");
+            families
+                .iter()
+                .map(|(name, family)| (name.clone(), Arc::clone(family)))
+                .collect()
+        };
+        families.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = Vec::with_capacity(families.len());
+        for (name, family) in families {
+            let series = family.series.read().expect("the series lock");
+            if series.is_empty() && family.origin == Origin::Published {
+                continue;
+            }
+            let mut sorted: Vec<(&Key, &Arc<Metric>)> = series.iter().collect();
+            sorted.sort_by(|a, b| a.0.labels.cmp(&b.0.labels));
+            let samples = sorted
+                .into_iter()
+                .map(|(key, metric)| Sample {
+                    labels: key.labels.clone(),
+                    value: match &**metric {
+                        Metric::Counter(value) => {
+                            SampleValue::Counter(value.load(Ordering::Relaxed))
+                        }
+                        Metric::Gauge(bits) => {
+                            SampleValue::Gauge(f64::from_bits(bits.load(Ordering::Relaxed)))
+                        }
+                        Metric::Histogram(histogram) => SampleValue::Histogram {
+                            bounds: histogram.bounds.clone(),
+                            counts: histogram
+                                .counts
+                                .iter()
+                                .map(|count| count.load(Ordering::Relaxed))
+                                .collect(),
+                            sum: f64::from_bits(histogram.sum_bits.load(Ordering::Relaxed)),
+                            count: histogram.count.load(Ordering::Relaxed),
+                        },
+                    },
+                })
+                .collect();
+            out.push(MetricFamily {
+                name,
+                help: family.help.clone(),
+                kind: family.kind,
+                samples,
+            });
+        }
+        out
+    }
+}
+
 /// Write one histogram: a bucket line per bound, then `+Inf`, then the sum and the count.
 ///
 /// The bucket label is the *bound*, formatted the way Prometheus expects (`le="0.005"`), and `+Inf`

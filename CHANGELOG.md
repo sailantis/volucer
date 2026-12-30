@@ -9,6 +9,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **OTLP metrics push export.** Adding `[telemetry.metrics]` (with `interval`, default `15s`) pushes
+  the process's metric registry to the collector's `/v1/metrics` as OTLP/JSON, reusing `[telemetry]`'s
+  endpoint, headers and timeout. Counters are cumulative monotonic sums, histograms cumulative with
+  per-bucket counts; each process carries `service.instance.id` (pid). Failed exports are dropped and
+  reported once per outage, like traces.
 - **`services` on `embedded_language`.** An embedded interpreter can now be granted the call-plane
   services (`kv.<storage>`, `lock`, `jobs`, `workers.list`), reached over the `[rpc]` listener like
   `embedded_prefork`: the server injects `VOLUCER_RPC` and `VOLUCER_RPC_TOKEN` into each request's

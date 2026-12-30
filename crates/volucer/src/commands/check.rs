@@ -2108,6 +2108,13 @@ pub(crate) fn check(
                 }
             );
             println!("    timeout:      {} ms per export", telemetry.timeout);
+            match &telemetry.metrics {
+                Some(metrics) => println!(
+                    "    metrics:      pushed every {} ms to /v1/metrics",
+                    metrics.interval
+                ),
+                None => println!("    metrics:      not pushed (traces only)"),
+            }
             if !telemetry.headers.is_empty() {
                 // Names only. A value here is a credential — the same rule the Redis URLs follow —
                 // and printing one would put a secret in a diagnostic an operator pastes into a

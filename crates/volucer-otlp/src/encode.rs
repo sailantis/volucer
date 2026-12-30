@@ -57,6 +57,7 @@
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use volucer_metrics::{MetricFamily, SampleValue};
 use volucer_observe::span::{Attribute, Span};
 
 /// The resource attributes every batch carries.
@@ -71,6 +72,9 @@ pub struct Resource {
     pub service_name: String,
     /// `service.version`, when the caller knows it.
     pub service_version: Option<String>,
+    /// `service.instance.id`, set by the metrics exporter to the process id so a collector can
+    /// tell two forked workers of one deployment apart.
+    pub instance_id: Option<String>,
 }
 
 impl Resource {
@@ -80,7 +84,15 @@ impl Resource {
         Self {
             service_name: service_name.into(),
             service_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            instance_id: None,
         }
+    }
+
+    /// The same resource with `service.instance.id` set.
+    #[must_use]
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        self.instance_id = Some(instance_id.into());
+        self
     }
 }
 
@@ -127,6 +139,12 @@ pub fn encode_traces(resource: &Resource, spans: &[Span]) -> String {
                 .service_version
                 .clone()
                 .map(|version| ("service.version", Attribute::String(version))),
+        )
+        .chain(
+            resource
+                .instance_id
+                .clone()
+                .map(|id| ("service.instance.id", Attribute::String(id))),
         ),
     );
     out.push_str("]},\"scopeSpans\":[{\"scope\":{\"name\":\"");
@@ -142,6 +160,202 @@ pub fn encode_traces(resource: &Resource, spans: &[Span]) -> String {
 
     out.push_str("]}]}]}");
     out
+}
+
+/// Encode a registry snapshot as an OTLP/JSON `ExportMetricsServiceRequest`.
+///
+/// Returns the body of a `POST /v1/metrics`. **Cannot fail**, like [`encode_traces`], and the same
+/// protobuf-JSON rules apply: 64-bit integers and nanosecond timestamps are quoted strings, enums are
+/// integers, and attributes are `KeyValue`s.
+///
+/// Counters are cumulative monotonic sums (`aggregationTemporality: 2`) because the registry holds
+/// process-lifetime totals. Histogram buckets are converted from the registry's cumulative counts to
+/// OTLP's per-bucket counts, with one extra bucket for `+Inf`.
+#[must_use]
+pub fn encode_metrics(
+    resource: &Resource,
+    families: &[MetricFamily],
+    start_time: SystemTime,
+    now: SystemTime,
+) -> String {
+    let mut out = String::with_capacity(512 + families.len() * 256);
+    out.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[");
+    push_list(
+        &mut out,
+        [
+            (
+                "service.name",
+                Attribute::String(resource.service_name.clone()),
+            ),
+            (
+                "telemetry.sdk.name",
+                Attribute::String(SCOPE_NAME.to_string()),
+            ),
+            (
+                "telemetry.sdk.version",
+                Attribute::String(env!("CARGO_PKG_VERSION").to_string()),
+            ),
+        ]
+        .into_iter()
+        .chain(
+            resource
+                .service_version
+                .clone()
+                .map(|version| ("service.version", Attribute::String(version))),
+        )
+        .chain(
+            resource
+                .instance_id
+                .clone()
+                .map(|id| ("service.instance.id", Attribute::String(id))),
+        ),
+    );
+    out.push_str("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"");
+    out.push_str(SCOPE_NAME);
+    out.push_str("\"},\"metrics\":[");
+
+    let start = epoch_nanos(start_time);
+    let time = epoch_nanos(now);
+    for (index, family) in families.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        push_metric(&mut out, family, start, time);
+    }
+
+    out.push_str("]}]}]}");
+    out
+}
+
+/// One `Metric` message.
+fn push_metric(out: &mut String, family: &MetricFamily, start: u64, time: u64) {
+    out.push_str("{\"name\":");
+    push_json_string(out, &family.name);
+    out.push_str(",\"description\":");
+    push_json_string(out, &family.help);
+    out.push_str(",\"unit\":\"\"");
+
+    match family.kind {
+        volucer_metrics::Kind::Counter => {
+            out.push_str(",\"sum\":{\"dataPoints\":[");
+            for (index, sample) in family.samples.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let SampleValue::Counter(value) = sample.value else {
+                    continue;
+                };
+                out.push_str("{\"attributes\":[");
+                push_label_attributes(out, &sample.labels);
+                let _ = write!(
+                    out,
+                    "],\"startTimeUnixNano\":\"{start}\",\"timeUnixNano\":\"{time}\",\"asInt\":\"{value}\"}}"
+                );
+            }
+            out.push_str("],\"aggregationTemporality\":2,\"isMonotonic\":true}");
+        }
+        volucer_metrics::Kind::Gauge => {
+            out.push_str(",\"gauge\":{\"dataPoints\":[");
+            for (index, sample) in family.samples.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let SampleValue::Gauge(value) = sample.value else {
+                    continue;
+                };
+                out.push_str("{\"attributes\":[");
+                push_label_attributes(out, &sample.labels);
+                out.push_str("],\"timeUnixNano\":\"");
+                let _ = write!(out, "{time}\",\"asDouble\":");
+                push_double(out, value);
+                out.push('}');
+            }
+            out.push_str("]}");
+        }
+        volucer_metrics::Kind::Histogram => {
+            out.push_str(",\"histogram\":{\"dataPoints\":[");
+            for (index, sample) in family.samples.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let SampleValue::Histogram {
+                    ref bounds,
+                    ref counts,
+                    sum,
+                    count,
+                } = sample.value
+                else {
+                    continue;
+                };
+                out.push_str("{\"attributes\":[");
+                push_label_attributes(out, &sample.labels);
+                let _ = write!(
+                    out,
+                    "],\"startTimeUnixNano\":\"{start}\",\"timeUnixNano\":\"{time}\",\
+                     \"count\":\"{count}\",\"sum\":"
+                );
+                push_double(out, sum);
+                out.push_str(",\"bucketCounts\":[");
+                // The registry's counts are cumulative; OTLP wants one count per bucket plus the
+                // `+Inf` bucket, each holding only the observations that landed in it.
+                let mut previous = 0u64;
+                for (bucket, cumulative) in counts.iter().enumerate() {
+                    if bucket > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "\"{}\"", cumulative.saturating_sub(previous));
+                    previous = *cumulative;
+                }
+                if !counts.is_empty() {
+                    out.push(',');
+                }
+                let _ = write!(out, "\"{}\"", count.saturating_sub(previous));
+                out.push_str("],\"explicitBounds\":[");
+                for (bound, value) in bounds.iter().enumerate() {
+                    if bound > 0 {
+                        out.push(',');
+                    }
+                    push_double(out, *value);
+                }
+                out.push_str("]}");
+            }
+            out.push_str("],\"aggregationTemporality\":2}");
+        }
+    }
+
+    out.push('}');
+}
+
+/// One series' labels as OTLP `KeyValue` attributes.
+fn push_label_attributes(out: &mut String, labels: &[(String, String)]) {
+    for (index, (name, value)) in labels.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"key\":");
+        push_json_string(out, name);
+        out.push_str(",\"value\":{\"stringValue\":");
+        push_json_string(out, value);
+        out.push_str("}}");
+    }
+}
+
+/// A JSON number for an `asDouble`/`sum`/bound. Non-finite values use protobuf JSON's quoted
+/// spellings, because a bare `NaN` or `inf` is not valid JSON.
+fn push_double(out: &mut String, value: f64) {
+    if value.is_nan() {
+        out.push_str("\"NaN\"");
+    } else if value.is_infinite() {
+        out.push_str(if value.is_sign_positive() {
+            "\"Infinity\""
+        } else {
+            "\"-Infinity\""
+        });
+    } else if value == 0.0 {
+        out.push('0');
+    } else {
+        let _ = write!(out, "{value}");
+    }
 }
 
 /// One `Span` message.
@@ -602,5 +816,101 @@ mod tests {
         let body = encode_traces(&Resource::new("a\"b"), &[hostile]);
         let json: Value = serde_json::from_str(&body).expect("valid JSON");
         assert_eq!(json["resourceSpans"].as_array().expect("an array").len(), 1);
+    }
+
+    #[test]
+    fn metrics_encode_as_cumulative_sums_gauges_and_per_bucket_histograms() {
+        use volucer_metrics::{Kind, MetricFamily, Sample, SampleValue};
+
+        let families = vec![
+            MetricFamily {
+                name: "requests".to_string(),
+                help: "Requests served".to_string(),
+                kind: Kind::Counter,
+                samples: vec![Sample {
+                    labels: vec![("method".to_string(), "GET".to_string())],
+                    value: SampleValue::Counter(42),
+                }],
+            },
+            MetricFamily {
+                name: "temperature".to_string(),
+                help: "Gauge".to_string(),
+                kind: Kind::Gauge,
+                samples: vec![Sample {
+                    labels: Vec::new(),
+                    value: SampleValue::Gauge(1.5),
+                }],
+            },
+            MetricFamily {
+                name: "latency".to_string(),
+                help: "Histogram".to_string(),
+                kind: Kind::Histogram,
+                samples: vec![Sample {
+                    labels: Vec::new(),
+                    // Cumulative registry counts: 1 <= 0.5, 3 <= 1.0, 5 recorded in total.
+                    value: SampleValue::Histogram {
+                        bounds: vec![0.5, 1.0],
+                        counts: vec![1, 3],
+                        sum: 4.25,
+                        count: 5,
+                    },
+                }],
+            },
+        ];
+        let start = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let now = start + Duration::from_secs(15);
+        let resource = Resource::new("checkout").with_instance_id("1234");
+        let body = encode_metrics(&resource, &families, start, now);
+        let json: Value = serde_json::from_str(&body).expect("valid JSON");
+
+        let rm = &json["resourceMetrics"][0];
+        assert_eq!(
+            rm["resource"]["attributes"][0]["value"]["stringValue"],
+            "checkout"
+        );
+        let metrics = rm["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .expect("an array");
+        assert_eq!(metrics.len(), 3);
+
+        let counter = &metrics[0]["sum"];
+        assert_eq!(counter["isMonotonic"], true);
+        assert_eq!(counter["aggregationTemporality"], 2);
+        let point = &counter["dataPoints"][0];
+        assert_eq!(point["asInt"], "42");
+        assert_eq!(point["attributes"][0]["key"], "method");
+        assert_eq!(point["attributes"][0]["value"]["stringValue"], "GET");
+        assert_eq!(point["timeUnixNano"], "1750000015000000000");
+
+        assert_eq!(metrics[1]["gauge"]["dataPoints"][0]["asDouble"], 1.5);
+
+        let histogram = &metrics[2]["histogram"];
+        assert_eq!(histogram["aggregationTemporality"], 2);
+        let hpoint = &histogram["dataPoints"][0];
+        assert_eq!(hpoint["count"], "5");
+        // Cumulative [1, 3] plus total 5 becomes per-bucket [1, 2, 2] with a +Inf bucket.
+        assert_eq!(hpoint["bucketCounts"], serde_json::json!(["1", "2", "2"]));
+        let bounds: Vec<f64> = hpoint["explicitBounds"]
+            .as_array()
+            .expect("bounds")
+            .iter()
+            .map(|value| value.as_f64().expect("a number"))
+            .collect();
+        assert_eq!(bounds, vec![0.5, 1.0]);
+    }
+
+    #[test]
+    fn an_empty_metrics_snapshot_still_encodes_a_valid_document() {
+        let body = encode_metrics(
+            &Resource::new("svc"),
+            &[],
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::from_secs(1),
+        );
+        let json: Value = serde_json::from_str(&body).expect("valid JSON");
+        assert_eq!(
+            json["resourceMetrics"][0]["scopeMetrics"][0]["metrics"],
+            serde_json::json!([])
+        );
     }
 }
