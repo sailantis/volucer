@@ -301,6 +301,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.env]` and a backend's `env`                    | Existing processes retain their environment; replacement workers could otherwise receive different values from running workers |
 | `[server.tls]` `min_version`, `alpn`, `client_ca` and `require_client_cert` | They are baked into the `rustls` server config the acceptor holds                                                              |
 | `[server.proxy]`                                        | Whose forwarded headers are believed is a statement about this deployment's topology                                           |
+| `[server]` `max_connections_per_ip`, `header_read_timeout`, `http2_keepalive_interval`, `http2_keepalive_timeout`, `body_read_timeout`, `send_timeout` | The per-IP counter lives on the shared listener and each connection's keep-alive, body and send timers are built from the values in force when it is accepted |
 | `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
 | `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver` | The stores are allocated once and own bytes, so replacing one would empty it. **There is no `shards` key**: the count is derived from how many pools exist, evenly (a `scope = "shared"` pool divides 64, a worker pool 16), so it is not something a file can set. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
@@ -1372,6 +1373,20 @@ Two configuration settings can limit throughput before CPU capacity:
   grows a multi-threaded process's descriptor table from its initial 64 entries inside the next
   `accept4`, waiting out an RCU grace period there — an intermittent 100–300 ms latency spike on
   a freshly started server under load that disappears once the kernel has grown the table.
+- **`[server] max_connections_per_ip` (off by default).** When clients are directly addressable,
+  this stops one host from taking every `max_connections` slot. Set it at or above the number of
+  connections one legitimate client keeps open (a browser opens several per origin, and HTTP/2
+  multiplexes over one); leave it off behind a NAT or a load balancer that does not preserve the
+  client address, where many users share one peer. The limit applies on HTTP/3 too and counts
+  against `max_connections` as well.
+- **Client timeouts.** `header_read_timeout` (default 15 s) closes a connection that stalls while
+  sending a request head, including an idle keep-alive connection between requests;
+  `body_read_timeout` (default 30 s) bounds the gap between request-body chunks;
+  `send_timeout` (default 30 s) disconnects a client whose socket accepts no more response bytes.
+  All three are per-connection waits rather than per-upload or per-download limits, so slow but
+  steady clients are unaffected while a stalled one releases its slot. On HTTP/2,
+  `http2_keepalive_interval` and `http2_keepalive_timeout` (60 s and 20 s) send a `PING` to an
+  idle connection and close it when the peer does not answer.
 - **Child count.** More children increase throughput until the pool is saturated, then add
   memory use and context switching. On this host, throughput rose from 61.1k to 101.7k rps
   with 12 to 96 children; 144 children measured 101.2k. Roughly one child per core captured

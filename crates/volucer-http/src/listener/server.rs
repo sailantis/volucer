@@ -698,6 +698,42 @@ impl HttpListener {
                         drop(stream);
                         continue;
                     }
+                    // **The per-IP ceiling, when one is configured.** Checked after the global
+                    // ceiling so a deployment at capacity still says so; a refusal here gives
+                    // back the global slot it just took (the same leak the global refusal's
+                    // decrement exists to avoid) and is logged through the same rate limiter, so
+                    // one client at its per-IP limit cannot fill the log. A unix socket has no
+                    // peer IP and is exempt: there is no address to count.
+                    let per_ip_limit = front_end.limits.max_connections_per_ip;
+                    let peer_guard = if per_ip_limit != 0 {
+                        match stream.peer_ip() {
+                            Some(ip) => {
+                                match front_end.peer_connections.acquire(ip, per_ip_limit) {
+                                    Some(guard) => Some(guard),
+                                    None => {
+                                        front_end.stats.connections.fetch_sub(1, Ordering::Relaxed);
+                                        front_end.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                                        if front_end.stats.should_report_rejection() {
+                                            let seen =
+                                                front_end.stats.rejected.load(Ordering::Relaxed);
+                                            tracing::warn!(
+                                                %ip,
+                                                refused = seen,
+                                                limit = per_ip_limit,
+                                                "refusing an HTTP connection: per-IP limit reached"
+                                            );
+                                        }
+                                        drop(stream);
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+
                     // Back under the ceiling: close the storm's accounting with one line, so
                     // the log says when the pressure ended rather than stopping mid-count.
                     front_end
@@ -749,6 +785,9 @@ impl HttpListener {
                             .stats
                             .connections
                             .fetch_sub(1, Ordering::Relaxed);
+                        // Drop the per-IP reservation here, beside the registry entry and the
+                        // global count it accompanies, so the three always release together.
+                        drop(peer_guard);
                     });
                 }
                 Ok(Err(source)) => {

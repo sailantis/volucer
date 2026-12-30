@@ -56,14 +56,22 @@ fn a_backend_that_cannot_stream_is_never_pumped() {
 /// cap is applied here, by this function, whatever the caller did.
 #[tokio::test]
 async fn a_buffered_body_is_returned_whole_and_refused_over_the_limit() {
-    let body = read_body(Payload::Buffered(Bytes::from_static(b"name=value")), 32)
-        .await
-        .expect("a body under the limit");
+    let body = read_body(
+        Payload::Buffered(Bytes::from_static(b"name=value")),
+        32,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("a body under the limit");
     assert_eq!(body, b"name=value");
 
-    let err = read_body(Payload::Buffered(Bytes::from_static(b"0123456789")), 9)
-        .await
-        .expect_err("one byte over the limit");
+    let err = read_body(
+        Payload::Buffered(Bytes::from_static(b"0123456789")),
+        9,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect_err("one byte over the limit");
     assert_eq!(err.status(), 413);
 }
 
@@ -71,9 +79,13 @@ async fn a_buffered_body_is_returned_whole_and_refused_over_the_limit() {
 /// body of exactly `max_body_bytes` would break every upload sized to the documented maximum.
 #[tokio::test]
 async fn a_buffered_body_of_exactly_the_limit_is_accepted() {
-    let body = read_body(Payload::Buffered(Bytes::from_static(b"0123456789")), 10)
-        .await
-        .expect("a body of exactly the limit");
+    let body = read_body(
+        Payload::Buffered(Bytes::from_static(b"0123456789")),
+        10,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("a body of exactly the limit");
     assert_eq!(body.len(), 10);
 }
 
@@ -86,10 +98,15 @@ async fn a_buffered_body_of_exactly_the_limit_is_accepted() {
 #[tokio::test]
 async fn a_streamed_body_is_refused_when_the_frames_exceed_the_limit_together() {
     let body = Full::new(Bytes::from_static(b"12345"));
-    assert_eq!(drain(body, 5).await.expect("exactly the limit"), b"12345");
+    assert_eq!(
+        drain(body, 5, Duration::from_secs(30))
+            .await
+            .expect("exactly the limit"),
+        b"12345"
+    );
 
     let body = Frames(vec![b"123".as_slice().into(), b"456".as_slice().into()]);
-    let err = drain(body, 5)
+    let err = drain(body, 5, Duration::from_secs(30))
         .await
         .expect_err("six bytes over a limit of five");
     assert_eq!(err.status(), 413);
@@ -118,4 +135,120 @@ impl Body for Frames {
             Some(Ok(hyper::body::Frame::data(data)))
         })
     }
+}
+
+/// A body that never yields a frame: a client that stopped sending mid-body.
+struct Stalled;
+
+impl Body for Stalled {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// A body whose frames each arrive after `delay`: slow, but always making progress.
+struct SlowFrames {
+    frames: Vec<Bytes>,
+    delay: Duration,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Body for SlowFrames {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        if this.frames.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        let delay = this.delay;
+        let sleep = this
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+        match std::future::Future::poll(sleep.as_mut(), cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(()) => {
+                this.sleep = None;
+                let data = this.frames.remove(0);
+                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data))))
+            }
+        }
+    }
+}
+
+/// A request body that stops arriving is a `408`, not a request that holds its slot for ever.
+#[tokio::test]
+async fn a_stalled_request_body_is_a_request_timeout() {
+    let err = drain(Stalled, 1024, Duration::from_millis(20))
+        .await
+        .expect_err("a body that sends nothing must time out");
+    assert_eq!(err.status(), 408, "{err:?}");
+    assert_eq!(err.reason(), "Request Timeout");
+}
+
+/// The timeout bounds the **gap** between chunks, not the whole upload: a body whose total
+/// duration exceeds the timeout but whose frames each arrive within it must succeed.
+#[tokio::test]
+async fn a_slow_but_steady_body_is_not_timed_out() {
+    let body = SlowFrames {
+        frames: vec![
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"c"),
+            Bytes::from_static(b"d"),
+        ],
+        delay: Duration::from_millis(25),
+        sleep: None,
+    };
+    // Four frames at 25 ms each is ~100 ms in total, against a 75 ms timeout: only the gap is
+    // bounded, so every frame arriving in time must let the body through.
+    let got = drain(body, 10, Duration::from_millis(75))
+        .await
+        .expect("each gap is under the timeout");
+    assert_eq!(got, b"abcd");
+}
+
+/// The upstream request-body wrapper fails a body that stops sending with `TimedOut`, which is
+/// what ends a stalled upload once the request has been handed to the origin.
+#[tokio::test]
+async fn an_upstream_body_that_stalls_times_out() {
+    let mut body = TimedBody::new(Stalled, Duration::from_millis(20));
+    let frame = body.frame().await.expect("a frame result");
+    let err = frame.expect_err("a stalled upstream body must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+}
+
+/// The upstream wrapper bounds the gap between frames, not the upload: a slow but steady body is
+/// passed through in order and never times out.
+#[tokio::test]
+async fn an_upstream_body_resets_its_gap_timeout_on_every_frame() {
+    let inner = SlowFrames {
+        frames: vec![
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"c"),
+            Bytes::from_static(b"d"),
+        ],
+        delay: Duration::from_millis(25),
+        sleep: None,
+    };
+    let mut body = TimedBody::new(inner, Duration::from_millis(75));
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.expect("each gap is under the timeout");
+        if let Some(data) = frame.data_ref() {
+            out.extend_from_slice(data);
+        }
+    }
+    assert_eq!(out, b"abcd");
 }

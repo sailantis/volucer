@@ -430,6 +430,12 @@ cache](#servercache).
 | `shutdown_timeout` | integer | `30000` | How long a stop may spend finishing in-flight requests. `0` means do not wait. See [Operations](11-OPERATIONS.md#systemd). |
 | `stream_threshold` | integer | `1048576` (1 MiB) | The response size past which a backend's answer is relayed rather than buffered. `0` disables relaying. See [Streamed responses](#stream_threshold). |
 | `max_connections` | integer | `512` | The most concurrent client connections the HTTP front-end accepts. `0` means no ceiling; `--max-connections` overrides it. |
+| `max_connections_per_ip` | integer | `0` (disabled) | The most concurrent HTTP connections from one client IP address. `0` disables the limit. Applies to the TCP and HTTP/3 listeners; see [Client timeouts and the per-IP limit](#client-timeouts-and-the-per-ip-limit). |
+| `header_read_timeout` | duration | `"15s"` | How long a client may take to send a request head, including between keep-alive requests. `0` is refused. |
+| `http2_keepalive_interval` | duration | `"60s"` | How long an idle HTTP/2 connection waits before the server sends a `PING`. `"0s"` disables the pings. |
+| `http2_keepalive_timeout` | duration | `"20s"` | How long an unanswered HTTP/2 keep-alive `PING` is waited for before the connection is closed. `0` is refused. |
+| `body_read_timeout` | duration | `"30s"` | The longest gap allowed between two chunks of a request body. A buffered request answers `408`; a streamed body is aborted. `0` is refused. |
+| `send_timeout` | duration | `"30s"` | How long a write to a client may make no progress before the connection is closed. `0` is refused. |
 | `threads` | integer | half the cores, rounded up | Worker threads for the HTTP front-end's runtime. An absent value becomes **half the cores** of `std::thread::available_parallelism()` — the process's share, not the machine's — because a Volucer process also runs backend processes or interpreter lanes on the same cores and one runtime thread per core oversubscribes them (measured on 12 cores with 12 `attach` workers: 6 threads answered 71–74k rps against 58k at 12, and 90k against 88k at 64 workers). On Unix TCP listeners with more than one resolved thread the front-end runs one single-threaded runtime per thread over its own `SO_REUSEPORT` socket; other platforms, unix-socket listeners and a single thread use `tokio`'s multi-threaded runtime. `TOKIO_WORKER_THREADS` is still honoured when the key is absent. A written number is always used as written. `0` is refused. See [Operations](11-OPERATIONS.md#sizing-the-runtime). |
 | `error_pages` | table | absent | A page per error status: `"502" = "pages/502.html"`, or a class such as `"4xx"`, or `"default"`. Only 400–599 are accepted. |
 | `static_files` | table or bool | enabled | The static file layer. See [Static Files](04-STATIC-FILES.md). |
@@ -541,6 +547,37 @@ application that builds a large string before echoing it has already used that m
 This applies to `spawn_cgi`, `external`, and `[server.http]`. For `upstream`, it applies only
 to responses with a declared `Content-Length`; chunked responses are passed through. See
 [Backends](02-BACKENDS.md#compression-of-an-origins-answer).
+
+### Client timeouts and the per-IP limit
+
+These bound how long a client that has stopped talking or stopped reading can hold a connection
+slot. All are restart-only, like `max_connections`: each connection reads them when it is
+accepted.
+
+| Key | Default | What it bounds | Zero |
+|---|---|---|---|
+| `header_read_timeout` | `"15s"` | A request head, including the wait for the next head on an idle keep-alive connection (HTTP/1). | Refused |
+| `http2_keepalive_interval` | `"60s"` | How long an HTTP/2 connection may go without a client frame before the server pings it. | Disables the pings |
+| `http2_keepalive_timeout` | `"20s"` | How long an HTTP/2 keep-alive ping may go unanswered before the connection is closed. | Refused |
+| `body_read_timeout` | `"30s"` | The **gap** between two chunks of a request body, not the upload's total duration. A buffered request (CGI, or a worker that cannot stream) answers `408 Request Timeout`; a streamed body (worker or `upstream`) is aborted and the connection closed. HTTP/3 applies it to its buffered body read too. | Refused |
+| `send_timeout` | `"30s"` | A client write that makes **no progress**. The timer arms only while a write is waiting for the socket and resets on every completed write or flush, so a long download or an SSE feed that is being read is unaffected; a client that stops reading is disconnected once the kernel send buffer fills. | Refused |
+| `max_connections_per_ip` | `0` | Concurrent HTTP connections from one client IP address. `0` disables the check — the default, because behind a NAT or a proxy that does not report client addresses every user shares one peer. | Disables the limit |
+
+The per-IP limit counts connections against `max_connections` as well: both ceilings apply. It is
+keyed on the connection's socket peer, on the TCP listener and on HTTP/3 — a request's
+`[server.proxy]`-resolved address is a per-request identity and does not change the connection
+count. A unix-socket listener has no peer IP and is exempt. Refusals use the same rate-limited
+logging as the global connection ceiling, so one client at its limit cannot fill the log.
+
+```toml
+[server]
+header_read_timeout = "10s"
+http2_keepalive_interval = "30s"
+http2_keepalive_timeout = "10s"
+body_read_timeout = "20s"
+send_timeout = "20s"
+max_connections_per_ip = 32
+```
 
 ### `serve_only`
 

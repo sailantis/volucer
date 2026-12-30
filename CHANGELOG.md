@@ -44,6 +44,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [Access Control](docs/16-ACCESS-CONTROL.md).
 - The worker protocol's request head has an optional `remote_user` field, present only on an
   authenticated request.
+- **Client timeouts and a per-IP connection limit.** `[server]` gains
+  `header_read_timeout` (default `"15s"`, bounding every HTTP/1 request head including an idle
+  keep-alive connection), `http2_keepalive_interval` and `http2_keepalive_timeout` (defaults
+  `"60s"` / `"20s"`; an interval of `"0s"` disables the HTTP/2 keep-alive pings, which the server
+  did not send before), `body_read_timeout` (default `"30s"` — the gap between request-body
+  chunks; a buffered request answers `408 Request Timeout` and a streamed body is aborted),
+  `send_timeout` (default `"30s"` — a client write that makes no progress, reset on every
+  completed write or flush so long downloads and SSE streams are unaffected), and
+  `max_connections_per_ip` (default `0`, disabled; opt in because NAT and proxies share one
+  peer). The per-IP limit applies to the TCP and HTTP/3 listeners, counts against
+  `max_connections`, and is logged with the same rate limiting as the global ceiling.
+  `volucer check` reports the resolved values; all are restart-only. See
+  [Configuration](docs/01-CONFIGURATION.md#client-timeouts-and-the-per-ip-limit).
 - **Address rules per site and path.** `[server.path_access]` and `[sites.<name>.path_access]`
   restrict a site or some of its paths to address ranges, on the HTTP and FastCGI front ends,
   before any password is asked for. `satisfy = "any"` admits either an allowed address or a

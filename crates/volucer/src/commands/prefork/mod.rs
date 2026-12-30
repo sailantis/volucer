@@ -2296,8 +2296,7 @@ fn worker_main(
 
     let limits = HttpLimits {
         max_connections,
-        max_body_bytes: config.server.max_body_bytes(),
-        max_stream_bytes: config.server.stream_threshold_bytes(),
+        ..HttpLimits::from_server(&config.server)
     };
     let shutdown_timeout = config.server.shutdown_timeout();
 

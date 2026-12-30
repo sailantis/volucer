@@ -17,6 +17,13 @@ pub enum HttpError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    /// The client stopped sending a request body before it finished: a `408`.
+    ///
+    /// Separate from [`HttpError::BadRequest`] because the status differs: a client that stalled
+    /// mid-upload is told to try again, not that its request was malformed.
+    #[error("request timeout: {0}")]
+    RequestTimeout(String),
+
     /// The request body was larger than the configured limit.
     ///
     /// Separate from [`HttpError::BadRequest`] because the status differs: this is
@@ -172,6 +179,7 @@ impl HttpError {
             HttpError::Unauthorized { .. } => 401,
             HttpError::Forbidden(_) => 403,
             HttpError::NotFound(_) => 404,
+            HttpError::RequestTimeout(_) => 408,
             HttpError::BodyTooLarge { .. } => 413,
             HttpError::BadGateway(_) => 502,
             HttpError::Overloaded => 503,
@@ -206,6 +214,7 @@ impl HttpError {
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
+            408 => "Request Timeout",
             413 => "Content Too Large",
             429 => "Too Many Requests",
             502 => "Bad Gateway",
@@ -231,6 +240,7 @@ pub fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
@@ -251,6 +261,7 @@ mod tests {
         assert_eq!(HttpError::BadRequest("x".into()).status(), 400);
         assert_eq!(HttpError::Forbidden("x".into()).status(), 403);
         assert_eq!(HttpError::NotFound("x".into()).status(), 404);
+        assert_eq!(HttpError::RequestTimeout("x".into()).status(), 408);
         assert_eq!(HttpError::BodyTooLarge { limit: 1 }.status(), 413);
         assert_eq!(HttpError::BadGateway("x".into()).status(), 502);
         assert_eq!(HttpError::Overloaded.status(), 503);

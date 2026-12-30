@@ -146,6 +146,88 @@ pub struct ServerConfig {
     #[serde(default)]
     pub max_connections: Option<usize>,
 
+    /// Maximum concurrent connections from one client IP address on the HTTP front-end.
+    ///
+    /// **Off by default (`0`), and that is a deployment decision rather than an oversight.** A limit
+    /// keyed on the peer address is what stops one host opening every slot of `max_connections`, but
+    /// behind a NAT or a load balancer that does not report the client address every user shares one
+    /// peer — so turning it on by default would break those deployments on upgrade. Set it when
+    /// clients are addressable directly, or name the proxy in `[server.proxy]`.
+    ///
+    /// The global `max_connections` ceiling still applies. A connection refused here is not served
+    /// at all, and the refusal is logged with the same rate limiting as the global ceiling so a
+    /// client holding the limit cannot fill the log. `0` disables the check.
+    ///
+    /// **Restart-only**, like `max_connections`: the counter is held for the listener's lifetime.
+    /// The limit is keyed on the socket peer; PROXY protocol, when configured, supplies that peer.
+    #[serde(default)]
+    pub max_connections_per_ip: Option<usize>,
+
+    /// How long a client may take to send a request's header section.
+    ///
+    /// **Applied to every wait for a request head, including the next one on a keep-alive
+    /// connection.** A client that opens a connection and sends nothing, or half a request line,
+    /// holds a slot for at most this long; the same timeout closes an idle keep-alive connection.
+    /// This is the HTTP/1 bound; HTTP/2's is `http2_keepalive_interval` and
+    /// `http2_keepalive_timeout` below, because HTTP/2 has no header-section timeout of its own.
+    ///
+    /// Defaults to 15 seconds, which is the value this server hard-coded before the key existed.
+    /// `0` is refused: a zero timeout would close every connection before its first request could
+    /// be read, which is never what was meant.
+    #[serde(default)]
+    pub header_read_timeout: Option<TimeSpan>,
+
+    /// How long an HTTP/2 connection may go without receiving a frame before this server pings it.
+    ///
+    /// HTTP/2 connections are multiplexed and long-lived, so a vanished peer is otherwise invisible
+    /// until something tries to write to it. After this interval with no frame from the client,
+    /// `hyper` sends a `PING` and waits `http2_keepalive_timeout` for the acknowledgement.
+    ///
+    /// Defaults to 60 seconds. **`0` disables the keep-alive pings** (the previous behaviour); a
+    /// deployment that does not want the server probing idle connections writes it.
+    #[serde(default)]
+    pub http2_keepalive_interval: Option<TimeSpan>,
+
+    /// How long an HTTP/2 client may leave a keep-alive `PING` unanswered before the connection is
+    /// closed.
+    ///
+    /// Defaults to 20 seconds, which is `hyper`'s own default and the value it used before this key
+    /// existed. Only meaningful beside a non-zero `http2_keepalive_interval`. `0` is refused: a
+    /// zero timeout would close every connection on the first ping it sent while healthy.
+    #[serde(default)]
+    pub http2_keepalive_timeout: Option<TimeSpan>,
+
+    /// The longest gap allowed between two chunks of a request body.
+    ///
+    /// **A gap, not a total.** A slow client that keeps sending data is never cut off, however long
+    /// the upload takes; a client that stops sending mid-body is. This is the bound on a client that
+    /// declares a `Content-Length` and then stalls, which until this key could hold a backend slot
+    /// (and, on a CGI backend, a request buffer) indefinitely.
+    ///
+    /// A buffered request (CGI, or a worker that cannot stream) answers `408 Request Timeout`. A
+    /// streamed request (a worker or upstream that accepts the body as it arrives) aborts the body
+    /// and closes the connection, because the response may already have started. HTTP/3 applies it
+    /// to its buffered read as well.
+    ///
+    /// Defaults to 30 seconds. `0` is refused: a zero gap would refuse every request body whose
+    /// bytes did not arrive in a single read.
+    #[serde(default)]
+    pub body_read_timeout: Option<TimeSpan>,
+
+    /// How long a write to a client may make no progress before the connection is closed.
+    ///
+    /// **Progress, not total size.** The timer is armed only while a write is waiting for the
+    /// socket, and resets on every byte written or flush that completes, so a long download or an
+    /// SSE stream that is being read is unaffected no matter how long it lasts. A client that stops
+    /// reading — so the kernel send buffer fills and the server's next write blocks — is
+    /// disconnected after this long rather than holding a connection slot forever.
+    ///
+    /// Defaults to 30 seconds. `0` is refused: a zero timeout would close a connection the moment a
+    /// write could not complete synchronously. HTTP/2 and HTTP/3 connections write through the same
+    /// transport on the TCP listener; the HTTP/3 listener's own send path is not bounded yet.
+    #[serde(default)]
+    pub send_timeout: Option<TimeSpan>,
+
     /// Worker threads for the HTTP front-end's runtime, or `None` to size it from the machine.
     ///
     /// **The default is half the cores, rounded up** — see [`Self::threads_for`]. `tokio`'s own
@@ -1165,6 +1247,27 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
 /// `[server]` changes nothing for a deployment that does not write the key.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 
+/// How long a client may take to send a request head, when configuration says nothing.
+///
+/// The fifteen seconds `volucer-http` hard-coded as `KEEPALIVE_TIMEOUT` before this key existed, so
+/// an unconfigured deployment keeps the timeout it had.
+pub const DEFAULT_HEADER_READ_TIMEOUT_MS: u64 = 15_000;
+
+/// How long an idle HTTP/2 connection waits before the server pings it, when configuration says
+/// nothing.
+pub const DEFAULT_HTTP2_KEEPALIVE_INTERVAL_MS: u64 = 60_000;
+
+/// How long an HTTP/2 keep-alive ping may go unanswered, when configuration says nothing.
+///
+/// `hyper`'s own default for `keep_alive_timeout`, so the key changes nothing unless written.
+pub const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_MS: u64 = 20_000;
+
+/// The longest gap between request-body chunks, when configuration says nothing.
+pub const DEFAULT_BODY_READ_TIMEOUT_MS: u64 = 30_000;
+
+/// How long a client write may make no progress, when configuration says nothing.
+pub const DEFAULT_SEND_TIMEOUT_MS: u64 = 30_000;
+
 /// ALPN protocol names this server understands.
 ///
 /// Checked by name rather than passed through, because an unknown identifier is accepted by
@@ -1278,6 +1381,59 @@ impl ServerConfig {
     /// `default_value` is indistinguishable from one an operator typed.
     pub fn max_connections(&self) -> usize {
         self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS)
+    }
+
+    /// Maximum concurrent connections per client IP, with the default resolved.
+    ///
+    /// `0` means no per-IP check, which is the default.
+    pub fn max_connections_per_ip(&self) -> usize {
+        self.max_connections_per_ip.unwrap_or(0)
+    }
+
+    /// How long a client may take to send a request head.
+    ///
+    /// Reads through to [`DEFAULT_HEADER_READ_TIMEOUT_MS`], the value that was hard-coded before
+    /// the key existed.
+    pub fn header_read_timeout(&self) -> std::time::Duration {
+        self.header_read_timeout.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_HEADER_READ_TIMEOUT_MS),
+            TimeSpan::as_duration,
+        )
+    }
+
+    /// How long an idle HTTP/2 connection waits before this server pings it.
+    ///
+    /// A zero value is returned as zero, which means "do not ping" — `0` is how the configuration
+    /// turns the keep-alive pings off.
+    pub fn http2_keepalive_interval(&self) -> std::time::Duration {
+        self.http2_keepalive_interval.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_HTTP2_KEEPALIVE_INTERVAL_MS),
+            TimeSpan::as_duration,
+        )
+    }
+
+    /// How long an unanswered HTTP/2 keep-alive ping is waited for.
+    pub fn http2_keepalive_timeout(&self) -> std::time::Duration {
+        self.http2_keepalive_timeout.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_MS),
+            TimeSpan::as_duration,
+        )
+    }
+
+    /// The longest gap allowed between request-body chunks.
+    pub fn body_read_timeout(&self) -> std::time::Duration {
+        self.body_read_timeout.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_BODY_READ_TIMEOUT_MS),
+            TimeSpan::as_duration,
+        )
+    }
+
+    /// How long a write to a client may make no progress.
+    pub fn send_timeout(&self) -> std::time::Duration {
+        self.send_timeout.map_or_else(
+            || std::time::Duration::from_millis(DEFAULT_SEND_TIMEOUT_MS),
+            TimeSpan::as_duration,
+        )
     }
 
     /// Worker threads for the HTTP runtime, as the deployment wrote it.

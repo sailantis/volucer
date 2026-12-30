@@ -6,6 +6,7 @@ mod access_log;
 mod acme;
 mod basic_auth;
 mod cache;
+mod client_limits;
 mod endpoints;
 mod external;
 mod forward_auth;

@@ -910,6 +910,40 @@ impl Config {
                     .to_string(),
             ));
         }
+        // **The client-facing timeouts refuse zero**, for the same reason `max_body` and `threads`
+        // do: a zero here is not "off" — it would close every connection at the first moment the
+        // timeout is armed. `http2_keepalive_interval` is the exception, where zero is the
+        // documented way to disable the keep-alive pings.
+        for (key, value, why) in [
+            (
+                "header_read_timeout",
+                self.server.header_read_timeout,
+                "a zero timeout would close every connection before its first request could be \
+                 read; remove the key for the 15 second default",
+            ),
+            (
+                "http2_keepalive_timeout",
+                self.server.http2_keepalive_timeout,
+                "a zero timeout would close every HTTP/2 connection on the first ping it sent; \
+                 remove the key for the 20 second default",
+            ),
+            (
+                "body_read_timeout",
+                self.server.body_read_timeout,
+                "a zero timeout would refuse every request body whose bytes did not arrive in a \
+                 single read; remove the key for the 30 second default",
+            ),
+            (
+                "send_timeout",
+                self.server.send_timeout,
+                "a zero timeout would close a connection the moment a write could not complete \
+                 synchronously; remove the key for the 30 second default",
+            ),
+        ] {
+            if value.is_some_and(TimeSpan::is_zero) {
+                return Err(Error::Config(format!("server.{key} is zero, and {why}")));
+            }
+        }
         // Checked through the same constructor the server uses, so a file the CLI accepts is a file
         // a listener can apply. The alternative is a validation that repeats the arithmetic and a
         // server that disagrees with it.

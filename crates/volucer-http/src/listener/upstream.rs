@@ -124,7 +124,7 @@ pub(super) async fn upstream(
         // `BoxBody<Bytes, hyper::Error>` — a different type from the one the dispatcher's client
         // accepts, and one that could not be `Sync` anyway. `Payload::into_upstream` is where the
         // two shapes meet, so this call site does not branch on the transport.
-        body.into_upstream(),
+        body.into_upstream(front_end.limits.body_read_timeout),
         peer,
         cleartext,
         front_end.dispatcher.forwarded_for(),

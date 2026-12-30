@@ -171,6 +171,37 @@ fastcgi = "127.0.0.1:9080"
 # existed. `0` is the honest spelling of unlimited; the flag still wins.
 # max_connections = 512
 
+# The most concurrent HTTP connections from one client IP address. Off by default (`0`):
+# behind a NAT or a load balancer that does not preserve the client address every user shares
+# one peer, so turning it on by default would break those deployments on upgrade. Set it when
+# clients are directly addressable. Applies to TCP and HTTP/3, and counts against
+# `max_connections` as well.
+# max_connections_per_ip = 0
+
+# ---- Client timeouts -------------------------------------------------------
+
+# How long a client may take to send a request head, including the wait for the next request
+# on an idle keep-alive connection. Default 15s; 0 is refused.
+# header_read_timeout = "15s"
+
+# HTTP/2 keep-alive. After `http2_keepalive_interval` (default 60s) with no frame from the
+# client the server sends a PING, and closes the connection if no acknowledgement arrives
+# within `http2_keepalive_timeout` (default 20s). `"0s"` interval disables the pings; a zero
+# timeout is refused.
+# http2_keepalive_interval = "60s"
+# http2_keepalive_timeout = "20s"
+
+# The longest gap allowed between two chunks of a request body (default 30s; 0 is refused).
+# A buffered request answers 408 Request Timeout; a streamed body is aborted. This bounds the
+# gap, not the upload's total duration, so a slow but steady client is never cut off.
+# body_read_timeout = "30s"
+
+# How long a write to a client may make no progress before the connection is closed (default
+# 30s; 0 is refused). The timer resets on every completed write or flush, so a long download
+# or an SSE feed that is being read is unaffected; a client that stops reading is closed once
+# the kernel send buffer fills.
+# send_timeout = "30s"
+
 # Worker threads for the HTTP front-end's runtime. Absent means half the available
 # cores, rounded up: a Volucer process also runs its backend processes or embedded
 # interpreter lanes on the same cores, and tokio's own one-per-core default

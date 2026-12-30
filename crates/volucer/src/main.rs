@@ -2771,6 +2771,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: [server.tls] min_version, alpn, client_ca and require_client_cert (the rustls ServerConfig is built once)",
         "a reload does not change: [server.http3] listen, idle_timeout and max_field_section_size (the QUIC endpoint and the h3 settings are built once, so a new address, timeout or header cap is a new socket)",
         "a reload does not change: [server.proxy] (whose forwarded headers are believed is a statement about this deployment's topology, not about a request)",
+        "a reload does not change: [server] max_connections_per_ip, header_read_timeout, http2_keepalive_interval, http2_keepalive_timeout, body_read_timeout and send_timeout (the accept loop's counters and each connection's timeouts are built when a connection is accepted)",
         "a reload does not change: [server.access_log] path, format and request_id_header (SIGHUP closes and reopens the log a rotation moved, but the destination is chosen at startup)",
         "a reload does not change: [server.cache.pools], max_bytes, driver and shards (the stores are allocated once and own bytes, so replacing one would empty it — the cache *rules* and bypass tables are reloadable, and `volucer check` reports which pool each site uses)",
         "a reload does not change: [status] listen (the listener is bound, so a new address is a new socket)",

@@ -63,14 +63,94 @@ impl Payload {
     ///
     /// `UpstreamBody` and [`ResponseBody`] are the same type spelled twice — an
     /// `UnsyncBoxBody<Bytes, io::Error>` — which is why the buffered arm needs no conversion
-    /// beyond [`body_of`]'s boxing. The streamed arm is handed to
-    /// `volucer_upstream::incoming_body` rather than mapping its error here, so a transport's
-    /// error type is translated in one place.
-    pub(super) fn into_upstream(self) -> volucer_upstream::UpstreamBody {
+    /// beyond [`body_of`]'s boxing. The streamed arm is wrapped in [`TimedBody`] so a client that
+    /// stops sending mid-body does not hold the upstream connection indefinitely: `timeout` is
+    /// `[server] body_read_timeout`, the same gap limit the CGI and worker paths apply.
+    pub(super) fn into_upstream(self, timeout: Duration) -> volucer_upstream::UpstreamBody {
         match self {
-            Payload::Streamed(body) => volucer_upstream::incoming_body(body),
+            Payload::Streamed(body) => TimedBody::new(body, timeout).boxed_unsync(),
             Payload::Buffered(bytes) => body_of(bytes),
         }
+    }
+}
+
+/// A request body forwarded to an upstream, with a maximum gap between frames.
+///
+/// `hyper`'s [`Incoming`] has no read timeout of its own — once it is handed to an upstream client
+/// the client polls it for as long as the client is willing to wait. This wrapper arms a sleep
+/// whenever the inner body is `Pending` and clears it on every frame, so the timeout bounds the
+/// **gap** between chunks rather than the whole upload: a slow but steady client is never cut off,
+/// and a client that stops mid-body fails the request body with `TimedOut`.
+///
+/// Generic over the inner body so the gap behaviour can be driven from a unit test with a body it
+/// can construct; production only ever hands it an [`Incoming`].
+pub(super) struct TimedBody<B> {
+    inner: B,
+    timeout: Duration,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<B> TimedBody<B> {
+    pub(super) fn new(inner: B, timeout: Duration) -> Self {
+        TimedBody {
+            inner,
+            timeout,
+            sleep: None,
+        }
+    }
+}
+
+impl<B> Body for TimedBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                this.sleep = None;
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                this.sleep = None;
+                std::task::Poll::Ready(Some(Err(std::io::Error::other(err))))
+            }
+            std::task::Poll::Ready(None) => {
+                this.sleep = None;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => {
+                let timeout = this.timeout;
+                let sleep = this
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                match std::future::Future::poll(sleep.as_mut(), cx) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => {
+                        this.sleep = None;
+                        std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("the request body made no progress for {timeout:?}"),
+                        ))))
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -84,9 +164,12 @@ impl Payload {
 ///
 /// The frames of a `Streamed` body are counted as they arrive rather than checked afterwards, so
 /// an oversized upload is refused without being buffered first.
-pub(super) async fn read_body(body: Payload, limit: usize) -> Result<Vec<u8>> {
+///
+/// `timeout` is the longest wait allowed between two frames; a client that stops sending is
+/// answered `408 Request Timeout` rather than holding the request slot.
+pub(super) async fn read_body(body: Payload, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
     match body {
-        Payload::Streamed(body) => drain(body, limit).await,
+        Payload::Streamed(body) => drain(body, limit, timeout).await,
         Payload::Buffered(bytes) => {
             if bytes.len() > limit {
                 Err(HttpError::BodyTooLarge { limit })
@@ -131,13 +214,31 @@ pub(super) struct BodyPump {
 }
 
 impl BodyPump {
-    /// Start reading `body`, refusing anything over `limit` in total.
-    pub(super) fn start(body: Incoming, limit: usize) -> Self {
+    /// Start reading `body`, refusing anything over `limit` in total and failing the body when no
+    /// frame arrives for `timeout`.
+    ///
+    /// A stalled streamed upload is reported **in band** as a closed body rather than answered with
+    /// a status: the request is already on its way to the backend, so there is no response head to
+    /// turn into a `408`. The worker sees the body fail, the exchange ends, and the connection is
+    /// closed because the client's body was never drained.
+    pub(super) fn start(body: Incoming, limit: usize, timeout: Duration) -> Self {
         let (sender, frames) = tokio::sync::mpsc::channel(STREAM_BODY_FRAMES);
         tokio::spawn(async move {
             let mut body = body;
             let mut total = 0usize;
-            while let Some(frame) = body.frame().await {
+            loop {
+                let frame = match tokio::time::timeout(timeout, body.frame()).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(_elapsed) => {
+                        let _ = sender
+                            .send(Err(volucer_worker::WorkerError::Closed(format!(
+                                "reading the request body: no data for {timeout:?}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(err) => {
@@ -220,7 +321,7 @@ impl BodyPump {
 /// Separate from `read_body` so the frame loop can be driven from a test with a `Full<Bytes>`
 /// rather than needing a live connection to produce an [`Incoming`]: an upload limit that only
 /// a socket can exercise is a limit whose off-by-one nobody checks.
-pub(super) async fn drain<B>(body: B, limit: usize) -> Result<Vec<u8>>
+pub(super) async fn drain<B>(body: B, limit: usize, timeout: Duration) -> Result<Vec<u8>>
 where
     B: Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
@@ -228,7 +329,17 @@ where
     let mut body = body;
     let mut out: Vec<u8> = Vec::new();
 
-    while let Some(frame) = body.frame().await {
+    loop {
+        let next = tokio::time::timeout(timeout, body.frame())
+            .await
+            .map_err(|_elapsed| {
+                HttpError::RequestTimeout(format!(
+                    "the request body made no progress for {timeout:?}"
+                ))
+            })?;
+        let Some(frame) = next else {
+            break;
+        };
         let frame = frame
             .map_err(|err| HttpError::BadRequest(format!("reading the request body: {err}")))?;
         if let Some(data) = frame.data_ref() {

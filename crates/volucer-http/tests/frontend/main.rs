@@ -41,6 +41,7 @@ mod redirects;
 mod routes;
 mod sendfile;
 mod static_files;
+mod timeouts;
 mod upstream;
 mod websocket_events;
 mod websocket_route;

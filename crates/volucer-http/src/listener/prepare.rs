@@ -511,12 +511,13 @@ pub(super) async fn prepare(
     // already ended cannot be streamed, so it is read here — `drain` returns an empty `Vec` without
     // awaiting a frame — and the request takes the hop-less path.
     let limit = front_end.limits.max_body_bytes;
+    let body_timeout = front_end.limits.body_read_timeout;
     let streaming = front_end.dispatcher.streams_request_bodies(&backend);
     let (body, pump) = match body {
         Payload::Streamed(inner) if pumps_this_body(&inner, streaming) => {
-            (None, Some(BodyPump::start(inner, limit)))
+            (None, Some(BodyPump::start(inner, limit, body_timeout)))
         }
-        body => (Some(read_body(body, limit).await?), None),
+        body => (Some(read_body(body, limit, body_timeout).await?), None),
     };
 
     // A route that proves its pattern names a script may skip the router's own `stat`:

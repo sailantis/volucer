@@ -69,12 +69,6 @@ impl BoundListener {
     }
 }
 
-/// How long an idle keep-alive connection may sit before it is closed.
-///
-/// The same fifteen seconds the FastCGI listener uses. Without it, an idle
-/// connection holds one of the capped slots for ever.
-const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// The first byte of a TLS record header: `ContentType: handshake`.
 ///
 /// A plaintext HTTP request cannot begin with this byte — it begins with an ASCII method letter
@@ -390,6 +384,14 @@ impl Accepted {
         }
     }
 
+    /// The client peer's IP, for the per-IP connection limit.
+    ///
+    /// **One place for the answer.** The accept loop keys the per-IP counter on this and
+    /// `serve_connection` resolves forwarded headers from the same `peer()`.
+    pub(super) fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.peer().map(|peer| peer.ip())
+    }
+
     /// The local IP this connection arrived on, for a site's `addresses` binding.
     ///
     /// `None` for a unix socket, which has no IP. A site bound to an address then matches nothing,
@@ -660,6 +662,133 @@ async fn bind_unix_listener(address: &str, path: &std::path::Path) -> Result<Bou
     })
 }
 
+/// A transport wrapper that fails a write (or flush) that makes no progress within `timeout`.
+///
+/// **Progress, not total size.** A long download or an SSE stream that the client is reading keeps
+/// completing writes, and each one clears the timer, so it is never cut off however long it lasts.
+/// A client that stops reading fills the kernel send buffer and leaves the next write `Pending` —
+/// that is the wait this bounds. Nothing being written means no timer runs at all, so an idle
+/// keep-alive connection or a response that has not started yet is unaffected.
+///
+/// The timeout is enforced here rather than through socket options because a socket write timeout
+/// is not portable and, on the platforms that have one, applies to the whole send buffer rather
+/// than to a single stalled poll. Wrapping the stream under `hyper`'s `TokioIo` means every write
+/// the connection makes is covered: HTTP/1 framing and response bodies alike.
+pub(super) struct TimeoutIo<S> {
+    inner: S,
+    timeout: Duration,
+    /// The sleep for the write currently waiting on the socket. Armed on the first `Pending` poll
+    /// of a write or flush, cleared whenever one completes.
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> TimeoutIo<S> {
+    pub(super) fn new(inner: S, timeout: Duration) -> Self {
+        TimeoutIo {
+            inner,
+            timeout,
+            sleep: None,
+        }
+    }
+
+    /// Arm the timer if a write is still waiting and report whether it has expired.
+    ///
+    /// `None` means the caller returns `Pending`; `Some(error)` means the timeout fired and the
+    /// write must fail with `TimedOut`.
+    fn stalled(&mut self, cx: &mut std::task::Context<'_>) -> Option<std::io::Error> {
+        let timeout = self.timeout;
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        match std::future::Future::poll(sleep.as_mut(), cx) {
+            std::task::Poll::Pending => None,
+            std::task::Poll::Ready(()) => {
+                self.sleep = None;
+                Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("a write to the client made no progress for {timeout:?}"),
+                ))
+            }
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TimeoutIo<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TimeoutIo<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(result) => {
+                this.sleep = None;
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => match this.stalled(cx) {
+                Some(err) => std::task::Poll::Ready(Err(err)),
+                None => std::task::Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_flush(cx) {
+            std::task::Poll::Ready(result) => {
+                this.sleep = None;
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => match this.stalled(cx) {
+                Some(err) => std::task::Poll::Ready(Err(err)),
+                None => std::task::Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs) {
+            std::task::Poll::Ready(result) => {
+                this.sleep = None;
+                std::task::Poll::Ready(result)
+            }
+            std::task::Poll::Pending => match this.stalled(cx) {
+                Some(err) => std::task::Poll::Ready(Err(err)),
+                None => std::task::Poll::Pending,
+            },
+        }
+    }
+}
+
 /// Serve every request on one connection until it closes.
 ///
 /// Generic over the stream so that one code path serves both protocols. The TLS handshake is
@@ -692,6 +821,9 @@ where
     // honest answer, and it is why the value travels as an `Option` all the way to the CGI
     // environment instead of being defaulted to a loopback address an application would believe.
     let peer_ip = peer.map(|peer| peer.ip());
+    // Read before `front_end` moves into the service closure below: the connection's protocol and
+    // IO settings are applied to the builder and the stream after the service is built.
+    let limits = front_end.limits;
     // **The switch, if this connection grants one.** Set by the service closure while answering and
     // read after the connection future resolves — which is exactly one `101` per connection, since
     // `hyper` finishes framing the connection when it writes one.
@@ -767,20 +899,31 @@ where
     // `handle_over` from a value refreshed once a second.
     builder.http1().auto_date_header(false);
     builder.http2().auto_date_header(false);
-    // A connection that sends a partial request and stops must not hold a slot
-    // for ever. This is the timeout `hyper` offers for HTTP/1; a fully idle
-    // keep-alive connection is bounded by `max_connections` instead, because
-    // `hyper` has no per-connection idle timeout and inventing one would mean
-    // wrapping the IO stream rather than configuring the server.
+    // **HTTP/1's bound covers every wait for a request head, not only the first.** `hyper` arms
+    // `header_read_timeout` whenever it is waiting for the next head (`poll_read_head`), which is
+    // the state a keep-alive connection sits in between requests — so a partial header *and* an
+    // idle keep-alive connection are both closed after the configured interval. (An earlier comment
+    // here said an idle keep-alive connection was bounded by `max_connections` instead; that was
+    // wrong: `max_connections` bounds how many sit idle, not how long.)
     //
-    // The timer is not decoration: once any deadline is configured `hyper` panics
-    // with "no timer" rather than silently not applying it, so the timer is what
-    // makes the timeout real.
+    // The timer is not decoration: once any deadline is configured `hyper` panics with "no timer"
+    // rather than silently not applying it, so the timer is what makes the timeout real.
     builder
         .http1()
         .timer(volucer_upstream::fast_timer::timer())
         .keep_alive(true)
-        .header_read_timeout(Some(KEEPALIVE_TIMEOUT));
+        .header_read_timeout(Some(limits.header_read_timeout));
+    // **HTTP/2 has no header-read timeout; its liveness check is a PING.** After
+    // `http2_keepalive_interval` with no frame from the client the server pings it, and closes the
+    // connection when no acknowledgement arrives within `http2_keepalive_timeout`. The sleep lives
+    // on the h2 builder's own timer — `http1().timer(...)` does not configure it. An interval of
+    // `None` (configuration `0`) disables the pings, which is what this server did before the keys
+    // existed.
+    builder
+        .http2()
+        .timer(volucer_upstream::fast_timer::timer())
+        .keep_alive_interval(limits.http2_keepalive_interval)
+        .keep_alive_timeout(limits.http2_keepalive_timeout);
 
     // **RFC 8441: an HTTP/2 client may ask for a WebSocket with `CONNECT` and `:protocol`.** One
     // builder call is the whole of the server's consent ? it makes the connection advertise
@@ -801,6 +944,11 @@ where
     //
     // Everything else is unchanged — keep-alive, the header timeout and the drain all apply, and
     // `graceful_shutdown` exists on both connection types.
+    //
+    // The send timeout wraps the stream **under `TokioIo`**, so `hyper` still sees the same IO
+    // traits and the timer applies to every write the connection makes, HTTP/1 framing bytes and
+    // response bodies alike.
+    let stream = TimeoutIo::new(stream, limits.send_timeout);
     let mut connection =
         std::pin::pin!(builder.serve_connection_with_upgrades(TokioIo::new(stream), service));
 

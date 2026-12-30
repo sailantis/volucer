@@ -228,6 +228,7 @@ fn start(config: &Config, cert: &Cert) -> RunningHttp3 {
             max_connections: 8,
             max_body_bytes: 1024,
             max_stream_bytes: 1024,
+            ..HttpLimits::default()
         },
         ListenerSettings {
             tls: Some(TlsSettings {
@@ -277,6 +278,7 @@ fn start_ignoring_validation(config: &Config, cert: &Cert) -> RunningHttp3 {
             max_connections: 8,
             max_body_bytes: 1024,
             max_stream_bytes: 1024,
+            ..HttpLimits::default()
         },
         ListenerSettings {
             tls: Some(TlsSettings {

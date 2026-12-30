@@ -444,11 +444,44 @@ impl Http3Listener {
                 continue;
             }
 
+            // The per-IP ceiling applies to QUIC as well as TCP: the peer address is available
+            // before the handshake, and a client that can open hundreds of QUIC connections is
+            // the same capacity problem as one that can open hundreds of TCP ones. Refused
+            // connections get the same rate-limited log as the TCP accept loop.
+            let per_ip_limit = front_end.limits().max_connections_per_ip;
+            let peer_guard = if per_ip_limit != 0 {
+                match front_end
+                    .peer_connections()
+                    .acquire(remote.ip(), per_ip_limit)
+                {
+                    Some(guard) => Some(guard),
+                    None => {
+                        front_end.rejected().fetch_add(1, Ordering::Relaxed);
+                        front_end.connections().fetch_sub(1, Ordering::Relaxed);
+                        if front_end.stats().should_report_rejection() {
+                            let refused = front_end.rejected().load(Ordering::Relaxed);
+                            tracing::warn!(
+                                %remote,
+                                refused,
+                                limit = per_ip_limit,
+                                "refusing an HTTP/3 connection: per-IP limit reached"
+                            );
+                        }
+                        incoming.refuse();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
             let front_end = Arc::clone(&front_end);
             let h3 = Arc::clone(&h3);
             tokio::spawn(async move {
                 serve_connection(incoming, h3, Arc::clone(&front_end), max_body_bytes).await;
                 front_end.connections().fetch_sub(1, Ordering::Relaxed);
+                // Released beside the global count, exactly as the TCP accept loop does.
+                drop(peer_guard);
             });
         }
 
@@ -746,13 +779,19 @@ async fn serve_request(
     let body = if switching {
         Payload::Buffered(Bytes::new())
     } else {
-        match read_body(&mut stream, max_body_bytes).await {
+        match read_body(
+            &mut stream,
+            max_body_bytes,
+            front_end.limits().body_read_timeout,
+        )
+        .await
+        {
             Ok(body) => Payload::Buffered(body),
-            Err(refusal @ HttpError::BodyTooLarge { .. }) => {
+            Err(refusal @ (HttpError::BodyTooLarge { .. } | HttpError::RequestTimeout(_))) => {
                 // **Answered through the same renderer every other error uses**, so a deployment that
-                // wrote a `413` page gets it here too. The site is resolved from the headers alone —
-                // `handle` has not run — because which brand a client reached must not change what a
-                // refusal for its own oversized upload looks like.
+                // wrote a `413` or `408` page gets it here too. The site is resolved from the
+                // headers alone — `handle` has not run — because which brand a client reached must
+                // not change what a refusal for its own request looks like.
                 let host = request_host(request.headers(), request.uri());
                 let state = front_end.state();
                 let resolved =
@@ -934,17 +973,26 @@ impl tokio::io::AsyncWrite for H3Stream {
     }
 }
 
-/// Read a request body into memory, refusing anything over the limit.
+/// Read a request body into memory, refusing anything over the limit and failing when no data
+/// arrives for `timeout`.
 async fn read_body(
     stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     limit: usize,
+    timeout: std::time::Duration,
 ) -> Result<Bytes> {
     let mut out: Vec<u8> = Vec::new();
-    while let Some(mut chunk) = stream
-        .recv_data()
-        .await
-        .map_err(|err| HttpError::BadRequest(format!("reading the request body: {err}")))?
-    {
+    loop {
+        let chunk = tokio::time::timeout(timeout, stream.recv_data())
+            .await
+            .map_err(|_elapsed| {
+                HttpError::RequestTimeout(format!(
+                    "the request body made no progress for {timeout:?}"
+                ))
+            })?
+            .map_err(|err| HttpError::BadRequest(format!("reading the request body: {err}")))?;
+        let Some(mut chunk) = chunk else {
+            break;
+        };
         if out.len().saturating_add(chunk.remaining()) > limit {
             return Err(HttpError::BodyTooLarge { limit });
         }

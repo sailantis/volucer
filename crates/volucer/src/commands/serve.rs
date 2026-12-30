@@ -678,8 +678,7 @@ pub(crate) fn serve(
                 handles_for(true),
                 HttpLimits {
                     max_connections: http3_config.max_connections,
-                    max_body_bytes: config.server.max_body_bytes(),
-                    max_stream_bytes: config.server.stream_threshold_bytes(),
+                    ..HttpLimits::from_server(&config.server)
                 },
                 volucer_http::ListenerSettings {
                     tls: Some(volucer_http::TlsSettings {
@@ -737,8 +736,7 @@ pub(crate) fn serve(
                 handles_for(tls_on_http),
                 HttpLimits {
                     max_connections,
-                    max_body_bytes: config.server.max_body_bytes(),
-                    max_stream_bytes: config.server.stream_threshold_bytes(),
+                    ..HttpLimits::from_server(&config.server)
                 },
                 http_settings,
             )
@@ -766,8 +764,7 @@ pub(crate) fn serve(
                 handles_for(true),
                 HttpLimits {
                     max_connections,
-                    max_body_bytes: config.server.max_body_bytes(),
-                    max_stream_bytes: config.server.stream_threshold_bytes(),
+                    ..HttpLimits::from_server(&config.server)
                 },
                 // TLS only: this listener is already the https endpoint, so a redirect here
                 // would send a client to where it came from.

@@ -139,6 +139,26 @@ pub(crate) fn check(
         }
     );
     println!(
+        "    max per ip:       {}{}",
+        config.server.max_connections_per_ip(),
+        if config.server.max_connections_per_ip() == 0 {
+            " (no per-IP ceiling)"
+        } else {
+            ""
+        }
+    );
+    // The client-facing timeouts, printed with their defaults resolved for the same reason the
+    // body limit is: a deployment that wrote none of them still has values that decide when a
+    // stalled client is disconnected.
+    println!(
+        "    client timeouts:  header read {} ms, body gap {} ms, send {} ms, HTTP/2 keepalive {} ms / {} ms timeout (interval \"0s\" disables pings)",
+        config.server.header_read_timeout().as_millis(),
+        config.server.body_read_timeout().as_millis(),
+        config.server.send_timeout().as_millis(),
+        config.server.http2_keepalive_interval().as_millis(),
+        config.server.http2_keepalive_timeout().as_millis(),
+    );
+    println!(
         "    http threads:     {}",
         match config.server.threads() {
             Some(threads) => threads.to_string(),

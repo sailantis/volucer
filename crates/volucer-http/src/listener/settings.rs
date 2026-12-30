@@ -28,6 +28,23 @@ pub struct HttpLimits {
     /// [`volucer_core::config::ServerConfig::stream_threshold_bytes`] for why the default is a
     /// threshold rather than a switch.
     pub max_stream_bytes: usize,
+    /// Maximum concurrent connections from one client IP address. `0` disables the check.
+    ///
+    /// Held by the listener across every runtime it runs on, because the same `Arc<FrontEnd>` is
+    /// shared by the `SO_REUSEPORT` accept loops — a counter per thread would let a client take one
+    /// connection per thread and exceed the configured ceiling.
+    pub max_connections_per_ip: usize,
+    /// How long a client may take to send a request head, including between keep-alive requests.
+    pub header_read_timeout: Duration,
+    /// How long an idle HTTP/2 connection waits before the server pings it. `None` disables the
+    /// keep-alive pings.
+    pub http2_keepalive_interval: Option<Duration>,
+    /// How long an unanswered HTTP/2 keep-alive ping is waited for.
+    pub http2_keepalive_timeout: Duration,
+    /// The longest gap allowed between two chunks of a request body.
+    pub body_read_timeout: Duration,
+    /// How long a write to a client may make no progress before the connection is closed.
+    pub send_timeout: Duration,
 }
 
 impl Default for HttpLimits {
@@ -39,6 +56,45 @@ impl Default for HttpLimits {
             // instead of two that happen to agree.
             max_body_bytes: volucer_core::config::DEFAULT_MAX_BODY_BYTES,
             max_stream_bytes: volucer_core::config::DEFAULT_STREAM_THRESHOLD_BYTES,
+            max_connections_per_ip: 0,
+            header_read_timeout: Duration::from_millis(
+                volucer_core::config::DEFAULT_HEADER_READ_TIMEOUT_MS,
+            ),
+            http2_keepalive_interval: Some(Duration::from_millis(
+                volucer_core::config::DEFAULT_HTTP2_KEEPALIVE_INTERVAL_MS,
+            )),
+            http2_keepalive_timeout: Duration::from_millis(
+                volucer_core::config::DEFAULT_HTTP2_KEEPALIVE_TIMEOUT_MS,
+            ),
+            body_read_timeout: Duration::from_millis(
+                volucer_core::config::DEFAULT_BODY_READ_TIMEOUT_MS,
+            ),
+            send_timeout: Duration::from_millis(volucer_core::config::DEFAULT_SEND_TIMEOUT_MS),
+        }
+    }
+}
+
+impl HttpLimits {
+    /// The limits a `[server]` table describes.
+    ///
+    /// One mapping for every caller — `volucer serve`, prefork, and the test harness — so a new
+    /// listener limit added here cannot be wired into one start path and forgotten in another. The
+    /// `0` spellings the configuration documents are translated here:
+    /// `http2_keepalive_interval = "0s"` becomes `None` (no pings), while zero timeouts are refused
+    /// before a listener is built.
+    #[must_use]
+    pub fn from_server(server: &volucer_core::config::ServerConfig) -> Self {
+        let keepalive = server.http2_keepalive_interval();
+        HttpLimits {
+            max_connections: server.max_connections(),
+            max_body_bytes: server.max_body_bytes(),
+            max_stream_bytes: server.stream_threshold_bytes(),
+            max_connections_per_ip: server.max_connections_per_ip(),
+            header_read_timeout: server.header_read_timeout(),
+            http2_keepalive_interval: (!keepalive.is_zero()).then_some(keepalive),
+            http2_keepalive_timeout: server.http2_keepalive_timeout(),
+            body_read_timeout: server.body_read_timeout(),
+            send_timeout: server.send_timeout(),
         }
     }
 }

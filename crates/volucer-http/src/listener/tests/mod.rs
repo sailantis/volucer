@@ -7,4 +7,5 @@ mod cgi;
 mod errors;
 mod lifecycle;
 mod response;
+mod timeouts;
 mod upstream;

@@ -96,6 +96,94 @@ impl ConnectionRegistry {
     }
 }
 
+/// How many HTTP connections are open per client IP, for `max_connections_per_ip`.
+///
+/// **Shared across the `SO_REUSEPORT` accept loops through `Arc<FrontEnd>`.** A counter owned by
+/// one runtime thread would let a client open one connection per thread — exceeding the limit by
+/// the thread count — which is the same class of mistake the global `max_connections` counter
+/// avoids by living on the shared `HttpStats`.
+///
+/// The map holds only addresses that currently have a connection, and an entry is removed when
+/// its count reaches zero, so a long-running deployment does not accumulate every client address it
+/// has ever seen. Nothing is recorded at all when the limit is off (`0`): the accept loop skips
+/// this structure entirely, which is the unconfigured deployment's hot path.
+pub(crate) struct PeerConnections {
+    counts: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+impl PeerConnections {
+    pub(super) fn new() -> Self {
+        PeerConnections {
+            counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Reserve one slot for `ip` if it holds fewer than `limit` connections.
+    ///
+    /// `limit` must be non-zero; the caller checks `max_connections_per_ip != 0` so the disabled
+    /// case never touches the map. Returns `None` when the limit is reached, and a guard that
+    /// releases the slot when dropped on success.
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
+        ip: std::net::IpAddr,
+        limit: usize,
+    ) -> Option<PeerConnectionGuard> {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(PeerConnectionGuard {
+            connections: Arc::clone(self),
+            ip,
+        })
+    }
+
+    fn release(&self, ip: std::net::IpAddr) {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = counts.get_mut(&ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&ip);
+            }
+        }
+    }
+
+    /// The number of connections currently held for `ip`, for tests.
+    #[cfg(test)]
+    pub(crate) fn count(&self, ip: std::net::IpAddr) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&ip)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// One connection's reservation in [`PeerConnections`], released on drop.
+///
+/// Held by the connection task for exactly as long as the connection is served, the same lifetime
+/// as the `ConnectionRegistry` entry and the `stats.connections` increment — so a failed handshake
+/// or a clean keep-alive close both return the slot by the same mechanism.
+pub(crate) struct PeerConnectionGuard {
+    connections: Arc<PeerConnections>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for PeerConnectionGuard {
+    fn drop(&mut self) {
+        self.connections.release(self.ip);
+    }
+}
+
 /// Everything one connection needs, shared across tasks.
 ///
 /// `pub(crate)` because the HTTP/3 listener is a sibling module that must hand a request to the
@@ -194,6 +282,8 @@ pub(crate) struct FrontEnd {
     pub(super) alt_svc: Option<HeaderValue>,
     /// Every connection this listener is serving, so a stop can ask them to finish.
     pub(super) connections: ConnectionRegistry,
+    /// Connections currently open per client IP, for `[server] max_connections_per_ip`.
+    pub(super) peer_connections: Arc<PeerConnections>,
     /// The listener-wide stop signal, for work that outlives a connection task.
     ///
     /// **A protocol switch needs this and a connection token cannot serve.** A splice is spawned by
@@ -261,6 +351,7 @@ impl FrontEnd {
             access,
             alt_svc,
             connections: ConnectionRegistry::new(),
+            peer_connections: Arc::new(PeerConnections::new()),
             stop: tokio_util::sync::CancellationToken::new(),
             stop_reported: AtomicBool::new(false),
             shutdown_timeout,
@@ -303,6 +394,18 @@ impl FrontEnd {
     #[cfg(feature = "http3")]
     pub(crate) fn rejected(&self) -> &AtomicUsize {
         &self.stats.rejected
+    }
+
+    /// The listener's limits, for the HTTP/3 accept loop.
+    #[cfg(feature = "http3")]
+    pub(crate) fn limits(&self) -> HttpLimits {
+        self.limits
+    }
+
+    /// The per-IP connection counter, for the HTTP/3 accept loop.
+    #[cfg(feature = "http3")]
+    pub(crate) fn peer_connections(&self) -> &Arc<PeerConnections> {
+        &self.peer_connections
     }
 
     /// A stop handle for this front-end, so a second listener shares the process's one signal.
