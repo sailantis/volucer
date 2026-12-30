@@ -1324,7 +1324,7 @@ fn serve_connection(
         };
         let resolved_peer = relayed.or_else(|| {
             let headers = FastcgiHeaders(request.params.as_slice());
-            socket_peer.map(|address| client_ip.resolve(address, &headers))
+            socket_peer.map(|address| client_ip.resolve(address, None, &headers))
         });
 
         let host = request

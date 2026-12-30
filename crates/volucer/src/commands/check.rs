@@ -158,6 +158,20 @@ pub(crate) fn check(
         config.server.http2_keepalive_interval().as_millis(),
         config.server.http2_keepalive_timeout().as_millis(),
     );
+    match config.server.proxy_protocol {
+        true => {
+            println!(
+                "    proxy protocol:   on (a PROXY v1/v2 header is required on every TCP http/https connection)"
+            );
+            if config.server.proxy.is_none() {
+                println!(
+                    "      warning: [server.proxy] is not configured, so the proxy's forwarded \
+                     headers will not be read (REMOTE_ADDR is the PROXY source)"
+                );
+            }
+        }
+        false => println!("    proxy protocol:   off"),
+    }
     println!(
         "    http threads:     {}",
         match config.server.threads() {

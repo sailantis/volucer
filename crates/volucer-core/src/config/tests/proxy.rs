@@ -218,3 +218,51 @@ strip_headers = ["CF-Connecting-IP"]
         );
     }
 }
+
+#[test]
+fn proxy_protocol_is_off_by_default_and_can_be_enabled_for_a_tcp_listener() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+"#;
+    let parsed = Config::from_toml(text).expect("the configuration parses");
+    parsed.validate().expect("valid");
+    assert!(!parsed.server.proxy_protocol);
+
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+proxy_protocol = true
+"#;
+    let parsed = Config::from_toml(text).expect("the configuration parses");
+    parsed.validate().expect("valid");
+    assert!(parsed.server.proxy_protocol);
+}
+
+#[test]
+fn proxy_protocol_without_a_tcp_http_listener_is_refused() {
+    // FastCGI only: there is no TCP HTTP listener for the header to apply to.
+    let parsed =
+        Config::from_toml("[server]\nfastcgi = \"127.0.0.1:9000\"\nproxy_protocol = true\n")
+            .expect("the configuration parses");
+    let err = parsed.validate().expect_err("must be refused");
+    assert!(
+        err.to_string().contains("server.proxy_protocol"),
+        "the refusal must name the key: {err}"
+    );
+
+    // A unix HTTP socket is also not a TCP listener. Unix only, because on Windows the unix
+    // listener itself is refused earlier with a different message.
+    #[cfg(unix)]
+    {
+        let parsed = Config::from_toml(
+            "[server]\nhttp = \"unix:/run/volucer/http.sock\"\nproxy_protocol = true\n",
+        )
+        .expect("the configuration parses");
+        let err = parsed.validate().expect_err("must be refused");
+        assert!(
+            err.to_string().contains("server.proxy_protocol"),
+            "the refusal must name the key: {err}"
+        );
+    }
+}

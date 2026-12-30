@@ -76,6 +76,38 @@ impl BoundListener {
 /// This is the same test nginx's `ssl_preread` applies.
 const TLS_HANDSHAKE_BYTE: u8 = 0x16;
 
+/// The addresses that identify one connection's client.
+///
+/// `socket` is the TCP peer this server accepted — the load balancer when one forwards the
+/// connection — and `proxied` is the source address a PROXY protocol header supplied, when the
+/// deployment enabled one. They are kept apart because they answer different questions:
+/// `[server.proxy].trusted_subnets` is evaluated against `socket` (the proxy's own address), while
+/// `proxied` is the client the proxy reported and the fallback when no trusted forwarded header
+/// resolves an address.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConnectionPeer {
+    pub socket: Option<SocketAddr>,
+    pub proxied: Option<SocketAddr>,
+}
+
+impl ConnectionPeer {
+    /// The connection's client address: the PROXY source when present, otherwise the socket peer.
+    /// The per-IP connection limit and connection-level logs use this.
+    pub(super) fn client(&self) -> Option<SocketAddr> {
+        self.proxied.or(self.socket)
+    }
+
+    /// The socket peer's IP, which `[server.proxy].trusted_subnets` matches.
+    pub(super) fn socket_ip(&self) -> Option<std::net::IpAddr> {
+        self.socket.map(|peer| peer.ip())
+    }
+
+    /// The PROXY protocol source IP, when the connection carried one.
+    pub(super) fn proxied_ip(&self) -> Option<std::net::IpAddr> {
+        self.proxied.map(|peer| peer.ip())
+    }
+}
+
 /// Decide the protocol for one accepted connection, then serve it.
 ///
 /// With no TLS configured this is `serve_connection` on the raw stream — no peek, no branch,
@@ -89,7 +121,7 @@ const TLS_HANDSHAKE_BYTE: u8 = 0x16;
 /// connection goes down one path or the other, and a client that offers TLS and fails the
 /// handshake still fails. There is no retry as cleartext.
 pub(super) async fn serve_accepted(
-    stream: Accepted,
+    mut stream: Accepted,
     tls: Option<Arc<tokio_rustls::TlsAcceptor>>,
     accept_plain: bool,
     #[cfg(unix)] acme_relay: Option<Arc<std::path::PathBuf>>,
@@ -97,10 +129,66 @@ pub(super) async fn serve_accepted(
     local: Option<std::net::IpAddr>,
     stop: tokio_util::sync::CancellationToken,
 ) {
-    let peer = stream.peer();
+    let socket_peer = stream.peer();
+    // **PROXY protocol first, before the plaintext sniff and before TLS.** The reader consumes
+    // exactly the header and nothing after it, so the ClientHello or request that follows is
+    // still on the stream for the acceptor or `hyper`. A connection with a missing, truncated or
+    // malformed header is closed here and counted; it never reaches an acceptor.
+    let proxied = if front_end.limits.proxy_protocol {
+        match read_header(&mut stream, front_end.limits.header_read_timeout).await {
+            Ok(header) => header.map(|header| header.src),
+            Err(err) => {
+                front_end
+                    .stats
+                    .proxy_protocol_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    peer = ?socket_peer,
+                    %err,
+                    "rejecting a connection: no valid PROXY protocol header"
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let peer = ConnectionPeer {
+        socket: socket_peer,
+        proxied,
+    };
+    // **The per-IP ceiling, keyed on the resolved client peer** — the PROXY source when the
+    // deployment enabled the protocol, otherwise the socket peer. Admission happens here rather
+    // than in the accept loop because the PROXY header is what names the client for a proxied
+    // connection, and it can only be read on the connection's own task. The guard is held for
+    // the rest of this function's life (dropped on return, where the accept loop's task forgets
+    // the connection and decrements the global count).
+    let per_ip_limit = front_end.limits.max_connections_per_ip;
+    let _peer_guard = match (per_ip_limit, peer.client()) {
+        (0, _) | (_, None) => None,
+        (limit, Some(client)) => {
+            let ip = client.ip();
+            match front_end.peer_connections.acquire(ip, limit) {
+                Some(guard) => Some(guard),
+                None => {
+                    front_end.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                    if front_end.stats.should_report_rejection() {
+                        let seen = front_end.stats.rejected.load(Ordering::Relaxed);
+                        tracing::warn!(
+                            %ip,
+                            refused = seen,
+                            limit,
+                            "refusing an HTTP connection: per-IP limit reached"
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    };
     let Some(acceptor) = tls else {
         if let Err(err) = serve_connection(stream, front_end, peer, local, true, None, stop).await {
-            tracing::debug!(peer = ?peer, %err, "http connection ended");
+            tracing::debug!(peer = ?peer.client(), %err, "http connection ended");
         }
         return;
     };
@@ -111,7 +199,7 @@ pub(super) async fn serve_accepted(
             .plaintext_on_tls_port
             .fetch_add(1, Ordering::Relaxed);
         if let Err(err) = serve_connection(stream, front_end, peer, local, true, None, stop).await {
-            tracing::debug!(peer = ?peer, %err, "http connection ended");
+            tracing::debug!(peer = ?peer.client(), %err, "http connection ended");
         }
         return;
     }
@@ -143,7 +231,7 @@ pub(super) async fn serve_accepted(
             if let Err(err) =
                 serve_connection(tls_stream, front_end, peer, local, false, client_cert, stop).await
             {
-                tracing::debug!(peer = ?peer, %err, "https connection ended");
+                tracing::debug!(peer = ?peer.client(), %err, "https connection ended");
             }
         }
         // A failed handshake is not an error worth propagating: it is a client that could not
@@ -154,7 +242,7 @@ pub(super) async fn serve_accepted(
                 .stats
                 .handshake_failures
                 .fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(peer = ?peer, %err, "tls handshake failed");
+            tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
         }
     }
 }
@@ -181,7 +269,7 @@ async fn serve_tls_with_relay(
     stream: Accepted,
     relay: Arc<std::path::PathBuf>,
     front_end: Arc<FrontEnd>,
-    peer: Option<SocketAddr>,
+    peer: ConnectionPeer,
     local: Option<std::net::IpAddr>,
     stop: tokio_util::sync::CancellationToken,
 ) {
@@ -196,7 +284,7 @@ async fn serve_tls_with_relay(
                     .stats
                     .handshake_failures
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(peer = ?peer, %err, "tls handshake failed");
+                tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
                 return;
             }
         };
@@ -205,7 +293,7 @@ async fn serve_tls_with_relay(
         let hello = handshake.io.recorded().to_vec();
         let mut client = handshake.io.into_inner();
         if let Err(err) = relay_challenge(&relay, &mut client, &hello, peer).await {
-            tracing::debug!(peer = ?peer, %err, "an ACME challenge handshake could not be relayed");
+            tracing::debug!(peer = ?peer.client(), %err, "an ACME challenge handshake could not be relayed");
         }
         return;
     }
@@ -230,7 +318,7 @@ async fn serve_tls_with_relay(
             if let Err(err) =
                 serve_connection(tls_stream, front_end, peer, local, false, client_cert, stop).await
             {
-                tracing::debug!(peer = ?peer, %err, "https connection ended");
+                tracing::debug!(peer = ?peer.client(), %err, "https connection ended");
             }
         }
         Err(err) => {
@@ -238,7 +326,7 @@ async fn serve_tls_with_relay(
                 .stats
                 .handshake_failures
                 .fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(peer = ?peer, %err, "tls handshake failed");
+            tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
         }
     }
 }
@@ -253,14 +341,14 @@ async fn relay_challenge(
     relay: &std::path::Path,
     client: &mut Accepted,
     hello: &[u8],
-    peer: Option<SocketAddr>,
+    peer: ConnectionPeer,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let mut sidecar = tokio::net::UnixStream::connect(relay).await?;
     sidecar.write_all(hello).await?;
     sidecar.flush().await?;
-    tracing::debug!(peer = ?peer, "relaying an ACME TLS-ALPN-01 challenge handshake");
+    tracing::debug!(peer = ?peer.client(), "relaying an ACME TLS-ALPN-01 challenge handshake");
     tokio::io::copy_bidirectional(client, &mut sidecar).await?;
     Ok(())
 }
@@ -382,14 +470,6 @@ impl Accepted {
             #[cfg(unix)]
             Accepted::Unix(_) => None,
         }
-    }
-
-    /// The client peer's IP, for the per-IP connection limit.
-    ///
-    /// **One place for the answer.** The accept loop keys the per-IP counter on this and
-    /// `serve_connection` resolves forwarded headers from the same `peer()`.
-    pub(super) fn peer_ip(&self) -> Option<std::net::IpAddr> {
-        self.peer().map(|peer| peer.ip())
     }
 
     /// The local IP this connection arrived on, for a site's `addresses` binding.
@@ -799,7 +879,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TimeoutIo<S> {
 async fn serve_connection<S>(
     stream: S,
     front_end: Arc<FrontEnd>,
-    peer: Option<SocketAddr>,
+    peer: ConnectionPeer,
     local: Option<std::net::IpAddr>,
     cleartext: bool,
     // The client certificate the TLS handshake verified, when the listener asked for one. Every
@@ -820,7 +900,8 @@ where
     // header to read — the policy resolves to itself, and "itself" does not exist. That is the
     // honest answer, and it is why the value travels as an `Option` all the way to the CGI
     // environment instead of being defaulted to a loopback address an application would believe.
-    let peer_ip = peer.map(|peer| peer.ip());
+    let socket_peer_ip = peer.socket_ip();
+    let proxied_peer_ip = peer.proxied_ip();
     // Read before `front_end` moves into the service closure below: the connection's protocol and
     // IO settings are applied to the builder and the stream after the service is built.
     let limits = front_end.limits;
@@ -861,10 +942,12 @@ where
             // forwarded header this server may believe. The policy is only consulted when there is a
             // peer to consult it about — which is the same answer it would give for an untrusted
             // peer, arrived at without pretending an address exists.
-            let resolved = peer_ip.map(|peer_ip| {
-                front_end
-                    .client_ip
-                    .resolve(peer_ip, &HttpHeaders(request.headers()))
+            let resolved = socket_peer_ip.map(|socket_peer_ip| {
+                front_end.client_ip.resolve(
+                    socket_peer_ip,
+                    proxied_peer_ip,
+                    &HttpHeaders(request.headers()),
+                )
             });
             // The one place this transport's body is named. `hyper`'s server accepts any body
             // type, so `Incoming` reaching `handle` would have been fine too — it is wrapped so

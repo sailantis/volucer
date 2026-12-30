@@ -64,6 +64,7 @@ mod connection;
 mod errors;
 mod front_end;
 mod prepare;
+mod proxy_protocol;
 mod reload;
 mod request;
 mod response;
@@ -85,6 +86,8 @@ use errors::*;
 use front_end::*;
 #[allow(unused_imports)]
 use prepare::*;
+#[allow(unused_imports)]
+use proxy_protocol::*;
 #[allow(unused_imports)]
 use reload::*;
 #[allow(unused_imports)]

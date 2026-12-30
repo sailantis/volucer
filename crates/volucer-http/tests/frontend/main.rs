@@ -36,6 +36,7 @@ mod extension_lists;
 mod forward_auth;
 mod headers;
 mod path_access;
+mod proxy_protocol;
 mod rate_limits;
 mod redirects;
 mod routes;

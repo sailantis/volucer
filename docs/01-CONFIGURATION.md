@@ -436,6 +436,7 @@ cache](#servercache).
 | `http2_keepalive_timeout` | duration | `"20s"` | How long an unanswered HTTP/2 keep-alive `PING` is waited for before the connection is closed. `0` is refused. |
 | `body_read_timeout` | duration | `"30s"` | The longest gap allowed between two chunks of a request body. A buffered request answers `408`; a streamed body is aborted. `0` is refused. |
 | `send_timeout` | duration | `"30s"` | How long a write to a client may make no progress before the connection is closed. `0` is refused. |
+| `proxy_protocol` | bool | `false` | Require a PROXY protocol v1/v2 header on every TCP `http`/`https` connection and use its source address as the client peer. See [PROXY protocol](#proxy-protocol). |
 | `threads` | integer | half the cores, rounded up | Worker threads for the HTTP front-end's runtime. An absent value becomes **half the cores** of `std::thread::available_parallelism()` — the process's share, not the machine's — because a Volucer process also runs backend processes or interpreter lanes on the same cores and one runtime thread per core oversubscribes them (measured on 12 cores with 12 `attach` workers: 6 threads answered 71–74k rps against 58k at 12, and 90k against 88k at 64 workers). On Unix TCP listeners with more than one resolved thread the front-end runs one single-threaded runtime per thread over its own `SO_REUSEPORT` socket; other platforms, unix-socket listeners and a single thread use `tokio`'s multi-threaded runtime. `TOKIO_WORKER_THREADS` is still honoured when the key is absent. A written number is always used as written. `0` is refused. See [Operations](11-OPERATIONS.md#sizing-the-runtime). |
 | `error_pages` | table | absent | A page per error status: `"502" = "pages/502.html"`, or a class such as `"4xx"`, or `"default"`. Only 400–599 are accepted. |
 | `static_files` | table or bool | enabled | The static file layer. See [Static Files](04-STATIC-FILES.md). |
@@ -578,6 +579,36 @@ body_read_timeout = "20s"
 send_timeout = "20s"
 max_connections_per_ip = 32
 ```
+
+### PROXY protocol
+
+`proxy_protocol = true` makes every TCP connection to the `http` / `https` listeners begin with a
+[PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) v1 or v2 header:
+
+```toml
+[server]
+http = "127.0.0.1:8080"
+proxy_protocol = true
+```
+
+The source address in the header becomes the connection's client peer, so `REMOTE_ADDR`, the
+access log, `[server.access]`, `path_access`, rate limits and `max_connections_per_ip` all see the
+client the proxy saw instead of the proxy. A missing, timed-out or malformed header closes the
+connection before any request or TLS handshake is read (the `header_read_timeout` bounds the read).
+
+- **Only enable it behind a proxy that always sends the header.** A direct client could otherwise
+  claim any source address. Refused at `check` when neither `http` nor `https` is a TCP listener:
+  there is no client peer to replace on a unix socket, and the FastCGI listener is nginx's business.
+- **`[server.proxy]` still layers on top.** `trusted_subnets` is matched against the *socket* peer
+  (the proxy), and a trusted forwarded header (`X-Forwarded-For`, `Forwarded`, …) wins when present;
+  otherwise the PROXY source is the client. `volucer check` warns when `proxy_protocol` is on and no
+  `[server.proxy]` table is configured, because the proxy's forwarded headers will not be read.
+- **HTTP/3/QUIC is unaffected**: QUIC keeps its own transport peer and has no PROXY header.
+- **TLS and `plain = true` work unchanged**: the header is consumed first, then the next byte is
+  handed to the TLS acceptor or the plaintext sniff. ACME's `acme-tls/1` relay sees only the
+  ClientHello that follows the header.
+- **Restart-only**, like `max_connections_per_ip`: the header reader is chosen when a connection
+  is accepted.
 
 ### `serve_only`
 

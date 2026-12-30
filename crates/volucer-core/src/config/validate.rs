@@ -944,6 +944,26 @@ impl Config {
                 return Err(Error::Config(format!("server.{key} is zero, and {why}")));
             }
         }
+        // **PROXY protocol needs a TCP HTTP listener to apply to.** A unix socket has no address
+        // to replace and the FastCGI listener is out of scope, so a deployment with only those
+        // would enable a key that silently does nothing — the shape the project refuses at
+        // `check` rather than discovering at runtime.
+        if self.server.proxy_protocol {
+            let is_tcp_http = |listener: &Option<String>| {
+                matches!(
+                    listener.as_deref().map(crate::config::parse_listener),
+                    Some(Ok(crate::config::Listener::Tcp(_)))
+                )
+            };
+            if !is_tcp_http(&self.server.http) && !is_tcp_http(&self.server.https) {
+                return Err(Error::Config(
+                    "server.proxy_protocol requires a TCP `http` or `https` listener: the header \
+                     replaces the connection's client peer, which a unix socket does not have and \
+                     the FastCGI listener does not use"
+                        .to_string(),
+                ));
+            }
+        }
         // Checked through the same constructor the server uses, so a file the CLI accepts is a file
         // a listener can apply. The alternative is a validation that repeats the arithmetic and a
         // server that disagrees with it.

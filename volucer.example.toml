@@ -202,6 +202,14 @@ fastcgi = "127.0.0.1:9080"
 # the kernel send buffer fills.
 # send_timeout = "30s"
 
+# Accept the PROXY protocol (v1 and v2) on every TCP `http` / `https` connection. Only enable
+# this behind a load balancer that always sends the header: a direct client could otherwise
+# claim any source address. The header's source becomes the client peer (REMOTE_ADDR, access
+# log, address rules, rate limits, max_connections_per_ip), and [server.proxy] still layers on
+# top with its trusted_subnets matched against the socket peer (the proxy). Refused when neither
+# `http` nor `https` is a TCP listener; no meaning for HTTP/3/QUIC or the FastCGI listener.
+# proxy_protocol = false
+
 # Worker threads for the HTTP front-end's runtime. Absent means half the available
 # cores, rounded up: a Volucer process also runs its backend processes or embedded
 # interpreter lanes on the same cores, and tokio's own one-per-core default

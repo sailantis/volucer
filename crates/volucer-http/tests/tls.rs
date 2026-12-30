@@ -136,7 +136,7 @@ async fn start_keeping(
         "127.0.0.1:0",
         dispatcher,
         Arc::new(Sites::from_config(&config, config_dir)),
-        HttpLimits::default(),
+        HttpLimits::from_server(&config.server),
         ListenerSettings {
             tls: Some(TlsSettings {
                 config: &config,
@@ -179,7 +179,7 @@ async fn start_with_resolver(
         "127.0.0.1:0",
         dispatcher,
         volucer_http::ReloadHandles::new(registry).with_tls(resolver),
-        HttpLimits::default(),
+        HttpLimits::from_server(&config.server),
         ListenerSettings {
             tls: Some(TlsSettings {
                 config: &config,
@@ -212,6 +212,17 @@ struct Seen {
 
 /// Connect over TLS and report what came back.
 async fn fetch(addr: SocketAddr, server_name: &str, alpn: &[&str]) -> Seen {
+    fetch_with_prefix(addr, server_name, alpn, &[]).await
+}
+
+/// [`fetch`], after writing `prefix` on the raw connection — the PROXY protocol header, when the
+/// listener requires one before the handshake.
+async fn fetch_with_prefix(
+    addr: SocketAddr,
+    server_name: &str,
+    alpn: &[&str],
+    prefix: &[u8],
+) -> Seen {
     use rustls::pki_types::ServerName;
 
     // A self-signed certificate is in no root store, so the verifier is replaced wholesale —
@@ -225,7 +236,14 @@ async fn fetch(addr: SocketAddr, server_name: &str, alpn: &[&str]) -> Seen {
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
 
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    if !prefix.is_empty() {
+        stream
+            .write_all(prefix)
+            .await
+            .expect("write the connection prefix");
+        stream.flush().await.expect("flush the connection prefix");
+    }
     let name = ServerName::try_from(server_name.to_string()).expect("server name");
     let mut tls = connector
         .connect(name, stream)
@@ -273,7 +291,16 @@ async fn fetch_cleartext(addr: SocketAddr) -> Option<Vec<u8>> {
 /// [`fetch_cleartext`], with a chosen `Host` header — which the redirect case needs, because the
 /// redirect is built from the host the client asked for.
 async fn fetch_cleartext_with_host(addr: SocketAddr, host: &str) -> Option<Vec<u8>> {
+    fetch_cleartext_prefixed(addr, host, &[]).await
+}
+
+/// [`fetch_cleartext_with_host`], after writing `prefix` on the raw connection.
+async fn fetch_cleartext_prefixed(addr: SocketAddr, host: &str, prefix: &[u8]) -> Option<Vec<u8>> {
     let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+    if !prefix.is_empty() {
+        stream.write_all(prefix).await.ok()?;
+        stream.flush().await.ok()?;
+    }
     stream
         .write_all(
             format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -295,6 +322,44 @@ async fn fetch_cleartext_with_host(addr: SocketAddr, host: &str) -> Option<Vec<u
     } else {
         None
     }
+}
+
+/// The PROXY protocol runs before TLS and before the plain sniff: the header is consumed, then
+/// the next byte decides between TLS and cleartext exactly as it does without the protocol.
+#[tokio::test]
+async fn a_proxy_protocol_header_precedes_the_tls_handshake_and_plain_still_sniffs_after_it() {
+    let cert = Cert::new("proxy-tls", "example.test");
+    let config = write_config_with(&cert, "proxy_protocol = true", "plain = true");
+    let addr = start(config, cert.dir()).await;
+
+    let seen = fetch_with_prefix(
+        addr,
+        "example.test",
+        &["http/1.1"],
+        b"PROXY TCP4 203.0.113.7 127.0.0.1 40000 443\r\n",
+    )
+    .await;
+    assert!(
+        seen.response.starts_with(b"HTTP/1.1"),
+        "the ClientHello after the PROXY header must handshake: {:?}",
+        String::from_utf8_lossy(&seen.response)
+    );
+
+    let clear = fetch_cleartext_prefixed(
+        addr,
+        "example.test",
+        b"PROXY TCP4 203.0.113.7 127.0.0.1 40000 80\r\n",
+    )
+    .await;
+    assert!(
+        clear.is_some_and(|response| response.starts_with(b"HTTP/")),
+        "cleartext after the PROXY header must still be sniffed on a `plain = true` listener"
+    );
+
+    assert!(
+        fetch_cleartext(addr).await.is_none(),
+        "a connection with no PROXY header must be closed before the sniff or handshake"
+    );
 }
 
 /// Accepts any certificate, for a self-signed fixture.

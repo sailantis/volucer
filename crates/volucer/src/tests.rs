@@ -1101,6 +1101,7 @@ fn the_restart_only_list_names_what_cannot_be_replaced_and_nothing_else() {
         "header_read_timeout",
         "body_read_timeout",
         "send_timeout",
+        "proxy_protocol",
         "server.access_log",
         "server.cache.pools",
         "status] listen",

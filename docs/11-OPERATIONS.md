@@ -301,7 +301,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.env]` and a backend's `env`                    | Existing processes retain their environment; replacement workers could otherwise receive different values from running workers |
 | `[server.tls]` `min_version`, `alpn`, `client_ca` and `require_client_cert` | They are baked into the `rustls` server config the acceptor holds                                                              |
 | `[server.proxy]`                                        | Whose forwarded headers are believed is a statement about this deployment's topology                                           |
-| `[server]` `max_connections_per_ip`, `header_read_timeout`, `http2_keepalive_interval`, `http2_keepalive_timeout`, `body_read_timeout`, `send_timeout` | The per-IP counter lives on the shared listener and each connection's keep-alive, body and send timers are built from the values in force when it is accepted |
+| `[server]` `max_connections_per_ip`, `header_read_timeout`, `http2_keepalive_interval`, `http2_keepalive_timeout`, `body_read_timeout`, `send_timeout`, `proxy_protocol` | The per-IP counter lives on the shared listener, each connection's keep-alive, body and send timers are built when it is accepted, and the PROXY header reader is chosen then too |
 | `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
 | `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver` | The stores are allocated once and own bytes, so replacing one would empty it. **There is no `shards` key**: the count is derived from how many pools exist, evenly (a `scope = "shared"` pool divides 64, a worker pool 16), so it is not something a file can set. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
@@ -532,6 +532,34 @@ nginx's trusted address range and forwarded header:
 trusted_subnets = ["127.0.0.1"]
 trusted_headers = ["X-Forwarded-For"]
 ```
+
+### PROXY protocol
+
+A load balancer that speaks the PROXY protocol (HAProxy, nginx with `stream` and
+`proxy_protocol on`, AWS NLB, …) sends the client's address before the connection's first byte.
+Enable it on Volucer's TCP HTTP listener:
+
+```toml
+[server]
+http = "127.0.0.1:8080"
+proxy_protocol = true
+
+[server.proxy]
+trusted_subnets = ["127.0.0.1"]
+trusted_headers = ["X-Forwarded-For"]
+```
+
+With `proxy_protocol` on, **every** connection must start with a v1 line (`PROXY TCP4 ...\r\n`)
+or a v2 binary header; one that does not is closed before any HTTP or TLS byte is read. The
+source address becomes the client peer (`REMOTE_ADDR`, access log, `[server.access]`,
+`path_access`, rate limits, `max_connections_per_ip`). If the load balancer also adds
+`X-Forwarded-For`, keep `[server.proxy]` configured as above: its `trusted_subnets` match the
+socket peer (the load balancer), and the forwarded header wins over the PROXY source when it
+resolves an address. `volucer check` prints whether the feature is on and warns when it is on
+without `[server.proxy]`.
+
+`proxy_protocol` has no meaning on a unix-socket listener, the FastCGI listener, or HTTP/3/QUIC;
+it is refused when neither `http` nor `https` is a TCP listener.
 
 ## HTTP/3: UDP reachability and MTU
 

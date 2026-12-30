@@ -33,9 +33,10 @@ pub(crate) async fn handle_http3(
     if let Some(cert) = client_cert {
         request.extensions_mut().insert(cert);
     }
+    // QUIC has no PROXY protocol: the connection's transport peer is the socket peer.
     let resolved = front_end
         .client_ip
-        .resolve(peer.ip(), &HttpHeaders(request.headers()));
+        .resolve(peer.ip(), None, &HttpHeaders(request.headers()));
     handle_over(request, front_end, Some(resolved), local, false, None, true).await
 }
 

@@ -1439,9 +1439,22 @@ pub(crate) fn start_from_toml(text: &str) -> Option<Server> {
     let dispatcher = Dispatcher::from_config(&config, routing.clone())
         .expect("a dispatcher that starts no process");
     let sites = Arc::new(Sites::from_config(&config, &root));
+    // The process-wide tables the fixture configured, wired the same way `volucer serve` wires
+    // them: `[server.proxy]` and `[server.access]` are not part of the site snapshot, so a
+    // start-from-TOML test that wrote one would otherwise silently run with the defaults.
+    let client_ip = config
+        .server
+        .client_ip()
+        .expect("the fixture's [server.proxy] parses");
+    let access = config
+        .server
+        .access_policy()
+        .expect("the fixture's [server.access] parses");
     let handles = volucer_http::ReloadHandles::new(Arc::new(volucer_http::Registry::new(
         volucer_http::SharedState::new((*sites).clone()),
-    )));
+    )))
+    .with_client_ip(Arc::new(client_ip))
+    .with_access(Arc::new(volucer_http::AccessCell::new(access)));
     // The listener gets the limits the fixture configured, not the defaults: a test that writes
     // `[server] max_connections_per_ip` or `header_read_timeout` must be exercised by the listener
     // it is testing, the same mapping `volucer serve` uses.

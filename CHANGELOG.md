@@ -44,6 +44,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [Access Control](docs/16-ACCESS-CONTROL.md).
 - The worker protocol's request head has an optional `remote_user` field, present only on an
   authenticated request.
+- **PROXY protocol v1 and v2.** `[server] proxy_protocol = true` requires a PROXY protocol header
+  on every TCP `http`/`https` connection and makes its source address the connection's client
+  peer (`REMOTE_ADDR`, access log, `[server.access]`, `path_access`, rate limits and the per-IP
+  connection limit). The header is read before the TLS handshake and the `plain` sniff, bounded by
+  `header_read_timeout`; a missing, timed-out or malformed header closes the connection and bumps
+  `HttpStats::proxy_protocol_failures`. `[server.proxy]` still applies: `trusted_subnets` is
+  matched against the socket peer and a trusted forwarded header wins over the PROXY source.
+  Refused when neither `http` nor `https` is a TCP listener; HTTP/3/QUIC and the FastCGI listener
+  are unaffected. `volucer check` prints the setting and warns when `[server.proxy]` is unset.
+  `ClientIpPolicy::resolve` now takes the socket peer and the transport (PROXY) peer. See
+  [Configuration](docs/01-CONFIGURATION.md#proxy-protocol).
 - **Client timeouts and a per-IP connection limit.** `[server]` gains
   `header_read_timeout` (default `"15s"`, bounding every HTTP/1 request head including an idle
   keep-alive connection), `http2_keepalive_interval` and `http2_keepalive_timeout` (defaults

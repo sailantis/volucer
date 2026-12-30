@@ -336,18 +336,33 @@ impl ClientIpPolicy {
 
     /// The address to treat as the client's.
     ///
-    /// Three steps, in this order, and the order is the whole of the security property:
+    /// `socket_peer` is the address this server accepted the connection from — the load balancer
+    /// when one is in front — and is what `trusted_subnets` is evaluated against. `transport_peer`
+    /// is the source address a PROXY-protocol header supplied for the connection, when there was
+    /// one; it has already been authenticated by the fact that the deployment enabled the header
+    /// on a link only a proxy speaks (the same trust statement a `trusted_subnets` entry makes).
     ///
-    /// 1. An untrusted peer resolves to itself, **and no header is read**. A client that sends
-    ///    `X-Forwarded-For: 10.0.0.1` to a server with no trust list is not spoofing anything,
-    ///    because nothing looks.
-    /// 2. A trusted peer with the feature on walks the chain and takes the first header that parses.
-    /// 3. A trusted peer whose headers are all absent or unparsable resolves to itself. Falling back
-    ///    to the peer is the safe direction: it is a real address this server saw, where a guessed
-    ///    one is an attacker's.
-    pub fn resolve<H: HeaderLookup>(&self, peer: IpAddr, headers: &H) -> IpAddr {
-        if !self.is_enabled() || !self.trusts(peer) {
-            return peer;
+    /// Four steps, in this order, and the order is the whole of the security property:
+    ///
+    /// 1. An untrusted socket peer skips the headers, **and no header is read**. A client that
+    ///    sends `X-Forwarded-For: 10.0.0.1` to a server with no trust list is not spoofing
+    ///    anything, because nothing looks. It still resolves to the transport peer when one is
+    ///    present, because that address came from the connection itself rather than the request.
+    /// 2. A trusted socket peer with the feature on walks the chain and takes the first header
+    ///    that parses.
+    /// 3. With no usable header, the transport peer (PROXY source) is the address this connection
+    ///    really came from, when there is one.
+    /// 4. Otherwise the socket peer itself. Falling back to an address this server saw is the safe
+    ///    direction: a guessed one is an attacker's.
+    pub fn resolve<H: HeaderLookup>(
+        &self,
+        socket_peer: IpAddr,
+        transport_peer: Option<IpAddr>,
+        headers: &H,
+    ) -> IpAddr {
+        let fallback = transport_peer.unwrap_or(socket_peer);
+        if !self.is_enabled() || !self.trusts(socket_peer) {
+            return fallback;
         }
 
         for source in &self.headers {
@@ -359,7 +374,7 @@ impl ClientIpPolicy {
             }
         }
 
-        peer
+        fallback
     }
 }
 
@@ -557,14 +572,52 @@ mod tests {
         let headers = Headers::new(&[("X-Forwarded-For", "10.0.0.1")]);
 
         let off = ClientIpPolicy::off();
-        assert_eq!(off.resolve(ip("203.0.113.7"), &headers), ip("203.0.113.7"));
+        assert_eq!(
+            off.resolve(ip("203.0.113.7"), None, &headers),
+            ip("203.0.113.7")
+        );
 
         let on = policy(&["10.0.0.0/8"], &[]);
-        assert_eq!(on.resolve(ip("203.0.113.7"), &headers), ip("203.0.113.7"));
+        assert_eq!(
+            on.resolve(ip("203.0.113.7"), None, &headers),
+            ip("203.0.113.7")
+        );
 
         // And the control: the same header from a *trusted* peer is the answer, so the two
         // assertions above are about trust rather than about the header being unreadable.
-        assert_eq!(on.resolve(ip("10.1.2.3"), &headers), ip("10.0.0.1"));
+        assert_eq!(on.resolve(ip("10.1.2.3"), None, &headers), ip("10.0.0.1"));
+    }
+
+    #[test]
+    fn a_transport_peer_is_the_fallback_and_a_trusted_header_still_wins() {
+        let headers = Headers::new(&[("X-Forwarded-For", "203.0.113.7")]);
+        let on = policy(&["10.0.0.0/8"], &[]);
+
+        // An untrusted socket peer skips the headers, but the connection's own transport address
+        // (a PROXY-protocol source) is still the client: it needs no trust list, because the
+        // deployment already stated that this link is a proxy.
+        assert_eq!(
+            on.resolve(ip("198.51.100.1"), Some(ip("192.0.2.9")), &headers),
+            ip("192.0.2.9")
+        );
+        // A trusted socket peer with a parsable header: the header is the client, not the
+        // transport address the proxy reported.
+        assert_eq!(
+            on.resolve(ip("10.0.0.5"), Some(ip("192.0.2.9")), &headers),
+            ip("203.0.113.7")
+        );
+        // A trusted socket peer with no usable header falls back to the transport peer, not the
+        // address that opened the socket.
+        let empty = Headers::new(&[]);
+        assert_eq!(
+            on.resolve(ip("10.0.0.5"), Some(ip("192.0.2.9")), &empty),
+            ip("192.0.2.9")
+        );
+        // With the policy off, the transport peer is still the client.
+        assert_eq!(
+            ClientIpPolicy::off().resolve(ip("10.0.0.5"), Some(ip("192.0.2.9")), &headers),
+            ip("192.0.2.9")
+        );
     }
 
     #[test]
@@ -574,7 +627,7 @@ mod tests {
             ("Forwarded", "proto=https;host=example.test"),
             ("X-Forwarded-For", "203.0.113.7, 10.0.0.1"),
         ]);
-        let resolved = policy(&["10.0.0.0/8"], &[]).resolve(ip("10.0.0.5"), &headers);
+        let resolved = policy(&["10.0.0.0/8"], &[]).resolve(ip("10.0.0.5"), None, &headers);
         assert_eq!(
             resolved,
             ip("203.0.113.7"),
@@ -585,13 +638,13 @@ mod tests {
         // must skip the first entirely.
         let only_xff = policy(&["10.0.0.0/8"], &["X-Forwarded-For"]);
         assert_eq!(
-            only_xff.resolve(ip("10.0.0.5"), &headers),
+            only_xff.resolve(ip("10.0.0.5"), None, &headers),
             ip("203.0.113.7")
         );
 
         let only_forwarded = policy(&["10.0.0.0/8"], &["Forwarded"]);
         assert_eq!(
-            only_forwarded.resolve(ip("10.0.0.5"), &headers),
+            only_forwarded.resolve(ip("10.0.0.5"), None, &headers),
             ip("10.0.0.5"),
             "a chain of one must not fall through to a header that was not configured"
         );
@@ -603,11 +656,11 @@ mod tests {
         // this server saw, never a guess.
         let empty = Headers::new(&[]);
         let policy = policy(&["10.0.0.0/8"], &[]);
-        assert_eq!(policy.resolve(ip("10.0.0.5"), &empty), ip("10.0.0.5"));
+        assert_eq!(policy.resolve(ip("10.0.0.5"), None, &empty), ip("10.0.0.5"));
 
         let junk = Headers::new(&[("X-Forwarded-For", "unknown, 10.0.0.9")]);
         assert_eq!(
-            policy.resolve(ip("10.0.0.5"), &junk),
+            policy.resolve(ip("10.0.0.5"), None, &junk),
             ip("10.0.0.5"),
             "a value that is not an address is absent, not a claim"
         );
@@ -630,7 +683,7 @@ mod tests {
         for (written, expected) in cases {
             let headers = Headers::new(&[("X-Real-Ip", written)]);
             let resolved =
-                policy(&["10.0.0.0/8"], &["X-Real-Ip"]).resolve(ip("10.0.0.5"), &headers);
+                policy(&["10.0.0.0/8"], &["X-Real-Ip"]).resolve(ip("10.0.0.5"), None, &headers);
             assert_eq!(resolved, ip(expected), "{written:?}");
         }
     }
@@ -652,13 +705,14 @@ mod tests {
         for (written, expected) in cases {
             let headers = Headers::new(&[("Forwarded", written)]);
             let resolved =
-                policy(&["10.0.0.0/8"], &["Forwarded"]).resolve(ip("10.0.0.5"), &headers);
+                policy(&["10.0.0.0/8"], &["Forwarded"]).resolve(ip("10.0.0.5"), None, &headers);
             assert_eq!(resolved, ip(expected), "{written:?}");
         }
 
         // `by=` is a different parameter and must not be mistaken for `for=`.
         let headers = Headers::new(&[("Forwarded", "by=10.0.0.5;for=203.0.113.7")]);
-        let resolved = policy(&["10.0.0.0/8"], &["Forwarded"]).resolve(ip("10.0.0.5"), &headers);
+        let resolved =
+            policy(&["10.0.0.0/8"], &["Forwarded"]).resolve(ip("10.0.0.5"), None, &headers);
         assert_eq!(resolved, ip("203.0.113.7"));
     }
 
@@ -686,7 +740,8 @@ mod tests {
         // The escape hatch: a CDN with its own spelling needs no code change, and its value is a
         // single address rather than a list.
         let headers = Headers::new(&[("X-Cdn-Client", "203.0.113.7")]);
-        let resolved = policy(&["10.0.0.0/8"], &["X-Cdn-Client"]).resolve(ip("10.0.0.5"), &headers);
+        let resolved =
+            policy(&["10.0.0.0/8"], &["X-Cdn-Client"]).resolve(ip("10.0.0.5"), None, &headers);
         assert_eq!(resolved, ip("203.0.113.7"));
     }
 
@@ -700,6 +755,6 @@ mod tests {
         // default safe: a half-configured deployment is an off one rather than a trusting one.
         let headers = Headers::new(&[("X-Forwarded-For", "10.0.0.1")]);
         let half = policy(&[], &["X-Forwarded-For"]);
-        assert_eq!(half.resolve(ip("10.0.0.5"), &headers), ip("10.0.0.5"));
+        assert_eq!(half.resolve(ip("10.0.0.5"), None, &headers), ip("10.0.0.5"));
     }
 }

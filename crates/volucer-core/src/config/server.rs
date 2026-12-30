@@ -228,6 +228,26 @@ pub struct ServerConfig {
     #[serde(default)]
     pub send_timeout: Option<TimeSpan>,
 
+    /// Accept the PROXY protocol (v1 and v2) on every TCP `http` / `https` connection.
+    ///
+    /// **A statement that a proxy is in front and always sends the header.** When enabled, every
+    /// connection must begin with a PROXY protocol header; a connection that sends none, or a
+    /// malformed one, is closed before any HTTP or TLS byte is read. Enabling it on a listener
+    /// that direct clients reach would let any client claim any source address, so it is off by
+    /// default and should only be set where the listener is reachable exclusively from the proxy.
+    ///
+    /// The header's source address becomes the connection's client peer: `REMOTE_ADDR`, the access
+    /// log, address rules, rate limits and the per-IP connection limit use it, and
+    /// `[server.proxy]`'s trusted headers are still read afterwards (their `trusted_subnets` are
+    /// matched against the socket peer — the proxy — and the PROXY source is the fallback when no
+    /// header resolves an address).
+    ///
+    /// **TCP only.** Refused at `check` when neither `http` nor `https` is a TCP listener: a unix
+    /// socket has no peer to replace and the FastCGI listener is nginx's business. Has no meaning
+    /// on HTTP/3/QUIC, which keeps its own transport peer.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+
     /// Worker threads for the HTTP front-end's runtime, or `None` to size it from the machine.
     ///
     /// **The default is half the cores, rounded up** — see [`Self::threads_for`]. `tokio`'s own

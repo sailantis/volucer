@@ -45,6 +45,11 @@ pub struct HttpLimits {
     pub body_read_timeout: Duration,
     /// How long a write to a client may make no progress before the connection is closed.
     pub send_timeout: Duration,
+    /// Whether every TCP connection must begin with a PROXY protocol v1/v2 header.
+    ///
+    /// No meaning on the HTTP/3 listener: QUIC carries its own transport peer and never sees a
+    /// PROXY header.
+    pub proxy_protocol: bool,
 }
 
 impl Default for HttpLimits {
@@ -70,6 +75,7 @@ impl Default for HttpLimits {
                 volucer_core::config::DEFAULT_BODY_READ_TIMEOUT_MS,
             ),
             send_timeout: Duration::from_millis(volucer_core::config::DEFAULT_SEND_TIMEOUT_MS),
+            proxy_protocol: false,
         }
     }
 }
@@ -95,6 +101,7 @@ impl HttpLimits {
             http2_keepalive_timeout: server.http2_keepalive_timeout(),
             body_read_timeout: server.body_read_timeout(),
             send_timeout: server.send_timeout(),
+            proxy_protocol: server.proxy_protocol,
         }
     }
 }
@@ -174,6 +181,12 @@ pub struct HttpStats {
     /// switch happened, so a half that never resolves leaves it waiting with no server-side
     /// symptom. Counted separately from the two halves' own debug lines so it can be alerted on.
     pub websocket_upgrade_failures: AtomicUsize,
+    /// Connections closed because a configured PROXY protocol header was missing, timed out or
+    /// malformed. Zero unless `[server] proxy_protocol = true`.
+    ///
+    /// Counted rather than only logged because a misrouted proxy is invisible from the client's
+    /// side: the client sees a connection close and the server's log line is at `debug`.
+    pub proxy_protocol_failures: AtomicUsize,
 }
 
 impl HttpStats {
