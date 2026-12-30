@@ -396,6 +396,10 @@ pub struct ServerConfig {
     #[serde(default)]
     pub basic_auth: Option<BasicAuthSetting>,
 
+    /// Which addresses may reach the sites, or some of their paths. A site's own table replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_access: Option<PathAccessSetting>,
+
     /// Let a backend serve a file by naming it, instead of by producing its bytes.
     ///
     /// **Absent is what turns it off**, and absent is the default for a reason worth stating: this

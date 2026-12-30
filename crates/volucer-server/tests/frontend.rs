@@ -2620,6 +2620,35 @@ fn user_echo_backend() -> String {
     address
 }
 
+/// Serve `text` on a FastCGI listener, returning what stops it.
+fn fastcgi_server(text: &str, root: &std::path::Path) -> (std::net::SocketAddr, impl FnOnce()) {
+    let config = Config::from_toml(text).expect("config parses");
+    config.validate().expect("config validates");
+
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let registry = Arc::new(Registry::new(SharedState::new(Sites::from_config(
+        &config, root,
+    ))));
+    let listener = FastCgiListener::bind_registered(
+        "127.0.0.1:0",
+        Arc::clone(&dispatcher),
+        Arc::clone(&registry),
+        Limits::default(),
+    )
+    .expect("bind the fastcgi listener");
+    let address = listener.local_addr().expect("bound address");
+    let shutdown = listener.shutdown_handle();
+    let handle = std::thread::spawn(move || listener.run());
+    std::thread::sleep(Duration::from_millis(100));
+
+    (address, move || {
+        shutdown.shutdown();
+        let _ = handle.join();
+    })
+}
+
 #[test]
 fn basic_auth_holds_behind_nginx_too() {
     // A deployment behind nginx runs this listener and not the HTTP one, so a password checked only
@@ -2648,26 +2677,7 @@ socket = "{backend}"
         root = root.to_string_lossy(),
         backend = user_echo_backend(),
     );
-    let config = Config::from_toml(&text).expect("config parses");
-    config.validate().expect("config validates");
-
-    let dispatcher = Arc::new(
-        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
-    );
-    let registry = Arc::new(Registry::new(SharedState::new(Sites::from_config(
-        &config, &root,
-    ))));
-    let listener = FastCgiListener::bind_registered(
-        "127.0.0.1:0",
-        Arc::clone(&dispatcher),
-        Arc::clone(&registry),
-        Limits::default(),
-    )
-    .expect("bind the fastcgi listener");
-    let address = listener.local_addr().expect("bound address");
-    let shutdown = listener.shutdown_handle();
-    let handle = std::thread::spawn(move || listener.run());
-    std::thread::sleep(Duration::from_millis(100));
+    let (address, stop) = fastcgi_server(&text, &root);
 
     let mut connection = fastcgi_connection(address);
     let right = "Basic YWxpY2U6b3BlbiBzZXNhbWU=";
@@ -2710,8 +2720,65 @@ socket = "{backend}"
     );
     assert!(rewritten.contains("Status: 401"), "{rewritten}");
 
+    // `nginx` may send `REMOTE_USER` for a name nobody checked.
+    let claimed = request_with(
+        &mut connection,
+        5,
+        &[("REQUEST_URI", "/elsewhere"), ("REMOTE_USER", "mallory")],
+    );
+    assert!(claimed.contains("user= type="), "{claimed}");
+
     drop(connection);
-    shutdown.shutdown();
-    let _ = handle.join();
+    stop();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn path_access_holds_behind_nginx_too() {
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-access-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let text = format!(
+        r#"
+[server]
+default_backend = "echo"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.path_access]
+default = "deny"
+rules = [{{ action = "allow", range = "10.0.0.0/8" }}]
+paths = ["/admin"]
+
+[backends.echo]
+kind = "external"
+socket = "{backend}"
+"#,
+        root = root.to_string_lossy(),
+        backend = user_echo_backend(),
+    );
+    let (address, stop) = fastcgi_server(&text, &root);
+    let mut connection = fastcgi_connection(address);
+    let from = |address| [("REQUEST_URI", "/admin/users"), ("REMOTE_ADDR", address)];
+
+    let refused = request_with(&mut connection, 1, &from("192.0.2.1"));
+    assert!(refused.contains("Status: 403"), "{refused}");
+
+    let admitted = request_with(&mut connection, 2, &from("10.1.2.3"));
+    assert!(
+        admitted.contains("Cache-Control: private, max-age=60"),
+        "{admitted}"
+    );
+
+    let open = request_with(
+        &mut connection,
+        3,
+        &[("REQUEST_URI", "/elsewhere"), ("REMOTE_ADDR", "192.0.2.1")],
+    );
+    assert!(open.contains("Cache-Control: public, max-age=60"), "{open}");
+
+    drop(connection);
+    stop();
     let _ = std::fs::remove_dir_all(&root);
 }

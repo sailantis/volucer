@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [Access Control](docs/16-ACCESS-CONTROL.md).
 - The worker protocol's request head has an optional `remote_user` field, present only on an
   authenticated request.
+- **Address rules per site and path.** `[server.path_access]` and `[sites.<name>.path_access]`
+  restrict a site or some of its paths to address ranges, on the HTTP and FastCGI front ends,
+  before any password is asked for. See
+  [Access Control](docs/16-ACCESS-CONTROL.md#restricting-paths-by-address).
 
 ## [0.10.0-rc.8] - 2026-12-28
 

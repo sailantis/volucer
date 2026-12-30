@@ -37,6 +37,46 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::clientip::Cidr;
+use crate::pathscope::PathScope;
+use crate::script::ScriptExtensions;
+
+/// `[path_access]`: which addresses may reach some paths of a site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathAccess {
+    scope: PathScope,
+    policy: AccessPolicy,
+}
+
+impl PathAccess {
+    #[must_use]
+    pub fn new(scope: PathScope, policy: AccessPolicy) -> Self {
+        PathAccess { scope, policy }
+    }
+
+    /// Every path refused to everybody: what a site gets when its table cannot be built.
+    #[must_use]
+    pub fn locked() -> Self {
+        PathAccess {
+            scope: PathScope::default(),
+            policy: AccessPolicy {
+                rules: Vec::new(),
+                default: Action::Deny,
+            },
+        }
+    }
+
+    /// Whether the rules apply to this request. See [`PathScope::covers_any`].
+    #[must_use]
+    pub fn covers_any(&self, target: &str, others: &[&str], scripts: &ScriptExtensions) -> bool {
+        self.scope.covers_any(target, others, scripts)
+    }
+
+    /// Why this address may not have a covered path, or `None` when it may.
+    #[must_use]
+    pub fn refusal(&self, address: Option<IpAddr>) -> Option<Refusal> {
+        self.policy.refusal(address)
+    }
+}
 
 /// Headers that let a CDN cache a response its `Cache-Control` says it may not. Removed from the
 /// answer to a restricted path.
@@ -262,11 +302,11 @@ impl std::fmt::Display for Refusal {
             }
             (None, Some(address)) => write!(
                 f,
-                "the client at {address} matches no allowed range, and server.access.default is deny"
+                "the client at {address} matches no allowed range, and the default is deny"
             ),
             (None, None) => write!(
                 f,
-                "this connection has no client address, and server.access.default is deny"
+                "this connection has no client address, and the default is deny"
             ),
         }
     }

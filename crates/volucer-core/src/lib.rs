@@ -21,7 +21,7 @@ pub mod script;
 pub mod sendfile;
 pub mod sites;
 pub mod strip;
-pub use access::{AccessPolicy, AccessRule, Action, Refusal};
+pub use access::{AccessPolicy, AccessRule, Action, PathAccess, Refusal};
 pub use basic_auth::{AuthStep, BasicAuth, HashAlgorithm};
 pub use cache::{
     BypassReason, CacheDecision, CachePoolPlan, CachePools, CacheRequest, EffectiveCachePolicy,

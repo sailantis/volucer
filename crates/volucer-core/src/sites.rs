@@ -196,6 +196,8 @@ pub struct ResolvedSite {
     /// Shared between the sites that inherit `[server]`'s table, so they share what it has verified
     /// and one client's attempts.
     pub basic_auth: Option<std::sync::Arc<crate::basic_auth::BasicAuth>>,
+    /// Which addresses may reach which of this site's paths.
+    pub path_access: Option<std::sync::Arc<crate::access::PathAccess>>,
     /// This site's own rate limit, if it stated one.
     ///
     /// Carried as the *configuration table* rather than a built policy, because the policies are
@@ -309,6 +311,11 @@ impl Sites {
             None,
             "server.basic_auth",
         );
+        let default_access = crate::config::site_path_access(
+            config.server.path_access.as_ref(),
+            None,
+            "server.path_access",
+        );
 
         let mut default = ResolvedSite {
             name: "<default>".to_string(),
@@ -346,6 +353,7 @@ impl Sites {
             // second bucket for every client.
             rate_limit: None,
             basic_auth: default_auth.clone(),
+            path_access: default_access.clone(),
             // The default site is `[server]`, which has no WebSocket table: an endpoint belongs to a
             // named site with its own document root and backend.
             websockets: None,
@@ -376,6 +384,7 @@ impl Sites {
                 config.server.redirect_to_https,
                 default.hsts.as_ref(),
                 default_auth.as_ref(),
+                default_access.as_ref(),
             );
             // **A site's root is absolutised here, exactly as the default site's is.** A site states
             // its own root, and the command line that absolutised the default site's root does not
@@ -720,6 +729,7 @@ fn resolve_site(
     default_redirect_to_https: bool,
     default_hsts: Option<&crate::config::HstsPolicy>,
     default_auth: Option<&std::sync::Arc<crate::basic_auth::BasicAuth>>,
+    default_access: Option<&std::sync::Arc<crate::access::PathAccess>>,
 ) -> ResolvedSite {
     let front_controller = match &site.front_controller {
         Some(controller) => controller.as_path().map(str::to_string),
@@ -823,6 +833,11 @@ fn resolve_site(
         // make the site's own bucket a copy of the process-wide one, and a site that states nothing
         // would pay a second identical gate for no protection at all.
         rate_limit: site.rate_limit.clone(),
+        path_access: crate::config::site_path_access(
+            site.path_access.as_ref(),
+            default_access,
+            &format!("sites.{name}.path_access"),
+        ),
         basic_auth: crate::config::site_basic_auth(
             site.basic_auth.as_ref(),
             default_auth,

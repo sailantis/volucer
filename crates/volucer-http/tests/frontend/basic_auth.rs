@@ -11,12 +11,12 @@ use std::path::PathBuf;
 use crate::harness::*;
 
 /// `open sesame`, hashed at bcrypt's lowest cost so a debug build does not spend the test hashing.
-const HASH: &str = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO";
+pub(crate) const HASH: &str = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO";
 /// `alice:open sesame`
-const RIGHT: &str = "Basic YWxpY2U6b3BlbiBzZXNhbWU=";
+pub(crate) const RIGHT: &str = "Basic YWxpY2U6b3BlbiBzZXNhbWU=";
 
 /// A FastCGI backend that answers every request with what it was told about the user.
-fn echo_backend() -> String {
+pub(crate) fn echo_backend() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a backend port");
     let address = listener.local_addr().expect("address").to_string();
     std::thread::spawn(move || {
@@ -95,7 +95,7 @@ socket = "{backend}"
 }
 
 /// A `GET` with extra header lines.
-fn get_with(address: &str, path: &str, headers: &str) -> Exchange {
+pub(crate) fn get_with(address: &str, path: &str, headers: &str) -> Exchange {
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: example.test\r\n{headers}Connection: close\r\n\r\n");
     exchange(address, request.as_bytes())

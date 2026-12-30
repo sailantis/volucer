@@ -182,6 +182,17 @@ pub(super) async fn prepare(
     // browser is asked for a password over cleartext; after the limits, so that a refused client
     // costs no password hash; and before the redirect, the cache, the static layer, the WebSocket
     // endpoint and the backend, because each of those is an answer.
+    // **Where from, before who.** An address the rules refuse is never asked for a password.
+    if let Some(access) = &site.path_access {
+        if access.covers_any(parts.uri.path(), &[], &site.script_extensions) {
+            // Set before the refusal, so that the 403 is not cached for everybody either.
+            admission.restricted = true;
+            if let Some(refusal) = access.refusal(resolved_peer) {
+                return Err(forbidden(&parts.headers, &refusal));
+            }
+        }
+    }
+
     if let Some(auth) = &site.basic_auth {
         if auth.covers_any(parts.uri.path(), &[], &site.script_extensions) {
             admission.restricted = true;
@@ -611,23 +622,28 @@ fn check_access(
     if let Some(policy) = front_end.access.load().as_ref() {
         if !policy.is_empty() || policy.default_action() == volucer_core::Action::Deny {
             if let Some(refusal) = policy.refusal(resolved_peer) {
-                // A refused gRPC call is refused as a gRPC failure for the same reason a limited
-                // one is: the protocol is known here and cannot be recovered by `error_response`,
-                // and an HTTP 403 is unreadable to a gRPC client — it reports "unexpected HTTP
-                // status" and the operator sees nothing. `PERMISSION_DENIED` is the code, and it is
-                // deliberately *not* retryable, which is what distinguishes it from the rate
-                // limit's `RESOURCE_EXHAUSTED` beside it.
-                if volucer_upstream::is_grpc(headers) {
-                    return Err(HttpError::Grpc {
-                        status: volucer_upstream::GrpcStatus::PermissionDenied,
-                        reason: refusal.to_string(),
-                    });
-                }
-                return Err(HttpError::Forbidden(refusal.to_string()));
+                return Err(forbidden(headers, &refusal));
             }
         }
     }
     Ok(())
+}
+
+/// The refusal of an address, by `[server.access]` or a `path_access` table.
+///
+/// A refused gRPC call is refused as a gRPC failure for the same reason a limited one is: the
+/// protocol is known here and cannot be recovered by `error_response`, and an HTTP 403 is unreadable
+/// to a gRPC client — it reports "unexpected HTTP status" and the operator sees nothing.
+/// `PERMISSION_DENIED` is the code, and it is deliberately *not* retryable, which is what
+/// distinguishes it from the rate limit's `RESOURCE_EXHAUSTED`.
+fn forbidden(headers: &hyper::HeaderMap, refusal: &volucer_core::Refusal) -> HttpError {
+    if volucer_upstream::is_grpc(headers) {
+        return HttpError::Grpc {
+            status: volucer_upstream::GrpcStatus::PermissionDenied,
+            reason: refusal.to_string(),
+        };
+    }
+    HttpError::Forbidden(refusal.to_string())
 }
 
 /// The deployment-wide rate limit, when one is configured.

@@ -772,6 +772,43 @@ enum Gate {
     Limited(u64),
 }
 
+/// The spellings of a request's path that a protection is matched against.
+struct RequestPaths {
+    /// The client's own request URI.
+    target: String,
+    /// What the backend will be told it is serving, which a rewrite in `nginx` may have made differ
+    /// from what the client asked for.
+    script: String,
+    document: String,
+}
+
+impl RequestPaths {
+    fn of(request: &volucer_fcgi::Request) -> Self {
+        // Lossy rather than skipped: a byte that is not UTF-8 must not make a path look like no
+        // path.
+        let text = |name: &[u8]| {
+            String::from_utf8_lossy(
+                request
+                    .params
+                    .iter()
+                    .find(|(key, _)| key.as_slice() == name)
+                    .map(|(_, value)| value.as_slice())
+                    .unwrap_or_default(),
+            )
+            .into_owned()
+        };
+        RequestPaths {
+            target: text(b"REQUEST_URI"),
+            script: format!("{}{}", text(b"SCRIPT_NAME"), text(b"PATH_INFO")),
+            document: text(b"DOCUMENT_URI"),
+        }
+    }
+
+    fn others(&self) -> [&str; 2] {
+        [&self.script, &self.document]
+    }
+}
+
 /// Ask the site's `[basic_auth]` table about a request.
 ///
 /// The same table the HTTP front-end asks, at the same point in the request: a deployment behind
@@ -781,31 +818,23 @@ enum Gate {
 fn basic_auth_gate(
     site: &volucer_core::ResolvedSite,
     request: &volucer_fcgi::Request,
+    paths: &RequestPaths,
     resolved_peer: Option<std::net::IpAddr>,
 ) -> Gate {
     let Some(auth) = &site.basic_auth else {
         return Gate::Open;
     };
-    let value = |name: &[u8]| {
-        request
-            .params
-            .iter()
-            .find(|(key, _)| key.as_slice() == name)
-            .map(|(_, value)| value.as_slice())
-    };
-    // Lossy rather than skipped: a byte that is not UTF-8 must not make a path look like no path.
-    let text = |name: &[u8]| String::from_utf8_lossy(value(name).unwrap_or_default());
-    let target = text(b"REQUEST_URI");
-    // What the backend will be told it is serving, which a rewrite in `nginx` may have made differ
-    // from what the client asked for.
-    let script = format!("{}{}", text(b"SCRIPT_NAME"), text(b"PATH_INFO"));
-    let document = text(b"DOCUMENT_URI");
-    if !auth.covers_any(&target, &[&script, &document], &site.script_extensions) {
+    if !auth.covers_any(&paths.target, &paths.others(), &site.script_extensions) {
         return Gate::Open;
     }
 
     let limited = |retry_after: std::time::Duration| Gate::Limited(retry_after.as_secs().max(1));
-    let user = match auth.begin(value(b"HTTP_AUTHORIZATION"), resolved_peer, Instant::now()) {
+    let authorization = request
+        .params
+        .iter()
+        .find(|(key, _)| key.as_slice() == b"HTTP_AUTHORIZATION")
+        .map(|(_, value)| value.as_slice());
+    let user = match auth.begin(authorization, resolved_peer, Instant::now()) {
         volucer_core::AuthStep::Allowed(user) => Some(user),
         volucer_core::AuthStep::Challenge => None,
         volucer_core::AuthStep::Limited(retry_after) => return limited(retry_after),
@@ -1494,10 +1523,48 @@ fn serve_connection(
             }
         }
 
+        // **Where from**, on the paths a `path_access` table covers, before a password is asked
+        // for. The same check the HTTP front-end makes, at the same point.
+        let paths = RequestPaths::of(&request);
+        let mut restricted_by_address = false;
+        if let Some(access) = &site.site.path_access {
+            if access.covers_any(&paths.target, &paths.others(), &site.site.script_extensions) {
+                restricted_by_address = true;
+                if let Some(refusal) = access.refusal(resolved_peer) {
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    let reason = refusal.to_string();
+                    tracing::debug!(%reason, "refusing a request");
+                    if observe.is_active() {
+                        record_fastcgi(
+                            &observe,
+                            &context,
+                            &request,
+                            resolved_peer,
+                            403,
+                            0,
+                            started.elapsed(),
+                        );
+                    }
+                    let page = error_page_for(pages, 403);
+                    fastcgi::write_forbidden_page(
+                        stream.get_mut(),
+                        request_id,
+                        &reason,
+                        as_page(page.as_ref()),
+                    )?;
+                    if !keep_conn {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+        }
+
         // **Who may ask**, after the limits so that a refused client costs no password hash, and
         // before the redirect and the dispatch, which are both answers.
-        let (restricted, remote_user) = match basic_auth_gate(site.site, &request, resolved_peer) {
-            Gate::Open => (false, None),
+        let gate = basic_auth_gate(site.site, &request, &paths, resolved_peer);
+        let (restricted, remote_user) = match gate {
+            Gate::Open => (restricted_by_address, None),
             Gate::Admitted(user) => (true, Some(user)),
             Gate::Challenge(challenge) => {
                 stats.failed.fetch_add(1, Ordering::Relaxed);
@@ -1554,10 +1621,16 @@ fn serve_connection(
         // hop further down. `begin` above has already decided whether the caller's header was read
         // at all, so this cannot disagree with it.
         let mut request = request;
-        // Over whatever `nginx` sent: this server checked the password, so this is who it is.
+        // Over whatever `nginx` sent: this server checked the password, so this is who it is. On a
+        // site with `basic_auth`, a path it did not check has no user — `nginx`'s `$remote_user` is
+        // whatever name the client claimed.
         if let Some(user) = &remote_user {
             set_param(&mut request, b"AUTH_TYPE", b"Basic");
             set_param(&mut request, b"REMOTE_USER", user.as_bytes());
+        } else if site.site.basic_auth.is_some() {
+            request
+                .params
+                .retain(|(key, _)| key != b"AUTH_TYPE" && key != b"REMOTE_USER");
         }
         if let Some(traceparent) = observe.outbound_traceparent(&context) {
             match request

@@ -2,10 +2,6 @@
 
 use std::sync::Arc;
 
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{Deserializer, MapAccess, Visitor};
-use serde::ser::Serializer;
-
 use super::*;
 use crate::basic_auth::{check_hash, check_user_name, parse_users_file, BasicAuth};
 use crate::pathscope::PathScope;
@@ -100,58 +96,11 @@ impl std::fmt::Debug for BasicAuthConfig {
 }
 
 /// A `basic_auth` key: a table, or `false`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum BasicAuthSetting {
-    /// `basic_auth = false`: no password here, whatever `[server]` says.
-    Off,
-    Table(Box<BasicAuthConfig>),
-}
+pub type BasicAuthSetting = TableOrOff<BasicAuthConfig>;
 
-/// Written by hand so that a misspelled key inside the table is reported by name, which an untagged
-/// enum cannot do.
-impl<'de> Deserialize<'de> for BasicAuthSetting {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct Setting;
-
-        impl<'de> Visitor<'de> for Setting {
-            type Value = BasicAuthSetting;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a basic_auth table, or `false`")
-            }
-
-            fn visit_bool<E: serde::de::Error>(
-                self,
-                value: bool,
-            ) -> std::result::Result<Self::Value, E> {
-                if value {
-                    return Err(E::custom(
-                        "`basic_auth = true` turns nothing on; write a table naming the users",
-                    ));
-                }
-                Ok(BasicAuthSetting::Off)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                BasicAuthConfig::deserialize(MapAccessDeserializer::new(map))
-                    .map(|table| BasicAuthSetting::Table(Box::new(table)))
-            }
-        }
-
-        deserializer.deserialize_any(Setting)
-    }
-}
-
-impl Serialize for BasicAuthSetting {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match self {
-            BasicAuthSetting::Off => serializer.serialize_bool(false),
-            BasicAuthSetting::Table(table) => table.serialize(serializer),
-        }
-    }
+impl Switchable for BasicAuthConfig {
+    const KEY: &'static str = "basic_auth";
+    const INSTEAD_OF_TRUE: &'static str = "write a table naming the users";
 }
 
 impl BasicAuthConfig {

@@ -106,6 +106,11 @@ pub struct SiteConfig {
     #[serde(default)]
     pub basic_auth: Option<BasicAuthSetting>,
 
+    /// Which addresses may reach this site, or some of its paths. Absent inherits `[server]`'s,
+    /// `false` turns it off, a table replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_access: Option<PathAccessSetting>,
+
     /// Directory that this site's scripts and files resolve against.
     ///
     /// Absolutised at startup for the same reason `server.document_root` is:

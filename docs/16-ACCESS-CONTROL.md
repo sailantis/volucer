@@ -1,7 +1,8 @@
 # Access control
 
-Volucer can ask for a password in front of a site or some of its paths. To allow or refuse whole
-address ranges, see [`[server.access]`](01-CONFIGURATION.md#serveraccess).
+Volucer can ask for a password in front of a site or some of its paths, and restrict a site or some
+of its paths to address ranges. To refuse an address everything, before anything else is looked at,
+see [`[server.access]`](01-CONFIGURATION.md#serveraccess).
 
 ## Basic authentication
 
@@ -112,6 +113,10 @@ SDK, or 0.4.0 of the Ruby and Python SDKs. Those expose it on HTTP requests and 
 WebSocket connection (`$socket->remoteUser` in PHP, `remote_user` in Ruby and Python). The
 `Authorization` header is forwarded as it arrived, to upstream origins as well.
 
+Behind a web server that speaks FastCGI to Volucer, a site with `basic_auth` gets `REMOTE_USER` and
+`AUTH_TYPE` from Volucer only. What the web server sends under those names is dropped on a path that
+asks for no password: nginx's `$remote_user` is whatever name the client claimed.
+
 The access log records the user in the place nginx's `$remote_user` has, and as `remote_user` in
 JSON.
 
@@ -125,3 +130,40 @@ keep a protected file and hand it to anybody. Requests with an `Authorization` h
 ### Error page
 
 `[server.error_pages]` accepts `"401"`.
+
+## Restricting paths by address
+
+```toml
+[server.path_access]
+default = "deny"
+rules   = [{ action = "allow", range = "10.0.0.0/8" }]
+paths   = ["/admin"]
+except  = ["/admin/health"]
+```
+
+`/admin` now answers `403` to everybody outside `10.0.0.0/8`; the rest of the site is open.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `default` | `"allow"` | What an address that matches no rule gets. |
+| `rules` | empty | `{ action, range }` entries, read top to bottom; the first match decides. |
+| `paths` | every path | The paths the rules apply to. |
+| `except` | none | Paths inside those that everybody may reach. |
+
+`rules` and `default` mean what they do in [`[server.access]`](01-CONFIGURATION.md#serveraccess),
+and `paths` and `except` match as [under basic authentication](#protecting-some-paths). A table that
+refuses nobody (no `deny` rule and no `default = "deny"`) stops a start.
+
+A site inherits the table, replaces it as a whole, or turns it off with `path_access = false`. A site
+has one table, so paths that need different ranges belong to different sites, or are left to the
+application.
+
+The rules are applied before a password is asked for: with both tables on a path, a client needs an
+allowed address **and** a password. The address is the one
+[`[server.proxy]`](01-CONFIGURATION.md#serverproxy) resolves, so behind a proxy name it there, or
+every client looks like the proxy. Over FastCGI it is `REMOTE_ADDR`. A unix socket has no client
+address, so a `path_access` table beside a `unix:` `server.http` is refused.
+
+A gRPC call from a refused address is answered `PERMISSION_DENIED` (7). The answer to a restricted
+path is marked `Cache-Control: private`, [as above](#caching). The [HTTP cache](15-HTTP-CACHE.md) is
+consulted only after the rules, so it cannot hand a refused client a stored page.

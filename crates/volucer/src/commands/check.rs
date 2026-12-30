@@ -1196,6 +1196,7 @@ pub(crate) fn check(
     }
 
     print_basic_auth(&config, &sites);
+    print_path_access(&config, &sites);
 
     println!("  sites:");
     if config.sites.is_empty() {
@@ -2360,24 +2361,12 @@ fn print_advertised_capacity(external: &volucer_core::config::ExternalConfig) {
 /// The paths are printed as written and the users as resolved, `users_file` included. A hash is never
 /// printed.
 fn print_basic_auth(config: &volucer_core::config::Config, sites: &volucer_core::Sites) {
-    use volucer_core::config::BasicAuthSetting;
-
-    let server = config.server.basic_auth.as_ref();
-    let default = std::iter::once((sites.default_site(), server));
-    let named = sites.named().iter().map(|(name, site)| {
-        let own = config
-            .sites
-            .get(name)
-            .and_then(|site| site.basic_auth.as_ref());
-        (site, own.or(server))
+    let tables = site_tables(config, sites, config.server.basic_auth.as_ref(), |site| {
+        site.basic_auth.as_ref()
     });
-
-    let protected: Vec<_> = default
-        .chain(named)
-        .filter_map(|(site, table)| match (&site.basic_auth, table) {
-            (Some(auth), Some(BasicAuthSetting::Table(table))) => Some((&site.name, auth, table)),
-            _ => None,
-        })
+    let protected: Vec<_> = tables
+        .into_iter()
+        .filter_map(|(site, table)| Some((&site.name, site.basic_auth.as_ref()?, table)))
         .collect();
     if protected.is_empty() {
         println!("  basic auth: none (no password is asked for anywhere)");
@@ -2391,16 +2380,67 @@ fn print_basic_auth(config: &volucer_core::config::Config, sites: &volucer_core:
             "      users:  {}",
             auth.user_names().collect::<Vec<_>>().join(", ")
         );
-        println!(
-            "      paths:  {}",
-            if table.paths.is_empty() {
-                "every path".to_string()
-            } else {
-                table.paths.join(", ")
-            }
-        );
+        println!("      paths:  {}", listed_paths(&table.paths));
         if !table.except.is_empty() {
             println!("      except: {}", table.except.join(", "));
         }
+    }
+}
+
+/// Which addresses each site admits to which paths.
+fn print_path_access(config: &volucer_core::config::Config, sites: &volucer_core::Sites) {
+    let tables = site_tables(config, sites, config.server.path_access.as_ref(), |site| {
+        site.path_access.as_ref()
+    });
+    if tables.is_empty() {
+        println!("  path access: none (no path is restricted by address)");
+        return;
+    }
+
+    println!("  path access:");
+    for (site, table) in tables {
+        println!("    {}:", site.name);
+        for rule in &table.rules {
+            println!("      {} {}", rule.action, rule.range);
+        }
+        println!("      otherwise: {}", table.default);
+        println!("      paths:     {}", listed_paths(&table.paths));
+        if !table.except.is_empty() {
+            println!("      except:    {}", table.except.join(", "));
+        }
+    }
+}
+
+/// Every site with the table it serves under, for a key that `[server]` gives and a site replaces
+/// or turns off.
+fn site_tables<'a, T>(
+    config: &'a volucer_core::config::Config,
+    sites: &'a volucer_core::Sites,
+    server: Option<&'a volucer_core::config::TableOrOff<T>>,
+    own: impl Fn(
+        &'a volucer_core::config::SiteConfig,
+    ) -> Option<&'a volucer_core::config::TableOrOff<T>>,
+) -> Vec<(&'a volucer_core::ResolvedSite, &'a T)> {
+    use volucer_core::config::TableOrOff;
+
+    let default = std::iter::once((sites.default_site(), server));
+    let named = sites.named().iter().map(|(name, site)| {
+        let own = config.sites.get(name).and_then(&own);
+        (site, own.or(server))
+    });
+    default
+        .chain(named)
+        .filter_map(|(site, setting)| match setting {
+            Some(TableOrOff::Table(table)) => Some((site, &**table)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn listed_paths(paths: &[String]) -> String {
+    if paths.is_empty() {
+        "every path".to_string()
+    } else {
+        paths.join(", ")
     }
 }

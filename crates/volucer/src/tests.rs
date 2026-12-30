@@ -905,6 +905,7 @@ fn routing_uses_a_front_controller_by_default() {
         hsts: None,
         rate_limit: None,
         basic_auth: None,
+        path_access: None,
         websockets: None,
     };
     let routing = routing_of(&site);
@@ -959,6 +960,7 @@ fn an_empty_front_controller_means_files_only() {
         hsts: None,
         rate_limit: None,
         basic_auth: None,
+        path_access: None,
         websockets: None,
     };
     assert_eq!(routing_of(&site).front_controller, None);

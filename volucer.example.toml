@@ -1028,6 +1028,22 @@ fastcgi = "127.0.0.1:9080"
 # `[sites.<name>.basic_auth]`, or turns it off with `basic_auth = false`. The
 # application sees REMOTE_USER and AUTH_TYPE. See docs/16-ACCESS-CONTROL.md.
 # ---------------------------------------------------------------------------
+# Restrict the site, or some of its paths, to address ranges. `[server.access]`
+# above refuses an address everything; this refuses it these paths, with a 403,
+# before any password is asked for.
+#
+# ```toml
+# [server.path_access]
+# default = "deny"
+# rules   = [{ action = "allow", range = "10.0.0.0/8" }]
+# paths   = ["/admin"]                      # omit for the whole site
+# except  = ["/admin/health"]
+# ```
+#
+# `rules` and `default` are read as in `[server.access]`, `paths` and `except` as
+# in `[server.basic_auth]`. Inherited, replaced or turned off per site the same
+# way. See docs/16-ACCESS-CONTROL.md.
+# ---------------------------------------------------------------------------
 # Let a backend answer with a PATH instead of a body: `X-Sendfile` and `X-Accel-Redirect`.
 #
 # A worker, spawn_cgi and external backend buffer their whole response, so a 1 GB

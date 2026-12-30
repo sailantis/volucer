@@ -930,6 +930,31 @@ impl Config {
                     .map_err(Error::Config)?;
             }
         }
+        let tables = std::iter::once(("server".to_string(), self.server.path_access.as_ref()))
+            .chain(
+                self.sites
+                    .iter()
+                    .map(|(name, site)| (format!("sites.{name}"), site.path_access.as_ref())),
+            );
+        for (where_, setting) in tables {
+            let Some(PathAccessSetting::Table(table)) = setting else {
+                continue;
+            };
+            let where_ = format!("{where_}.path_access");
+            table.policy(&where_).map_err(Error::Config)?;
+            // Unlike `server.access`, either default is wrong here: with `"allow"` the deny rules
+            // would never match, and the paths would be open. Behind `server.fastcgi` the proxy
+            // supplies `REMOTE_ADDR`, so a socket there is fine.
+            if let Some(listener) = self.server.http.as_deref() {
+                if listener.trim_start().starts_with("unix:") {
+                    return Err(Error::Config(format!(
+                        "{where_} cannot judge the clients of server.http = {listener:?}: a unix \
+                         socket has no client address. Filter in the proxy in front, or remove the \
+                         table"
+                    )));
+                }
+            }
+        }
         // **A closed default beside a listener with no peer address refuses every request it
         // receives.** A unix socket has no client address, so no rule can ever match one and
         // `default = "deny"` would decide every request. That is a deployment that believes it
