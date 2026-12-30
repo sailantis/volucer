@@ -292,6 +292,83 @@ access_log = false
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The FastCGI front end picks the same per-site log and request-id header as HTTP.
+///
+/// The request goes through the shipped binary and a real FastCGI connection: the site is chosen
+/// from `HTTP_HOST`, the request id is adopted from the site's own header (`HTTP_X_BETA_ID`), and
+/// the record lands in `beta.log` rendered by the site's custom template.
+#[test]
+fn fastcgi_per_site_access_log_uses_the_site_log_and_header() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-site-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for name in ["default", "beta"] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("create a site root");
+        std::fs::write(dir.join("index.php"), "<?php").expect("write a script");
+    }
+    std::fs::write(root.join("index.php"), "<?php").expect("write the root script");
+
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        r#"
+[server]
+fastcgi = "127.0.0.1:0"
+document_root = "{root}/default"
+default_backend = "dead"
+
+[server.access_log]
+path = "server.log"
+format = "combined"
+
+[backends.dead]
+kind = "external"
+socket = "127.0.0.1:1"
+request_timeout = "20ms"
+
+[sites.beta]
+hosts = ["beta.test"]
+document_root = "{root}/beta"
+
+[sites.beta.access_log]
+path = "beta.log"
+format = "custom"
+template = "$request_method $host $status $request_id"
+request_id_header = "X-Beta-Id"
+"#,
+        root = root.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let Some(server) = Server::start(&binary, &config_path) else {
+        panic!("the server did not start with a FastCGI listener");
+    };
+
+    let mut params = params_for(&root, "/index.php", 0);
+    params.push((b"HTTP_HOST".to_vec(), b"beta.test".to_vec()));
+    params.push((b"HTTP_X_BETA_ID".to_vec(), b"beta-456".to_vec()));
+    let _ = request(&server.address, &params, b"");
+
+    let beta_log = std::fs::read_to_string(root.join("beta.log")).expect("beta log written");
+    let line = beta_log
+        .lines()
+        .find(|line| line.contains("beta-456"))
+        .unwrap_or_else(|| panic!("the beta log has no adopted request: {beta_log:?}"));
+    let fields: Vec<&str> = line.split(' ').collect();
+    assert_eq!(fields[0], "GET", "{line:?}");
+    assert_eq!(fields[1], "beta.test", "{line:?}");
+    assert_eq!(fields[3], "beta-456", "{line:?}");
+    assert!(
+        !root.join("server.log").exists()
+            || !std::fs::read_to_string(root.join("server.log"))
+                .unwrap_or_default()
+                .contains("beta-456"),
+        "the beta request must not also go to the server log"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A deployment with no `[server.access_log]` writes nothing and still serves.
 ///
 /// The control for "off by default changes nothing", asserted as a request rather than as a config

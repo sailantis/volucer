@@ -1841,3 +1841,42 @@ fn the_status_client_flags_parse_on_every_command_that_probes() {
         Cli::try_parse_from(&argv).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
     }
 }
+
+/// `volucer check` and `serve` must accept and refuse the same custom access-log templates.
+///
+/// The grammar exists in both `volucer-core` (validation at configuration load) and
+/// `volucer-observe` (compilation at startup) because the core crate is a leaf. This table is the
+/// parity check: a variable added to one list without the other fails here instead of making
+/// `check` pass and `serve` refuse at startup, or the reverse.
+#[test]
+fn the_check_time_and_runtime_access_log_template_grammars_agree() {
+    let templates = [
+        "$remote_addr $status",
+        r#"$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_time $origin_response_time $trace_id $request_id"#,
+        "cost $$5 $status",
+        "literal only",
+        "$$",
+        "$request_method|$request_uri|$host|$http_referer|$http_user_agent",
+        "",
+        "$",
+        "$ status",
+        "$nope",
+        "$status $nope",
+    ];
+    for template in templates {
+        let log = volucer_core::config::AccessLogConfig {
+            path: PathBuf::from("access.log"),
+            format: volucer_core::config::AccessLogFormat::Custom,
+            template: Some(template.to_string()),
+            request_id_header: "X-Request-Id".to_string(),
+        };
+        let checked = log.validate("server.access_log").is_ok();
+        let compiled =
+            volucer_observe::access_log::Format::parse_with_template("custom", Some(template))
+                .is_ok();
+        assert_eq!(
+            checked, compiled,
+            "{template:?}: check accepted {checked}, runtime accepted {compiled}"
+        );
+    }
+}

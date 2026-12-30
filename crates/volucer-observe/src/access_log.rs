@@ -379,6 +379,12 @@ pub struct AccessLog {
     /// know a path, and giving it one would be a second place the path could be wrong.
     path: Option<PathBuf>,
     sink: Mutex<Sink>,
+    /// Whether the sink currently writes anywhere.
+    ///
+    /// A cached flag rather than a lock of `sink` in [`AccessLog::is_enabled`]: every request checks
+    /// every configured log to decide whether observability is active, and taking each log's mutex
+    /// for that check would serialize unrelated requests against a slow flush on another site's log.
+    enabled: AtomicBool,
     /// Set once, so a broken sink warns once rather than per request.
     ///
     /// The same rule the worker supervisor follows for a restarted slot: an error path that
@@ -427,10 +433,12 @@ impl AccessLog {
             Err(reason) => Sink::Broken(reason),
         };
         let broken = matches!(sink, Sink::Broken(_));
+        let enabled = matches!(sink, Sink::File(_));
         let log = Self {
             format,
             path: Some(path.to_path_buf()),
             sink: Mutex::new(sink),
+            enabled: AtomicBool::new(enabled),
             reported: AtomicBool::new(false),
         };
         if broken {
@@ -463,6 +471,7 @@ impl AccessLog {
             // to a log that was never rotated.
             path: None,
             sink: Mutex::new(Sink::Stream),
+            enabled: AtomicBool::new(true),
             reported: AtomicBool::new(false),
         }
     }
@@ -481,6 +490,7 @@ impl AccessLog {
             // change, because a deployment that configured no access log must not acquire one.
             path: None,
             sink: Mutex::new(Sink::Nowhere),
+            enabled: AtomicBool::new(false),
             // Already reported as far as anything downstream cares: a disabled log is not a fault.
             reported: AtomicBool::new(true),
         }
@@ -532,6 +542,7 @@ impl AccessLog {
         match Self::open_sink(path) {
             Ok(file) => {
                 *sink = Sink::File(file);
+                self.enabled.store(true, Ordering::SeqCst);
                 // Reset, so a *later* failure is reported once again. Without this a log that broke
                 // once, was repaired by a rotation, and broke again would be silent from the second
                 // time on — the warning budget having been spent on the first.
@@ -544,6 +555,7 @@ impl AccessLog {
                 // inode — the exact failure this method exists to end. So the sink becomes broken and
                 // the operator is told, once.
                 *sink = Sink::Broken(reason);
+                self.enabled.store(false, Ordering::SeqCst);
                 self.reported.store(false, Ordering::SeqCst);
                 drop(sink);
                 self.report_once();
@@ -572,10 +584,7 @@ impl AccessLog {
     /// for that.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        matches!(
-            *self.sink.lock().unwrap_or_else(|e| e.into_inner()),
-            Sink::File(_) | Sink::Stream
-        )
+        self.enabled.load(Ordering::SeqCst)
     }
 
     /// Write one record.
@@ -596,6 +605,7 @@ impl AccessLog {
             Sink::File(file) => {
                 if let Err(err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
                     *sink = Sink::Broken(err.to_string());
+                    self.enabled.store(false, Ordering::SeqCst);
                     self.report_once();
                 }
             }
