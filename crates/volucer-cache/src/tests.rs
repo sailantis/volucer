@@ -999,13 +999,15 @@ fn age_includes_the_time_the_response_spent_upstream_and_not_the_residence_twice
     // thirty-one: thirty of upstream stay plus one here. **`now − date` alone is that answer**, so a cache that
     // added the residence to it as well would report thirty-two — one second of age for every second the entry
     // sits, on top of the age it already had. The window is one second wide because the bug is one second wide.
+    let now = Instant::now();
+    let wall = SystemTime::now();
     let timing = EntryTiming {
-        stored_at: Instant::now() - Duration::from_secs(1),
-        stored_wall: SystemTime::now() - Duration::from_secs(1),
-        date: SystemTime::now() - Duration::from_secs(31),
+        stored_at: now - Duration::from_secs(1),
+        stored_wall: wall - Duration::from_secs(1),
+        date: wall - Duration::from_secs(31),
         age_offset: Duration::ZERO,
     };
-    let age = timing.client_age(Instant::now());
+    let age = timing.client_age(now);
     assert!(
         age >= Duration::from_secs(31) && age < Duration::from_secs(32),
         "the age must count the upstream stay exactly once: {age:?}"
