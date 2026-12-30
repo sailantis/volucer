@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use volucer_websocket::ConnectionRegistry;
+
 use volucer_worker::{Call, Return};
 
 use super::Namespace;
@@ -29,13 +31,105 @@ use crate::params::Params;
 /// channel; that would be a list of other clients' identities, and this namespace exists to deliver
 /// frames rather than to describe people.
 pub struct WebSocketNamespace {
-    /// The live connections, shared with the front-end that created them.
-    connections: Arc<volucer_websocket::ConnectionRegistry>,
+    /// The live connections, shared with the front-end that created them — or a proxy that fans
+    /// calls out to the processes that own them (under `embedded_prefork`).
+    connections: Arc<dyn LiveConnections>,
+}
+
+/// What the `websocket` namespace needs from a set of live connections.
+///
+/// A trait because under `embedded_prefork` the sockets live in the workers while the call plane
+/// lives in the sidecar: the sidecar supplies a proxy that forwards each call to the owning
+/// worker's registry instead of a local one.
+pub trait LiveConnections: Send + Sync {
+    fn limits(&self) -> volucer_websocket::RegistryLimits;
+    fn total(&self) -> usize;
+    fn count(&self, site: &str) -> usize;
+    fn in_channel(&self, site: &str, channel: &str) -> Vec<volucer_websocket::ConnectionId>;
+    fn channels_of(&self, id: volucer_websocket::ConnectionId) -> Vec<String>;
+    fn send(
+        &self,
+        id: volucer_websocket::ConnectionId,
+        frame: volucer_websocket::Frame,
+    ) -> volucer_websocket::PublishOutcome;
+    fn publish(
+        &self,
+        site: &str,
+        channel: &str,
+        frame: volucer_websocket::Frame,
+        except: Option<volucer_websocket::ConnectionId>,
+    ) -> volucer_websocket::PublishOutcome;
+    fn close(
+        &self,
+        id: volucer_websocket::ConnectionId,
+        code: volucer_websocket::CloseCode,
+    ) -> bool;
+    fn join(&self, id: volucer_websocket::ConnectionId, channel: &str) -> bool;
+    fn leave(&self, id: volucer_websocket::ConnectionId, channel: &str) -> bool;
+    fn channels(&self, site: &str) -> Vec<String>;
+    fn sites(&self) -> Vec<String>;
+    fn sites_with_channel(&self, channel: &str) -> Vec<String>;
+}
+
+impl LiveConnections for volucer_websocket::ConnectionRegistry {
+    fn limits(&self) -> volucer_websocket::RegistryLimits {
+        ConnectionRegistry::limits(self)
+    }
+    fn total(&self) -> usize {
+        ConnectionRegistry::total(self)
+    }
+    fn count(&self, site: &str) -> usize {
+        ConnectionRegistry::count(self, site)
+    }
+    fn in_channel(&self, site: &str, channel: &str) -> Vec<volucer_websocket::ConnectionId> {
+        ConnectionRegistry::in_channel(self, site, channel)
+    }
+    fn channels_of(&self, id: volucer_websocket::ConnectionId) -> Vec<String> {
+        ConnectionRegistry::channels_of(self, id)
+    }
+    fn send(
+        &self,
+        id: volucer_websocket::ConnectionId,
+        frame: volucer_websocket::Frame,
+    ) -> volucer_websocket::PublishOutcome {
+        ConnectionRegistry::send(self, id, frame)
+    }
+    fn publish(
+        &self,
+        site: &str,
+        channel: &str,
+        frame: volucer_websocket::Frame,
+        except: Option<volucer_websocket::ConnectionId>,
+    ) -> volucer_websocket::PublishOutcome {
+        ConnectionRegistry::publish(self, site, channel, frame, except)
+    }
+    fn close(
+        &self,
+        id: volucer_websocket::ConnectionId,
+        code: volucer_websocket::CloseCode,
+    ) -> bool {
+        ConnectionRegistry::close(self, id, code)
+    }
+    fn join(&self, id: volucer_websocket::ConnectionId, channel: &str) -> bool {
+        ConnectionRegistry::join(self, id, channel)
+    }
+    fn leave(&self, id: volucer_websocket::ConnectionId, channel: &str) -> bool {
+        ConnectionRegistry::leave(self, id, channel)
+    }
+    fn channels(&self, site: &str) -> Vec<String> {
+        ConnectionRegistry::channels(self, site)
+    }
+    fn sites(&self) -> Vec<String> {
+        ConnectionRegistry::sites(self)
+    }
+    fn sites_with_channel(&self, channel: &str) -> Vec<String> {
+        ConnectionRegistry::sites_with_channel(self, channel)
+    }
 }
 
 impl WebSocketNamespace {
     /// A namespace over a deployment's connections.
-    pub fn new(connections: Arc<volucer_websocket::ConnectionRegistry>) -> Self {
+    pub fn new(connections: Arc<dyn LiveConnections>) -> Self {
         WebSocketNamespace { connections }
     }
 
@@ -396,7 +490,7 @@ mod tests {
     #[test]
     fn a_send_reaches_the_named_connection_and_nothing_else() {
         let (registry, mut channel, id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
 
         let answer = namespace.serve(&call(
             "websocket.send",
@@ -417,7 +511,7 @@ mod tests {
         // "It closed between the call and now" is an ordinary race, and the answer has to say so: a
         // caller that read it as `delivered: 0` would believe the frame was sent.
         let (registry, channel, id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         drop(channel);
         let answer = namespace.serve(&call(
             "websocket.send",
@@ -433,7 +527,7 @@ mod tests {
         // The point of the whole namespace: an application names a channel, never a site. A call that
         // had to name one would carry the deployment's configuration into application code.
         let (registry, mut channel, id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
 
         let answer = namespace.serve(&call(
             "websocket.publish",
@@ -458,7 +552,7 @@ mod tests {
         // A chat room nobody has joined is the normal state, and an application may decide not to
         // persist a message because of this answer. An error would make it retry.
         let (registry, _channel, _id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         let answer = namespace.serve(&call(
             "websocket.publish",
             serde_json::json!({ "channel": "nobody", "data": "aGk=" }),
@@ -484,7 +578,7 @@ mod tests {
                 channel
             })
             .collect();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         let answer = namespace.serve(&call(
             "websocket.publish",
             serde_json::json!({ "channel": "room", "data": "aGk=" }),
@@ -509,7 +603,7 @@ mod tests {
         let channel = registry.register("example.com").unwrap();
         let id = channel.id();
         registry.join(id, "room");
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
 
         let first = namespace.serve(&call(
             "websocket.publish",
@@ -531,7 +625,7 @@ mod tests {
         // `1005` and `1006` are unsendable by ?7.4.1, and `1002`/`1007`/`1009` belong to the framing
         // layer. An application refusing a message uses `1008`, which is what it is defined for.
         let (registry, mut channel, id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         for code in [1000u64, 1001, 1008, 1011] {
             let answer = namespace.serve(&call(
                 "websocket.close",
@@ -585,7 +679,7 @@ mod tests {
         let channel = registry.register("example.com").unwrap();
         let id = channel.id();
         registry.join(id, "room");
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
 
         let answer = namespace.serve(&call(
             "websocket.send",
@@ -599,7 +693,7 @@ mod tests {
     fn a_missing_parameter_names_the_method_that_needs_it() {
         let (registry, _channel, id) = registry();
         // `id` is used below: a request that names a connection but no payload is a different mistake.
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         for (method, params, expected) in [
             (
                 "websocket.send",
@@ -629,7 +723,7 @@ mod tests {
         // `websocket.connections` answers a number. A list would be a list of other clients'
         // identities, which this namespace exists to avoid producing.
         let (registry, _channel, id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         let answer = namespace.serve(&call("websocket.connections", serde_json::Value::Null));
         assert_eq!(
             answer.result.expect("an answer"),
@@ -672,7 +766,7 @@ mod tests {
             handle
         })
         .collect();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         let answer = namespace.serve(&call("websocket.channels", serde_json::Value::Null));
         assert_eq!(
             answer.result.expect("an answer")["channels"],
@@ -691,7 +785,7 @@ mod tests {
     #[test]
     fn an_unknown_method_names_the_five_that_exist() {
         let (registry, _channel, _id) = registry();
-        let namespace = WebSocketNamespace::new(Arc::clone(&registry));
+        let namespace = WebSocketNamespace::new(Arc::clone(&registry) as Arc<dyn LiveConnections>);
         let answer = namespace.serve(&call("websocket.broadcast", serde_json::Value::Null));
         assert!(!answer.ok);
         let error = answer.error.unwrap();
@@ -705,7 +799,9 @@ mod tests {
         // The routing is on the text before the *first* dot, which is the bug `workers.restart` once
         // had: a namespace registered as `websocket` cannot be reached as `websockets.send`.
         let (registry, mut channel, _id) = registry();
-        let methods = MethodRegistry::new().with(WebSocketNamespace::new(Arc::clone(&registry)));
+        let methods = MethodRegistry::new().with(WebSocketNamespace::new(
+            Arc::clone(&registry) as Arc<dyn LiveConnections>
+        ));
         let answer = methods.serve(&call(
             "websocket.publish",
             serde_json::json!({ "channel": "room", "data": "aGk=" }),

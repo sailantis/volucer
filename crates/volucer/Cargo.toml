@@ -21,6 +21,7 @@ path = "src/main.rs"
 # The connection registry, created before the dispatcher and handed to both the front-end that
 # accepts sockets and the `websocket` namespace that publishes into them.
 volucer-websocket.workspace = true
+bytes.workspace = true
 volucer-core.workspace = true
 volucer-fcgi.workspace = true
 volucer-http.workspace = true

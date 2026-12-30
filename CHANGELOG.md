@@ -9,6 +9,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **WebSocket routes for `embedded_prefork` too.** Each forked worker serves its own endpoint
+  with connection ids reserved per worker (`worker_index << 32`), and the sidecar fans
+  `websocket.send`/`publish`/`close`/`join`/`leave`/`connections`/`channels` over per-worker
+  control sockets, so `services = ["websocket"]` works over `[rpc]` across the fork. A rolling
+  restart closes the connections held by the replaced worker.
 - **WebSocket routes for `embedded_language` in `mode = "worker"`.** An embedded worker loop can
   now be the backend of a `[sites.<n>.websockets]` endpoint: events reach the interpreter as
   ordinary requests (payload body, `WEBSOCKET_*` server parameters) and the response body becomes

@@ -550,9 +550,6 @@ fn validate_shape(config: &Config) -> Result<()> {
     if config.server.fastcgi.is_some() {
         return bad("embedded_prefork does not support a FastCGI listener yet");
     }
-    if config.sites.values().any(|site| site.websockets.is_some()) {
-        return bad("embedded_prefork does not support WebSocket endpoints yet");
-    }
     Ok(())
 }
 
@@ -1498,6 +1495,7 @@ fn sidecar_needed(config: &Config) -> bool {
             .as_ref()
             .is_some_and(|jobs| !jobs.consume.is_empty())
         || acme_issues(config)
+        || config.sites.values().any(|site| site.websockets.is_some())
 }
 
 /// The sidecar process: the process-wide services with no PHP of its own.
@@ -1544,15 +1542,41 @@ fn sidecar_main(
         front_controller,
     ));
     let routing = crate::routing_of(sites.default_site());
-    let dispatcher =
-        match Dispatcher::from_config_prefork_sidecar(config, routing, config_dir, rpc_secret) {
-            Ok(dispatcher) => Arc::new(dispatcher),
-            Err(err) => {
-                eprintln!("volucer prefork sidecar: {err}");
-                announce_failure(&mut ready);
-                return;
-            }
-        };
+    let websocket_limits = config
+        .sites
+        .values()
+        .find_map(|site| site.websockets.as_ref())
+        .map(|websocket| websocket.registry_limits());
+    let live_connections = websocket_limits.map(|limits| {
+        let base = fanout::control_socket_from_env()
+            .unwrap_or_else(|| std::env::temp_dir().join("volucer-websocket-fanout-missing"));
+        let worker_count = config
+            .backends
+            .values()
+            .find_map(|backend| match backend {
+                volucer_core::config::BackendConfig::EmbeddedPrefork(prefork) => {
+                    Some(prefork.processes as usize)
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
+        Arc::new(fanout::FanOutConnections::new(&base, worker_count, limits))
+            as Arc<dyn volucer_server::LiveConnections>
+    });
+    let dispatcher = match Dispatcher::from_config_prefork_sidecar_with_live_connections(
+        config,
+        routing,
+        config_dir,
+        rpc_secret,
+        live_connections,
+    ) {
+        Ok(dispatcher) => Arc::new(dispatcher),
+        Err(err) => {
+            eprintln!("volucer prefork sidecar: {err}");
+            announce_failure(&mut ready);
+            return;
+        }
+    };
     // A worker-scope pool is one each worker owns, so a copy here would be a second, empty cache
     // that describes nothing; a shared-scope pool is the same region every worker maps, so the
     // status routes and purges reach the live cache. For a worker-scope pool the sidecar's cache
@@ -2128,8 +2152,22 @@ fn worker_main(
         front_controller,
     ));
     let routing = crate::routing_of(sites.default_site());
+    let connections = config
+        .sites
+        .values()
+        .find_map(|site| site.websockets.as_ref())
+        .map(|websocket| {
+            Arc::new(volucer_websocket::ConnectionRegistry::new_with_base(
+                websocket.registry_limits(),
+                fanout::connection_id_base(index),
+            ))
+        });
     let dispatcher = Arc::new(Dispatcher::from_config_prefork_with_secret(
-        config, routing, config_dir, None, rpc_secret,
+        config,
+        routing,
+        config_dir,
+        connections.clone(),
+        rpc_secret,
     )?);
 
     let (observe, telemetry) = build_observability_with_exporter(config, config_dir)
@@ -2152,7 +2190,8 @@ fn worker_main(
     // pool is the one region the sidecar maps itself, so no per-worker socket is bound for it.
     // The socket is bound **here**, synchronously, before the worker reports ready, so the
     // supervisor's `on_roll` fan-out cannot race the listener thread's bind.
-    if !cache_pools.is_empty() && !config.server.cache.scope().is_shared() {
+    let has_websocket = connections.is_some();
+    if (!cache_pools.is_empty() && !config.server.cache.scope().is_shared()) || has_websocket {
         match fanout::control_socket_from_env() {
             Some(base) => {
                 let path = fanout::worker_socket_path(&base, index);
@@ -2160,9 +2199,12 @@ fn worker_main(
                     Ok(listener) => {
                         let pools = Arc::clone(&cache_pools);
                         let stopping = Arc::clone(&stop);
+                        let websocket = connections.clone();
                         if let Err(err) = std::thread::Builder::new()
                             .name(format!("cache-ctl-{index}"))
-                            .spawn(move || fanout::serve_worker_control(listener, pools, stopping))
+                            .spawn(move || {
+                                fanout::serve_worker_control(listener, pools, websocket, stopping)
+                            })
                         {
                             tracing::warn!(
                                 %err,

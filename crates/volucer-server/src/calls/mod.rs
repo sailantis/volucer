@@ -53,7 +53,7 @@ pub use jobs::JobsNamespace;
 pub use kv::KvNamespace;
 pub use lock::LockNamespace;
 pub use registry::MethodRegistry;
-pub use websocket::WebSocketNamespace;
+pub use websocket::{LiveConnections, WebSocketNamespace};
 pub use workers::{PoolLookup, ResetRefusal, WorkerStatus, WorkersNamespace};
 
 /// Serves one namespace's calls.

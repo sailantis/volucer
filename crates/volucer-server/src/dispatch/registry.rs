@@ -34,7 +34,7 @@ pub(super) fn worker_registry(
     stores: &BTreeMap<String, Arc<dyn volucer_kv::Store>>,
     locks: &Option<Arc<dyn volucer_lock::Locks>>,
     jobs: &Option<Arc<JobsPlane>>,
-    connections: &Option<Arc<volucer_websocket::ConnectionRegistry>>,
+    connections: &Option<Arc<dyn crate::calls::LiveConnections>>,
 ) -> MethodRegistry {
     use volucer_core::config::Grant;
 

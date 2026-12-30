@@ -44,6 +44,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use volucer_http::{CacheControl, CacheOutcome};
+use volucer_server::LiveConnections;
+use volucer_websocket::{
+    CloseCode, ConnectionId, ConnectionRegistry, Frame, PublishOutcome, RegistryLimits,
+};
 
 /// How long one worker has to accept a connection and answer.
 const WORKER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -384,6 +388,7 @@ fn round_trip(path: &Path, request: &str, timeout: Duration) -> Result<String, S
 /// invalidation with one more hop, not a second implementation of it.
 pub(crate) fn answer_worker_request(
     pools: &volucer_cache::Pools,
+    websocket: &Option<Arc<ConnectionRegistry>>,
     request: &str,
 ) -> serde_json::Value {
     let value: serde_json::Value = match serde_json::from_str(request.trim()) {
@@ -391,6 +396,11 @@ pub(crate) fn answer_worker_request(
         Err(err) => return serde_json::json!({ "error": format!("malformed request: {err}") }),
     };
     let operation = value.get("op").and_then(|op| op.as_str()).unwrap_or("");
+    if let Some(registry) = websocket {
+        if operation.starts_with("ws.") {
+            return answer_websocket_request(registry, &value);
+        }
+    }
     match operation {
         "describe" => worker_describe(pools),
         "purge" => {
@@ -509,6 +519,7 @@ pub(crate) fn bind_worker_control(
 pub(crate) fn serve_worker_control(
     listener: std::os::unix::net::UnixListener,
     pools: Arc<volucer_cache::Pools>,
+    websocket: Option<Arc<ConnectionRegistry>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::io::{BufRead, BufReader, Write};
@@ -522,7 +533,7 @@ pub(crate) fn serve_worker_control(
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.is_empty() {
-                    let answer = answer_worker_request(&pools, &line);
+                    let answer = answer_worker_request(&pools, &websocket, &line);
                     let mut stream = reader.into_inner();
                     let _ = stream.write_all(format!("{answer}\n").as_bytes());
                     let _ = stream.flush();
@@ -581,5 +592,567 @@ mod tests {
             .expect_err("no worker was reachable, so the purge must not read as zero matched");
         assert!(error.contains("reached no cache"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WebSocket connection fan-out
+// ---------------------------------------------------------------------------------------------
+
+/// The first connection id a worker's registry allocates: worker index in the high 32 bits.
+///
+/// Every id is therefore globally unique and `id >> 32` names the worker that owns it, which is
+/// what lets a directed `websocket.send` choose one worker's control socket without a lookup table
+/// the sidecar would have to keep in step with worker replacement.
+pub(crate) fn connection_id_base(index: usize) -> u64 {
+    ((index as u64) << 32) + 1
+}
+
+fn frame_from_value(value: &serde_json::Value) -> Result<Frame, String> {
+    let data = value
+        .get("data")
+        .and_then(|data| data.as_str())
+        .ok_or_else(|| "missing data".to_string())?;
+    let bytes = volucer_server::decode_base64(data)?;
+    let binary = value
+        .get("binary")
+        .and_then(|binary| binary.as_bool())
+        .unwrap_or(false);
+    let bytes = bytes::Bytes::from(bytes);
+    Ok(if binary {
+        Frame::Binary(bytes)
+    } else {
+        Frame::Text(bytes)
+    })
+}
+
+fn outcome_to_json(outcome: PublishOutcome) -> serde_json::Value {
+    match outcome {
+        PublishOutcome::Delivered { connections } => {
+            serde_json::json!({ "status": "delivered", "delivered": connections, "closed": [] })
+        }
+        PublishOutcome::Overflowed {
+            connections,
+            closed,
+        } => serde_json::json!({
+            "status": "overflowed",
+            "delivered": connections,
+            "closed": closed.iter().map(|id| id.get()).collect::<Vec<_>>(),
+        }),
+        PublishOutcome::NoConnections => {
+            serde_json::json!({ "status": "none", "delivered": 0, "closed": [] })
+        }
+        PublishOutcome::UnknownConnection(_) => serde_json::json!({ "status": "unknown" }),
+    }
+}
+
+fn outcome_from_json(value: &serde_json::Value) -> Result<PublishOutcome, String> {
+    let status = value
+        .get("status")
+        .and_then(|status| status.as_str())
+        .unwrap_or("");
+    let delivered = value
+        .get("delivered")
+        .and_then(|delivered| delivered.as_u64())
+        .unwrap_or(0) as usize;
+    let closed: Vec<ConnectionId> = value
+        .get("closed")
+        .and_then(|closed| closed.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|id| id.as_u64())
+                .map(ConnectionId::from_wire)
+                .collect()
+        })
+        .unwrap_or_default();
+    match status {
+        "delivered" => Ok(PublishOutcome::Delivered {
+            connections: delivered,
+        }),
+        "overflowed" => Ok(PublishOutcome::Overflowed {
+            connections: delivered,
+            closed,
+        }),
+        "none" => Ok(PublishOutcome::NoConnections),
+        "unknown" => Ok(PublishOutcome::UnknownConnection(ConnectionId::from_wire(
+            0,
+        ))),
+        other => Err(format!("unknown publish status {other:?}")),
+    }
+}
+
+fn close_code_from_u64(code: u64) -> CloseCode {
+    match code {
+        1000 => CloseCode::Normal,
+        1001 => CloseCode::GoingAway,
+        1008 => CloseCode::Policy,
+        1011 => CloseCode::Internal,
+        _ => CloseCode::Normal,
+    }
+}
+
+/// Answer one `ws.*` control request from the worker's own registry.
+fn answer_websocket_request(
+    registry: &Arc<ConnectionRegistry>,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    let op = value.get("op").and_then(|op| op.as_str()).unwrap_or("");
+    let id = || {
+        value
+            .get("connection")
+            .and_then(|id| id.as_u64())
+            .map(ConnectionId::from_wire)
+    };
+    match op {
+        "ws.send" => match (id(), frame_from_value(value)) {
+            (Some(id), Ok(frame)) => outcome_to_json(registry.send(id, frame)),
+            _ => serde_json::json!({ "error": "ws.send needs a connection and data" }),
+        },
+        "ws.publish" => {
+            let (Some(channel), Ok(frame)) = (
+                value.get("channel").and_then(|c| c.as_str()),
+                frame_from_value(value),
+            ) else {
+                return serde_json::json!({ "error": "ws.publish needs a channel and data" });
+            };
+            let except = value
+                .get("except")
+                .and_then(|id| id.as_u64())
+                .map(ConnectionId::from_wire);
+            let sites = registry.sites_with_channel(channel);
+            match sites.as_slice() {
+                [] => outcome_to_json(PublishOutcome::NoConnections),
+                [site] => outcome_to_json(registry.publish(site, channel, frame, except)),
+                many => serde_json::json!({
+                    "error": format!(
+                        "the channel {channel:?} is in use on {} sites ({})",
+                        many.len(),
+                        many.join(", ")
+                    )
+                }),
+            }
+        }
+        "ws.close" => match id() {
+            Some(id) => {
+                let code = value
+                    .get("code")
+                    .and_then(|code| code.as_u64())
+                    .map(close_code_from_u64)
+                    .unwrap_or(CloseCode::Normal);
+                serde_json::json!({ "ok": registry.close(id, code) })
+            }
+            None => serde_json::json!({ "error": "ws.close needs a connection" }),
+        },
+        "ws.join" | "ws.leave" => {
+            let (Some(id), Some(channel)) = (id(), value.get("channel").and_then(|c| c.as_str()))
+            else {
+                return serde_json::json!({ "error": "ws.join/ws.leave needs a connection and channel" });
+            };
+            let ok = if op == "ws.join" {
+                registry.join(id, channel)
+            } else {
+                registry.leave(id, channel)
+            };
+            serde_json::json!({ "ok": ok })
+        }
+        "ws.channelsOf" => match id() {
+            Some(id) => serde_json::json!({ "channels": registry.channels_of(id) }),
+            None => serde_json::json!({ "error": "ws.channelsOf needs a connection" }),
+        },
+        "ws.channels" => match value.get("site").and_then(|s| s.as_str()) {
+            Some(site) => serde_json::json!({ "channels": registry.channels(site) }),
+            None => {
+                let mut names = std::collections::BTreeSet::new();
+                for site in registry.sites() {
+                    names.extend(registry.channels(&site));
+                }
+                serde_json::json!({ "channels": names.into_iter().collect::<Vec<_>>() })
+            }
+        },
+        "ws.sites" => serde_json::json!({ "sites": registry.sites() }),
+        "ws.sitesWithChannel" => {
+            let channel = value.get("channel").and_then(|c| c.as_str()).unwrap_or("");
+            serde_json::json!({ "sites": registry.sites_with_channel(channel) })
+        }
+        "ws.inChannel" => {
+            let (Some(site), Some(channel)) = (
+                value.get("site").and_then(|s| s.as_str()),
+                value.get("channel").and_then(|c| c.as_str()),
+            ) else {
+                return serde_json::json!({ "error": "ws.inChannel needs a site and channel" });
+            };
+            let ids: Vec<u64> = registry
+                .in_channel(site, channel)
+                .into_iter()
+                .map(ConnectionId::get)
+                .collect();
+            serde_json::json!({ "ids": ids })
+        }
+        "ws.total" => serde_json::json!({ "total": registry.total() }),
+        "ws.count" => {
+            let site = value.get("site").and_then(|s| s.as_str()).unwrap_or("");
+            serde_json::json!({ "count": registry.count(site) })
+        }
+        other => serde_json::json!({ "error": format!("unknown websocket operation {other:?}") }),
+    }
+}
+
+/// The sidecar's view of every worker's connections: a `LiveConnections` that forwards each call
+/// to the worker control sockets, directed sends to the owning worker by connection id.
+pub(crate) struct FanOutConnections {
+    workers: Vec<PathBuf>,
+    timeout: Duration,
+    limits: RegistryLimits,
+}
+
+impl FanOutConnections {
+    pub(crate) fn new(base: &Path, worker_count: usize, limits: RegistryLimits) -> Self {
+        let workers = (0..worker_count)
+            .map(|index| worker_socket_path(base, index))
+            .collect();
+        FanOutConnections {
+            workers,
+            timeout: WORKER_TIMEOUT,
+            limits,
+        }
+    }
+
+    fn call(&self, index: usize, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let path = self
+            .workers
+            .get(index)
+            .ok_or_else(|| format!("no worker {index} in this deployment"))?;
+        let body = round_trip(path, &format!("{request}\n"), self.timeout)?;
+        let value: serde_json::Value =
+            serde_json::from_str(body.trim()).map_err(|err| format!("bad JSON answer: {err}"))?;
+        if let Some(error) = value.get("error").and_then(|error| error.as_str()) {
+            return Err(error.to_string());
+        }
+        Ok(value)
+    }
+
+    fn each<T>(
+        &self,
+        request: &serde_json::Value,
+        read: impl Fn(&serde_json::Value) -> Option<T>,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        for index in 0..self.workers.len() {
+            match self.call(index, request) {
+                Ok(value) => {
+                    if let Some(item) = read(&value) {
+                        out.push(item);
+                    }
+                }
+                Err(reason) => tracing::warn!(
+                    worker = index,
+                    reason = %reason,
+                    "websocket fan-out: a worker could not be reached; it was skipped"
+                ),
+            }
+        }
+        out
+    }
+}
+
+fn worker_of(id: ConnectionId) -> usize {
+    (id.get() >> 32) as usize
+}
+
+impl LiveConnections for FanOutConnections {
+    fn limits(&self) -> RegistryLimits {
+        self.limits.clone()
+    }
+
+    fn total(&self) -> usize {
+        self.each(&serde_json::json!({ "op": "ws.total" }), |value| {
+            value
+                .get("total")
+                .and_then(|total| total.as_u64())
+                .map(|n| n as usize)
+        })
+        .into_iter()
+        .sum()
+    }
+
+    fn count(&self, site: &str) -> usize {
+        self.each(
+            &serde_json::json!({ "op": "ws.count", "site": site }),
+            |value| {
+                value
+                    .get("count")
+                    .and_then(|count| count.as_u64())
+                    .map(|n| n as usize)
+            },
+        )
+        .into_iter()
+        .sum()
+    }
+
+    fn in_channel(&self, site: &str, channel: &str) -> Vec<ConnectionId> {
+        self.each(
+            &serde_json::json!({ "op": "ws.inChannel", "site": site, "channel": channel }),
+            |value| {
+                value.get("ids").and_then(|ids| ids.as_array()).map(|list| {
+                    list.iter()
+                        .filter_map(|id| id.as_u64())
+                        .map(ConnectionId::from_wire)
+                        .collect::<Vec<_>>()
+                })
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn channels_of(&self, id: ConnectionId) -> Vec<String> {
+        self.call(
+            worker_of(id),
+            &serde_json::json!({ "op": "ws.channelsOf", "connection": id.get() }),
+        )
+        .ok()
+        .and_then(|value| {
+            value
+                .get("channels")
+                .and_then(|channels| channels.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                })
+        })
+        .unwrap_or_default()
+    }
+
+    fn send(&self, id: ConnectionId, frame: Frame) -> PublishOutcome {
+        let (data, binary) = match frame {
+            Frame::Text(payload) => (payload, false),
+            Frame::Binary(payload) => (payload, true),
+            _ => return PublishOutcome::NoConnections,
+        };
+        let request = serde_json::json!({
+            "op": "ws.send",
+            "connection": id.get(),
+            "data": volucer_server::encode_base64(&data),
+            "binary": binary,
+        });
+        match self.call(worker_of(id), &request) {
+            Ok(value) => outcome_from_json(&value).unwrap_or(PublishOutcome::UnknownConnection(id)),
+            Err(_) => PublishOutcome::UnknownConnection(id),
+        }
+    }
+
+    fn publish(
+        &self,
+        site: &str,
+        channel: &str,
+        frame: Frame,
+        except: Option<ConnectionId>,
+    ) -> PublishOutcome {
+        let (data, binary) = match frame {
+            Frame::Text(payload) => (payload, false),
+            Frame::Binary(payload) => (payload, true),
+            _ => return PublishOutcome::NoConnections,
+        };
+        let mut request = serde_json::json!({
+            "op": "ws.publish",
+            "channel": channel,
+            "data": volucer_server::encode_base64(&data),
+            "binary": binary,
+        });
+        if let Some(except) = except {
+            request["except"] = serde_json::json!(except.get());
+        }
+        let outcomes = self.each(&request, |value| outcome_from_json(value).ok());
+        let mut delivered = 0usize;
+        let mut closed = Vec::new();
+        let mut reached = false;
+        for outcome in outcomes {
+            match outcome {
+                PublishOutcome::Delivered { connections } => {
+                    delivered += connections;
+                    reached = true;
+                }
+                PublishOutcome::Overflowed {
+                    connections,
+                    closed: ids,
+                } => {
+                    delivered += connections;
+                    closed.extend(ids);
+                    reached = true;
+                }
+                PublishOutcome::NoConnections => {}
+                PublishOutcome::UnknownConnection(_) => {}
+            }
+        }
+        let _ = site;
+        if !reached {
+            PublishOutcome::NoConnections
+        } else if closed.is_empty() {
+            PublishOutcome::Delivered {
+                connections: delivered,
+            }
+        } else {
+            PublishOutcome::Overflowed {
+                connections: delivered,
+                closed,
+            }
+        }
+    }
+
+    fn close(&self, id: ConnectionId, code: CloseCode) -> bool {
+        self.call(
+            worker_of(id),
+            &serde_json::json!({ "op": "ws.close", "connection": id.get(), "code": code.as_u16() }),
+        )
+        .ok()
+        .and_then(|value| value.get("ok").and_then(|ok| ok.as_bool()))
+        .unwrap_or(false)
+    }
+
+    fn join(&self, id: ConnectionId, channel: &str) -> bool {
+        self.call(
+            worker_of(id),
+            &serde_json::json!({
+                "op": "ws.join",
+                "connection": id.get(),
+                "channel": channel,
+            }),
+        )
+        .ok()
+        .and_then(|value| value.get("ok").and_then(|ok| ok.as_bool()))
+        .unwrap_or(false)
+    }
+
+    fn leave(&self, id: ConnectionId, channel: &str) -> bool {
+        self.call(
+            worker_of(id),
+            &serde_json::json!({
+                "op": "ws.leave",
+                "connection": id.get(),
+                "channel": channel,
+            }),
+        )
+        .ok()
+        .and_then(|value| value.get("ok").and_then(|ok| ok.as_bool()))
+        .unwrap_or(false)
+    }
+
+    fn channels(&self, site: &str) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for list in self.each(
+            &serde_json::json!({ "op": "ws.channels", "site": site }),
+            |value| {
+                value
+                    .get("channels")
+                    .and_then(|channels| channels.as_array())
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|name| name.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+            },
+        ) {
+            names.extend(list);
+        }
+        names.into_iter().collect()
+    }
+
+    fn sites(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for list in self.each(&serde_json::json!({ "op": "ws.sites" }), |value| {
+            value
+                .get("sites")
+                .and_then(|sites| sites.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+        }) {
+            names.extend(list);
+        }
+        names.into_iter().collect()
+    }
+
+    fn sites_with_channel(&self, channel: &str) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for list in self.each(
+            &serde_json::json!({ "op": "ws.sitesWithChannel", "channel": channel }),
+            |value| {
+                value
+                    .get("sites")
+                    .and_then(|sites| sites.as_array())
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|name| name.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+            },
+        ) {
+            names.extend(list);
+        }
+        names.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod websocket_tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_id_names_the_worker_that_owns_it() {
+        for index in [0usize, 1, 7, 255] {
+            let first = connection_id_base(index);
+            let id = ConnectionId::from_wire(first + 41);
+            assert_eq!(worker_of(id), index, "worker index in the high bits");
+        }
+    }
+
+    #[test]
+    fn a_worker_answers_a_directed_send_and_join_from_its_own_registry() {
+        let registry = Arc::new(ConnectionRegistry::new_with_base(
+            RegistryLimits::default(),
+            connection_id_base(3),
+        ));
+        let mut channel = registry.register("example").expect("registered");
+        let id = channel.id();
+        let websocket = Some(Arc::clone(&registry));
+
+        let joined = answer_worker_request(
+            &volucer_cache::Pools::default(),
+            &websocket,
+            &serde_json::json!({ "op": "ws.join", "connection": id.get(), "channel": "room" })
+                .to_string(),
+        );
+        assert_eq!(joined["ok"], true);
+
+        let sent = answer_worker_request(
+            &volucer_cache::Pools::default(),
+            &websocket,
+            &serde_json::json!({
+                "op": "ws.send",
+                "connection": id.get(),
+                "data": volucer_server::encode_base64(b"hi"),
+                "binary": false,
+            })
+            .to_string(),
+        );
+        assert_eq!(sent["status"], "delivered");
+        assert_eq!(sent["delivered"], 1);
+        match channel.try_recv() {
+            Some(volucer_websocket::Outbound::Frame(volucer_websocket::Frame::Text(payload))) => {
+                assert_eq!(&payload[..], b"hi")
+            }
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+
+        let channels = answer_worker_request(
+            &volucer_cache::Pools::default(),
+            &websocket,
+            &serde_json::json!({ "op": "ws.channelsOf", "connection": id.get() }).to_string(),
+        );
+        assert_eq!(channels["channels"], serde_json::json!(["room"]));
     }
 }

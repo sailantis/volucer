@@ -74,6 +74,7 @@ impl Dispatcher {
             routing,
             config_dir,
             connections,
+            None,
             PreforkRole::Single,
             None,
         )
@@ -112,6 +113,7 @@ impl Dispatcher {
             routing,
             config_dir,
             connections,
+            None,
             PreforkRole::Worker,
             rpc_secret,
         )
@@ -135,6 +137,27 @@ impl Dispatcher {
             routing,
             config_dir,
             None,
+            None,
+            PreforkRole::Sidecar,
+            rpc_secret,
+        )
+    }
+
+    /// [`Dispatcher::from_config_prefork_sidecar`], with the live-connection proxy the sidecar's
+    /// `websocket` namespace fans its calls out through.
+    pub fn from_config_prefork_sidecar_with_live_connections(
+        config: &Config,
+        routing: cgi::Routing,
+        config_dir: &Path,
+        rpc_secret: Option<&str>,
+        live_connections: Option<Arc<dyn crate::calls::LiveConnections>>,
+    ) -> Result<Self> {
+        Self::build(
+            config,
+            routing,
+            config_dir,
+            None,
+            live_connections,
             PreforkRole::Sidecar,
             rpc_secret,
         )
@@ -145,9 +168,16 @@ impl Dispatcher {
         routing: cgi::Routing,
         config_dir: &Path,
         connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
+        live_connections: Option<Arc<dyn crate::calls::LiveConnections>>,
         role: PreforkRole,
         rpc_secret: Option<&str>,
     ) -> Result<Self> {
+        let live_connections: Option<Arc<dyn crate::calls::LiveConnections>> = live_connections
+            .or_else(|| {
+                connections
+                    .as_ref()
+                    .map(|registry| Arc::clone(registry) as Arc<dyn crate::calls::LiveConnections>)
+            });
         // The directory is built first and installed on every worker channel as its pool boots, because
         // a channel needs its handler before the handshake and the handshake is inside
         // `WorkerPool::start`. It reaches the pools through a `Weak` filled in at the end of this
@@ -233,7 +263,7 @@ impl Dispatcher {
                         &stores,
                         &locks,
                         &jobs,
-                        &connections,
+                        &live_connections,
                     ))
                 };
                 registries.insert(name.clone(), Arc::clone(&registry));

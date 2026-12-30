@@ -245,9 +245,19 @@ pub enum PublishOutcome {
 impl ConnectionRegistry {
     /// A registry with the given bounds.
     pub fn new(limits: RegistryLimits) -> Self {
+        Self::new_with_base(limits, 1)
+    }
+
+    /// A registry whose connection ids start at `first`.
+    ///
+    /// Under `embedded_prefork` each worker owns its own registry, and the sidecar's `websocket`
+    /// namespace addresses connections by id across all of them. Giving each worker a base
+    /// (`worker_index << 32`) keeps every id globally unique and lets the fan-out route a directed
+    /// send to the worker that owns it: `id >> 32` is the worker index.
+    pub fn new_with_base(limits: RegistryLimits, first: u64) -> Self {
         Self {
             limits,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first),
             connections: Mutex::new(HashMap::new()),
             counts: Mutex::new(BTreeMap::new()),
         }

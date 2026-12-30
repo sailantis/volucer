@@ -2727,8 +2727,7 @@ stops the old one.
 ### What it does not do yet
 
 `embedded_prefork` refuses, at startup and by name, what the forked worker cannot carry yet: a
-FastCGI listener, WebSocket endpoints, and combining with another backend or a second prefork
-backend. (`[reload]` watchers, `[server.http3]`, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]`
+FastCGI listener, and combining with another backend or a second prefork backend. (`[reload]` watchers, `[server.http3]`, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]`
 consumers and ACME are supported: the supervisor drives the watchers inline so it stays thread-free
 for the next fork, each worker binds its own `SO_REUSEPORT` UDP socket for HTTP/3, a **sidecar**
 process forked by the supervisor owns `[status]`, the `[rpc]` call plane and `[jobs]` consumers —

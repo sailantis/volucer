@@ -298,7 +298,9 @@ fn the_endpoint_registers_the_connection_so_a_publish_can_reach_it() {
     // A `Call` to the namespace over the *same* registry sees that connection, which is the assertion
     // that matters: two registries would both be plausible and only this one is reachable from a
     // handler.
-    let namespace = volucer_server::WebSocketNamespace::new(Arc::clone(&registry));
+    let namespace = volucer_server::WebSocketNamespace::new(
+        Arc::clone(&registry) as Arc<dyn volucer_server::LiveConnections>
+    );
     let answer = volucer_server::Namespace::serve(
         &namespace,
         &Call {

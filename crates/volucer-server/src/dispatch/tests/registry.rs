@@ -59,7 +59,7 @@ fn a_granted_namespace_reaches_the_registry_and_nothing_else_does() {
             &stores,
             &None,
             &None,
-            &Some(Arc::clone(&connections)),
+            &Some(Arc::clone(&connections) as Arc<dyn crate::calls::LiveConnections>),
         );
         assert_eq!(
             registry.names(),
