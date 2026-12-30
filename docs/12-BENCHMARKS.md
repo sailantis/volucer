@@ -1,6 +1,6 @@
 # Benchmarks
 
-A comparison of Volucer, RoadRunner, FrankenPHP, and nginx with PHP-FPM using a shared benchmark harness. Results include throughput, latency, and process-tree memory.
+A comparison of Volucer, RoadRunner, FrankenPHP, ePHPm, and nginx with PHP-FPM, plus Volucer and nginx in front of a Swoole origin, using a shared benchmark harness. Results include throughput, latency, and process-tree memory.
 
 Every server runs the same small web application — the `azera` benchmark app
 from `volucer-competition`: routed controllers with middleware, ClarityEngine templates,
