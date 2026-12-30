@@ -114,10 +114,8 @@ pub struct EmbeddedLanguageConfig {
 
     /// The call-plane services this backend's application may reach.
     ///
-    /// Always empty today, and refused if not: the call plane is a *channel*, and an embedded
-    /// interpreter has none — nothing in it can call back into this server. Accepting the key would
-    /// be granting something with no way to use it, which is the quiet failure
-    /// `validate_services` exists to prevent.
+    /// Reached over the `[rpc]` listener, like `embedded_prefork`: the server injects the address and
+    /// this backend's token into each request's environment, and the application dials it.
     #[serde(default)]
     pub services: Vec<String>,
 
@@ -268,15 +266,9 @@ impl EmbeddedPreforkConfig {
                 "{what}.processes is 0, so no request could ever be served; write at least 1"
             ));
         }
-        let mut as_language = self.as_language();
-        // A prefork backend may name `services` — its application reaches the call plane over
-        // `[rpc]` from a worker, where the listeners and stores live in the sidecar process. The
-        // shared `EmbeddedLanguageConfig::validate` refuses a non-empty list because an
-        // `embedded_language` backend has no such path, so it is cleared for that call and the
-        // names are judged against the whole configuration by `validate_services` in
+        // `services` is judged against the whole configuration by `validate_services` in
         // `validate_backend`, the single place a grant is checked.
-        as_language.services.clear();
-        as_language.validate(backend)?;
+        self.as_language().validate(backend)?;
         Ok(())
     }
 
@@ -447,13 +439,6 @@ impl EmbeddedLanguageConfig {
             return Err(format!(
                 "{what}.lanes is 0, so no request could ever be served; remove the key for one lane \
                  per logical CPU, which is the default"
-            ));
-        }
-        if !self.services.is_empty() {
-            return Err(format!(
-                "{what}.services is set, but an embedded interpreter has no channel to this server \
-                 and so cannot make a call; remove the key, or use a `worker`/`attach` backend for \
-                 an application that needs `kv`, `lock`, `jobs` or `workers`"
             ));
         }
         if self.config.is_some() && self.config_file.is_some() {
@@ -750,9 +735,10 @@ request_timeout = "30s"
     }
 
     #[test]
-    fn services_are_refused_because_there_is_no_channel() {
-        let error = config("services = [\"kv\"]").validate("app").unwrap_err();
-        assert!(error.contains("no channel"), "{error}");
+    fn services_are_accepted_and_judged_against_the_whole_configuration() {
+        // The type-level check does not judge names; `validate_services` does, with the [rpc] table
+        // and the stores in view.
+        assert!(config("services = [\"kv\"]").validate("app").is_ok());
     }
 
     #[test]
@@ -866,9 +852,7 @@ request_timeout = "30s"
         assert!(prefork("config = \"opcache.enable=1\"")
             .validate("app")
             .is_ok());
-        // `services` is the one exception: a prefork application reaches the call plane over `[rpc]`
-        // from its worker, so the names are judged by `validate_services` in `validate_backend`
-        // instead of being refused outright here.
+        // `services` is judged by `validate_services` in `validate_backend`, not here.
         assert!(prefork("services = [\"kv\"]").validate("app").is_ok());
         assert!(prefork("ini = \"opcache.enable=1\"")
             .validate("app")

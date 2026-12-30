@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use volucer_server::calls::{MethodRegistry, Namespace};
-use volucer_server::{RpcGrants, RpcListener, Token};
+use volucer_server::{Dispatcher, RpcGrants, RpcListener, Token};
 use volucer_worker::{Call, Codec, Header, Json, MessageType, Return};
 
 /// A namespace that echoes what it was asked, so an assertion can tell a served call from a refusal.
@@ -527,4 +527,100 @@ fn the_token_carries_no_constant_across_backends() {
         names.len(),
         "every backend's second half is distinct: {tokens:?}"
     );
+}
+
+/// The fixture module name on this platform, so the dispatcher test can run against a real
+/// `embedded_language` backend without an installed PHP.
+#[cfg(windows)]
+const FIXTURE_NAME: &str = "volucer_module_fixture.dll";
+#[cfg(target_os = "macos")]
+const FIXTURE_NAME: &str = "libvolucer_module_fixture.dylib";
+#[cfg(all(unix, not(target_os = "macos")))]
+const FIXTURE_NAME: &str = "libvolucer_module_fixture.so";
+
+fn fixture_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("VOLUCER_MODULE_FIXTURE") {
+        return std::path::PathBuf::from(path);
+    }
+    let mut dir = std::env::current_exe().expect("the test binary has a path");
+    dir.pop();
+    if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.pop();
+    }
+    dir.join(FIXTURE_NAME)
+}
+
+#[test]
+fn an_embedded_language_grant_reaches_the_call_plane_and_the_request_environment() {
+    let path = fixture_path();
+    if !path.is_file() {
+        eprintln!(
+            "skip an_embedded_language_grant_reaches_the_call_plane_and_the_request_environment: {} \
+             is missing; build -p volucer-module-fixture first",
+            path.display()
+        );
+        return;
+    }
+    // A TOML basic string, so a Windows path's backslashes survive.
+    let module = format!("{:?}", path.display().to_string());
+
+    let text = format!(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "app"
+
+[backends.app]
+kind = "embedded_language"
+module = {module}
+request_timeout = "30s"
+services = ["kv.cache"]
+
+[kv.cache]
+driver = "memory"
+
+[rpc]
+listen = "unix:/run/volucer/rpc.sock"
+"#
+    );
+    let config = volucer_core::config::Config::from_toml(&text).expect("parses");
+    config.validate().expect("the configuration is valid");
+    let dispatcher = Dispatcher::from_config(&config, volucer_fcgi::Routing::default())
+        .expect("the dispatcher builds");
+
+    // The application is handed the endpoint and its token in its request environment.
+    let mut request = volucer_fcgi::Request::default();
+    dispatcher.inject_rpc_params("app", &mut request);
+    let params: std::collections::BTreeMap<&[u8], &[u8]> = request
+        .params
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.as_slice()))
+        .collect();
+    let endpoint = params
+        .get(volucer_core::config::RPC_ENDPOINT_PARAM.as_bytes())
+        .expect("VOLUCER_RPC is injected");
+    assert_eq!(
+        *endpoint, b"unix:/run/volucer/rpc.sock",
+        "the configured listener address is what the application is told"
+    );
+    let token = std::str::from_utf8(
+        params
+            .get(volucer_core::config::RPC_TOKEN_PARAM.as_bytes())
+            .expect("VOLUCER_RPC_TOKEN is injected"),
+    )
+    .expect("the token is ASCII")
+    .to_string();
+
+    // And the listener's grant map has the backend's registry, so that token serves a call.
+    let call = Call {
+        name: "kv.cache.clear".to_string(),
+        params: serde_json::json!({}),
+        traceparent: None,
+        token: Some(token),
+    };
+    let answer = dispatcher
+        .rpc()
+        .expect("the deployment has a call plane")
+        .serve(&call);
+    assert!(answer.ok, "the granted kv call is served: {answer:?}");
 }

@@ -1473,6 +1473,7 @@ lanes = 16
 | `entrypoint` | The worker script. Required by `mode = "worker"`, refused otherwise |
 | `env` | Environment variables the interpreter sees, merged under `[server] env` |
 | `strip_headers` | Request headers this backend must never receive |
+| `services` | Call-plane services (`kv.<storage>`, `lock`, `jobs`, `workers.list`) reached over `[rpc]`, like `embedded_prefork`. Requires an `[rpc]` table; `workers.reset` is refused because embedded lanes are not a managed pool |
 
 **`config` is applied at start, and that is the only moment it can be.** `extension_dir`,
 `opcache.*` and `error_log` are `PHP_INI_SYSTEM` directives: a module that accepted them later

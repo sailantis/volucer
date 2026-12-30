@@ -212,18 +212,10 @@ impl Config {
                     BackendConfig::Upstream(upstream) => &upstream.services,
                     // A worker and an attach already have a channel with a registry on it.
                     BackendConfig::Worker(_) | BackendConfig::Attach(_) => return None,
-                    // **Refused rather than ignored**, and the refusal is what keeps the two
-                    // sentences above true: this list is a grant, and an embedded interpreter has no
-                    // channel to make a call on. `EmbeddedLanguageConfig::validate` refuses a
-                    // non-empty list by name, so reaching this arm means the configuration was built
-                    // by hand rather than loaded — and the honest answer is still "nothing granted"
-                    // rather than a grant that could never be used.
-                    //
-                    // `embedded_prefork` is the exception: its grants reach the call plane over
-                    // `[rpc]` from a worker, whose `services` list is validated by the prefork
-                    // kind's own rules and whose token is injected into the request environment.
+                    // Both embedded kinds reach the call plane over `[rpc]`: the token is injected
+                    // into the request environment the interpreter reads.
                     BackendConfig::EmbeddedPrefork(embedded) => &embedded.services,
-                    BackendConfig::EmbeddedLanguage(_) => return None,
+                    BackendConfig::EmbeddedLanguage(embedded) => &embedded.services,
                 };
                 (!services.is_empty()).then(|| (name.clone(), services.clone()))
             })

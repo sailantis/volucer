@@ -1558,7 +1558,7 @@ and when not to use it.
 | `expect_module_api` | integer | absent | The Zend module API the extensions were built against, e.g. `20250925`. See [Saying which interpreter you meant](02-BACKENDS.md#saying-which-interpreter-you-meant). |
 | `env` | table | empty | Environment variables for the interpreter's own view, reaching PHP as `$_ENV`/`getenv()`. Merged under `[server] env`. |
 | `strip_headers` | array of strings | empty | Request headers this backend must never receive. |
-| `services` | array of strings | empty | Always refused: an embedded interpreter has no channel back into this server, so it cannot call `kv`, `lock`, `jobs` or `workers`. |
+| `services` | array of strings | empty | Call-plane services this backend's application may reach over `[rpc]`: `kv.<storage>`, `lock`, `jobs`, `workers.list`. Requires an `[rpc]` table; `workers.reset` is refused because embedded lanes are not a managed pool. |
 
 ```toml
 [backends.app]
@@ -1598,7 +1598,7 @@ not do yet.
 | `entrypoint` | path | required by `worker` | As for `embedded_language` |
 | `expect_version`, `expect_module_api` | string / integer | absent | Checked against the module before the engine starts |
 | `env`, `strip_headers` | table / array | empty | As for `embedded_language` |
-| `services` | array of strings | empty | Always refused, as for `embedded_language` |
+| `services` | array of strings | empty | As for `embedded_language`: reached over `[rpc]` from the worker, which requires an `[rpc]` table |
 
 `lanes` does not exist on this kind — concurrency is `processes` — and writing it is refused rather
 than ignored.

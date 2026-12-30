@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`services` on `embedded_language`.** An embedded interpreter can now be granted the call-plane
+  services (`kv.<storage>`, `lock`, `jobs`, `workers.list`), reached over the `[rpc]` listener like
+  `embedded_prefork`: the server injects `VOLUCER_RPC` and `VOLUCER_RPC_TOKEN` into each request's
+  server parameters. Requires an `[rpc]` table; `workers.reset` stays refused because embedded lanes
+  are not a managed pool.
+
 ## [0.10.0] - 2026-12-30
 
 Tenth minor release and the first stable one of the 0.10 line: access control (basic

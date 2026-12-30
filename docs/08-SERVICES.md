@@ -56,9 +56,9 @@ different purposes. The lock backend is a single service; individual locks are i
 by their resource name, so there is only one `lock` grant.
 
 The same list applies to every backend kind. A `worker` and an `attach` reach these services
-over their channel; an `external`, `spawn_cgi` or `upstream` backend reaches them through
-`[rpc]`, if one is configured. A backend whose list is empty is granted nothing, and a
-backend that grants nothing is handed no address to dial.
+over their channel; an `external`, `spawn_cgi`, `upstream`, `embedded_language` or
+`embedded_prefork` backend reaches them through `[rpc]`, if one is configured. A backend whose
+list is empty is granted nothing, and a backend that grants nothing is handed no address to dial.
 
 **`config` and `workers.list` name machinery, not storage, and a deployment without worker
 pools answers them anyway.** `services = ["workers.list"]` on a CGI backend is accepted by

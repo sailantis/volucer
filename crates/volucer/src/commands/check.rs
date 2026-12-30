@@ -2433,12 +2433,9 @@ fn services_of(backend: &volucer_core::config::BackendConfig) -> &[String] {
         BackendConfig::External(external) => &external.services,
         BackendConfig::SpawnCgi(cgi) => &cgi.services,
         BackendConfig::Upstream(upstream) => &upstream.services,
-        // An embedded interpreter has no channel to this server, so it can be granted nothing — and
-        // `EmbeddedLanguageConfig::validate` refuses a non-empty list by name. This arm exists so that
-        // `check` prints "none" for a configuration built by hand rather than panicking on it.
-        BackendConfig::EmbeddedLanguage(_) => &[],
-        // A prefork application reaches the call plane over `[rpc]`, so its grants are printed like
+        // Both embedded kinds reach the call plane over `[rpc]`, so their grants are printed like
         // any other backend's.
+        BackendConfig::EmbeddedLanguage(embedded) => &embedded.services,
         BackendConfig::EmbeddedPrefork(embedded) => &embedded.services,
     }
 }

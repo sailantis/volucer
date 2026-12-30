@@ -213,13 +213,10 @@ impl Dispatcher {
                 BackendConfig::External(external) => external.services.as_slice(),
                 BackendConfig::SpawnCgi(cgi) => cgi.services.as_slice(),
                 BackendConfig::Upstream(upstream) => upstream.services.as_slice(),
-                // A prefork application reaches the call plane over `[rpc]` — the listener lives in
-                // the sidecar, and the worker's environment carries the address and token. So it is
-                // the one embedded kind that can grant a service.
+                // Both embedded kinds reach the call plane over `[rpc]`: the request's environment
+                // carries the address and this backend's token.
                 BackendConfig::EmbeddedPrefork(embedded) => embedded.services.as_slice(),
-                // No channel, so no registry: `EmbeddedLanguageConfig::validate` refuses a non-empty
-                // list by name, and this arm states the same fact for a configuration built by hand.
-                BackendConfig::EmbeddedLanguage(_) => &[],
+                BackendConfig::EmbeddedLanguage(embedded) => embedded.services.as_slice(),
             };
             let registry = (!services.is_empty()).then(|| {
                 // A prefork worker builds no namespaces of its own: the stores and the listener

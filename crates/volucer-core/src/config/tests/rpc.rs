@@ -276,9 +276,8 @@ fn a_misspelled_key_is_refused_rather_than_ignored() {
 #[test]
 fn a_prefork_backend_may_grant_services_over_the_rpc_call_plane() {
     // The prefork application reaches the call plane over `[rpc]` from its worker; the listener
-    // and stores live in the sidecar. So `services` is accepted on this kind, where the other
-    // embedded kind refuses it — provided the grant is real (the storage is configured) and a
-    // listener exists.
+    // and stores live in the sidecar. `services` is accepted on this kind — provided the grant is
+    // real (the storage is configured) and a listener exists.
     let text = r#"
 [server]
 http = "127.0.0.1:8080"
@@ -333,5 +332,68 @@ listen = "unix:/run/volucer/rpc.sock"
     assert!(
         error.to_string().contains("kv.missing"),
         "the refusal names the storage: {error}"
+    );
+}
+
+#[test]
+fn an_embedded_language_backend_may_grant_services_over_the_rpc_call_plane() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[backends.app]
+kind = "embedded_language"
+module = "m.so"
+request_timeout = "30s"
+services = ["kv.cache"]
+
+[kv.cache]
+driver = "memory"
+
+[rpc]
+listen = "unix:/run/volucer/rpc.sock"
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config
+        .validate()
+        .expect("an embedded_language grant beside a listener is valid");
+    assert_eq!(
+        config.rpc_grants().get("app"),
+        Some(&vec!["kv.cache".to_string()])
+    );
+
+    // The grant requires `[rpc]`, exactly as for the other call-plane kinds.
+    let without_rpc =
+        Config::from_toml(&text.replace("[rpc]\nlisten = \"unix:/run/volucer/rpc.sock\"\n", ""))
+            .expect("parses");
+    let error = without_rpc
+        .validate()
+        .expect_err("a grant with no listener is refused");
+    assert!(
+        error.to_string().contains("backends.app") && error.to_string().contains("[rpc]"),
+        "the refusal names the backend and the missing table: {error}"
+    );
+
+    // `workers.list` is grantable; `workers.reset` is refused because embedded lanes are not a
+    // managed pool (`owns_a_worker_pool`).
+    let text_list = text.replace(
+        "services = [\"kv.cache\"]",
+        "services = [\"workers.list\", \"kv.cache\"]",
+    );
+    Config::from_toml(&text_list)
+        .expect("parses")
+        .validate()
+        .expect("workers.list is grantable");
+    let text_reset = text.replace(
+        "services = [\"kv.cache\"]",
+        "services = [\"workers.reset\"]",
+    );
+    let error = Config::from_toml(&text_reset)
+        .expect("parses")
+        .validate()
+        .expect_err("workers.reset has no pool to act on");
+    assert!(
+        error.to_string().contains("workers.reset"),
+        "the refusal names the grant: {error}"
     );
 }

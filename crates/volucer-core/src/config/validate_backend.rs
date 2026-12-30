@@ -416,10 +416,12 @@ impl Config {
             }
             BackendConfig::EmbeddedLanguage(e) => {
                 // The table's own rules, kept on the type so this file does not become the second
-                // place they live: an empty module path, a zero lane count, a zero deadline, a config
-                // line that is not `key=value`, and a `services` list that promises a channel this
-                // backend does not have.
+                // place they live: an empty module path, a zero lane count, a zero deadline, and a
+                // config line that is not `key=value`.
                 e.validate(name).map_err(Error::Config)?;
+                // The application reaches the call plane over `[rpc]`, like `embedded_prefork`, so
+                // its grant names are judged against the whole configuration here.
+                validate_services(self, name, "embedded_language", &e.services)?;
             }
             BackendConfig::EmbeddedPrefork(e) => {
                 if !cfg!(unix) {
