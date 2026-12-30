@@ -71,15 +71,31 @@ max_multirange = 4096
 }
 
 /// `dotfiles` was removed: a configuration that still names it fails to load, at the server table
-/// and at a site table alike, rather than being accepted and ignored.
+/// and at a site table alike, and the message names the key and where it was written. Without that
+/// the untagged `StaticsSetting` reports only that the table matched no variant.
 #[test]
-fn a_dotfiles_key_is_refused_wherever_it_is_written() {
-    for text in [
-        "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\ndotfiles = \"deny\"\n",
-        "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\ndotfiles = \"allow\"\n",
-        "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.a]\nhosts = [\"a.test\"]\n[sites.a.static_files]\ndotfiles = \"allow\"\n",
+fn a_dotfiles_key_is_refused_by_name_wherever_it_is_written() {
+    for (text, named) in [
+        (
+            "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\ndotfiles = \"deny\"\n",
+            "server.static_files.dotfiles",
+        ),
+        (
+            "[server]\nhttp = \"127.0.0.1:8080\"\n[server.static_files]\ndotfiles = \"allow\"\n",
+            "server.static_files.dotfiles",
+        ),
+        (
+            "[server]\nhttp = \"127.0.0.1:8080\"\n[sites.a]\nhosts = [\"a.test\"]\n[sites.a.static_files]\ndotfiles = \"allow\"\n",
+            "sites.a.static_files.dotfiles",
+        ),
     ] {
-        assert!(Config::from_toml(text).is_err(), "a removed key must not load: {text}");
+        let err = Config::from_toml(text)
+            .expect_err("a removed key must not load")
+            .to_string();
+        assert!(
+            err.contains(named) && err.contains("delete the line"),
+            "{text}: {err}"
+        );
     }
 }
 

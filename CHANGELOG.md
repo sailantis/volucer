@@ -34,8 +34,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Breaking: `dotfiles` is no longer a setting.** It is removed from `[server.static_files]` and
   `[sites.<name>.static_files]`. It was accepted with `"allow"` but never honoured, so `.env` and
   `.git` were never served, and `"deny"` was already the behaviour. A configuration that still
-  names `dotfiles` now fails to load: delete the line. Dotfiles stay
-  refused. To publish `/.well-known/`, use `well_known = true`.
+  names `dotfiles` is refused when it loads, and the error names the key and where it was written:
+  delete the line. Dotfiles stay refused. To publish `/.well-known/`, use `well_known = true`.
 
 ## [0.10.0-rc.8] - 2026-12-28
 

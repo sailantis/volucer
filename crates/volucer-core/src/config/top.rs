@@ -174,6 +174,11 @@ impl Config {
         if let Some(refusal) = crate::config::find_legacy_cache_key(&table) {
             return Err(Error::Config(refusal));
         }
+        // **`dotfiles` was removed.** Refused here, by name, for the reason the cache keys are: the
+        // untagged `StaticsSetting` would otherwise report only that the table matched no variant.
+        if let Some(refusal) = crate::config::find_removed_static_key(&table) {
+            return Err(Error::Config(refusal));
+        }
         Ok(toml::Value::Table(table).try_into()?)
     }
 

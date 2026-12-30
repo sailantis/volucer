@@ -258,3 +258,37 @@ fn default_cache_control() -> String {
 fn default_max_multirange() -> ByteSize {
     ByteSize::from_bytes(1024 * 1024)
 }
+
+/// Refuse the `dotfiles` key, which was removed, before any type is built.
+///
+/// A table-level scan, like the cache keys' and for the same reason: the message can name the key
+/// and where it was written, which an untagged `StaticsSetting` cannot. Returns the configuration
+/// path of the first offending key.
+pub fn find_removed_static_key(table: &toml::Table) -> Option<String> {
+    const WHY: &str =
+        "dotfiles are never served, and `well_known = true` publishes `/.well-known/`";
+    let names_it = |owner: &toml::Table| {
+        owner
+            .get("static_files")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|statics| statics.contains_key("dotfiles"))
+    };
+
+    if let Some(server) = table.get("server").and_then(toml::Value::as_table) {
+        if names_it(server) {
+            return Some(format!(
+                "server.static_files.dotfiles was removed: delete the line, because {WHY}"
+            ));
+        }
+    }
+    if let Some(sites) = table.get("sites").and_then(toml::Value::as_table) {
+        for (name, site) in sites {
+            if site.as_table().is_some_and(names_it) {
+                return Some(format!(
+                    "sites.{name}.static_files.dotfiles was removed: delete the line, because {WHY}"
+                ));
+            }
+        }
+    }
+    None
+}
