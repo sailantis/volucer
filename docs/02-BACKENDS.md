@@ -1013,6 +1013,36 @@ Three properties of the list matter:
 it is about the address Volucer resolved, where `strip_headers` is about a name it cannot resolve
 at all.
 
+### A pool of origins
+
+`origins` balances requests across two or more addresses instead of proxying to one:
+
+```toml
+[backends.app]
+kind = "upstream"
+origins = ["http://127.0.0.1:3001", "http://127.0.0.1:3002"]
+strategy = "round_robin"                       # or "least_connections"
+health = { failure_threshold = 3, cooldown = "10s" }
+```
+
+Each member is parsed with the same rules as a single `origin`, and the backend's `tls`,
+`protocol`, `preserve_host`, `strip_headers`, deadlines and other hop keys apply to all of them.
+Requests are selected per request: round-robin rotates through the healthy members;
+least-connections picks the member with the fewest requests waiting for a response head (ties go
+to the lowest-numbered member).
+
+**Health is passive.** No probe requests are sent: a 5xx response head, a connect error or a
+timeout waiting for the response head counts as a failure, and any other response head resets the
+member's streak. After `failure_threshold` consecutive failures the member is ejected for
+`cooldown`. Once that has elapsed, one half-open trial request is allowed to reach it (only one at
+a time); if it succeeds the member rejoins rotation, if it fails it is ejected again. A 5xx
+answer that caused the ejection is still returned to the client that asked for it. When every
+member is ejected and no trial is allowed, the request answers `502`.
+
+A pool cannot name a `command`, `reload`, `active` or a blue/green pair — its members are
+separate origins volucer does not start or switch between — and it is restart-only on reload like
+every backend.
+
 ### Supervising the origin
 
 Volucer can also start and supervise the process that serves an upstream. This lets other applications run behind Volucer without implementing another protocol:

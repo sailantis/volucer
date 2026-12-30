@@ -44,6 +44,7 @@ mod sendfile;
 mod static_files;
 mod timeouts;
 mod upstream;
+mod upstream_pool;
 mod websocket_events;
 mod websocket_route;
 mod well_known;

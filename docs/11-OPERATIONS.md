@@ -305,7 +305,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
 | `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver` | The stores are allocated once and own bytes, so replacing one would empty it. **There is no `shards` key**: the count is derived from how many pools exist, evenly (a `scope = "shared"` pool divides 64, a worker pool 16), so it is not something a file can set. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
-| An `upstream` backend's `origin`, `active` and blue/green side tables | A side is a process and a client, both built once, and `active` states which side a *restart* starts on. Use `POST /upstream/switch` to move traffic in a running process |
+| An `upstream` backend's `origin`, `origins`, `strategy`, `health`, `active` and blue/green side tables | A side is a process and a client, both built once, and `active` states which side a *restart* starts on. A pool's clients and health state are built at startup too. Use `POST /upstream/switch` to move traffic in a running process |
 | An `external` backend's `socket`, `active` and blue/green side tables | The same rule: a side is a pool and a client, both built once. Use `POST /external/switch` to move traffic in a running process |
 
 ### A reload is whole-or-nothing

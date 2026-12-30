@@ -1258,7 +1258,7 @@ fn an_upstream_with_no_address_at_all_is_refused_by_name() {
         .expect_err("a backend with no address cannot serve");
     assert!(
         err.to_string()
-            .contains("has no `origin` and no blue/green pair"),
+            .contains("has no `origin`, no `origins` pool and no blue/green pair"),
         "{err}"
     );
 }
@@ -1538,4 +1538,174 @@ fn an_upstream_client_certificate_is_a_pair() {
         let message = err.to_string();
         assert!(message.contains(needle), "{body:?}: {message}");
     }
+}
+
+#[test]
+fn a_pool_of_origins_parses_with_defaults_and_explicit_settings() {
+    let config = Config::from_toml(&upstream_config(
+        "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]",
+    ))
+    .expect("parses");
+    config.validate().expect("validates");
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("the fixture is an upstream backend");
+    };
+    assert!(upstream.is_pool());
+    assert!(!upstream.is_pair());
+    assert_eq!(
+        upstream.pool_origins(),
+        ["http://127.0.0.1:3001", "http://127.0.0.1:3002"]
+    );
+    assert_eq!(upstream.strategy(), UpstreamStrategy::RoundRobin);
+    assert_eq!(
+        upstream.health_policy(),
+        ResolvedUpstreamHealth {
+            failure_threshold: 3,
+            cooldown: Duration::from_secs(10),
+        }
+    );
+
+    let config = Config::from_toml(&upstream_config(
+        "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\n\
+         strategy = \"least_connections\"\n\
+         health = { failure_threshold = 2, cooldown = \"5s\" }",
+    ))
+    .expect("parses");
+    config.validate().expect("validates");
+    let BackendConfig::Upstream(upstream) = &config.backends["node"] else {
+        panic!("the fixture is an upstream backend");
+    };
+    assert_eq!(upstream.strategy(), UpstreamStrategy::LeastConnections);
+    assert_eq!(
+        upstream.health_policy(),
+        ResolvedUpstreamHealth {
+            failure_threshold: 2,
+            cooldown: Duration::from_secs(5),
+        }
+    );
+}
+
+#[test]
+fn a_pool_needs_at_least_two_origins_and_each_must_parse() {
+    for (body, needle) in [
+        ("origins = []", "at least two"),
+        ("origins = [\"http://127.0.0.1:3001\"]", "at least two"),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"not-an-origin\"]",
+            "backends.node.origins[1]",
+        ),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3001\"]",
+            "same origin",
+        ),
+    ] {
+        let config = Config::from_toml(&upstream_config(body)).expect("parses");
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{body}: {message}");
+    }
+}
+
+#[test]
+fn origins_are_mutually_exclusive_with_every_other_origin_shape() {
+    for (body, needle) in [
+        (
+            "origin = \"http://127.0.0.1:3000\"\norigins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]",
+            "`origin` beside `origins`",
+        ),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\n\
+             [backends.node.blue]\norigin = \"http://127.0.0.1:3101\"\n\
+             [backends.node.green]\norigin = \"http://127.0.0.1:3102\"",
+            "`origins` beside",
+        ),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\nactive = \"blue\"",
+            "`active` with `origins`",
+        ),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\ncommand = \"node server.js\"",
+            "command",
+        ),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\nreload = \"kill -HUP 1\"",
+            "reload",
+        ),
+    ] {
+        let config = Config::from_toml(&upstream_config(body)).expect("parses");
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{body}: {message}");
+    }
+}
+
+#[test]
+fn pool_only_keys_are_refused_without_an_origins_pool() {
+    for (body, needle) in [
+        (
+            "origin = \"http://127.0.0.1:3000\"\nstrategy = \"least_connections\"",
+            "strategy",
+        ),
+        (
+            "origin = \"http://127.0.0.1:3000\"\nhealth = { failure_threshold = 2, cooldown = \"5s\" }",
+            "health",
+        ),
+    ] {
+        let config = Config::from_toml(&upstream_config(body)).expect("parses");
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{body}: {message}");
+    }
+}
+
+#[test]
+fn pool_health_zero_values_and_an_unknown_strategy_are_refused() {
+    for (body, needle) in [
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\n\
+             health = { failure_threshold = 0 }",
+            "failure_threshold is 0",
+        ),
+        (
+            "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\n\
+             health = { cooldown = \"0s\" }",
+            "cooldown is 0",
+        ),
+    ] {
+        let config = Config::from_toml(&upstream_config(body)).expect("parses");
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{body}: {message}");
+    }
+
+    let err = Config::from_toml(&upstream_config(
+        "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\nstrategy = \"random\"",
+    ))
+    .expect_err("an unknown strategy must not parse");
+    assert!(err.to_string().contains("random"), "{err}");
+}
+
+#[test]
+fn the_backends_hop_keys_apply_to_every_pool_origin() {
+    // An `https` origin needs a TLS table to be usable; a `tls` table beside `http` is refused.
+    // Both rules reach a pool member exactly as they reach a single origin.
+    let config = Config::from_toml(&upstream_config(
+        "origins = [\"https://127.0.0.1:8443\", \"https://127.0.0.1:8444\"]\n\
+         [backends.node.tls]\nca = \"certs/ca.pem\"",
+    ))
+    .expect("parses");
+    config.validate().expect("valid");
+
+    let text = upstream_config(
+        "origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]\n\
+         [backends.node.tls]\nca = \"certs/ca.pem\"",
+    );
+    let err = Config::from_toml(&text)
+        .expect("parses")
+        .validate()
+        .expect_err("a TLS table beside plaintext origins must be refused");
+    assert!(
+        err.to_string().contains("backends.node.origins[0]") || err.to_string().contains("tls"),
+        "{err}"
+    );
 }

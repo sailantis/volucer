@@ -44,6 +44,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [Access Control](docs/16-ACCESS-CONTROL.md).
 - The worker protocol's request head has an optional `remote_user` field, present only on an
   authenticated request.
+- **Upstream origin pools with passive health checks.** `[backends.<n>]` with `kind = "upstream"`
+  accepts `origins = [...]` (two or more addresses; mutually exclusive with `origin`, a blue/green
+  pair, `active`, `command` and `reload`) and balances requests across them with
+  `strategy = "round_robin"` (default) or `"least_connections"`. `health = { failure_threshold = 3,
+  cooldown = "10s" }` (the defaults) passively ejects an origin after that many consecutive
+  failures (a 5xx response head, connect error or head timeout) for the cooldown, then allows one
+  half-open trial request whose success re-admits it and whose failure ejects it again. A 5xx is
+  still returned to the client; when every origin is ejected requests answer `502`. The hop keys
+  (`tls`, `protocol`, `preserve_host`, `strip_headers`, deadlines) apply to every member.
+  `volucer check` lists the origins, strategy and health settings. See
+  [Backends](docs/02-BACKENDS.md#a-pool-of-origins) and
+  [Configuration](docs/01-CONFIGURATION.md#an-origin-pool).
 - **PROXY protocol v1 and v2.** `[server] proxy_protocol = true` requires a PROXY protocol header
   on every TCP `http`/`https` connection and makes its source address the connection's client
   peer (`REMOTE_ADDR`, access log, `[server.access]`, `path_access`, rate limits and the per-IP

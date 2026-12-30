@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::time::Instant;
 
 use crate::backend::{Backend, UpstreamBody};
 use crate::error::{Result, ServerError};
+use crate::origin_pool::PoolRequest;
 use crate::upstream_pool::UpstreamTarget;
 
 use super::Dispatcher;
@@ -19,13 +20,7 @@ impl Dispatcher {
     /// cost is one refcount bump on a path that then does a syscall.
     pub fn upstream(&self, backend: &str) -> Option<UpstreamTarget> {
         match self.backends.get(backend) {
-            Some(Backend::Upstream { slots, .. }) => {
-                let target = slots.target();
-                Some(UpstreamTarget {
-                    side: target.side,
-                    client: Arc::clone(&target.client),
-                })
-            }
+            Some(Backend::Upstream { slots, .. }) => slots.select(),
             _ => None,
         }
     }
@@ -65,10 +60,17 @@ impl Dispatcher {
         request: volucer_upstream::UpstreamRequest<UpstreamBody>,
     ) -> Result<volucer_upstream::UpstreamResponse> {
         let Some(target) = self.upstream(backend) else {
-            // Reached only if a caller asked for the wrong kind, which the front-end's own branch
-            // makes unreachable in practice. Naming it rather than panicking keeps a future caller's
-            // mistake a 500 with a reason instead of a crashed server.
+            // Reached only if a caller asked for the wrong kind, or if every member of an origin
+            // pool is ejected and no half-open trial is currently allowed. The three cases get
+            // three different answers; a pool with no member left is a 502, not the 500 a wrong
+            // backend kind is.
             return Err(match self.backends.get(backend) {
+                Some(Backend::Upstream { .. }) => ServerError::Upstream {
+                    backend: backend.to_string(),
+                    source: volucer_upstream::UpstreamError::Unreachable(
+                        "every origin in this backend's pool is ejected".to_string(),
+                    ),
+                },
                 Some(_) => ServerError::WrongProtocol {
                     backend: backend.to_string(),
                 },
@@ -90,32 +92,56 @@ impl Dispatcher {
             _ => (None, None),
         };
 
-        let answer = match request_timeout {
+        let result = match request_timeout {
             Some(deadline) => match tokio::time::timeout(deadline, client.request(request)).await {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(source)) => {
-                    return Err(ServerError::Upstream {
-                        backend: backend.to_string(),
-                        source,
-                    })
-                }
+                Ok(result) => result,
                 // The origin accepted the connection and then said nothing. Reported as the
                 // timeout it is rather than as an unreachable origin, so the client gets a 504 and
                 // the log says which deadline expired.
-                Err(_elapsed) => {
-                    return Err(ServerError::Upstream {
-                        backend: backend.to_string(),
-                        source: volucer_upstream::UpstreamError::Timeout,
-                    })
-                }
+                Err(_elapsed) => Err(volucer_upstream::UpstreamError::Timeout),
             },
-            None => client
-                .request(request)
-                .await
-                .map_err(|source| ServerError::Upstream {
+            None => client.request(request).await,
+        };
+
+        // **The pool health outcome is recorded here, where both the selected member and the
+        // result are in hand.** A response head counts as a failure when it is a 5xx and a success
+        // otherwise; a transport error counts only when it is the origin or the network (an
+        // unreachable origin, a timeout or an I/O failure), not when this server could not build
+        // the request. The 5xx answer is still returned to this client — the origin answered, and
+        // the client is entitled to see what it said.
+        let answer = match result {
+            Ok(answer) => {
+                if let Some(pool) = target.pool() {
+                    let now = Instant::now();
+                    if answer.status.is_server_error() {
+                        record_pool_failure(pool, now);
+                    } else if pool.record_success() {
+                        tracing::info!(
+                            backend,
+                            target = %target.label(),
+                            "upstream origin rejoined the pool after a successful request"
+                        );
+                    }
+                }
+                answer
+            }
+            Err(source) => {
+                if let Some(pool) = target.pool() {
+                    if source.is_unreachable() {
+                        record_pool_failure(pool, Instant::now());
+                    }
+                }
+                tracing::debug!(
+                    backend,
+                    target = %target.label(),
+                    %source,
+                    "the upstream request failed"
+                );
+                return Err(ServerError::Upstream {
                     backend: backend.to_string(),
                     source,
-                })?,
+                });
+            }
         };
 
         Ok(match stream_idle_timeout {
@@ -131,5 +157,19 @@ impl Dispatcher {
             },
             None => answer,
         })
+    }
+}
+
+/// Record one pool member's failed request, logging the ejection when this failure crossed the
+/// threshold (or re-ejected a member whose half-open trial failed).
+fn record_pool_failure(pool: &PoolRequest, now: Instant) {
+    if let Some(failures) = pool.record_failure(now) {
+        tracing::warn!(
+            origin = %pool.origin(),
+            failures,
+            threshold = pool.failure_threshold(),
+            cooldown_ms = pool.cooldown().as_millis(),
+            "upstream origin ejected from the pool"
+        );
     }
 }

@@ -1770,7 +1770,10 @@ or Ruby.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `origin` | string | **required unless a pair** | The origin's address. |
+| `origin` | string | **required unless a pair or `origins`** | The origin's address. |
+| `origins` | array of strings | absent | Two or more origins to load-balance across. Mutually exclusive with `origin`, `blue`/`green`, `active`, `command` and `reload`. See [An origin pool](#an-origin-pool). |
+| `strategy` | string | `"round_robin"` | How a pool selects an origin: `"round_robin"` or `"least_connections"`. Refused without `origins`. |
+| `health` | table | absent | Passive health checks for a pool: `{ failure_threshold = 3, cooldown = "10s" }` by default. Refused without `origins`. See [An origin pool](#an-origin-pool). |
 | `active` | string | `"blue"` | Which side of a pair a **restart** starts on. Not reloadable. |
 | `blue` | table | absent | The first side of a blue/green pair. See below. |
 | `green` | table | absent | The second side. Both are required if either is. |
@@ -1814,6 +1817,35 @@ See [Backends](02-BACKENDS.md#request-deadlines).
 HTTP/1.1 and HTTP/2 by default. HTTP/2-only origins are unsupported because RFC 8441 extended
 `CONNECT` is not implemented; such requests return `502`. See
 [Backends](02-BACKENDS.md#backends).
+
+#### An origin pool
+
+An `origins` list puts two or more addresses behind one backend and balances requests across them.
+The backend's hop keys (`tls`, `protocol`, `preserve_host`, `strip_headers`, the deadlines,
+`idle_timeout`, `services`) apply to every member; the pool itself has no `command`, `reload`,
+`active` or blue/green sides.
+
+```toml
+[backends.app]
+kind = "upstream"
+origins = ["http://127.0.0.1:3001", "http://127.0.0.1:3002", "http://127.0.0.1:3003"]
+strategy = "least_connections"       # default: "round_robin"
+health = { failure_threshold = 3, cooldown = "10s" }  # the defaults, shown
+```
+
+- **`round_robin`** rotates through the healthy members in order. **`least_connections`** picks the
+  healthy member with the fewest requests currently waiting for a response head; ties go to the
+  lowest-numbered member.
+- **Health checks are passive** — no probe traffic. A 5xx response head, a connect error or a
+  timeout waiting for the head is a failure; a non-5xx head resets the streak. After
+  `failure_threshold` consecutive failures the member is ejected for `cooldown`. Once the cooldown
+  elapses one half-open trial request may reach it: success re-admits it, failure ejects it again.
+  A 5xx answer is still returned to the client that asked.
+- When every member is ejected and no trial is allowed, requests answer `502` naming the pool.
+- **Mutually exclusive with `origin`, `blue`/`green`, `active`, `command` and `reload`**; each
+  member is parsed like a single `origin` and duplicate addresses are refused. Fewer than two
+  origins is refused (`origin` is the spelling for one).
+- **Restart-only**, like every backend: changing the pool is a new process, not a reload.
 
 #### A blue/green pair
 

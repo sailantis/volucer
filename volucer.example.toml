@@ -1420,6 +1420,29 @@ socket = "unix:/run/php/php-fpm.sock"
 # reload_timeout = "30s"             # how long it may take before it is killed
 #
 # ---------------------------------------------------------------------------
+# An origin pool: two or more addresses behind one backend, balanced per request.
+# Each entry is parsed like a single `origin`; the hop keys (`tls`, `protocol`,
+# `preserve_host`, `strip_headers`, the deadlines, `idle_timeout`, `services`) apply
+# to every member. Mutually exclusive with `origin`, blue/green, `active`,
+# `command` and `reload`. Fewer than two entries, or duplicate addresses, is refused.
+#
+# `strategy` is "round_robin" (the default) or "least_connections" (fewest
+# requests waiting for a response head; ties to the lowest-numbered member).
+#
+# `health` is passive: no probe traffic. A 5xx response head, a connect error or a
+# timeout waiting for the head is a failure; a non-5xx head resets the streak.
+# After `failure_threshold` consecutive failures the member is ejected for
+# `cooldown`; then one half-open trial request is allowed — success re-admits it,
+# failure ejects it again. A 5xx answer is still returned to the client. When every
+# member is ejected and no trial is allowed, the request answers 502.
+# ---------------------------------------------------------------------------
+# [backends.app]
+# kind     = "upstream"
+# origins  = ["http://127.0.0.1:3001", "http://127.0.0.1:3002", "http://127.0.0.1:3003"]
+# strategy = "least_connections"
+# health   = { failure_threshold = 3, cooldown = "10s" }   # the defaults, shown
+#
+# ---------------------------------------------------------------------------
 # Blue/green: two addresses for one backend, so a deploy moves traffic instead of
 # restarting a process.
 #

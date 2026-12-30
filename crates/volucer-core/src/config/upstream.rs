@@ -50,6 +50,41 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub green: Option<UpstreamSideConfig>,
 
+    /// Two or more origins behind one backend, load-balanced per request.
+    ///
+    /// **The pool spelling of "where the origin is"**, mutually exclusive with [`origin`](Self::origin),
+    /// [`blue`](Self::blue)/[`green`](Self::green), [`active`](Self::active),
+    /// [`command`](Self::command) and [`reload`](Self::reload): a pool has no single process to
+    /// supervise or switch between, it spreads requests across every origin. Each entry is parsed by
+    /// [`OriginSpec`] exactly like a single `origin`, and the backend's hop keys (`tls`, `protocol`,
+    /// `preserve_host`, `strip_headers`, the deadlines) apply to every member.
+    ///
+    /// Members are selected per request by [`strategy`](Self::strategy) and checked passively by
+    /// [`health`](Self::health). A pool of fewer than two addresses is refused: one address is
+    /// `origin`, not a pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<Vec<String>>,
+
+    /// How a pool selects an origin: `"round_robin"` (the default) or `"least_connections"`.
+    ///
+    /// **Only meaningful with [`origins`](Self::origins)**; writing it without a pool is refused at
+    /// `check` rather than silently ignored. Round-robin rotates through the healthy members;
+    /// least-connections picks the healthy member with the fewest requests currently waiting for a
+    /// response head.
+    #[serde(default)]
+    pub strategy: Option<UpstreamStrategy>,
+
+    /// Passive health checking for a pool's origins.
+    ///
+    /// **Off unless the pool exists**; writing the table without [`origins`](Self::origins) is
+    /// refused. An origin is ejected after `failure_threshold` consecutive failures (a 5xx response
+    /// head, or a connect error or timeout) and retried with a single half-open trial request once
+    /// `cooldown` has elapsed; the trial's success re-admits it, its failure ejects it again. Absent,
+    /// the defaults are [`DEFAULT_UPSTREAM_FAILURE_THRESHOLD`] failures and [`DEFAULT_UPSTREAM_COOLDOWN_MS`]
+    /// milliseconds.
+    #[serde(default)]
+    pub health: Option<UpstreamHealthConfig>,
+
     /// How to trust an `https:` origin. An error beside any other scheme, since there is no
     /// handshake for it to describe.
     #[serde(default)]
@@ -366,6 +401,71 @@ impl std::fmt::Display for UpstreamRestart {
     }
 }
 
+/// How an origin pool chooses which member serves a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamStrategy {
+    /// Rotate through the healthy members, one request each in turn. The default.
+    #[default]
+    RoundRobin,
+    /// Send to the healthy member with the fewest requests currently in flight (waiting for a
+    /// response head). Ties go to the lowest-numbered member.
+    LeastConnections,
+}
+
+impl UpstreamStrategy {
+    /// The name this is written as in configuration, for `check` and messages.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpstreamStrategy::RoundRobin => "round_robin",
+            UpstreamStrategy::LeastConnections => "least_connections",
+        }
+    }
+}
+
+/// A pool's passive health-check settings, as **written**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamHealthConfig {
+    /// How many consecutive failures eject an origin from the pool.
+    ///
+    /// A failure is a 5xx response head, a connect error or a timeout waiting for the head. A
+    /// success resets the streak. `0` is refused: an origin ejected on its first failure with no
+    /// successes possible is simply disabled.
+    #[serde(default = "default_upstream_failure_threshold")]
+    pub failure_threshold: u32,
+
+    /// How long an ejected origin stays out of rotation before one half-open trial request is
+    /// allowed. `0` is refused: it would make every request a trial and defeat the ejection.
+    #[serde(default = "default_upstream_cooldown")]
+    pub cooldown: TimeSpan,
+}
+
+/// A pool's health settings with defaults resolved, for the server and `check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedUpstreamHealth {
+    /// Consecutive failures that eject an origin.
+    pub failure_threshold: u32,
+    /// How long an origin stays ejected before a half-open trial.
+    pub cooldown: std::time::Duration,
+}
+
+/// How many consecutive failures eject an origin when `health` is absent or silent.
+pub const DEFAULT_UPSTREAM_FAILURE_THRESHOLD: u32 = 3;
+
+/// How long an ejected origin stays out of rotation when `health` is absent or silent, in
+/// milliseconds.
+pub const DEFAULT_UPSTREAM_COOLDOWN_MS: u64 = 10_000;
+
+pub(super) fn default_upstream_failure_threshold() -> u32 {
+    DEFAULT_UPSTREAM_FAILURE_THRESHOLD
+}
+
+pub(super) fn default_upstream_cooldown() -> TimeSpan {
+    TimeSpan::from_millis(DEFAULT_UPSTREAM_COOLDOWN_MS)
+}
+
 /// One side of a blue/green pair, as **written**.
 ///
 /// The keys here are the ones that differ between a predecessor and its successor: where it listens,
@@ -511,6 +611,9 @@ impl UpstreamConfig {
             active: None,
             blue: None,
             green: None,
+            origins: None,
+            strategy: None,
+            health: None,
             tls: None,
             protocol: None,
             preserve_host: false,
@@ -573,6 +676,44 @@ impl UpstreamConfig {
     /// so "how many addresses does this backend own" has one answer.
     pub fn is_pair(&self) -> bool {
         self.blue.is_some() || self.green.is_some()
+    }
+
+    /// Whether this backend declares an origin pool rather than a single origin or a pair.
+    pub fn is_pool(&self) -> bool {
+        self.origins
+            .as_ref()
+            .is_some_and(|origins| !origins.is_empty())
+    }
+
+    /// The pool's origins as written, or an empty slice for a single origin or a pair.
+    pub fn pool_origins(&self) -> &[String] {
+        self.origins.as_deref().unwrap_or(&[])
+    }
+
+    /// How this backend selects among its origins, with the default resolved.
+    ///
+    /// Only meaningful for a pool; a single origin or a pair has one target at a time, so its
+    /// strategy is the default and never consulted.
+    pub fn strategy(&self) -> UpstreamStrategy {
+        self.strategy.unwrap_or_default()
+    }
+
+    /// This backend's passive health settings, with the defaults resolved.
+    ///
+    /// One resolution for the pool builder and `check`, so a table that leaves a key out and one
+    /// written with the defaults cannot describe different behaviour.
+    pub fn health_policy(&self) -> ResolvedUpstreamHealth {
+        let defaults = ResolvedUpstreamHealth {
+            failure_threshold: DEFAULT_UPSTREAM_FAILURE_THRESHOLD,
+            cooldown: std::time::Duration::from_millis(DEFAULT_UPSTREAM_COOLDOWN_MS),
+        };
+        match &self.health {
+            Some(health) => ResolvedUpstreamHealth {
+                failure_threshold: health.failure_threshold,
+                cooldown: health.cooldown.as_duration(),
+            },
+            None => defaults,
+        }
     }
 
     /// Every side this backend owns, with defaults resolved: one for a single origin, two for a pair.

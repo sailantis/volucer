@@ -275,16 +275,29 @@ impl Config {
                 // rather than each side's — which is exactly why the two sides of a pair cannot
                 // disagree about the hop. Blue is the representative, and it is the one
                 // `validate_upstream_sides` has already parsed.
-                let origin = match u.side(PairSide::Blue) {
-                    Some(side) => OriginSpec::parse_with(&side.origin, u.tls.clone(), u.protocol)
-                        .map_err(|reason| {
-                        Error::Config(format!("backends.{name}.origin: {reason}"))
-                    })?,
-                    // No side, so this is a single-origin backend whose `origin` validation has
-                    // already refused as empty when it was.
-                    None => OriginSpec::parse_with(&u.origin, u.tls.clone(), u.protocol).map_err(
-                        |reason| Error::Config(format!("backends.{name}.origin: {reason}")),
-                    )?,
+                let origin = if u.is_pool() {
+                    // `validate_upstream_sides` has already parsed every member. The first one
+                    // stands for the pool's shared hop settings below (`tls` and `protocol`), which
+                    // every member carries identically.
+                    let representative = u.pool_origins().first().map(String::as_str).unwrap_or("");
+                    OriginSpec::parse_with(representative, u.tls.clone(), u.protocol).map_err(
+                        |reason| Error::Config(format!("backends.{name}.origins[0]: {reason}")),
+                    )?
+                } else {
+                    match u.side(PairSide::Blue) {
+                        Some(side) => {
+                            OriginSpec::parse_with(&side.origin, u.tls.clone(), u.protocol)
+                                .map_err(|reason| {
+                                    Error::Config(format!("backends.{name}.origin: {reason}"))
+                                })?
+                        }
+                        // No side, so this is a single-origin backend whose `origin` validation has
+                        // already refused as empty when it was.
+                        None => OriginSpec::parse_with(&u.origin, u.tls.clone(), u.protocol)
+                            .map_err(|reason| {
+                                Error::Config(format!("backends.{name}.origin: {reason}"))
+                            })?,
+                    }
                 };
                 // The scheme decides whether a `tls` table belongs at all, and the parse above has
                 // already refused the combination that does not. `origin` is kept in scope rather
@@ -608,6 +621,113 @@ impl Config {
         let single = !u.origin.trim().is_empty();
         let pair = u.is_pair();
 
+        // **An origin pool is its own third shape**, never combined with the other two. Checked
+        // first so `origins` beside `origin` or a pair reports the contradiction rather than
+        // whichever half the single/pair rules happened to look at first.
+        if let Some(origins) = &u.origins {
+            if single {
+                return bad(
+                    "sets `origin` beside `origins`, which states two answers to \"where is the \
+                     origin\"; keep `origin` for a single address, or remove it and list the pool \
+                     in `origins`"
+                        .to_string(),
+                );
+            }
+            if pair {
+                return bad(
+                    "sets `origins` beside a `[backends.<n>.blue]`/`[backends.<n>.green]` pair; \
+                     keep the pair for two processes to cut over between, or replace it with \
+                     `origins = [...]` for a load-balanced pool"
+                        .to_string(),
+                );
+            }
+            if u.active.is_some() {
+                return bad(
+                    "sets `active` with `origins`; `active` chooses a blue/green side, which a \
+                     pool does not have — remove the key"
+                        .to_string(),
+                );
+            }
+            let mut misplaced: Vec<&str> = Vec::new();
+            if u.command.is_some() {
+                misplaced.push("command");
+            }
+            if u.working_dir.is_some() {
+                misplaced.push("working_dir");
+            }
+            if !u.env.is_empty() {
+                misplaced.push("env");
+            }
+            if u.reload.is_some() {
+                misplaced.push("reload");
+            }
+            if u.reload_timeout.is_some() {
+                misplaced.push("reload_timeout");
+            }
+            if !misplaced.is_empty() {
+                return bad(format!(
+                    "sets {} beside `origins`, but a pool has no single process to start or \
+                     reload; remove them, or proxy to one origin with `origin` and `command`",
+                    misplaced.join(", ")
+                ));
+            }
+            if origins.len() < 2 {
+                return bad(format!(
+                    "lists {} origin(s) in `origins`, but a pool needs at least two; write \
+                     `origin` for a single address, or list two or more origins to balance across",
+                    origins.len()
+                ));
+            }
+            let mut parsed_pool: Vec<OriginSpec> = Vec::with_capacity(origins.len());
+            for (index, written) in origins.iter().enumerate() {
+                let origin = OriginSpec::parse_with(written, u.tls.clone(), u.protocol).map_err(
+                    |reason| Error::Config(format!("backends.{name}.origins[{index}]: {reason}")),
+                )?;
+                // Duplicate addresses would double one origin's share and eject both together as
+                // if they were one — a mistake that looks like a working pool.
+                if let Some(seen) = parsed_pool.iter().position(|other| *other == origin) {
+                    return bad(format!(
+                        "origins[{seen}] and origins[{index}] both resolve to {}, so two pool \
+                         members are the same origin; list each origin once",
+                        origins[index]
+                    ));
+                }
+                parsed_pool.push(origin);
+            }
+            if let Some(health) = &u.health {
+                if health.failure_threshold == 0 {
+                    return bad(
+                        "health.failure_threshold is 0, so an origin would be ejected before any \
+                         failure could be counted; remove the key for the default of 3"
+                            .to_string(),
+                    );
+                }
+                if health.cooldown.is_zero() {
+                    return bad(
+                        "health.cooldown is 0, so an ejected origin would be retried on every \
+                         request and the ejection would do nothing; remove the key for the 10 \
+                         second default"
+                            .to_string(),
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if u.strategy.is_some() {
+            return bad(
+                "sets `strategy` but no `origins` pool to select within; add `origins` or remove \
+                 the key"
+                    .to_string(),
+            );
+        }
+        if u.health.is_some() {
+            return bad(
+                "sets `health` but no `origins` pool to health-check; add `origins` or remove the \
+                 key"
+                .to_string(),
+            );
+        }
+
         // Both halves of a pair, or a switch has nothing to switch to.
         if pair {
             if u.blue.is_none() || u.green.is_none() {
@@ -628,8 +748,10 @@ impl Config {
             }
         } else if !single {
             return bad(
-                "has no `origin` and no blue/green pair; write `origin = \"http://127.0.0.1:3000\"`, \
-                 or name both sides with `[backends.<n>.blue]` and `[backends.<n>.green]`"
+                "has no `origin`, no `origins` pool and no blue/green pair; write \
+                 `origin = \"http://127.0.0.1:3000\"`, list two or more in \
+                 `origins = [\"http://127.0.0.1:3001\", \"http://127.0.0.1:3002\"]`, or name both \
+                 sides with `[backends.<n>.blue]` and `[backends.<n>.green]`"
                     .to_string(),
             );
         }

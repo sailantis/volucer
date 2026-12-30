@@ -711,7 +711,23 @@ pub(crate) fn check(
             // side would leave the successor's command and address unread — and those are exactly what
             // a cut-over will run. The substituted command is what the roll actually executes, so
             // printing the template would be printing something the process never sees.
-            if upstream.is_pair() {
+            if upstream.is_pool() {
+                println!(
+                    "      origins:           {} in a pool (strategy: {})",
+                    upstream.pool_origins().len(),
+                    upstream.strategy().as_str()
+                );
+                for (index, origin) in upstream.pool_origins().iter().enumerate() {
+                    println!("        #{}:              {origin}", index + 1);
+                }
+                let health = upstream.health_policy();
+                println!(
+                    "      health:            passive: eject after {} consecutive failures \
+                     (5xx, connect error or timeout) for {} ms, then one half-open trial",
+                    health.failure_threshold,
+                    health.cooldown.as_millis()
+                );
+            } else if upstream.is_pair() {
                 println!(
                     "      blue/green:        pair, {} active at startup (a switch moves traffic; \
                      `active` is startup-only)",

@@ -2775,7 +2775,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: [server.access_log] path, format and request_id_header (SIGHUP closes and reopens the log a rotation moved, but the destination is chosen at startup)",
         "a reload does not change: [server.cache.pools], max_bytes, driver and shards (the stores are allocated once and own bytes, so replacing one would empty it — the cache *rules* and bypass tables are reloadable, and `volucer check` reports which pool each site uses)",
         "a reload does not change: [status] listen (the listener is bound, so a new address is a new socket)",
-        "a reload does not change: an upstream backend's `origin`, blue/green sides and `active` — a side is a process and a client, both built once, and `active` is the side a *restart* starts on. Use `POST /upstream/switch` (or `volucer upstream switch`) to move traffic in a running process; only the status grants above move on a reload",
+        "a reload does not change: an upstream backend's `origin`, `origins`, `strategy`, `health`, blue/green sides and `active` — a side is a process and a client, both built once, a pool's clients and health state are built at startup, and `active` is the side a *restart* starts on. Use `POST /upstream/switch` (or `volucer upstream switch`) to move traffic in a running process; only the status grants above move on a reload",
     ]
 }
 /// Signal handling, split by platform because the *mechanism* is — the behaviour is not.

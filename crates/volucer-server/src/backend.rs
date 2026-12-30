@@ -1689,7 +1689,12 @@ impl Backend {
                 crate::respawn::RespawnReport::unmanaged_by(
                     name.clone(),
                     0,
-                    if slots.is_pair() {
+                    if slots.is_pool() {
+                        "this backend proxies to an origin pool volucer did not start (a pool has \
+                         no `command`), so there is nothing here to restart; redeploy the origins \
+                         yourself"
+                            .to_string()
+                    } else if slots.is_pair() {
                         "this backend proxies to a blue/green pair volucer did not start (neither \
                          side names a `command`), so there is nothing here to restart; add a \
                          `command` to a side to have a roll boot the successor, or redeploy the \
@@ -1764,6 +1769,11 @@ impl Backend {
     /// reports one side, and the pair flag is a field.
     pub fn pair_state(&self) -> Option<PairState> {
         match self {
+            // **An origin pool has no blue/green state to report.** Its members are balanced per
+            // request, not switched between, so there is no active side or cut-over for the status
+            // route or `volucer upstream list` to describe; `volucer check` prints its origins and
+            // health settings from the configuration.
+            Backend::Upstream { slots, .. } if slots.is_pool() => None,
             Backend::Upstream { name, slots, .. } => Some(PairState {
                 backend: name.clone(),
                 kind: volucer_core::config::PairKind::Upstream,

@@ -54,6 +54,7 @@ use volucer_watch::Swappable;
 use crate::backend::UpstreamBody;
 use crate::error::{Hint, Result, ServerError};
 use crate::lifecycle::{configure_command, spawn, LifecycleGuard};
+use crate::origin_pool::{OriginPool, PoolRequest};
 
 /// How often the watcher looks at the child.
 ///
@@ -798,32 +799,64 @@ pub struct UpstreamSlots {
 /// [`crate::Dispatcher::upstream`] for why the ownership is required rather than tidier. The side is
 /// carried too, so a log line about a failed request can name which half of a pair answered it — which
 /// is the first thing an operator asks when a cut-over looks wrong.
-#[derive(Clone, Debug)]
+///
+/// For an origin pool, `pool` holds this request's reservation on the selected member: its
+/// in-flight count, its half-open trial token, and the health accounting `record_success` /
+/// `record_failure` report into. It is `None` for a single origin and for a pair.
+#[derive(Debug)]
 pub struct UpstreamTarget {
-    /// Which side this client points at.
+    /// Which side this client points at. `Blue` for a single-origin backend and for a pool member,
+    /// which has no pair to be a half of.
     pub side: PairSide,
     /// The pooled client. Held across the request so a flip cannot move it mid-exchange.
     pub client: Arc<volucer_upstream::UpstreamClient<UpstreamBody>>,
+    pool: Option<PoolRequest>,
+}
+
+impl UpstreamTarget {
+    /// How this target is named in a log line: the side for a pair or single origin, or the pool
+    /// member's index and origin address for a pool.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.pool {
+            Some(request) => format!("origin #{} ({})", request.index() + 1, request.origin()),
+            None => self.side.to_string(),
+        }
+    }
+
+    /// This request's pool reservation, when the backend is an origin pool.
+    pub(crate) fn pool(&self) -> Option<&PoolRequest> {
+        self.pool.as_ref()
+    }
 }
 
 /// The answer to "where does a request go right now".
+///
+/// A single origin and a blue/green pair publish one side and one client; an origin pool publishes
+/// the pool itself, and [`UpstreamSlots::select`] picks a member per request.
 #[derive(Clone)]
-pub struct DialTarget {
-    /// Which side this is. `Blue` for a single-origin backend, which has no pair to be a half of.
-    pub side: PairSide,
-    /// The pooled client. Behind an `Arc` so `Swappable` can hand out a shared snapshot and a request
-    /// can hold it across an `.await` — `UpstreamClient` is `Send` but not `Sync` without its body, so
-    /// a `&` borrow would not survive the boundary the dispatch crosses.
-    pub client: Arc<volucer_upstream::UpstreamClient<UpstreamBody>>,
+pub(crate) enum DialTarget {
+    Side {
+        side: PairSide,
+        client: Arc<volucer_upstream::UpstreamClient<UpstreamBody>>,
+    },
+    Pool(Arc<OriginPool>),
 }
 
 impl std::fmt::Debug for DialTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Not the client: `hyper-util`'s `Debug` prints a builder nobody reads, and the one fact a
         // log line wants is which side is answering.
-        f.debug_struct("DialTarget")
-            .field("side", &self.side)
-            .finish_non_exhaustive()
+        match self {
+            DialTarget::Side { side, .. } => f
+                .debug_struct("DialTarget")
+                .field("side", side)
+                .finish_non_exhaustive(),
+            DialTarget::Pool(pool) => f
+                .debug_struct("DialTarget")
+                .field("pool_members", &pool.member_count())
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -857,6 +890,9 @@ impl UpstreamSlots {
     /// with a typo is a startup failure rather than a 502 on the first request — the rule every other
     /// kind follows for its own transport.
     pub fn start(name: &str, config: &UpstreamConfig) -> Result<Self> {
+        if config.is_pool() {
+            return Self::start_pool(name, config);
+        }
         let sides = config.sides();
         if sides.is_empty() {
             return Err(ServerError::Misconfigured {
@@ -937,7 +973,7 @@ impl UpstreamSlots {
         let client = clients[active_index]
             .take()
             .expect("every side's client was built above");
-        let target = Swappable::new(DialTarget {
+        let target = Swappable::new(DialTarget::Side {
             side: active,
             client,
         });
@@ -953,14 +989,89 @@ impl UpstreamSlots {
         })
     }
 
-    /// The target to dial right now. One `Arc` bump on the request path.
-    pub fn target(&self) -> Arc<DialTarget> {
-        self.target.load()
+    /// Build an origin pool: one client per origin, one shared health table, no supervisors.
+    ///
+    /// Every client is constructed here for the same reason a side's is in [`Self::start`]: a CA
+    /// that cannot be read or an origin that cannot parse is a startup failure rather than a 502
+    /// on the first request.
+    fn start_pool(name: &str, config: &UpstreamConfig) -> Result<Self> {
+        let health = config.health_policy();
+        let strategy = config.strategy();
+        let idle_timeout =
+            (!config.idle_timeout.is_zero()).then(|| config.idle_timeout.as_duration());
+        let origins = config.pool_origins();
+        let mut clients = Vec::with_capacity(origins.len());
+        for (index, written) in origins.iter().enumerate() {
+            let label = format!("origins[{index}]");
+            let spec = OriginSpec::parse_with(written, config.tls.clone(), config.protocol)
+                .map_err(|reason| ServerError::Misconfigured {
+                    backend: name.to_string(),
+                    reason: format!("{label}: {reason}"),
+                })?
+                .with_preserve_host(config.preserve_host);
+            let client = volucer_upstream::UpstreamClient::new(
+                volucer_upstream::Origin::from_spec(&spec).map_err(|source| {
+                    ServerError::Misconfigured {
+                        backend: name.to_string(),
+                        reason: format!("{label}: {source}"),
+                    }
+                })?,
+                idle_timeout,
+            )
+            .map_err(|source| ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: format!("{label}: {source}"),
+            })?;
+            clients.push(Arc::new(client));
+        }
+        let pool = OriginPool::new(origins.to_vec(), clients, strategy, health);
+        Ok(UpstreamSlots {
+            name: name.to_string(),
+            config: config.clone(),
+            sides: Vec::new(),
+            origins: Vec::new(),
+            target: Swappable::new(DialTarget::Pool(Arc::new(pool))),
+            supervisors: Vec::new(),
+            switching: std::sync::Mutex::new(()),
+        })
+    }
+
+    /// Select the target for one request, with its pool reservation when this is a pool.
+    ///
+    /// `None` for a pool whose every member is ejected and no half-open trial is currently allowed;
+    /// the dispatcher turns that into a 502 rather than reaching a dead origin.
+    pub fn select(&self) -> Option<UpstreamTarget> {
+        let target = self.target.load();
+        match target.as_ref() {
+            DialTarget::Side { side, client } => Some(UpstreamTarget {
+                side: *side,
+                client: Arc::clone(client),
+                pool: None,
+            }),
+            DialTarget::Pool(pool) => {
+                let (request, client) = pool.reserve(Instant::now())?;
+                Some(UpstreamTarget {
+                    side: PairSide::Blue,
+                    client,
+                    pool: Some(request),
+                })
+            }
+        }
     }
 
     /// Which side would receive the next request.
+    ///
+    /// A pool has no active/inactive sides; `Blue` is the only honest `PairSide` answer for one.
     pub fn active(&self) -> PairSide {
-        self.target.load().side
+        match self.target.load().as_ref() {
+            DialTarget::Side { side, .. } => *side,
+            DialTarget::Pool(_) => PairSide::Blue,
+        }
+    }
+
+    /// Whether this backend declares an origin pool.
+    pub fn is_pool(&self) -> bool {
+        matches!(self.target.load().as_ref(), DialTarget::Pool(_))
     }
 
     /// Every configured side, in declaration order.
@@ -1030,6 +1141,13 @@ impl UpstreamSlots {
     /// reload does **not** move the dial target: the address is unchanged, which is the whole point of
     /// asking the origin to hand over rather than replacing it.
     pub fn reload_active(&self) -> std::result::Result<bool, String> {
+        if self.is_pool() {
+            return Err(
+                "this backend declares an origin pool, which has no single process to reload; \
+                 redeploy the origins yourself"
+                    .to_string(),
+            );
+        }
         let side = self.active();
         let index = self
             .index_of(side)
@@ -1102,11 +1220,15 @@ impl UpstreamSlots {
     /// The cut-over both [`Self::switch`] and [`Self::roll`] are.
     fn cut_over(&self, redeploy: bool) -> std::result::Result<PairSide, String> {
         if !self.is_pair() {
-            return Err(
+            return Err(if self.is_pool() {
+                "this backend declares an origin pool, so there is no other side to switch to; \
+                 a pool balances across its origins and has no blue/green sides"
+                    .to_string()
+            } else {
                 "this backend declares a single origin, so there is no other side to switch to; \
                  declare [backends.<n>.blue] and [backends.<n>.green] to cut over between two"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         // **Held for the whole sequence**, including the boot and its readiness gate. See the note on
         // `switch`: the flip is atomic, but the decision that leads to it is not.
@@ -1171,18 +1293,20 @@ impl UpstreamSlots {
                 })?,
             )
         };
-        let retired = self.target.replace(DialTarget { side: next, client });
+        let retired = self.target.replace(DialTarget::Side { side: next, client });
 
         // 3. Stop the side just retired, if it was ours, but **only while it is still the retired
         //    side**: under the lock it always is, and this is the guard that keeps that true if the
         //    sequence ever grows a step that releases the lock.
-        if retired.side != self.active() {
-            if let Some(index) = self.index_of(retired.side) {
-                if let Some(supervisor) = self.supervisors[index].as_ref() {
-                    supervisor
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .shutdown();
+        if let DialTarget::Side { side, .. } = retired.as_ref() {
+            if *side != self.active() {
+                if let Some(index) = self.index_of(*side) {
+                    if let Some(supervisor) = self.supervisors[index].as_ref() {
+                        supervisor
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .shutdown();
+                    }
                 }
             }
         }
@@ -1197,6 +1321,13 @@ impl UpstreamSlots {
     /// cut-over this *does* lose in-flight requests — there is no second address to serve them from —
     /// so `respawn_idle_selected` warns before calling it.
     pub fn restart_active(&self) -> std::result::Result<(), String> {
+        if self.is_pool() {
+            return Err(
+                "this backend declares an origin pool, which has no single process to restart; \
+                 restart the origins yourself"
+                    .to_string(),
+            );
+        }
         let side = self.active();
         let index = self
             .index_of(side)
