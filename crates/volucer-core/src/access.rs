@@ -38,6 +38,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::clientip::Cidr;
 
+/// Headers that let a CDN cache a response its `Cache-Control` says it may not. Removed from the
+/// answer to a restricted path.
+pub const SHARED_CACHE_HEADERS: &[&str] = &[
+    "cdn-cache-control",
+    "cloudflare-cdn-cache-control",
+    "surrogate-control",
+];
+
+/// The `Cache-Control` for the answer to a path not everybody may reach: what the producer said,
+/// without its permission for a shared cache to keep it.
+///
+/// `private` is stated even when the producer said nothing: a cache may store an unlabelled answer
+/// by heuristic, and one admitted by address carries no `Authorization` to stop it.
+pub fn private_cache_control<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    let mut kept = vec!["private".to_string()];
+    for value in values {
+        let mut quoted = false;
+        for directive in value.split(|c| {
+            quoted ^= c == '"';
+            c == ',' && !quoted
+        }) {
+            let directive = directive.trim();
+            let name = directive.split('=').next().unwrap_or_default().trim();
+            let shared = ["public", "private", "s-maxage", "proxy-revalidate"]
+                .iter()
+                .any(|dropped| name.eq_ignore_ascii_case(dropped));
+            if !directive.is_empty() && !shared {
+                kept.push(directive.to_string());
+            }
+        }
+    }
+    kept.join(", ")
+}
+
 /// What a rule does with a matching address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -241,6 +275,19 @@ impl std::fmt::Display for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restricted_answer_is_taken_back_from_shared_caches() {
+        let private = |value: &str| private_cache_control(std::iter::once(value));
+        assert_eq!(private("public, max-age=3600"), "private, max-age=3600");
+        assert_eq!(private("S-MaxAge=60,max-age=5"), "private, max-age=5");
+        assert_eq!(private("no-store"), "private, no-store");
+        assert_eq!(
+            private(r#"private="set-cookie, vary", no-cache"#),
+            "private, no-cache"
+        );
+        assert_eq!(private_cache_control(std::iter::empty()), "private");
+    }
 
     fn policy(rules: &[(Action, &str)], default: Action) -> AccessPolicy {
         AccessPolicy::new(rules.iter().copied(), default).expect("the ranges parse")

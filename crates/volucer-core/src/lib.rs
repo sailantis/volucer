@@ -1,6 +1,7 @@
 //! Shared building blocks for volucer: configuration, backend model and PHP discovery.
 
 pub mod access;
+pub mod basic_auth;
 pub mod cache;
 pub mod clientip;
 pub mod config;
@@ -21,6 +22,7 @@ pub mod sendfile;
 pub mod sites;
 pub mod strip;
 pub use access::{AccessPolicy, AccessRule, Action, Refusal};
+pub use basic_auth::{AuthStep, BasicAuth, HashAlgorithm};
 pub use cache::{
     BypassReason, CacheDecision, CachePoolPlan, CachePools, CacheRequest, EffectiveCachePolicy,
     ResolvedSiteCache, SiteCache,

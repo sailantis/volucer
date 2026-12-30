@@ -49,6 +49,7 @@ pub(crate) async fn dispatch(
     uri: &str,
     headers: &[(String, String)],
     protocol: Option<&str>,
+    remote_user: Option<&str>,
     payload: Option<Bytes>,
 ) -> std::result::Result<Option<volucer_websocket::Frame>, String> {
     // `build_request` stamps the event onto the request itself, which is what the pool's translation
@@ -56,9 +57,16 @@ pub(crate) async fn dispatch(
     // `WEBSOCKET_EVENT` variable is for an application that reads the environment; the field is what
     // makes this request *be* an event rather than an HTTP request describing one. Getting only the
     // variable right is the bug a test found: every event arrived as an ordinary `GET`.
-    let request = build_request(
+    let mut request = build_request(
         site, connection, kind, binary, uri, headers, protocol, payload,
     );
+    // Who the handshake authenticated, on every event: the handler has no other way to learn it
+    // short of decoding the password again.
+    if let Some(user) = remote_user {
+        request
+            .params
+            .push((b"REMOTE_USER".to_vec(), user.as_bytes().to_vec()));
+    }
     let response = pool.request(&request).map_err(|error| error.to_string())?;
     // **The reply's body is the frame, not the worker's whole `STDOUT`.** A worker answers a request
     // the way FastCGI has always answered one — a `Status:` line, a header block, a blank line, then
@@ -233,6 +241,7 @@ pub(crate) fn request_header(
             ("X-Volucer-Connection".to_string(), connection.to_string()),
         ],
         remote_addr: String::new(),
+        remote_user: None,
         body_len: None,
         script_filename: uri.to_string(),
         https: false,

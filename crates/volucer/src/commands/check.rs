@@ -1195,6 +1195,8 @@ pub(crate) fn check(
         );
     }
 
+    print_basic_auth(&config, &sites);
+
     println!("  sites:");
     if config.sites.is_empty() {
         println!("    (none: [server] describes the only site)");
@@ -2350,5 +2352,55 @@ fn print_advertised_capacity(external: &volucer_core::config::ExternalConfig) {
         );
     } else {
         println!("      advertised:        {}", reported.join(", "));
+    }
+}
+
+/// Which sites ask for a password, and who may give one.
+///
+/// The paths are printed as written and the users as resolved, `users_file` included. A hash is never
+/// printed.
+fn print_basic_auth(config: &volucer_core::config::Config, sites: &volucer_core::Sites) {
+    use volucer_core::config::BasicAuthSetting;
+
+    let server = config.server.basic_auth.as_ref();
+    let default = std::iter::once((sites.default_site(), server));
+    let named = sites.named().iter().map(|(name, site)| {
+        let own = config
+            .sites
+            .get(name)
+            .and_then(|site| site.basic_auth.as_ref());
+        (site, own.or(server))
+    });
+
+    let protected: Vec<_> = default
+        .chain(named)
+        .filter_map(|(site, table)| match (&site.basic_auth, table) {
+            (Some(auth), Some(BasicAuthSetting::Table(table))) => Some((&site.name, auth, table)),
+            _ => None,
+        })
+        .collect();
+    if protected.is_empty() {
+        println!("  basic auth: none (no password is asked for anywhere)");
+        return;
+    }
+
+    println!("  basic auth:");
+    for (name, auth, table) in protected {
+        println!("    {name}: realm {:?}", auth.realm());
+        println!(
+            "      users:  {}",
+            auth.user_names().collect::<Vec<_>>().join(", ")
+        );
+        println!(
+            "      paths:  {}",
+            if table.paths.is_empty() {
+                "every path".to_string()
+            } else {
+                table.paths.join(", ")
+            }
+        );
+        if !table.except.is_empty() {
+            println!("      except: {}", table.except.join(", "));
+        }
     }
 }

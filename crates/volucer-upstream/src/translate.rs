@@ -734,8 +734,7 @@ impl hyper::body::Body for GrpcReplyBody {
 /// the mapping, and it is the second of the two things a proxy needs to build for a gRPC call once
 /// the transport works.
 ///
-/// The numbers are the specification's, not invented here: `0` `OK`, `12` `UNIMPLEMENTED`,
-/// `13` `INTERNAL`, `14` `UNAVAILABLE`. Only four, because **these are the four a proxy can
+/// The numbers are the specification's, not invented here. Only the ones **this server can
 /// actually determine** — every other code describes something that happened inside the
 /// application, and a proxy that invented one would be lying about it. An application that wants
 /// to say `NOT_FOUND` says it in its own trailers.
@@ -769,6 +768,11 @@ pub enum GrpcStatus {
     /// makes `PERMISSION_DENIED` explicitly non-retryable, so a client that retries a
     /// `RESOURCE_EXHAUSTED` will not retry this.
     PermissionDenied,
+    /// The caller did not say who it is, or said it wrongly: gRPC's `UNAUTHENTICATED`.
+    ///
+    /// The gRPC spelling of the HTTP `401`, and not `PERMISSION_DENIED`: this one is answered by
+    /// sending credentials.
+    Unauthenticated,
 }
 
 impl GrpcStatus {
@@ -780,6 +784,7 @@ impl GrpcStatus {
             GrpcStatus::Unavailable => 14,
             GrpcStatus::ResourceExhausted => 8,
             GrpcStatus::PermissionDenied => 7,
+            GrpcStatus::Unauthenticated => 16,
         }
     }
 
@@ -791,6 +796,7 @@ impl GrpcStatus {
             GrpcStatus::Unavailable => "UNAVAILABLE",
             GrpcStatus::ResourceExhausted => "RESOURCE_EXHAUSTED",
             GrpcStatus::PermissionDenied => "PERMISSION_DENIED",
+            GrpcStatus::Unauthenticated => "UNAUTHENTICATED",
         }
     }
 
@@ -812,6 +818,7 @@ impl GrpcStatus {
             // specification asks for with a retryable code.
             GrpcStatus::ResourceExhausted => "the caller is over its rate limit",
             GrpcStatus::PermissionDenied => "this caller is not permitted",
+            GrpcStatus::Unauthenticated => "this call needs valid credentials",
         }
     }
 }

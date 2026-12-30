@@ -760,6 +760,83 @@ fn set_param(request: &mut volucer_fcgi::Request, key: &[u8], value: &[u8]) {
     }
 }
 
+/// What `[basic_auth]` made of one FastCGI request.
+enum Gate {
+    /// The path asks for no password.
+    Open,
+    /// The password is right. Carries the user name.
+    Admitted(String),
+    /// Answer `401` with this `WWW-Authenticate`.
+    Challenge(String),
+    /// This client has spent its attempts: retry after so many seconds.
+    Limited(u64),
+}
+
+/// Ask the site's `[basic_auth]` table about a request.
+///
+/// The same table the HTTP front-end asks, at the same point in the request: a deployment behind
+/// `nginx` runs this listener instead, so a check made only there would be no check.
+///
+/// Blocks while a password is hashed, on the connection's own thread.
+fn basic_auth_gate(
+    site: &volucer_core::ResolvedSite,
+    request: &volucer_fcgi::Request,
+    resolved_peer: Option<std::net::IpAddr>,
+) -> Gate {
+    let Some(auth) = &site.basic_auth else {
+        return Gate::Open;
+    };
+    let value = |name: &[u8]| {
+        request
+            .params
+            .iter()
+            .find(|(key, _)| key.as_slice() == name)
+            .map(|(_, value)| value.as_slice())
+    };
+    // Lossy rather than skipped: a byte that is not UTF-8 must not make a path look like no path.
+    let text = |name: &[u8]| String::from_utf8_lossy(value(name).unwrap_or_default());
+    let target = text(b"REQUEST_URI");
+    // What the backend will be told it is serving, which a rewrite in `nginx` may have made differ
+    // from what the client asked for.
+    let script = format!("{}{}", text(b"SCRIPT_NAME"), text(b"PATH_INFO"));
+    let document = text(b"DOCUMENT_URI");
+    if !auth.covers_any(&target, &[&script, &document], &site.script_extensions) {
+        return Gate::Open;
+    }
+
+    let limited = |retry_after: std::time::Duration| Gate::Limited(retry_after.as_secs().max(1));
+    let user = match auth.begin(value(b"HTTP_AUTHORIZATION"), resolved_peer, Instant::now()) {
+        volucer_core::AuthStep::Allowed(user) => Some(user),
+        volucer_core::AuthStep::Challenge => None,
+        volucer_core::AuthStep::Limited(retry_after) => return limited(retry_after),
+        volucer_core::AuthStep::Verify(attempt) => attempt.verify(),
+    };
+    match user {
+        Some(user) => Gate::Admitted(user),
+        None => Gate::Challenge(auth.challenge()),
+    }
+}
+
+/// The answer to a restricted path, with a shared cache's permission to keep it taken back.
+fn keep_private(stdout: &[u8]) -> Vec<u8> {
+    volucer_fcgi::edit_response_headers(stdout, |headers| {
+        let is_cache_control = |name: &[u8]| name.eq_ignore_ascii_case(b"cache-control");
+        let stated: Vec<String> = headers
+            .iter()
+            .filter(|(name, _)| is_cache_control(name))
+            .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+            .collect();
+        headers.retain(|(name, _)| {
+            !is_cache_control(name)
+                && !volucer_core::access::SHARED_CACHE_HEADERS
+                    .iter()
+                    .any(|shared| name.eq_ignore_ascii_case(shared.as_bytes()))
+        });
+        let value = volucer_core::access::private_cache_control(stated.iter().map(String::as_str));
+        headers.push((b"Cache-Control".to_vec(), value.into_bytes()));
+    })
+}
+
 /// Remove the request headers a client may not assert, keeping everything else.
 ///
 /// A thin wrapper over [`volucer_core::strip::remove_from_params`] that adds the debug line. The rule
@@ -965,6 +1042,7 @@ fn record_fastcgi(
             target: param(params, b"REQUEST_URI").unwrap_or("-"),
             protocol: param(params, b"SERVER_PROTOCOL").unwrap_or("-"),
             peer,
+            remote_user: param(params, b"REMOTE_USER").filter(|user| !user.is_empty()),
             host: param(params, b"HTTP_HOST").or_else(|| param(params, b"SERVER_NAME")),
             user_agent: param(params, b"HTTP_USER_AGENT"),
             referer: param(params, b"HTTP_REFERER"),
@@ -1416,6 +1494,59 @@ fn serve_connection(
             }
         }
 
+        // **Who may ask**, after the limits so that a refused client costs no password hash, and
+        // before the redirect and the dispatch, which are both answers.
+        let (restricted, remote_user) = match basic_auth_gate(site.site, &request, resolved_peer) {
+            Gate::Open => (false, None),
+            Gate::Admitted(user) => (true, Some(user)),
+            Gate::Challenge(challenge) => {
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                if observe.is_active() {
+                    record_fastcgi(
+                        &observe,
+                        &context,
+                        &request,
+                        resolved_peer,
+                        401,
+                        0,
+                        started.elapsed(),
+                    );
+                }
+                let page = error_page_for(pages, 401);
+                fastcgi::write_unauthorized(
+                    stream.get_mut(),
+                    request_id,
+                    &challenge,
+                    as_page(page.as_ref()),
+                )?;
+                if !keep_conn {
+                    return Ok(());
+                }
+                continue;
+            }
+            Gate::Limited(retry_after) => {
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                let reason = format!("too many password attempts; retry in {retry_after}s");
+                tracing::debug!(%reason, "refusing a request");
+                if observe.is_active() {
+                    record_fastcgi(
+                        &observe,
+                        &context,
+                        &request,
+                        resolved_peer,
+                        429,
+                        0,
+                        started.elapsed(),
+                    );
+                }
+                fastcgi::write_rate_limited(stream.get_mut(), request_id, &reason, retry_after)?;
+                if !keep_conn {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
         // **The context this front-end minted is what a backend must be told about**, when
         // propagation is on. Behind nginx the params carry whatever *nginx* put in
         // `HTTP_TRACEPARENT`, and relaying it verbatim would make this hop's span a sibling of the
@@ -1423,6 +1554,11 @@ fn serve_connection(
         // hop further down. `begin` above has already decided whether the caller's header was read
         // at all, so this cannot disagree with it.
         let mut request = request;
+        // Over whatever `nginx` sent: this server checked the password, so this is who it is.
+        if let Some(user) = &remote_user {
+            set_param(&mut request, b"AUTH_TYPE", b"Basic");
+            set_param(&mut request, b"REMOTE_USER", user.as_bytes());
+        }
         if let Some(traceparent) = observe.outbound_traceparent(&context) {
             match request
                 .params
@@ -1514,6 +1650,7 @@ fn serve_connection(
                 redirect.status,
                 &target,
                 keep_conn,
+                restricted,
             )?;
             requests_string = stats.requests.load(Ordering::Relaxed).to_string();
             if !keep_conn {
@@ -1586,7 +1723,10 @@ fn serve_connection(
             volucer_fcgi::Relay::for_threshold(limits.max_stream_bytes),
         );
         match response {
-            Ok(crate::pool::Delivery::Buffered(response)) => {
+            Ok(crate::pool::Delivery::Buffered(mut response)) => {
+                if restricted {
+                    response.stdout = keep_private(&response.stdout);
+                }
                 stats.requests.fetch_add(1, Ordering::Relaxed);
                 requests_string = stats.requests.load(Ordering::Relaxed).to_string();
                 if !response.stderr.is_empty() {
@@ -1636,6 +1776,9 @@ fn serve_connection(
                 // relayed, so the access record can name the status the client will read without
                 // waiting for a 1 GB response to finish. The byte count is the one the access log
                 // already reports as `0` for a body of unknown size.
+                if restricted {
+                    relayed.head = keep_private(&relayed.head);
+                }
                 let (status, _) = relayed.parse();
                 let (relayed_status, relayed_len) =
                     fastcgi::write_relayed(stream.get_mut(), request_id, &mut relayed)?;

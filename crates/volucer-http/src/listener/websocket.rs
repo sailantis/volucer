@@ -76,6 +76,8 @@ pub struct WebSocketRoute {
     pub headers: Vec<(String, String)>,
     /// The subprotocol that was negotiated, if any.
     pub protocol: Option<String>,
+    /// The user `[basic_auth]` admitted at the handshake, reported with every event.
+    pub remote_user: Option<String>,
     /// This connection's registry id, so an `Open` event can name the connection an application will
     /// later address with `websocket.send`.
     pub connection: volucer_websocket::ConnectionId,
@@ -577,6 +579,7 @@ async fn dispatch_websocket_event(
             &route.uri,
             &route.headers,
             route.protocol.as_deref(),
+            route.remote_user.as_deref(),
             payload,
         )
         .await
@@ -777,6 +780,10 @@ pub(super) async fn websocket_upgrade(
             })
             .collect(),
         protocol,
+        remote_user: parts
+            .extensions
+            .get::<RemoteUser>()
+            .map(|user| user.0.clone()),
         connection,
     });
 

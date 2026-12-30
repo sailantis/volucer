@@ -41,6 +41,7 @@ pub struct BorrowedRequest<'a> {
     uri: Cow<'a, str>,
     protocol: Cow<'a, str>,
     remote_addr: Cow<'a, str>,
+    remote_user: Option<Cow<'a, str>>,
     script_filename: Cow<'a, str>,
     https: bool,
     headers: RequestHeaderParams<'a>,
@@ -74,6 +75,7 @@ impl<'a> BorrowedRequest<'a> {
             protocol: &self.protocol,
             headers: BorrowedHeaders::new(self.headers.clone()),
             remote_addr: &self.remote_addr,
+            remote_user: self.remote_user.as_deref(),
             body_len,
             script_filename: &self.script_filename,
             https: self.https,
@@ -120,6 +122,8 @@ pub fn borrowed_request(request: &Request) -> BorrowedRequest<'_> {
         uri: param_cow(params, "REQUEST_URI").unwrap_or(Cow::Borrowed("/")),
         protocol: param_cow(params, "SERVER_PROTOCOL").unwrap_or(Cow::Borrowed("HTTP/1.1")),
         remote_addr: param_cow(params, "REMOTE_ADDR").unwrap_or(Cow::Borrowed("")),
+        // `nginx` sends this empty for a request nobody authenticated, which is not a user.
+        remote_user: param_cow(params, "REMOTE_USER").filter(|user| !user.is_empty()),
         script_filename: param_cow(params, "SCRIPT_FILENAME").unwrap_or(Cow::Borrowed("")),
         https: match params.iter().find(|(key, _)| key.as_slice() == b"HTTPS") {
             // Present means the request arrived over TLS; CGI uses "on" and "off", and
@@ -312,6 +316,7 @@ pub fn request_header(request: &Request) -> RequestHeader {
         protocol: text_param(params, "SERVER_PROTOCOL").unwrap_or_else(|| "HTTP/1.1".to_string()),
         headers: headers_from_params(params),
         remote_addr: text_param(params, "REMOTE_ADDR").unwrap_or_default(),
+        remote_user: text_param(params, "REMOTE_USER").filter(|user| !user.is_empty()),
         // Overwritten by `WorkerChannel::request` from the body it frames, so the
         // declared length and the bytes sent cannot disagree.
         body_len: None,

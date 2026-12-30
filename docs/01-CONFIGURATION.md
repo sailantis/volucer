@@ -394,6 +394,7 @@ Some features are enabled by declaring their table, even when it is empty:
 | `[server.access_log]` | Access logging |
 | `[server.rate_limit]` | Rate limiting |
 | `[server.access]` | IP allow/deny lists |
+| `[server.basic_auth]` | A password prompt (it must name users) |
 | `[server.sendfile]` | `X-Sendfile` / `X-Accel-Redirect` |
 | `[status]` | The status listener, and therefore `/health` and `/ready` |
 | `[status.metrics]` | The Prometheus exposition (`/health` and `/ready` stay as they were) |
@@ -443,6 +444,7 @@ cache](#servercache).
 | `proxy` | table | absent | Which peers may assert a client address. |
 | `rate_limit` | table | absent | The rate limiter. Presence enables it. |
 | `access` | table | absent | IP allow/deny rules. Presence enables them. See [`[server.access]`](#serveraccess). |
+| `basic_auth` | table or `false` | absent | A password in front of the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#basic-authentication). |
 | `sendfile` | table | absent | Directories a backend may serve a file from. Presence enables `X-Sendfile`. |
 | `trace_context` | string | `"extract"` | How the client's trace context is handled when setting a backend's `traceparent`: `"ignore"`, `"extract"`, `"inject"` or `"propagate"`. See [Observability](06-OBSERVABILITY.md#trace-context). |
 

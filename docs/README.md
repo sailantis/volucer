@@ -26,6 +26,8 @@ This guide explains how to configure, run, and maintain Volucer.
   files from the document root.
 - **[TLS and ACME](05-TLS-AND-ACME.md)** — HTTPS with your own certificate, or
   automatically issued ones.
+- **[Access Control](16-ACCESS-CONTROL.md)** — A password in front of a site or some of its
+  paths.
 - **[The HTTP cache](15-HTTP-CACHE.md)** — Store cacheable responses so a hit reaches
   neither a backend nor the disk: what may be cached, for how long, and how to retire it.
 

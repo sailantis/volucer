@@ -57,6 +57,7 @@ use crate::cache_path;
 use crate::error::{HttpError, Result};
 use crate::static_files;
 
+mod auth;
 mod body;
 mod cgi;
 mod connection;
@@ -72,6 +73,7 @@ mod upstream;
 mod websocket;
 
 #[allow(unused_imports)]
+use auth::*;
 use body::*;
 #[allow(unused_imports)]
 use cgi::*;

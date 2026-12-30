@@ -42,6 +42,7 @@ impl Dispatcher {
         uri: &str,
         headers: &[(String, String)],
         protocol: Option<&str>,
+        remote_user: Option<&str>,
         payload: Option<bytes::Bytes>,
     ) -> std::result::Result<Option<volucer_websocket::Frame>, String> {
         let Some(Backend::Worker { pool, .. }) = self.backends.get(backend) else {
@@ -51,7 +52,16 @@ impl Dispatcher {
             ));
         };
         crate::worker_pool::websocket::dispatch(
-            pool, site, connection, kind, binary, uri, headers, protocol, payload,
+            pool,
+            site,
+            connection,
+            kind,
+            binary,
+            uri,
+            headers,
+            protocol,
+            remote_user,
+            payload,
         )
         .await
     }

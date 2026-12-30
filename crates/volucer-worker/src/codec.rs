@@ -288,6 +288,9 @@ where
     pub protocol: &'a str,
     pub headers: BorrowedHeaders<'a, I>,
     pub remote_addr: &'a str,
+    /// The authenticated user, or absent. See [`crate::message::RequestHeader::remote_user`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_user: Option<&'a str>,
     /// The body's declared length, or `None` when it is unknown because it is being streamed.
     ///
     /// Serialized with `skip_serializing_if`, so an unknown length is an **absent** key rather
@@ -2194,6 +2197,7 @@ mod tests {
                 ("X-Trace".to_string(), "abc".to_string()),
             ],
             remote_addr: "10.0.0.7".to_string(),
+            remote_user: Some("alice".to_string()),
             body_len: Some(0),
             script_filename: "/srv/app/public/index.php".to_string(),
             https: true,
@@ -2231,6 +2235,11 @@ mod tests {
         assert!(
             !encoded.contains("websocket"),
             "an ordinary request gained a websocket key: {encoded}"
+        );
+        // The same promise for the user a front end authenticated: nobody did, so there is no key.
+        assert!(
+            !encoded.contains("remote_user"),
+            "an unauthenticated request gained a remote_user key: {encoded}"
         );
         // And the owned encoding agrees with the borrowed one that has no length to declare, so
         // `draft` cannot drift from the type it mirrors.

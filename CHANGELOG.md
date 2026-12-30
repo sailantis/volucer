@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Basic authentication.** `[server.basic_auth]` and `[sites.<name>.basic_auth]` put a password in
+  front of a site or some of its paths, with bcrypt or argon2id hashes inline or in a `users_file`.
+  It applies on the HTTP and FastCGI front ends, sets `REMOTE_USER` and `AUTH_TYPE`, records the
+  user in the access log, and marks the answer `Cache-Control: private`. `volucer hash-password`
+  writes a hash, and `volucer check` lists who is asked for what. See
+  [Access Control](docs/16-ACCESS-CONTROL.md).
+- The worker protocol's request head has an optional `remote_user` field, present only on an
+  authenticated request.
+
 ## [0.10.0-rc.8] - 2026-12-28
 
 Eighth release candidate for 0.10.0: `embedded_prefork` gains a sidecar process (status, RPC,

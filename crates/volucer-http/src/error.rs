@@ -37,6 +37,15 @@ pub enum HttpError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// The path asks for a password and the request brought none that is right: a `401`.
+    ///
+    /// The text says nothing about which of the two it was, or whether the user exists.
+    #[error("authentication required")]
+    Unauthorized {
+        /// The `WWW-Authenticate` value, which is what makes a browser ask for one.
+        challenge: String,
+    },
+
     /// The backend could not be reached.
     #[error("bad gateway: {0}")]
     BadGateway(String),
@@ -160,6 +169,7 @@ impl HttpError {
     pub fn status(&self) -> u16 {
         match self {
             HttpError::BadRequest(_) => 400,
+            HttpError::Unauthorized { .. } => 401,
             HttpError::Forbidden(_) => 403,
             HttpError::NotFound(_) => 404,
             HttpError::BodyTooLarge { .. } => 413,
@@ -193,6 +203,7 @@ impl HttpError {
     pub fn reason(&self) -> &'static str {
         match self.status() {
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             413 => "Content Too Large",
@@ -217,6 +228,7 @@ pub type Result<T> = std::result::Result<T, HttpError>;
 pub fn reason_phrase(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Content Too Large",

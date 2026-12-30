@@ -391,7 +391,13 @@ fn build_cgi(
         https: false,
     };
 
-    let params = cgi::build_params_for(&info, routing, &route).map_err(map_cgi_error)?;
+    let mut params = cgi::build_params_for(&info, routing, &route).map_err(map_cgi_error)?;
+    // Only when this server checked the password. A client cannot write either name: its headers
+    // arrive as `HTTP_*`.
+    if let Some(RemoteUser(user)) = parts.extensions.get::<RemoteUser>() {
+        params.push((b"AUTH_TYPE".to_vec(), b"Basic".to_vec()));
+        params.push((b"REMOTE_USER".to_vec(), user.as_bytes().to_vec()));
+    }
 
     Ok(volucer_fcgi::Request {
         params,

@@ -68,6 +68,9 @@ fn plain_error_page(status: u16, err: Option<&HttpError>) -> Response<ResponseBo
     if let Some(HttpError::RateLimited { retry_after, .. }) = err {
         builder = builder.header(hyper::header::RETRY_AFTER, retry_after.as_secs().max(1));
     }
+    if let Some(HttpError::Unauthorized { challenge }) = err {
+        builder = builder.header(hyper::header::WWW_AUTHENTICATE, challenge);
+    }
     builder
         .body(body_of(Bytes::from(body)))
         .expect("a plain-text error page is a valid response")

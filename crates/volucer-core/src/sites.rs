@@ -191,6 +191,11 @@ pub struct ResolvedSite {
     /// `None` is "send no header" — either nobody asked for one, or this site turned off a policy
     /// it would otherwise inherit. Sent only over TLS; see [`HstsPolicy`].
     pub hsts: Option<crate::config::HstsPolicy>,
+    /// The password this site asks for, with inheritance applied. `None` asks for none.
+    ///
+    /// Shared between the sites that inherit `[server]`'s table, so they share what it has verified
+    /// and one client's attempts.
+    pub basic_auth: Option<std::sync::Arc<crate::basic_auth::BasicAuth>>,
     /// This site's own rate limit, if it stated one.
     ///
     /// Carried as the *configuration table* rather than a built policy, because the policies are
@@ -299,6 +304,12 @@ impl Sites {
         // is either unreachable or the whole application, and taking it away would be wrong.
         let can_shadow_a_backend = config.server.http.is_some() && !config.backends.is_empty();
 
+        let default_auth = crate::config::site_basic_auth(
+            config.server.basic_auth.as_ref(),
+            None,
+            "server.basic_auth",
+        );
+
         let mut default = ResolvedSite {
             name: "<default>".to_string(),
             document_root: document_root.to_path_buf(),
@@ -334,6 +345,7 @@ impl Sites {
             // here: it is consulted before the site is resolved, and a second copy of it would be a
             // second bucket for every client.
             rate_limit: None,
+            basic_auth: default_auth.clone(),
             // The default site is `[server]`, which has no WebSocket table: an endpoint belongs to a
             // named site with its own document root and backend.
             websockets: None,
@@ -363,6 +375,7 @@ impl Sites {
                 config.implied_backend(config.server.default_backend.as_deref()),
                 config.server.redirect_to_https,
                 default.hsts.as_ref(),
+                default_auth.as_ref(),
             );
             // **A site's root is absolutised here, exactly as the default site's is.** A site states
             // its own root, and the command line that absolutised the default site's root does not
@@ -706,6 +719,7 @@ fn resolve_site(
     default_backend: Option<&str>,
     default_redirect_to_https: bool,
     default_hsts: Option<&crate::config::HstsPolicy>,
+    default_auth: Option<&std::sync::Arc<crate::basic_auth::BasicAuth>>,
 ) -> ResolvedSite {
     let front_controller = match &site.front_controller {
         Some(controller) => controller.as_path().map(str::to_string),
@@ -809,6 +823,11 @@ fn resolve_site(
         // make the site's own bucket a copy of the process-wide one, and a site that states nothing
         // would pay a second identical gate for no protection at all.
         rate_limit: site.rate_limit.clone(),
+        basic_auth: crate::config::site_basic_auth(
+            site.basic_auth.as_ref(),
+            default_auth,
+            &format!("sites.{name}.basic_auth"),
+        ),
         // Not inherited, like the rate limit above and for a related reason: an endpoint names a
         // *path and a backend*, so a site that stated none cannot borrow another's and still mean
         // the same thing ? its document root and its backend are its own.

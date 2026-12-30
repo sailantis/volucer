@@ -289,6 +289,41 @@ pub fn parse_response<'a>(stdout: &'a [u8]) -> (u16, ParsedHeaders<'a>, &'a [u8]
     (status, headers, body)
 }
 
+/// Rewrite the header block of a CGI response, leaving the body as it was.
+///
+/// For a front end that relays the response as bytes and has to add to it or take from it. `edit`
+/// sees each header as `(name, value)` in the order the backend wrote them, `Status` among them:
+/// remove and append, but leave the first entry first, because that is where the status is read from.
+pub fn edit_response_headers(
+    stdout: &[u8],
+    edit: impl FnOnce(&mut Vec<(Vec<u8>, Vec<u8>)>),
+) -> Vec<u8> {
+    let (head, body) = match find_header_end(stdout) {
+        Some((ends_at, separator)) => (
+            &stdout[..ends_at],
+            stdout.get(ends_at + separator..).unwrap_or(&[]),
+        ),
+        None => (stdout, &[][..]),
+    };
+    let mut headers: Vec<(Vec<u8>, Vec<u8>)> = head
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| header_parts(line.strip_suffix(b"\r").unwrap_or(line)))
+        .map(|(name, value)| (name.to_vec(), value.to_vec()))
+        .collect();
+    edit(&mut headers);
+
+    let mut out = Vec::with_capacity(stdout.len() + 64);
+    for (name, value) in headers {
+        out.extend_from_slice(&name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(&value);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
 /// Keep one header line, if it is a usable header.
 fn push_header<'a>(headers: &mut ParsedHeaders<'a>, line: &'a [u8]) {
     if let Some((name, value)) = header_parts(line) {

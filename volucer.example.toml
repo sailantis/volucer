@@ -1009,6 +1009,25 @@ fastcgi = "127.0.0.1:9080"
 # an HTTP 200, not a 403 -- a gRPC client reads its outcome from the trailer
 # section, so an HTTP error status reaches it as "unexpected HTTP status".
 # ---------------------------------------------------------------------------
+# A password in front of the site, or some of its paths (HTTP Basic). Use it over
+# HTTPS: the password travels with every request.
+#
+# ```toml
+# [server.basic_auth]
+# realm      = "Staging"                    # shown in the browser's prompt
+# users      = { alice = "$2y$12$..." }     # `volucer hash-password` writes one
+# users_file = "secrets/htpasswd"           # `name:hash` lines, relative to this file
+# paths      = ["/admin"]                   # omit to protect the whole site
+# except     = ["/admin/health"]
+# max_attempts = { rate = 10, interval = "1m" }   # per client; the default
+# ```
+#
+# bcrypt and argon2id hashes only (`htpasswd -B` writes bcrypt). `paths` matches
+# every spelling of a path (case, percent-encoding, `..`, trailing dots), `except`
+# only the exact one. A site inherits this table, replaces it as a whole with
+# `[sites.<name>.basic_auth]`, or turns it off with `basic_auth = false`. The
+# application sees REMOTE_USER and AUTH_TYPE. See docs/16-ACCESS-CONTROL.md.
+# ---------------------------------------------------------------------------
 # Let a backend answer with a PATH instead of a body: `X-Sendfile` and `X-Accel-Redirect`.
 #
 # A worker, spawn_cgi and external backend buffer their whole response, so a 1 GB

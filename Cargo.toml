@@ -183,6 +183,13 @@ httpdate = "1"
 # the one that is there adds no crate to the graph at all — and taking 0.4 rather than 0.2 is
 # what keeps that true.
 getrandom = { version = "0.4", default-features = false }
+# `[server.basic_auth]`: the two password hash formats accepted, the digest the verified-credential
+# cache is keyed by, the header's own encoding, and `hash-password`'s hidden prompt.
+bcrypt = "0.19"
+argon2 = "0.6"
+sha2 = "0.11"
+base64 = "0.22"
+rpassword = "7"
 rustls = "0.23"
 # The public roots an `https:` upstream origin is verified against when no CA is named. Pinned
 # to 1.x so it is the *same* package `rustls-acme` already pulls in (0.26 is a separate entry

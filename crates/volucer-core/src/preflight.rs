@@ -9,9 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{BackendConfig, Config, OriginSpec};
+use crate::config::{BackendConfig, BasicAuthSetting, Config, OriginSpec};
 use crate::program::{resolve_program, split_command};
 use crate::sites::Sites;
+use crate::SiteProtocol;
 
 /// One thing that is probably not what the operator meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,8 +308,70 @@ pub fn inspect_with_front_controller(
     inspect_programs(config, config_path, &mut warnings);
     inspect_tls_with(config, config_path, &mut warnings);
     inspect_hsts(config, &mut warnings);
+    inspect_basic_auth(config, document_root, config_path, &mut warnings);
 
     warnings
+}
+
+/// The two ways a password ends up where anybody can read it.
+fn inspect_basic_auth(
+    config: &Config,
+    document_root: &Path,
+    config_path: Option<&Path>,
+    warnings: &mut Vec<Warning>,
+) {
+    let sites = Sites::from_config_with(config, document_root, None);
+    let all = || std::iter::once(sites.default_site()).chain(sites.named().values());
+
+    // Behind `nginx` alone there is nothing to say: whether that is TLS is `nginx`'s business.
+    let plain_tls = config.server.tls.as_ref().is_some_and(|tls| tls.plain);
+    if config.server.http.is_some() || plain_tls {
+        for site in all() {
+            if site.basic_auth.is_some()
+                && !site.redirect_to_https
+                && site.protocols.admits(SiteProtocol::Http)
+            {
+                warnings.push(Warning::with_hint(
+                    format!(
+                        "site {} asks for a password over plain HTTP, where anybody on the way can \
+                         read it",
+                        site.name
+                    ),
+                    "set redirect_to_https = true, or leave \"http\" out of the site's protocols",
+                ));
+            }
+        }
+    }
+
+    // A `users_file` the static layer can reach is a list of password hashes anybody can download.
+    let config_dir = config_path
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new(""));
+    let tables = std::iter::once(config.server.basic_auth.as_ref())
+        .chain(config.sites.values().map(|site| site.basic_auth.as_ref()));
+    for table in tables {
+        let Some(BasicAuthSetting::Table(table)) = table else {
+            continue;
+        };
+        let Some(file) = &table.users_file else {
+            continue;
+        };
+        let Ok(file) = std::fs::canonicalize(config_dir.join(file)) else {
+            continue;
+        };
+        let served = all().any(|site| {
+            std::fs::canonicalize(&site.document_root).is_ok_and(|root| file.starts_with(root))
+        });
+        if served {
+            warnings.push(Warning::with_hint(
+                format!(
+                    "users_file {} is inside a document root, so it may be downloadable",
+                    file.display()
+                ),
+                "move it outside every document root",
+            ));
+        }
+    }
 }
 
 /// Report `Strict-Transport-Security` policies that reach further than the site they are written on.

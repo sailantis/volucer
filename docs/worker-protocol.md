@@ -121,7 +121,7 @@ The numbering is part of the protocol. These values must never be reordered or r
 | --- | --- | --- | --- | --- |
 | 1 | `HELLO` | server → worker | no | Protocol version, for the handshake |
 | 2 | `HELLO_ACK` | worker → server | no | `protocol_version`, `php_version`, `sapi`, `pid`, `runtime`, `no_checksum`, `stream_request_body`, `answers_ping`, `boot_id` (see below) |
-| 3 | `REQUEST` | server → worker | yes | Request metadata (JSON). The body follows in `BODY` frames. `body_len` is absent when the frame carries `STREAMED`, which is only sent to a worker that set `stream_request_body` in its `HELLO_ACK` |
+| 3 | `REQUEST` | server → worker | yes | Request metadata (JSON). `remote_user` is present only when the server authenticated the request. The body follows in `BODY` frames. `body_len` is absent when the frame carries `STREAMED`, which is only sent to a worker that set `stream_request_body` in its `HELLO_ACK` |
 | 4 | `RESPONSE` | worker → server | yes | Response head: `status`, `headers`, `body_len`. `body_len` is authoritative unless the frame carries `STREAMED`, which declares no length |
 | 5 | `BODY` | either direction | yes | Raw bytes of the request or response body |
 | 6 | `EVENT` | worker → server | no | Application-level telemetry. Currently traced and dropped |

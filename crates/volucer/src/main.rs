@@ -231,6 +231,16 @@ enum Command {
         max_connections: Option<usize>,
     },
 
+    /// Hash a password for `[basic_auth]`'s `users` or `users_file`.
+    ///
+    /// Asks twice without echoing. Piped input is read as the password, up to the first line break.
+    HashPassword {
+        /// Write an argon2id hash rather than a bcrypt one. bcrypt reads only 72 bytes of a
+        /// password, and `htpasswd` tools read bcrypt.
+        #[arg(long)]
+        argon2id: bool,
+    },
+
     /// Validate the configuration and report what was found on this host.
     #[command(group(
         clap::ArgGroup::new("backend")
@@ -1110,6 +1120,8 @@ fn main() -> ExitCode {
 
         Command::Plugin { action } => commands::plugin::plugin(action),
 
+        Command::HashPassword { argon2id } => commands::hash_password::hash_password(argon2id),
+
         Command::Version => {
             version();
             Ok(())
@@ -1556,6 +1568,7 @@ impl Source {
         let mut config = Config::from_table(table)?;
         config.validate()?;
         config.expand_grpc_proto(&self.dir())?;
+        config.expand_basic_auth(&self.dir())?;
         tracing::info!(source = %self.describe(), files = files.len(), "configuration loaded");
         Ok((config, files))
     }

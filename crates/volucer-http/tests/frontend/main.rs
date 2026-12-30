@@ -30,6 +30,7 @@
 
 mod harness;
 
+mod basic_auth;
 mod cache;
 mod extension_lists;
 mod rate_limits;

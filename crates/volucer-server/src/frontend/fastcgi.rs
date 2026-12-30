@@ -390,7 +390,7 @@ pub fn write_error<W: Write>(
     message: &str,
     reason: ServerErrorKind,
 ) -> Result<()> {
-    write_error_with(writer, request_id, message, reason, None, None)
+    write_error_with(writer, request_id, message, reason, None, None, None)
 }
 
 /// [`write_error`] with the deployment's page for the status this failure means.
@@ -407,7 +407,15 @@ pub fn write_error_page<W: Write>(
     retry_after_secs: Option<u64>,
     page: Option<Page<'_>>,
 ) -> Result<()> {
-    write_error_with(writer, request_id, message, reason, retry_after_secs, page)
+    write_error_with(
+        writer,
+        request_id,
+        message,
+        reason,
+        retry_after_secs,
+        None,
+        page,
+    )
 }
 
 /// A page a deployment wrote for an error status, already read and typed.
@@ -439,6 +447,7 @@ pub fn write_rate_limited<W: Write>(
         ServerErrorKind::RateLimited,
         Some(retry_after_secs.max(1)),
         None,
+        None,
     )
 }
 
@@ -454,6 +463,7 @@ pub fn write_forbidden<W: Write>(writer: &mut W, request_id: u16, message: &str)
         request_id,
         message,
         ServerErrorKind::AddressDenied,
+        None,
         None,
         None,
     )
@@ -476,6 +486,28 @@ pub fn write_forbidden_page<W: Write>(
         message,
         ServerErrorKind::AddressDenied,
         None,
+        None,
+        page,
+    )
+}
+
+/// A `401` from `[basic_auth]`, with the `WWW-Authenticate` that makes a browser ask for a password.
+///
+/// Nothing goes to `STDERR`: it is the first half of every browser's login, and `nginx` would write
+/// it to its error log each time.
+pub fn write_unauthorized<W: Write>(
+    writer: &mut W,
+    request_id: u16,
+    challenge: &str,
+    page: Option<Page<'_>>,
+) -> Result<()> {
+    write_error_with(
+        writer,
+        request_id,
+        "authentication required",
+        ServerErrorKind::Unauthorized,
+        None,
+        Some(challenge),
         page,
     )
 }
@@ -515,11 +547,13 @@ pub fn write_redirect<W: Write>(
     status: u16,
     location: &str,
     keep_conn: bool,
+    // Whether the path is not open to everybody, so no shared cache may keep even its redirect.
+    restricted: bool,
 ) -> Result<()> {
-    let cache = if matches!(status, 301 | 308) {
-        "public"
-    } else {
-        "no-store"
+    let cache = match status {
+        301 | 308 if restricted => "private",
+        301 | 308 => "public",
+        _ => "no-store",
     };
     let body = format!(
         "Status: {status} {}\r\nContent-Type: text/plain; charset=utf-8\r\n\
@@ -549,6 +583,7 @@ fn write_error_with<W: Write>(
     message: &str,
     reason: ServerErrorKind,
     retry_after_secs: Option<u64>,
+    challenge: Option<&str>,
     page: Option<Page<'_>>,
 ) -> Result<()> {
     // `no-store` on **every** generated error, which is the rule the HTTP path already applies in
@@ -561,6 +596,9 @@ fn write_error_with<W: Write>(
     let mut extra = String::from("Cache-Control: no-store\r\n");
     if let (ServerErrorKind::RateLimited, Some(seconds)) = (&reason, retry_after_secs) {
         extra.push_str(&format!("Retry-After: {seconds}\r\n"));
+    }
+    if let Some(challenge) = challenge {
+        extra.push_str(&format!("WWW-Authenticate: {challenge}\r\n"));
     }
     // **A configured page replaces the body and nothing else.** The `Status:` line still comes from
     // `reason`, so a page written for a `502` is answered as a `502` — the same split the HTTP path
@@ -593,13 +631,15 @@ fn write_error_with<W: Write>(
         // One `STDOUT` record holding the header block and the body: the shape nginx has always been
         // given here, so a page written for a status cannot arrive as anything else.
         record::append_records(out, RecordType::Stdout, request_id, &body, true);
-        record::append_records(
-            out,
-            RecordType::Stderr,
-            request_id,
-            message.as_bytes(),
-            true,
-        );
+        if !matches!(reason, ServerErrorKind::Unauthorized) {
+            record::append_records(
+                out,
+                RecordType::Stderr,
+                request_id,
+                message.as_bytes(),
+                true,
+            );
+        }
         out.extend_from_slice(&record::Header::new(RecordType::EndRequest, request_id, 8).encode());
         out.extend_from_slice(&end.encode());
     })?;
@@ -636,6 +676,8 @@ pub enum ServerErrorKind {
     /// policy means. Reporting it as the backend failure beside it would send an operator to look at
     /// PHP for a decision this server made.
     AddressDenied,
+    /// The path asks for a password and the request brought none that is right: a `401`.
+    Unauthorized,
 }
 
 impl ServerErrorKind {
@@ -651,6 +693,7 @@ impl ServerErrorKind {
             ServerErrorKind::BodyTooLarge => ProtocolStatus::RequestComplete,
             ServerErrorKind::RateLimited => ProtocolStatus::RequestComplete,
             ServerErrorKind::AddressDenied => ProtocolStatus::RequestComplete,
+            ServerErrorKind::Unauthorized => ProtocolStatus::RequestComplete,
         }
     }
 
@@ -666,6 +709,7 @@ impl ServerErrorKind {
             ServerErrorKind::BodyTooLarge => "413 Content Too Large",
             ServerErrorKind::RateLimited => "429 Too Many Requests",
             ServerErrorKind::AddressDenied => "403 Forbidden",
+            ServerErrorKind::Unauthorized => "401 Unauthorized",
             _ => "502 Bad Gateway",
         }
     }

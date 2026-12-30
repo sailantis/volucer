@@ -371,15 +371,26 @@ impl Client {
     /// and macOS the client won that race; on Windows it did not, so one platform went red at
     /// random.
     async fn request(&mut self, method: &str, path: &str, body: Option<&[u8]>) -> Answer {
+        self.send(method, path, None, body).await
+    }
+
+    /// [`Client::request`], with an `Authorization` header.
+    async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Answer {
+        let mut request = hyper::Request::builder()
+            .method(method)
+            .uri(format!("https://a.test{path}"));
+        if let Some(value) = authorization {
+            request = request.header("authorization", value);
+        }
         let mut stream = self
             .send_request
-            .send_request(
-                hyper::Request::builder()
-                    .method(method)
-                    .uri(format!("https://a.test{path}"))
-                    .body(())
-                    .expect("a valid request"),
-            )
+            .send_request(request.body(()).expect("a valid request"))
             .await
             .expect("send the request head");
 
@@ -534,6 +545,41 @@ fn an_http_3_request_is_answered_with_a_date_and_serves_a_static_file() {
             "an HTTP/3 response must carry `Date` exactly as an HTTP/1.1 one does: {:?}",
             answer.headers
         );
+
+        client.close();
+        running.stop();
+    });
+}
+
+/// `[basic_auth]` applies to HTTP/3 as to the TCP transports.
+#[test]
+fn an_http_3_request_is_asked_for_a_password() {
+    with_runtime(async {
+        let cert = Cert::new("basic-auth", "a.test");
+        write_file(&cert, "secret.txt", "behind the password");
+        // `alice` / `open sesame`, at bcrypt's lowest cost.
+        let table = "[server.basic_auth]\n\
+                     users = { alice = \"$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO\" }";
+        let config = write_config(&cert, &format!("\n{table}"));
+        let running = start(&config, &cert);
+
+        let mut client = Client::connect(&cert, running.local_addr()).await;
+        let refused = client.request("GET", "/secret.txt", None).await;
+        assert_eq!(refused.status, 401, "body was {:?}", refused.text());
+        assert!(refused
+            .headers
+            .contains_key(hyper::header::WWW_AUTHENTICATE));
+
+        let admitted = client
+            .send(
+                "GET",
+                "/secret.txt",
+                Some("Basic YWxpY2U6b3BlbiBzZXNhbWU="),
+                None,
+            )
+            .await;
+        assert_eq!(admitted.status, 200, "body was {:?}", admitted.text());
+        assert_eq!(admitted.text(), "behind the password");
 
         client.close();
         running.stop();

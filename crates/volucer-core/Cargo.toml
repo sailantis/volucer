@@ -17,6 +17,10 @@ tracing.workspace = true
 # configuration states and a bound the reader enforces must be one number: a second copy is a route
 # whose `max_frame_bytes` means one thing to the parser and another to the connection.
 volucer-websocket.workspace = true
+bcrypt.workspace = true
+argon2.workspace = true
+sha2.workspace = true
+base64.workspace = true
 
 [features]
 default = []

@@ -44,6 +44,8 @@ volucer-reload.workspace = true
 # The ACME engine, so a configured `[server.acme]` actually issues rather than merely validating.
 volucer-acme.workspace = true
 clap.workspace = true
+# `hash-password` reads a password without echoing it.
+rpassword.workspace = true
 futures.workspace = true
 # The command line is a configuration *source*, not a second parser: `-o key=value` pairs are laid
 # onto a `toml::Table` and deserialized once, which is what keeps `deny_unknown_fields` and the

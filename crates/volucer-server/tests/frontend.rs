@@ -2544,3 +2544,174 @@ for ($i = 0; $i < 512; $i++) { echo $chunk; flush(); }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+// ------------------------------------------------------------ basic auth
+
+/// One request with whatever `PARAMS` the test names, on an existing connection.
+fn request_with(
+    reader: &mut std::io::BufReader<TcpStream>,
+    request_id: u16,
+    params: &[(&str, &str)],
+) -> String {
+    let mut wire = Vec::new();
+    let begin = BeginRequest::responder(true);
+    record::Header::new(RecordType::BeginRequest, request_id, 8)
+        .write(&mut wire)
+        .expect("write BEGIN_REQUEST");
+    wire.write_all(&begin.encode()).expect("write begin body");
+    let payload = nvpair::encode_pairs(
+        params
+            .iter()
+            .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
+    );
+    record::write_records(&mut wire, RecordType::Params, request_id, &payload, true)
+        .expect("write params");
+    record::write_records(&mut wire, RecordType::Stdin, request_id, b"", true)
+        .expect("write stdin");
+    reader.get_mut().write_all(&wire).expect("send the request");
+    reader.get_mut().flush().expect("flush");
+
+    let mut out = Vec::new();
+    while let Some(record) = record::read_record(reader).expect("an answer") {
+        let end = record.record_type() == RecordType::EndRequest;
+        out.extend_from_slice(&record.content);
+        if end {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A FastCGI backend that answers every request with what it was told about the user.
+fn user_echo_backend() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a backend port");
+    let address = listener.local_addr().expect("address").to_string();
+    std::thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(stream);
+                while let Ok(Some(request)) =
+                    volucer_server::frontend::read_request(&mut reader, 1 << 20)
+                {
+                    let param = |name: &str| {
+                        String::from_utf8_lossy(request.param(name).unwrap_or_default())
+                            .into_owned()
+                    };
+                    let answer = format!(
+                        "Status: 200 OK\r\nContent-Type: text/plain\r\n\
+                         Cache-Control: public, max-age=60\r\n\r\nuser={} type={}",
+                        param("REMOTE_USER"),
+                        param("AUTH_TYPE"),
+                    );
+                    let written = volucer_server::frontend::write_response(
+                        reader.get_mut(),
+                        1,
+                        answer.as_bytes(),
+                        b"",
+                        true,
+                    );
+                    if written.is_err() || !request.keep_conn {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+#[test]
+fn basic_auth_holds_behind_nginx_too() {
+    // A deployment behind nginx runs this listener and not the HTTP one, so a password checked only
+    // there would be no password here.
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    // `alice` / `open sesame`, at bcrypt's lowest cost.
+    let text = format!(
+        r#"
+[server]
+default_backend = "echo"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.basic_auth]
+realm = "Staging"
+users = {{ alice = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO" }}
+paths = ["/admin"]
+
+[backends.echo]
+kind = "external"
+socket = "{backend}"
+"#,
+        root = root.to_string_lossy(),
+        backend = user_echo_backend(),
+    );
+    let config = Config::from_toml(&text).expect("config parses");
+    config.validate().expect("config validates");
+
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let registry = Arc::new(Registry::new(SharedState::new(Sites::from_config(
+        &config, &root,
+    ))));
+    let listener = FastCgiListener::bind_registered(
+        "127.0.0.1:0",
+        Arc::clone(&dispatcher),
+        Arc::clone(&registry),
+        Limits::default(),
+    )
+    .expect("bind the fastcgi listener");
+    let address = listener.local_addr().expect("bound address");
+    let shutdown = listener.shutdown_handle();
+    let handle = std::thread::spawn(move || listener.run());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let mut connection = fastcgi_connection(address);
+    let right = "Basic YWxpY2U6b3BlbiBzZXNhbWU=";
+
+    let refused = request_with(&mut connection, 1, &[("REQUEST_URI", "/admin/users")]);
+    assert!(refused.contains("Status: 401 Unauthorized"), "{refused}");
+    assert!(
+        refused.contains(r#"WWW-Authenticate: Basic realm="Staging", charset="UTF-8""#),
+        "{refused}"
+    );
+
+    let admitted = request_with(
+        &mut connection,
+        2,
+        &[
+            ("REQUEST_URI", "/admin/users"),
+            ("HTTP_AUTHORIZATION", right),
+        ],
+    );
+    assert!(admitted.contains("user=alice type=Basic"), "{admitted}");
+    assert!(
+        admitted.contains("Cache-Control: private, max-age=60"),
+        "{admitted}"
+    );
+    assert!(!admitted.contains("public"), "{admitted}");
+
+    let open = request_with(&mut connection, 3, &[("REQUEST_URI", "/elsewhere")]);
+    assert!(open.contains("user= type="), "{open}");
+    assert!(open.contains("Cache-Control: public, max-age=60"), "{open}");
+
+    // What the backend is told it serves counts as well as what the client asked for: a rewrite in
+    // nginx can make them differ.
+    let rewritten = request_with(
+        &mut connection,
+        4,
+        &[
+            ("REQUEST_URI", "/shortcut"),
+            ("DOCUMENT_URI", "/admin/users"),
+        ],
+    );
+    assert!(rewritten.contains("Status: 401"), "{rewritten}");
+
+    drop(connection);
+    shutdown.shutdown();
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&root);
+}

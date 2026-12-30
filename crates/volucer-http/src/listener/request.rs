@@ -133,6 +133,7 @@ async fn handle_over(
     // another generation's page, or lose the page entirely if the site was removed. `None` for a
     // failure before resolution, which belongs to no site and takes the default's pages.
     let mut resolved_error_pages: Option<(Arc<Reloaded>, String)> = None;
+    let mut admission = Admission::default();
     let mut response = match prepare(
         request,
         &front_end,
@@ -142,6 +143,7 @@ async fn handle_over(
         &mut hsts,
         &cache_report,
         &mut resolved_error_pages,
+        &mut admission,
         // The request's identity, taken in `handle` before anything could fail. `None` when
         // observability consumes none, so the path costs no clock read, no random and no header
         // scan; every reader below is already behind a guard that implies `Some`.
@@ -162,7 +164,19 @@ async fn handle_over(
         }
         Err(err) => {
             front_end.stats.failed.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(status = err.status(), %err, "http request failed");
+            // A `401` is the first half of every browser's login and not something to warn about.
+            if matches!(
+                err,
+                HttpError::Unauthorized { .. }
+                    | HttpError::Grpc {
+                        status: volucer_upstream::GrpcStatus::Unauthenticated,
+                        ..
+                    }
+            ) {
+                tracing::debug!(status = err.status(), %err, "http request refused");
+            } else {
+                tracing::warn!(status = err.status(), %err, "http request failed");
+            }
             // **The page comes from the snapshot the site was resolved from**, held by `prepare`
             // rather than re-loaded here. Re-reading `FrontEnd::state()` would let a reload land
             // between "which site" and "which page" and pair one generation's site with another's
@@ -229,6 +243,10 @@ async fn handle_over(
                 .headers_mut()
                 .insert(STRICT_TRANSPORT_SECURITY, value);
         }
+    }
+
+    if admission.restricted {
+        keep_private(response.headers_mut());
     }
 
     // **`Alt-Svc`, so a browser learns the HTTP/3 endpoint exists.** Written here for the same
@@ -333,6 +351,7 @@ async fn handle_over(
                     target: target.as_deref().unwrap_or("/"),
                     protocol: protocol.as_deref().unwrap_or_default(),
                     peer: resolved_peer,
+                    remote_user: admission.user.as_deref(),
                     host: host.as_ref().and_then(|h| h.as_deref()),
                     user_agent: user_agent.as_ref().and_then(|u| u.as_deref()),
                     referer: referer.as_ref().and_then(|r| r.as_deref()),

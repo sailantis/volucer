@@ -24,6 +24,7 @@ pub use crate::quantity::{ByteSize, LegacyUnit, TimeSpan};
 
 mod attach;
 mod backend;
+mod basic_auth;
 mod cache;
 mod catalogue;
 mod embedded;
@@ -59,6 +60,8 @@ mod worker;
 
 pub use attach::*;
 pub use backend::*;
+pub(crate) use basic_auth::site_basic_auth;
+pub use basic_auth::{AttemptLimit, BasicAuthConfig, BasicAuthSetting};
 pub use cache::*;
 pub use catalogue::*;
 pub use embedded::*;

@@ -100,6 +100,12 @@ pub struct SiteConfig {
     #[serde(default)]
     pub hsts: Option<HstsConfig>,
 
+    /// This site's password, replacing `[server.basic_auth]` as a whole, or `false` for none.
+    ///
+    /// Unset inherits `[server]`. See [`BasicAuthConfig`].
+    #[serde(default)]
+    pub basic_auth: Option<BasicAuthSetting>,
+
     /// Directory that this site's scripts and files resolve against.
     ///
     /// Absolutised at startup for the same reason `server.document_root` is:

@@ -915,6 +915,21 @@ impl Config {
         if let Err(reason) = self.server.access_policy() {
             return Err(Error::Config(reason));
         }
+        // Every `basic_auth` table, as far as it can be judged without its `users_file`; the file is
+        // read, and the whole checked, by `expand_basic_auth`.
+        let tables = std::iter::once(("server".to_string(), self.server.basic_auth.as_ref()))
+            .chain(
+                self.sites
+                    .iter()
+                    .map(|(name, site)| (format!("sites.{name}"), site.basic_auth.as_ref())),
+            );
+        for (where_, setting) in tables {
+            if let Some(BasicAuthSetting::Table(table)) = setting {
+                table
+                    .check(&format!("{where_}.basic_auth"))
+                    .map_err(Error::Config)?;
+            }
+        }
         // **A closed default beside a listener with no peer address refuses every request it
         // receives.** A unix socket has no client address, so no rule can ever match one and
         // `default = "deny"` would decide every request. That is a deployment that believes it

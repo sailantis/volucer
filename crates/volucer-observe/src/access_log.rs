@@ -46,6 +46,8 @@ pub struct Record<'a> {
     pub protocol: &'a str,
     /// The peer address, when the listener knows it.
     pub peer: Option<IpAddr>,
+    /// The user a password check admitted, or the one a front end reported as `REMOTE_USER`.
+    pub remote_user: Option<&'a str>,
     /// The `Host` the client sent, if any.
     pub host: Option<&'a str>,
     /// The `User-Agent`, if any.
@@ -450,9 +452,14 @@ fn combined(record: &Record<'_>) -> String {
         Some(peer) => out.push_str(&peer.to_string()),
         None => out.push('-'),
     }
-    // `$remote_user`, which this server has no concept of — a backend owns authentication. Kept as
-    // `-` so the field exists and the positions after it are unchanged.
-    out.push_str(" - - [");
+    // `$remote_user`, and `-` when nobody was authenticated, so the field exists either way and the
+    // positions after it are unchanged. Escaped like the headers: a space in a name would move them.
+    out.push_str(" - ");
+    match record.remote_user {
+        Some(user) => escape_into(&mut out, user),
+        None => out.push('-'),
+    }
+    out.push_str(" [");
     out.push_str(&timestamp());
     out.push_str("] \"");
     escape_into(&mut out, record.method);
@@ -507,6 +514,7 @@ fn json(record: &Record<'_>) -> String {
         None => "-".to_string(),
     };
     field(&mut out, "remote_addr", &peer);
+    field(&mut out, "remote_user", record.remote_user.unwrap_or("-"));
     field(&mut out, "time", &timestamp());
     // After the strings, because these are numbers and a reader that types a field must not have to
     // guess which kind it is.
@@ -658,6 +666,7 @@ mod tests {
             status: 200,
             protocol: "HTTP/1.1",
             peer: Some("203.0.113.7".parse().expect("an address")),
+            remote_user: None,
             host: Some("example.test"),
             user_agent: Some("curl/8.0"),
             referer: Some("https://example.test/"),

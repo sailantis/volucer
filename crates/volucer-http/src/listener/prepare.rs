@@ -43,6 +43,9 @@ pub(super) async fn prepare(
     // site configured — from the same snapshot the site came from. `None` because a failure before
     // resolution — a refused body, a bad request — belongs to no site and takes the default's pages.
     resolved_error_pages: &mut Option<(Arc<Reloaded>, String)>,
+    // What the access rules decided, filled in here and read by `handle_over` for the same reason:
+    // the answer to a restricted path is rewritten whichever way it was produced.
+    admission: &mut Admission,
     // `None` when observability consumes no identity — see `handle_over`. Every reader is guarded
     // by `needs_request_identity`, so the absent case is the one that reads nothing.
     context: Option<&volucer_observe::RequestContext>,
@@ -51,7 +54,7 @@ pub(super) async fn prepare(
     // Whether this request arrived on HTTP/3, where a switch has no client half to hand over.
     on_http3: bool,
 ) -> Result<Response<ResponseBody>> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     // **The formatted address is deferred.** The origin path needs the `IpAddr` itself and formats
     // it itself, so building a `String` here and parsing it back was two avoidable allocations per
     // request; only the CGI and WebSocket paths read a string, and they take one from here.
@@ -173,6 +176,19 @@ pub(super) async fn prepare(
     // site's limit an unavoidable floor under every route that tried to be tighter.
     if let Some(limit) = state.route_limits().effective(resolved.site, route_index) {
         check_limit(limit, &parts.headers, resolved_peer)?;
+    }
+
+    // **Who may ask, before anything that would answer.** After the HTTPS redirect, so that no
+    // browser is asked for a password over cleartext; after the limits, so that a refused client
+    // costs no password hash; and before the redirect, the cache, the static layer, the WebSocket
+    // endpoint and the backend, because each of those is an answer.
+    if let Some(auth) = &site.basic_auth {
+        if auth.covers_any(parts.uri.path(), &[], &site.script_extensions) {
+            admission.restricted = true;
+            let user = authenticate(auth, &parts.headers, resolved_peer).await?;
+            parts.extensions.insert(RemoteUser(user.clone()));
+            admission.user = Some(user);
+        }
     }
 
     // A redirect answers the request here and reaches neither layer below. It is placed **after

@@ -144,6 +144,12 @@ pub struct RequestHeader {
     /// Client address, for `REMOTE_ADDR`.
     #[serde(default)]
     pub remote_addr: String,
+    /// The user a front end authenticated, for `REMOTE_USER`.
+    ///
+    /// **Absent on a request nobody authenticated**, so such a head is byte-for-byte what it was
+    /// before this field existed, and an SDK that predates it ignores the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_user: Option<String>,
     /// How many body bytes follow in `Body` frames.
     ///
     /// **Absent when the length is not known**, which is what request-body streaming means: the
@@ -269,6 +275,7 @@ impl RequestHeader {
                 self.headers.iter(),
             )),
             remote_addr: &self.remote_addr,
+            remote_user: self.remote_user.as_deref(),
             body_len,
             script_filename: &self.script_filename,
             https: self.https,
@@ -902,6 +909,7 @@ mod tests {
             protocol: "HTTP/1.1".to_string(),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             remote_addr: "127.0.0.1".to_string(),
+            remote_user: None,
             body_len: Some(17),
             script_filename: "/srv/app/public/index.php".to_string(),
             https: true,

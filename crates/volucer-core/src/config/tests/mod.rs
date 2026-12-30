@@ -4,6 +4,7 @@ use super::*;
 
 mod access_log;
 mod acme;
+mod basic_auth;
 mod cache;
 mod endpoints;
 mod external;

@@ -389,6 +389,13 @@ pub struct ServerConfig {
     #[serde(default)]
     pub access: Option<AccessConfig>,
 
+    /// A password in front of every site, or of some of its paths. **Absent is what turns it off.**
+    ///
+    /// A site inherits this table unless it states its own or `basic_auth = false`. See
+    /// [`BasicAuthConfig`].
+    #[serde(default)]
+    pub basic_auth: Option<BasicAuthSetting>,
+
     /// Let a backend serve a file by naming it, instead of by producing its bytes.
     ///
     /// **Absent is what turns it off**, and absent is the default for a reason worth stating: this

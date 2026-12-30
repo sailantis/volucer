@@ -248,6 +248,9 @@ HSTS response header, including inherited values.
 
 Every site setting except `hosts` and `document_root` inherits its `[server]` value.
 
+`basic_auth` is inherited or replaced as a whole table, and `false` turns it off; see
+[Access Control](16-ACCESS-CONTROL.md#sites).
+
 `static_files`, `compression`, `acme`, `hsts`, and `error_pages` inherit per key. For example,
 a site can set `precompressed` while inheriting the server's `cache_control`.
 
