@@ -8,6 +8,67 @@
 use crate::config_path::resolve_config_path;
 use crate::*;
 
+/// Credentials and trust for a `[status]` listener that asks for them.
+///
+/// `--user` and `--password` become an `Authorization: Basic` header; `--ca` is a PEM certificate or
+/// CA bundle used to verify an `https://` listener. With `--config` the trust anchor defaults to the
+/// certificate `[status.tls]` names, so the CLI trusts the same certificate the listener serves.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProbeAuth {
+    /// User name for `[status.basic_auth]`.
+    pub(crate) user: Option<String>,
+    /// Password for `[status.basic_auth]`.
+    pub(crate) password: Option<String>,
+    /// PEM certificate or CA bundle to verify an `https://` status listener.
+    pub(crate) ca: Option<PathBuf>,
+}
+
+impl ProbeAuth {
+    /// One flag without the other is a mistake, refused before any request is sent.
+    fn check(&self) -> Result<(), HealthError> {
+        if self.user.is_some() != self.password.is_some() {
+            return Err(HealthError::Selector {
+                reason: "--user and --password belong together: pass both, or set \
+                         VOLUCER_STATUS_USER and VOLUCER_STATUS_PASSWORD"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The `Authorization` header value, when both halves were given.
+    fn header(&self) -> Option<String> {
+        let (Some(user), Some(password)) = (&self.user, &self.password) else {
+            return None;
+        };
+        use base64::Engine as _;
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        Some(format!("Basic {encoded}"))
+    }
+}
+
+/// The next step after a `401`, which every status client can meet when the listener asks for a
+/// password. Empty for every other status.
+pub(crate) fn unauthorized_hint(status: u16) -> &'static str {
+    if status == 401 {
+        "\n  the status listener asks for a password: pass --user and --password (or set \
+         VOLUCER_STATUS_USER and VOLUCER_STATUS_PASSWORD)"
+    } else {
+        ""
+    }
+}
+
+/// Where a status route is reached, and how to verify its TLS certificate.
+pub(crate) struct StatusEndpoint {
+    /// `http://host:port` or `https://host:port`, no trailing slash.
+    pub(crate) base: String,
+    /// The configuration the address was resolved from, when there was one.
+    pub(crate) config: Option<Config>,
+    /// Trust anchor for an `https://` listener: `[status.tls].certificate`, resolved.
+    pub(crate) ca: Option<PathBuf>,
+}
+
 /// `health` asks a running server whether it is healthy, so a container image with no shell and no
 /// `curl` can still be probed.
 ///
@@ -26,6 +87,7 @@ pub(crate) fn health(
     config: Option<&Path>,
     ready: bool,
     timeout: u64,
+    auth: &ProbeAuth,
 ) -> Result<(), HealthError> {
     let path = if ready { "/ready" } else { "/health" };
     // `VOLUCER_HEALTH_URL` is what a `HEALTHCHECK` in an image can set without rewriting its
@@ -37,8 +99,8 @@ pub(crate) fn health(
             .ok()
             .filter(|value| !value.trim().is_empty())
     });
-    let url = match (url.as_deref(), config) {
-        (Some(url), _) => url.to_string(),
+    let (url, ca) = match (url.as_deref(), config) {
+        (Some(url), _) => (url.to_string(), None),
         (None, Some(config)) => probe_url_for(config, path)?,
         (None, None) => {
             // Last resort, deliberately the same resolution `serve` uses: a `HEALTHCHECK` that
@@ -52,20 +114,16 @@ pub(crate) fn health(
             probe_url_for(&default, path)?
         }
     };
-    probe(&url, timeout)
+    probe(&url, timeout, auth, ca.as_deref())
 }
 
-/// The URL a configuration file's own listeners are reachable on.
-pub(crate) fn probe_url_for(config: &Path, path: &str) -> Result<String, HealthError> {
-    let loaded = Config::load(config).map_err(|err| HealthError::Config(Box::new(err)))?;
-    // One listener, so one address: the readiness probe, the exposition and the worker-control
-    // routes are paths on the same socket, and there is nothing to reconcile.
-    let address = loaded
-        .status
-        .as_ref()
-        .map(|status| status.listen.clone())
-        .ok_or(HealthError::NoProbeListener)?;
-    Ok(format!("http://{}{path}", probe_host(&address)))
+/// The URL a configuration file's own listeners are reachable on, and the CA that verifies it.
+pub(crate) fn probe_url_for(
+    config: &Path,
+    path: &str,
+) -> Result<(String, Option<PathBuf>), HealthError> {
+    let endpoint = status_base(None, Some(config))?;
+    Ok((format!("{}{path}", endpoint.base), endpoint.ca))
 }
 
 /// `workers restart` rolls application code by asking a running server to do it.
@@ -132,9 +190,13 @@ pub(crate) fn percent_encode(value: &str) -> String {
 pub(crate) fn status_base(
     url: Option<&str>,
     config: Option<&Path>,
-) -> Result<(String, Option<Config>), HealthError> {
+) -> Result<StatusEndpoint, HealthError> {
     if let Some(url) = url {
-        return Ok((url.to_string(), None));
+        return Ok(StatusEndpoint {
+            base: url.trim_end_matches('/').to_string(),
+            config: None,
+            ca: None,
+        });
     }
     let config = match config {
         Some(config) => config.to_path_buf(),
@@ -144,12 +206,23 @@ pub(crate) fn status_base(
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_NAMES[0])),
     };
     let loaded = Config::load(&config).map_err(|err| HealthError::Config(Box::new(err)))?;
-    let address = loaded
-        .status
-        .as_ref()
-        .map(|status| status.listen.clone())
-        .ok_or(HealthError::NoProbeListener)?;
-    Ok((format!("http://{}", probe_host(&address)), Some(loaded)))
+    let status = loaded.status.as_ref().ok_or(HealthError::NoProbeListener)?;
+    let scheme = if status.tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    // `[status.tls]` paths resolve against the configuration file's directory, as the listener's
+    // own certificate load does, so the client trusts the certificate the server presents.
+    let ca = status.tls.as_ref().map(|tls| {
+        let dir = config.parent().unwrap_or_else(|| Path::new(""));
+        crate::resolution::resolve_tls_path(&tls.certificate, dir)
+    });
+    Ok(StatusEndpoint {
+        base: format!("{scheme}://{}", probe_host(&status.listen)),
+        config: Some(loaded),
+        ca,
+    })
 }
 
 pub(crate) fn workers_restart(
@@ -159,16 +232,17 @@ pub(crate) fn workers_restart(
     json: bool,
     timeout: u64,
     purge_cache: Option<PurgeCache>,
+    auth: &ProbeAuth,
 ) -> Result<(), HealthError> {
     // **The targets are resolved here, against the file the operator pointed at**, for one reason: a
     // typo has to be an error before a request is sent. The server would answer `202` for a selector
     // naming nothing (there is nothing left behind by rolling nothing), and a deploy script looping
     // on the exit status would spin for ever. `--url` has no file to check against, so the server
     // answers and the operator reads the empty report — stated here rather than papered over.
-    let (base, loaded) = status_base(url, config)?;
-    if !base.starts_with("http://") {
-        return Err(HealthError::NotHttp { url: base });
-    }
+    let endpoint = status_base(url, config)?;
+    let base = endpoint.base;
+    let loaded = endpoint.config;
+    let ca = endpoint.ca;
 
     // The one query parameter the route takes: `target`, repeated. Kept a query string rather than a
     // JSON body because the route is a `POST` with no body today, and a `curl -XPOST` from a CI step
@@ -210,7 +284,7 @@ pub(crate) fn workers_restart(
     // actually means what it says rather than being ignored in favour of the file's `on_roll`.
     let query = restart_query(query, purge_cache);
     let url = format!("{}/workers/restart{}", base.trim_end_matches('/'), query);
-    let (authority, status, body) = round_trip(&url, "POST", None, timeout)?;
+    let (authority, status, body) = round_trip(&url, "POST", None, timeout, auth, ca.as_deref())?;
     // `200` and `202` are both answers; anything else is the route refusing. The message is this
     // command's own rather than the health probe's, because a deploy that gets a 404 here needs to
     // learn that the route is ungranted rather than read that "the probe failed".
@@ -394,14 +468,13 @@ pub(crate) fn workers_list(
     json: bool,
     wide: bool,
     timeout: u64,
+    auth: &ProbeAuth,
 ) -> Result<(), HealthError> {
-    let (base, _) = status_base(url, config)?;
-    if !base.starts_with("http://") {
-        return Err(HealthError::NotHttp { url: base });
-    }
-    let url = format!("{}/workers", base.trim_end_matches('/'));
+    let endpoint = status_base(url, config)?;
+    let url = format!("{}/workers", endpoint.base.trim_end_matches('/'));
 
-    let (authority, status, body) = round_trip(&url, "GET", None, timeout)?;
+    let (authority, status, body) =
+        round_trip(&url, "GET", None, timeout, auth, endpoint.ca.as_deref())?;
     if status != 200 {
         return Err(HealthError::ListRefused {
             address: authority,
@@ -674,8 +747,13 @@ pub(crate) fn probe_host(address: &str) -> String {
     }
 }
 
-pub(crate) fn probe(url: &str, timeout: u64) -> Result<(), HealthError> {
-    let (authority, status, body) = round_trip(url, "GET", None, timeout)?;
+pub(crate) fn probe(
+    url: &str,
+    timeout: u64,
+    auth: &ProbeAuth,
+    ca: Option<&Path>,
+) -> Result<(), HealthError> {
+    let (authority, status, body) = round_trip(url, "GET", None, timeout, auth, ca)?;
     if (200..300).contains(&status) {
         Ok(())
     } else {
@@ -685,6 +763,104 @@ pub(crate) fn probe(url: &str, timeout: u64) -> Result<(), HealthError> {
             body: body.trim().to_string(),
         })
     }
+}
+
+/// A connected probe stream: plain TCP, or TLS over it.
+enum ProbeStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl std::io::Read for ProbeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ProbeStream::Plain(stream) => stream.read(buf),
+            ProbeStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for ProbeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ProbeStream::Plain(stream) => stream.write(buf),
+            ProbeStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ProbeStream::Plain(stream) => stream.flush(),
+            ProbeStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// The host part of an authority, without its port or IPv6 brackets, for the TLS server name.
+fn authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            host
+        }
+        _ => authority,
+    }
+}
+
+/// Wrap a connected socket in TLS, verified against `ca` (or the public roots when none is named).
+fn start_tls(
+    stream: TcpStream,
+    authority: &str,
+    ca: Option<&Path>,
+) -> Result<ProbeStream, HealthError> {
+    volucer_http::tls::install_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    match ca {
+        Some(path) => {
+            let chain = volucer_http::tls::load_chain(path).map_err(|err| HealthError::Tls {
+                address: authority.to_string(),
+                reason: format!("{}: {err}", path.display()),
+            })?;
+            for certificate in chain {
+                roots.add(certificate).map_err(|err| HealthError::Tls {
+                    address: authority.to_string(),
+                    reason: err.to_string(),
+                })?;
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(
+        authority_host(authority).to_string(),
+    )
+    .map_err(|err| HealthError::Tls {
+        address: authority.to_string(),
+        reason: err.to_string(),
+    })?;
+    let connection =
+        rustls::ClientConnection::new(Arc::new(config), server_name).map_err(|err| {
+            HealthError::Tls {
+                address: authority.to_string(),
+                reason: err.to_string(),
+            }
+        })?;
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    // Drive the handshake now, so a rejected certificate is reported as a TLS failure rather than
+    // as a broken pipe on the write below.
+    tls.conn
+        .complete_io(&mut tls.sock)
+        .map_err(|err| HealthError::Tls {
+            address: authority.to_string(),
+            reason: err.to_string(),
+        })?;
+    Ok(ProbeStream::Tls(Box::new(tls)))
 }
 
 /// One HTTP/1.1 request, reduced to a status, its body and the address it was sent to.
@@ -701,12 +877,22 @@ pub(crate) fn round_trip(
     method: &str,
     body: Option<&str>,
     timeout: u64,
+    auth: &ProbeAuth,
+    default_ca: Option<&Path>,
 ) -> Result<(String, u16, String), HealthError> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| HealthError::NotHttp {
-            url: url.to_string(),
-        })?;
+    auth.check()?;
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| HealthError::NotHttp {
+        url: url.to_string(),
+    })?;
+    let tls = match scheme {
+        "http" => false,
+        "https" => true,
+        _ => {
+            return Err(HealthError::NotHttp {
+                url: url.to_string(),
+            });
+        }
+    };
     let (authority, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, "/"),
@@ -742,7 +928,7 @@ pub(crate) fn round_trip(
             Err(source) => last = Some((address, source)),
         }
     }
-    let Some(mut stream) = stream else {
+    let Some(stream) = stream else {
         // A name that resolved to nothing is not a connection failure the OS can report, so it is
         // described as what it is rather than as a fabricated "connection refused".
         let (address, source) = match last {
@@ -771,10 +957,20 @@ pub(crate) fn round_trip(
             source,
         })?;
 
+    let mut stream = if tls {
+        start_tls(stream, authority, auth.ca.as_deref().or(default_ca))?
+    } else {
+        ProbeStream::Plain(stream)
+    };
+
     let payload = body.unwrap_or("");
+    let authorization = auth
+        .header()
+        .map(|value| format!("Authorization: {value}\r\n"))
+        .unwrap_or_default();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: volucer/{}\r\n\
-         Connection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+         Connection: close\r\nContent-Length: {}\r\n{authorization}\r\n{payload}",
         env!("CARGO_PKG_VERSION"),
         payload.len()
     );

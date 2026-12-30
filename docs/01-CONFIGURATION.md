@@ -1824,6 +1824,8 @@ enabled by their respective tables.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `listen` | string | **required** | Where the listener binds. TCP only: `127.0.0.1:2114`. |
+| `tls` | table | absent | `[status.tls]`: serve this listener over HTTPS (`certificate`, `key`). |
+| `basic_auth` | table | absent | `[status.basic_auth]`: a password in front of the status routes, with `paths`/`except`. |
 
 `[status.health]` — `GET /health` and `GET /ready`. Always served.
 
@@ -1882,16 +1884,35 @@ The grants are independent. See
 
 Backend `services` uses the same names to grant applications access to these operations.
 
-These routes have no authentication. Bind the listener to loopback or a private interface.
 Volucer rejects `workers.reset` and `workers.restart` on wildcard addresses; `workers.list`
-may be exposed on any address.
+may be exposed on any address. `volucer check` warns when a non-loopback listener grants
+mutating routes without `[status.basic_auth]`.
+
+`[status.tls]` — HTTPS on the status listener. Absent means plain HTTP.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `certificate` | path | **required** | PEM certificate chain, leaf first; relative to the configuration file's directory. |
+| `key` | path | **required** | PEM private key; relative to the configuration file's directory. |
+
+`[status.basic_auth]` — a password in front of the status routes. The same keys as
+[`[server.basic_auth]`](16-ACCESS-CONTROL.md#basic-authentication): `realm`, `users`,
+`users_file`, `paths`, `except`, `max_attempts`. It is checked before every route, the probes
+included, unless `except` names them — the usual shape is `except = ["/health", "/ready"]` so an
+orchestrator keeps probing while `/metrics` and the worker routes ask for a password. A refusal is
+`401` with `WWW-Authenticate`, or `429` after `max_attempts`.
 
 `allow` is reloadable with `SIGHUP`; removed routes return `404` on subsequent requests.
 Adding mutation grants is subject to the same wildcard-address restriction as startup.
-`[status] listen` requires restart because its socket is already bound.
+`[status] listen`, `[status.tls]` and `[status.basic_auth]` require restart because the socket,
+its TLS configuration and its password table are bound with it.
 
-`volucer health` reads the address from `listen` and probes wildcard listeners through loopback.
-See
+`volucer health` reads the address from `listen` — and `https://` plus the certificate from
+`[status.tls]` — and probes wildcard listeners through loopback. The status-client commands
+(`health`, `workers`, `upstream`, `external`, `cache`) accept `--user` and `--password` (or
+`VOLUCER_STATUS_USER` / `VOLUCER_STATUS_PASSWORD`) for `[status.basic_auth]`, and `--ca` (a PEM
+certificate or bundle) for an `https://` listener; with `--config` the trust anchor defaults to
+`[status.tls].certificate`. See
 [Health checks](11-OPERATIONS.md#health-checks).
 
 ## `[telemetry]`

@@ -140,15 +140,25 @@ fn health_reads_its_target_from_the_configuration_and_exits_on_the_answer() {
         "a closed port must fail the probe: {refused:?}"
     );
 
-    // A URL scheme the listener does not speak is refused by name rather than attempted: the
-    // status listener has no TLS, so an `https://` probe would fail at the handshake with an error
-    // that says nothing about the mistake.
-    let tls = run(&["--url", "https://127.0.0.1:2114/health"]);
+    // An `https://` probe against this plaintext listener fails at the handshake, and says so as
+    // a TLS failure rather than as a timeout or a malformed response. (With `[status.tls]`
+    // configured the probe reads `https://` and the trust anchor from the file; see the status
+    // listener's own tests.)
+    let tls = run(&["--url", &format!("https://{status_address}/health")]);
     assert!(!tls.status.success(), "{tls:?}");
     assert!(
-        String::from_utf8_lossy(&tls.stderr).contains("not an http:// URL"),
-        "an https probe must be refused by name: {}",
+        String::from_utf8_lossy(&tls.stderr).contains("TLS to"),
+        "an https probe against a plaintext listener must fail at the handshake: {}",
         String::from_utf8_lossy(&tls.stderr)
+    );
+
+    // A scheme the probe does not speak is refused by name rather than attempted.
+    let unsupported = run(&["--url", "ftp://127.0.0.1:2114/health"]);
+    assert!(!unsupported.status.success(), "{unsupported:?}");
+    assert!(
+        String::from_utf8_lossy(&unsupported.stderr).contains("not an http:// or https:// URL"),
+        "an unsupported scheme must be refused by name: {}",
+        String::from_utf8_lossy(&unsupported.stderr)
     );
 
     // A configuration with no `[status]` serves no probe at all. That is a

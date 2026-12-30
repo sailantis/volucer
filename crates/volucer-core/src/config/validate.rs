@@ -157,6 +157,21 @@ impl Config {
                     status.health.unavailable_status
                 )));
             }
+            if let Some(tls) = &status.tls {
+                if tls.certificate.as_os_str().is_empty() {
+                    return Err(Error::Config(
+                        "status.tls.certificate is empty; name the PEM file".to_string(),
+                    ));
+                }
+                if tls.key.as_os_str().is_empty() {
+                    return Err(Error::Config(
+                        "status.tls.key is empty; name the PEM file".to_string(),
+                    ));
+                }
+            }
+            if let Some(auth) = &status.basic_auth {
+                auth.check("status.basic_auth").map_err(Error::Config)?;
+            }
             if let Some(metrics) = &status.metrics {
                 if !metrics.path.starts_with('/') {
                     return Err(Error::Config(format!(

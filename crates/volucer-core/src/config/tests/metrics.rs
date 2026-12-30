@@ -418,3 +418,101 @@ collect = { app_orders_total = { type = "counter", help = "Orders" } }
         "and it is the entry the pair named"
     );
 }
+
+#[test]
+fn the_status_listener_accepts_tls_and_a_password() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[status]
+listen = "127.0.0.1:2112"
+
+[status.tls]
+certificate = "certs/status.crt"
+key = "certs/status.key"
+
+[status.basic_auth]
+realm = "Status"
+users = { alice = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO" }
+except = ["/health", "/ready"]
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config.validate().expect("valid");
+    let status = config.status.expect("present");
+    let tls = status.tls.expect("tls present");
+    assert_eq!(
+        tls.certificate,
+        std::path::PathBuf::from("certs/status.crt")
+    );
+    assert_eq!(tls.key, std::path::PathBuf::from("certs/status.key"));
+    let auth = status.basic_auth.expect("basic_auth present");
+    assert_eq!(auth.realm, "Status");
+    assert_eq!(auth.except, vec!["/health", "/ready"]);
+}
+
+#[test]
+fn a_status_auth_table_is_checked_and_its_users_file_is_read() {
+    // No users: refused by name, like the site table.
+    let empty = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[status]
+listen = "127.0.0.1:2112"
+
+[status.basic_auth]
+realm = "Status"
+"#;
+    let err = Config::from_toml(empty)
+        .expect("parses")
+        .validate()
+        .expect_err("an auth table with no users is refused");
+    assert!(err.to_string().contains("status.basic_auth"), "{err}");
+
+    // An empty TLS path is refused.
+    let empty_tls = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[status]
+listen = "127.0.0.1:2112"
+
+[status.tls]
+certificate = ""
+key = "status.key"
+"#;
+    let err = Config::from_toml(empty_tls)
+        .expect("parses")
+        .validate()
+        .expect_err("an empty certificate path is refused");
+    assert!(err.to_string().contains("status.tls.certificate"), "{err}");
+
+    // `users_file` resolves beside the configuration file and is read by `expand_basic_auth`.
+    let dir = std::env::temp_dir().join(format!("volucer-status-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    std::fs::write(
+        dir.join("users"),
+        "alice:$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO\n",
+    )
+    .expect("write users");
+    let mut config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+
+[status]
+listen = "127.0.0.1:2112"
+
+[status.basic_auth]
+users_file = "users"
+"#,
+    )
+    .expect("parses");
+    config.validate().expect("valid");
+    config.expand_basic_auth(&dir).expect("reads users_file");
+    let table = config.status.unwrap().basic_auth.unwrap();
+    assert!(table.policy("status.basic_auth").is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}

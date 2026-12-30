@@ -298,10 +298,15 @@ for the next pass** — a rolling restart is explicitly allowed to be incomplete
 a slot mid-request would truncate that request. Run it again (or let the next deploy) to finish the
 roll. `SIGUSR2` and `volucer workers restart` reach the same sweep.
 
-These routes do not provide authentication. Keep the listener on loopback or a private
-interface and restrict access through your network configuration. Volucer refuses
-`workers.reset` when the status listener is bound to a wildcard address; `workers.list` alone is
-legal anywhere, because a list of workers is a fact about the process rather than a lever on it.
+`[status.basic_auth]` puts a password in front of these routes, and `[status.tls]` serves the
+listener over HTTPS; `except = ["/health", "/ready"]` keeps the probes open for an orchestrator
+while `/metrics` and the worker routes ask for credentials. A listener without a password should
+stay on loopback or a private interface, and `volucer check` warns when a non-loopback one grants
+mutating routes unprotected. Volucer refuses `workers.reset` when the status listener is bound to
+a wildcard address; `workers.list` alone is legal anywhere, because a list of workers is a fact
+about the process rather than a lever on it. See
+[Access Control](16-ACCESS-CONTROL.md#basic-authentication) and the `[status]` table in
+[Configuration](01-CONFIGURATION.md#status).
 
 ## Metrics
 

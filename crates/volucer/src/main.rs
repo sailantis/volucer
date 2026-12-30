@@ -357,6 +357,9 @@ enum Command {
         /// than the orchestrator does is a probe whose result is never read.
         #[arg(long, default_value_t = 2000)]
         timeout: u64,
+
+        #[command(flatten)]
+        status: StatusClientArgs,
     },
 
     /// Replace the processes that run your application's code, without dropping a request.
@@ -409,6 +412,9 @@ enum Command {
         /// which is thirty seconds unless the file says otherwise.
         #[arg(long, default_value_t = 45_000, global = true)]
         timeout: u64,
+
+        #[command(flatten)]
+        status: StatusClientArgs,
     },
 
     /// Inspect a blue/green `external` FastCGI pair and cut over between its two sides.
@@ -449,6 +455,9 @@ enum Command {
         /// does not run one.
         #[arg(long, default_value_t = 45_000, global = true)]
         timeout: u64,
+
+        #[command(flatten)]
+        status: StatusClientArgs,
     },
 
     /// Invalidate the HTTP cache: purge one URL, ban a selector, or clear every pool.
@@ -486,6 +495,9 @@ enum Command {
         /// How long to wait for the answer, in milliseconds.
         #[arg(long, default_value_t = 5_000, global = true)]
         timeout: u64,
+
+        #[command(flatten)]
+        status: StatusClientArgs,
     },
 
     /// Install, control and run volucer as a Windows service.
@@ -621,6 +633,45 @@ pub(crate) enum ServiceAction {
 /// written for a person, and it is **one word shorter** than the configuration's — `none` is not a value here,
 /// because passing the flag at all is a request to invalidate. The configuration's spelling is the same for the
 /// two that matter, so an operator who read `on_roll` in the file is not surprised by the flag.
+/// Credentials and trust for a `[status]` listener that asks for them.
+///
+/// Flattened into every command that talks to the status listener, so the flags read the same on
+/// `health`, `workers`, `upstream`, `external` and `cache`. `VOLUCER_STATUS_USER` and
+/// `VOLUCER_STATUS_PASSWORD` are read when the flags are absent, the way `VOLUCER_HEALTH_URL` works
+/// for the address.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct StatusClientArgs {
+    /// User name for a `[status]` listener protected by `[status.basic_auth]`.
+    #[arg(long, global = true)]
+    pub(crate) user: Option<String>,
+
+    /// Password for `[status.basic_auth]`. `VOLUCER_STATUS_PASSWORD` is read when absent.
+    #[arg(long, global = true)]
+    pub(crate) password: Option<String>,
+
+    /// PEM certificate or CA bundle to verify an `https://` status listener.
+    ///
+    /// With `--config` this defaults to the certificate `[status.tls]` names; with `--url` it
+    /// defaults to the public roots, which do not trust a self-signed status certificate.
+    #[arg(long, value_name = "PEM", global = true)]
+    pub(crate) ca: Option<PathBuf>,
+}
+
+impl StatusClientArgs {
+    /// Resolve the flags and their environment fallbacks into the probe's own value.
+    fn resolved(&self) -> crate::commands::workers::ProbeAuth {
+        let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        crate::commands::workers::ProbeAuth {
+            user: self.user.clone().or_else(|| env("VOLUCER_STATUS_USER")),
+            password: self
+                .password
+                .clone()
+                .or_else(|| env("VOLUCER_STATUS_PASSWORD")),
+            ca: self.ca.clone(),
+        }
+    }
+}
+
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PurgeCache {
     /// Mark every entry for revalidation — a warm cache stays warm, at one origin request per URL.
@@ -739,6 +790,9 @@ enum WorkersAction {
         /// than marks — but `--purge-cache` cannot talk a file's `"clear"` down to `"stale"`.
         #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "stale")]
         purge_cache: Option<PurgeCache>,
+
+        #[command(flatten)]
+        status: StatusClientArgs,
     },
 
     /// Show every worker in every pool: backend, pid, slot, address of the master, requests served.
@@ -789,6 +843,9 @@ enum WorkersAction {
         /// one.
         #[arg(long, default_value_t = 5_000)]
         timeout: u64,
+
+        #[command(flatten)]
+        status: StatusClientArgs,
     },
 }
 
@@ -861,6 +918,7 @@ fn pair_command(
     config: Option<PathBuf>,
     json: bool,
     timeout: u64,
+    auth: &commands::workers::ProbeAuth,
 ) -> Result<(), ServerError> {
     match action {
         UpstreamAction::List => commands::pairs::pair_list(
@@ -869,6 +927,7 @@ fn pair_command(
             config.as_deref(),
             json,
             timeout,
+            auth,
         )
         .map_err(|err| ServerError::Probe {
             reason: err.to_string(),
@@ -897,6 +956,7 @@ fn pair_command(
                 config.as_deref(),
                 json || action_json,
                 timeout,
+                auth,
             )
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -973,11 +1033,17 @@ fn main() -> ExitCode {
             config,
             ready,
             timeout,
-        } => commands::workers::health(url.as_deref(), config.as_deref(), ready, timeout).map_err(
-            |err| ServerError::Probe {
-                reason: err.to_string(),
-            },
-        ),
+            status,
+        } => commands::workers::health(
+            url.as_deref(),
+            config.as_deref(),
+            ready,
+            timeout,
+            &status.resolved(),
+        )
+        .map_err(|err| ServerError::Probe {
+            reason: err.to_string(),
+        }),
         Command::Workers { action } => match action {
             WorkersAction::Restart {
                 targets,
@@ -986,6 +1052,7 @@ fn main() -> ExitCode {
                 json,
                 timeout,
                 purge_cache,
+                status,
             } => commands::workers::workers_restart(
                 &targets,
                 url.as_deref(),
@@ -993,6 +1060,7 @@ fn main() -> ExitCode {
                 json,
                 timeout,
                 purge_cache,
+                &status.resolved(),
             )
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -1003,12 +1071,14 @@ fn main() -> ExitCode {
                 json,
                 wide,
                 timeout,
+                status,
             } => commands::workers::workers_list(
                 url.as_deref(),
                 config.as_deref(),
                 json,
                 wide,
                 timeout,
+                &status.resolved(),
             )
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -1020,6 +1090,7 @@ fn main() -> ExitCode {
             config,
             json,
             timeout,
+            status,
         } => pair_command(
             volucer_core::config::PairKind::Upstream,
             action,
@@ -1027,6 +1098,7 @@ fn main() -> ExitCode {
             config,
             json,
             timeout,
+            &status.resolved(),
         ),
         Command::External {
             action,
@@ -1034,6 +1106,7 @@ fn main() -> ExitCode {
             config,
             json,
             timeout,
+            status,
         } => pair_command(
             volucer_core::config::PairKind::External,
             action,
@@ -1041,6 +1114,7 @@ fn main() -> ExitCode {
             config,
             json,
             timeout,
+            &status.resolved(),
         ),
         Command::Cache {
             action,
@@ -1048,6 +1122,7 @@ fn main() -> ExitCode {
             config,
             json,
             timeout,
+            status,
         } => {
             let operation = match action {
                 commands::cache::CacheAction::Purge { url, soft } => Ok((
@@ -1111,6 +1186,7 @@ fn main() -> ExitCode {
                 config,
                 json,
                 timeout,
+                auth: status.resolved(),
             })
             .map_err(|err| ServerError::Probe {
                 reason: err.to_string(),
@@ -1221,13 +1297,16 @@ enum HealthError {
     )]
     NoProbeListener,
 
-    #[error("{url} is not an http:// URL; `health` speaks plain HTTP, because the [status] listener has no TLS of its own")]
+    #[error("{url} is not an http:// or https:// URL")]
     NotHttp { url: String },
+
+    #[error("TLS to {address} failed: {reason}")]
+    Tls { address: String, reason: String },
 
     #[error("{reason}")]
     Selector { reason: String },
 
-    #[error("{url} does not say where to connect: expected http://host:port/path")]
+    #[error("{url} does not say where to connect: expected http(s)://host:port/path")]
     NoAuthority { url: String },
 
     #[error("could not connect to {address}: {source}")]
@@ -1254,7 +1333,10 @@ enum HealthError {
     #[error("{address} did not answer within {timeout} ms")]
     Timeout { address: String, timeout: u64 },
 
-    #[error("{address} answered {status}: the probe failed. The body was: {body}")]
+    #[error(
+        "{address} answered {status}: the probe failed. The body was: {body}{hint}",
+        hint = crate::commands::workers::unauthorized_hint(*.status)
+    )]
     Unhealthy {
         address: String,
         status: u16,
@@ -1265,9 +1347,10 @@ enum HealthError {
     NotHttpResponse { address: String, head: String },
 
     #[error(
-        "{address} answered {status}: {body}\n  \
+        "{address} answered {status}: {body}{hint}\n  \
          a 404 here means the deployment has not granted the route — \
-         [status] allow = [\"workers.restart\"] — or has no worker pool at all"
+         [status] allow = [\"workers.restart\"] — or has no worker pool at all",
+        hint = crate::commands::workers::unauthorized_hint(*.status)
     )]
     SweepRefused {
         address: String,
@@ -1276,10 +1359,11 @@ enum HealthError {
     },
 
     #[error(
-        "{address} answered {status}: {body}\n  \
+        "{address} answered {status}: {body}{hint}\n  \
          a 404 here means the deployment has not granted the route — \
          [status] allow = [\"workers.list\"] — which is a separate method from \
-         `workers.restart`: a deployment that can roll its workers can still keep its pool private"
+         `workers.restart`: a deployment that can roll its workers can still keep its pool private",
+        hint = crate::commands::workers::unauthorized_hint(*.status)
     )]
     ListRefused {
         address: String,
@@ -1298,7 +1382,10 @@ enum HealthError {
         body: String,
     },
 
-    #[error("the server answered {status}: {body}")]
+    #[error(
+        "the server answered {status}: {body}{hint}",
+        hint = crate::commands::workers::unauthorized_hint(*.status)
+    )]
     Refused { status: u16, body: String },
 
     #[error(

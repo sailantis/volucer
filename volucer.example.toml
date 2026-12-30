@@ -2042,14 +2042,26 @@ base_port = 19001
 # `{index}` is the global one from the GET, so `curl -f -XPOST` is the whole
 # command: no subcommand, no client, and `-f` fails on 404 (no such worker), 409
 # (that worker is serving a request, try again) and 500 (the replacement did not
-# boot). **There is no authentication**: what protects this is that a route does
-# not exist until its method is granted, which is why an ungranted one answers
-# 404 -- not 403 -- for the path.
+# boot). What protects this is that a route does not exist until its method is
+# granted, which is why an ungranted one answers 404 -- not 403 -- for the path.
+# Add `[status.basic_auth]` (and `[status.tls]` for a non-loopback listener) to
+# put a password in front of every route; `except = ["/health", "/ready"]` keeps
+# an orchestrator's probes open.
 #
 # A mutation on a wildcard `listen` is refused rather than warned about: a POST
-# with no authentication that replaces worker processes, reachable from anywhere,
-# is a remote deploy button. `workers.list` alone is legal on any address -- a
-# list of workers is a fact about this process, not a lever on it.
+# that replaces worker processes, reachable from anywhere, is a remote deploy
+# button. `workers.list` alone is legal on any address -- a list of workers is a
+# fact about this process, not a lever on it.
+#
+# [status.tls]
+# certificate = "certs/status.crt"
+# key = "certs/status.key"
+#
+# [status.basic_auth]
+# realm = "Status"
+# users = { ops = "$2y$12$..." }   # `volucer hash-password` writes one
+# except = ["/health", "/ready"]
+# max_attempts = { rate = 10, interval = "1m" }
 #
 # RELOADABLE, in both directions. A SIGHUP that removes a method makes its route
 # stop existing on the next request -- a 404, the same answer a deployment that

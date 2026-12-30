@@ -215,6 +215,7 @@ pub(crate) fn build_status(
     cache_gate: &Arc<volucer_http::CacheControlGate>,
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
+    config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     build_status_with_cache(
         config,
@@ -224,6 +225,7 @@ pub(crate) fn build_status(
         pair_gates,
         pools,
         cache_control(pools),
+        config_dir,
     )
 }
 
@@ -241,10 +243,31 @@ pub(crate) fn build_status_with_cache(
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
     control: Option<Arc<dyn volucer_http::CacheControl>>,
+    config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
         return Ok(None);
     };
+
+    // The status listener's own password table. `expand_basic_auth` has already read any
+    // `users_file`, so `policy` is the whole check; a table validation accepted must build.
+    let auth = match &status.basic_auth {
+        Some(table) => Some(Arc::new(
+            table
+                .policy("status.basic_auth")
+                .map_err(|reason| ServerError::Listener { reason })?,
+        )),
+        None => None,
+    };
+    // Certificate and key resolve against the configuration file's directory, as `[server.tls]`
+    // does, so a certificate beside `volucer.toml` is found wherever the process started.
+    let tls = status
+        .tls
+        .as_ref()
+        .map(|tls| volucer_core::config::StatusTls {
+            certificate: crate::resolution::resolve_tls_path(&tls.certificate, config_dir),
+            key: crate::resolution::resolve_tls_path(&tls.key, config_dir),
+        });
 
     let readiness = || -> Arc<dyn volucer_http::Readiness> {
         Arc::new(DispatcherReadiness {
@@ -302,6 +325,8 @@ pub(crate) fn build_status_with_cache(
         // do: a deployment with no `upstream` backend has no side to report and none to switch, which
         // is a different answer from "not granted".
         pairs: pair_routes(dispatcher, pair_gates),
+        auth,
+        tls,
     };
 
     RunningStatus::start(&status.listen, services)
@@ -584,6 +609,7 @@ pub(crate) fn pair_routes(
 /// The address is printed rather than traced for the same reason the other listeners' are: an
 /// operator looking for the port a scraper should poll wants it in the same block as `http` and
 /// `fastcgi`, not behind a log filter.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
@@ -591,9 +617,10 @@ pub(crate) fn start_status(
     cache_gate: &Arc<volucer_http::CacheControlGate>,
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
+    config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let running = build_status(
-        config, dispatcher, reset_gate, cache_gate, pair_gates, pools,
+        config, dispatcher, reset_gate, cache_gate, pair_gates, pools, config_dir,
     )?;
     if let Some(listener) = &running {
         println!("  status:           {}", listener.local_addr());

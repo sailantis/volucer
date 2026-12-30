@@ -340,6 +340,15 @@ pub struct StatusServices {
     /// questions `cache_control`/`cache_gate` split, folded into one entry because no kind here has a
     /// handler worth keeping without a gate.
     pub pairs: Vec<PairRoutes>,
+    /// A password in front of the status routes. `None` leaves the listener open.
+    ///
+    /// Built from `[status.basic_auth]`; its `paths`/`except` scope decides which routes ask, so
+    /// `/health` and `/ready` can stay open for an orchestrator while `/metrics` and the
+    /// worker-control routes do not. Checked before every route, including the probes, when it covers
+    /// their path.
+    pub auth: Option<Arc<volucer_core::BasicAuth>>,
+    /// TLS for this listener, with both paths already resolved. `None` serves cleartext.
+    pub tls: Option<volucer_core::config::StatusTls>,
 }
 
 /// One kind's pair-control handle and the gate that opens its routes.
@@ -377,6 +386,8 @@ impl Default for StatusServices {
             cache_control: None,
             cache_gate: None,
             pairs: Vec::new(),
+            auth: None,
+            tls: None,
         }
     }
 }
@@ -395,6 +406,8 @@ impl std::fmt::Debug for StatusServices {
                 "reset_gate",
                 &self.reset_gate.as_ref().map(|gate| gate.routes()),
             )
+            .field("auth", &self.auth.is_some())
+            .field("tls", &self.tls.is_some())
             .finish()
     }
 }
@@ -1199,6 +1212,13 @@ pub struct RunningStatus {
 impl RunningStatus {
     /// Bind and serve, on a thread of its own.
     pub fn start(address: &str, services: StatusServices) -> Result<Self> {
+        // **TLS is built before anything binds.** A certificate that cannot be read is a startup
+        // error naming the file, not a listener that accepts and fails every handshake.
+        let acceptor = match &services.tls {
+            Some(tls) => Some(status_tls_acceptor(tls)?),
+            None => None,
+        };
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             // Two threads rather than the default, which would be one per core. The listener serves
             // two things — a scrape and a probe — and a bigger pool is not free: it is idle threads
@@ -1232,7 +1252,7 @@ impl RunningStatus {
         let thread = std::thread::Builder::new()
             .name("volucer-status".to_string())
             .spawn(move || {
-                if let Err(err) = runtime.block_on(serve(listener, services, flag)) {
+                if let Err(err) = runtime.block_on(serve(listener, services, flag, acceptor)) {
                     tracing::warn!(%err, "the metrics listener stopped with an error");
                 }
             })
@@ -1288,11 +1308,68 @@ impl std::fmt::Debug for StatusShutdown {
     }
 }
 
+/// Build the TLS acceptor for the `[status]` listener from its certificate and key.
+///
+/// HTTP/1.1 only, because that is all this listener speaks: `hyper`'s HTTP/1 server is what
+/// `serve_status_connection` drives, and offering `h2` in ALPN would negotiate a protocol nothing
+/// here serves.
+fn status_tls_acceptor(tls: &volucer_core::config::StatusTls) -> Result<tokio_rustls::TlsAcceptor> {
+    use crate::tls::{load_certified, Certs, SniResolver};
+    use std::path::Path;
+
+    // The paths were resolved against the configuration's directory by the caller; the empty
+    // config directory here leaves an absolute one as written.
+    let certified = load_certified(&tls.certificate, &tls.key, Path::new(""), "status.tls")
+        .map_err(|err| HttpError::Tls {
+            reason: err.to_string(),
+        })?;
+    // One certificate answers every name: the status listener serves one deployment, not virtual
+    // hosts, and a handshake for any name it receives gets the configured certificate.
+    let resolver =
+        SniResolver::from_certs(Certs::new(certified, std::iter::empty()), Path::new(""));
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Serve one accepted connection: HTTP/1 only, on whatever plain or TLS stream it arrived.
+async fn serve_status_connection<S>(
+    stream: S,
+    services: Arc<StatusServices>,
+    peer: Option<std::net::IpAddr>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+        let services = Arc::clone(&services);
+        async move { Ok::<_, Infallible>(answer(request, &services, peer).await) }
+    });
+    // HTTP/1 only, and `hyper`'s auto builder is *not* used here. A scraper and an orchestrator
+    // both speak HTTP/1.1, so h2 would be a negotiation to maintain for no caller — and the
+    // request path's listener is where protocol support belongs.
+    //
+    // `without_shutdown` so the socket can be lingered on before it is closed: an early answer (a
+    // body over `read_json`'s bound) leaves request bytes unread, and closing with those still
+    // queued makes Windows send an RST that discards the answer the client has not read yet.
+    let connection = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .serve_connection(io, service);
+    match connection.without_shutdown().await {
+        Ok(parts) => lingering_close(parts.io.into_inner()).await,
+        // A scraper that disconnects mid-response is not an operational event.
+        Err(err) => tracing::debug!(%err, "metrics connection ended"),
+    }
+}
+
 /// Accept connections until the flag is set.
 async fn serve(
     listener: std::net::TcpListener,
     services: Arc<StatusServices>,
     shutdown: Arc<AtomicBool>,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener).map_err(HttpError::Io)?;
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -1302,30 +1379,20 @@ async fn serve(
         // blocking accept has nothing to interrupt it. The same shape the FastCGI listener uses,
         // and for the same reason: there is no portable way to wake an `accept` on a flag.
         match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await {
-            Ok(Ok((stream, _peer))) => {
+            Ok(Ok((stream, peer))) => {
                 let services = Arc::clone(&services);
+                let acceptor = acceptor.clone();
                 tasks.retain(|task| !task.is_finished());
                 tasks.push(tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                        let services = Arc::clone(&services);
-                        async move { Ok::<_, Infallible>(answer(request, &services).await) }
-                    });
-                    // HTTP/1 only, and `hyper`'s auto builder is *not* used here. A scraper and an
-                    // orchestrator both speak HTTP/1.1, so h2 would be a negotiation to maintain for
-                    // no caller — and the request path's listener is where protocol support belongs.
-                    //
-                    // `without_shutdown` so the socket can be lingered on before it is closed: an
-                    // early answer (a body over `read_json`'s bound) leaves request bytes unread,
-                    // and closing with those still queued makes Windows send an RST that discards
-                    // the answer the client has not read yet.
-                    let connection = hyper::server::conn::http1::Builder::new()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .serve_connection(io, service);
-                    match connection.without_shutdown().await {
-                        Ok(parts) => lingering_close(parts.io.into_inner()).await,
-                        // A scraper that disconnects mid-response is not an operational event.
-                        Err(err) => tracing::debug!(%err, "metrics connection ended"),
+                    let peer = Some(peer.ip());
+                    match acceptor {
+                        Some(acceptor) => match acceptor.accept(stream).await {
+                            Ok(tls) => serve_status_connection(tls, services, peer).await,
+                            Err(err) => {
+                                tracing::debug!(%err, "status tls handshake failed");
+                            }
+                        },
+                        None => serve_status_connection(stream, services, peer).await,
                     }
                 }));
             }
@@ -1347,7 +1414,10 @@ async fn serve(
 /// sends the FIN after the response; reading whatever the client is still sending (bounded in
 /// both bytes and time, so a client that never stops cannot hold the task) lets it finish and
 /// close normally instead.
-async fn lingering_close(mut stream: tokio::net::TcpStream) {
+async fn lingering_close<S>(mut stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const MAX_DRAIN_BYTES: usize = 1024 * 1024;
     const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1365,6 +1435,80 @@ async fn lingering_close(mut stream: tokio::net::TcpStream) {
     }
 }
 
+/// Judge a status request's `Authorization` header, returning the refusal when it must be answered.
+///
+/// The password hash runs on `spawn_blocking`, as it does on the site listener — this listener's two
+/// runtime threads are also what answer the readiness probe, and hashing on one would make a probe
+/// wait for somebody's password. `None` admits the request.
+async fn authorize(
+    auth: &Arc<volucer_core::BasicAuth>,
+    request: &Request<hyper::body::Incoming>,
+    peer: Option<std::net::IpAddr>,
+) -> Option<Response<Full<Bytes>>> {
+    let header = request
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .map(hyper::header::HeaderValue::as_bytes);
+    let admitted = match auth.begin(header, peer, Instant::now()) {
+        volucer_core::AuthStep::Allowed(_) => true,
+        volucer_core::AuthStep::Challenge => false,
+        volucer_core::AuthStep::Limited(retry_after) => {
+            return Some(rate_limited(retry_after));
+        }
+        volucer_core::AuthStep::Verify(attempt) => {
+            tokio::task::spawn_blocking(move || attempt.verify())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        }
+    };
+    if admitted {
+        None
+    } else {
+        Some(unauthorized(auth))
+    }
+}
+
+/// A `401` carrying the `WWW-Authenticate` challenge, never cached.
+fn unauthorized(auth: &volucer_core::BasicAuth) -> Response<Full<Bytes>> {
+    let mut response = text(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized\n".to_string(),
+        "text/plain; charset=utf-8",
+    );
+    if let Ok(value) = hyper::header::HeaderValue::from_str(&auth.challenge()) {
+        response
+            .headers_mut()
+            .insert(hyper::header::WWW_AUTHENTICATE, value);
+    }
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// A `429` for a client that has spent its password attempts, with `Retry-After`.
+fn rate_limited(retry_after: std::time::Duration) -> Response<Full<Bytes>> {
+    let mut response = text(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many password attempts\n".to_string(),
+        "text/plain; charset=utf-8",
+    );
+    let seconds = retry_after.as_secs().max(1).to_string();
+    if let Ok(value) = hyper::header::HeaderValue::from_str(&seconds) {
+        response
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, value);
+    }
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 /// Build the answer for one request.
 ///
 /// `async` for **one** reason: `POST /workers/{i}/reset` boots a worker process under the protocol's
@@ -1375,12 +1519,25 @@ async fn lingering_close(mut stream: tokio::net::TcpStream) {
 async fn answer(
     request: Request<hyper::body::Incoming>,
     services: &StatusServices,
+    peer: Option<std::net::IpAddr>,
 ) -> Response<Full<Bytes>> {
     // The path only, so `/metrics?x=1` is the same endpoint. A query string is how a scraper adds a
     // cache-buster, and treating it as a different path would answer 404 to a legitimate scrape.
     //
     // **Owned**, because the cache routes need it after their body was taken — see the comment there.
     let owned_path = request.uri().path().to_string();
+
+    // **The password gate is before every route, including the probes.** `[status.basic_auth]`
+    // covers every path unless it names `paths`, so an operator who wants `/health` and `/ready`
+    // open for an orchestrator writes `except = ["/health", "/ready"]`; one who does not protects
+    // the probes too. A refusal is answered here, before any route can reveal whether it exists.
+    if let Some(auth) = &services.auth {
+        if auth.covers_any(&owned_path, &[], &volucer_core::ScriptExtensions::default()) {
+            if let Some(response) = authorize(auth, &request, peer).await {
+                return response;
+            }
+        }
+    }
     let method = request.method().clone();
     // The query only, for the worker routes that take a target. Split here rather than in the route so
     // that a future route cannot accidentally see a scraper's cache-buster as a selector.

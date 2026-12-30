@@ -20,7 +20,7 @@
 //! starts neither FastCGI server.
 
 use crate::commands::workers::{
-    encode_targets, percent_encode, round_trip, status_base, why_incomplete,
+    encode_targets, percent_encode, round_trip, status_base, why_incomplete, ProbeAuth,
 };
 use crate::*;
 use volucer_core::config::PairKind;
@@ -36,13 +36,12 @@ pub(crate) fn pair_list(
     config: Option<&Path>,
     json: bool,
     timeout: u64,
+    auth: &ProbeAuth,
 ) -> Result<(), HealthError> {
-    let (base, _loaded) = status_base(url, config)?;
-    if !base.starts_with("http://") {
-        return Err(HealthError::NotHttp { url: base });
-    }
-    let url = format!("{}/{}", base.trim_end_matches('/'), kind.as_str());
-    let (authority, status, body) = round_trip(&url, "GET", None, timeout)?;
+    let endpoint = status_base(url, config)?;
+    let url = format!("{}/{}", endpoint.base.trim_end_matches('/'), kind.as_str());
+    let (authority, status, body) =
+        round_trip(&url, "GET", None, timeout, auth, endpoint.ca.as_deref())?;
     if status != 200 {
         return Err(HealthError::SweepRefused {
             address: authority,
@@ -115,13 +114,14 @@ pub(crate) fn pair_switch(
     config: Option<&Path>,
     json: bool,
     timeout: u64,
+    auth: &ProbeAuth,
 ) -> Result<(), HealthError> {
     // Resolved against the file before anything is sent, for the reason `workers_restart` does it: a
     // typo has to be an error here rather than a request the server answers with "nothing matched".
-    let (base, loaded) = status_base(url, config)?;
-    if !base.starts_with("http://") {
-        return Err(HealthError::NotHttp { url: base });
-    }
+    let endpoint = status_base(url, config)?;
+    let base = endpoint.base;
+    let loaded = endpoint.config;
+    let ca = endpoint.ca;
 
     let query = match &loaded {
         Some(config) => {
@@ -156,7 +156,7 @@ pub(crate) fn pair_switch(
         query
     );
 
-    let (authority, status, body) = round_trip(&url, "POST", None, timeout)?;
+    let (authority, status, body) = round_trip(&url, "POST", None, timeout, auth, ca.as_deref())?;
     if !matches!(status, 200 | 409) {
         return Err(HealthError::SweepRefused {
             address: authority,

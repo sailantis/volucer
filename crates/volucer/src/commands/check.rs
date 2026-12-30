@@ -1994,7 +1994,11 @@ pub(crate) fn check(
             let routes = if served.is_empty() {
                 "none ([status] allow is absent, so the routes do not exist)".to_string()
             } else {
-                let mut line = format!("{} (no authentication)", served.join(" and "));
+                let mut line = if status.basic_auth.is_some() {
+                    format!("{} (behind [status.basic_auth])", served.join(" and "))
+                } else {
+                    format!("{} (no authentication)", served.join(" and "))
+                };
                 // Worth its own note: the list is how a caller learns an index, so a grant of the
                 // reset alone is a route whose documentation cannot be followed.
                 if !has("workers.list") && has("workers.reset") {
@@ -2012,6 +2016,43 @@ pub(crate) fn check(
                     Some(metrics) =>
                         format!("{} on this listener at {}", metrics.path, status.listen),
                     None => "disabled ([status.metrics] is absent)".to_string(),
+                }
+            );
+            // Hashes stay out of this report, as they do for `[server.basic_auth]`; the user names
+            // and the scope are what an operator checks the policy against.
+            println!(
+                "    basic_auth:       {}",
+                match &status.basic_auth {
+                    Some(auth) => {
+                        let mut line = format!("realm {:?}", auth.realm);
+                        if !auth.users.is_empty() {
+                            let names: Vec<&str> = auth.users.keys().map(String::as_str).collect();
+                            line.push_str(&format!(", users {}", names.join(", ")));
+                        }
+                        if let Some(file) = &auth.users_file {
+                            line.push_str(&format!(", plus {}", file.display()));
+                        }
+                        if !auth.paths.is_empty() {
+                            line.push_str(&format!(", paths {}", auth.paths.join(", ")));
+                        }
+                        if !auth.except.is_empty() {
+                            line.push_str(&format!(", except {}", auth.except.join(", ")));
+                        }
+                        line
+                    }
+                    None =>
+                        "none (every route is open to whoever can reach the listener)".to_string(),
+                }
+            );
+            println!(
+                "    tls:              {}",
+                match &status.tls {
+                    Some(tls) => format!(
+                        "certificate {}, key {}",
+                        tls.certificate.display(),
+                        tls.key.display()
+                    ),
+                    None => "off (plain HTTP on this listener)".to_string(),
                 }
             );
         }

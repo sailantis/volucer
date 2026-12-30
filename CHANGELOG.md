@@ -9,6 +9,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A password and TLS for the `[status]` listener.** `[status.basic_auth]` reuses the
+  `basic_auth` table (bcrypt/argon2id hashes, `users_file`, `paths`/`except`, `max_attempts`),
+  checked before every status route with `except = ["/health", "/ready"]` to keep an orchestrator's
+  probes open; `[status.tls]` serves the listener over HTTPS with `certificate` and `key` resolved
+  beside the configuration file. `volucer health`, `workers`, `upstream`, `external` and `cache`
+  learn `--user`/`--password` (`VOLUCER_STATUS_USER`/`VOLUCER_STATUS_PASSWORD`) and `--ca`, derive
+  `https://` and the trust anchor from `[status.tls]` with `--config`, and name the flags on a
+  `401`. `volucer check` reports the status TLS/auth settings and warns about a non-loopback
+  listener granting mutating routes without a password. See
+  [Configuration](docs/01-CONFIGURATION.md#status).
 - **Basic authentication.** `[server.basic_auth]` and `[sites.<name>.basic_auth]` put a password in
   front of a site or some of its paths, with bcrypt or argon2id hashes inline or in a `users_file`.
   It applies on the HTTP and FastCGI front ends, sets `REMOTE_USER` and `AUTH_TYPE`, records the

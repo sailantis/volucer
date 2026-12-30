@@ -1675,3 +1675,162 @@ fn a_plugin_verb_without_its_path_is_a_usage_error() {
         assert_eq!(error.exit_code(), 2, "{argv:?}");
     }
 }
+
+#[test]
+fn the_probe_reaches_an_https_status_listener_with_a_password() {
+    use crate::commands::workers::{health, status_base, ProbeAuth};
+
+    let dir = std::env::temp_dir().join(format!("volucer-probe-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+        .expect("generate a self-signed certificate");
+    let certificate = dir.join("status.crt");
+    let key = dir.join("status.key");
+    std::fs::write(&certificate, generated.cert.pem()).expect("write cert");
+    std::fs::write(&key, generated.key_pair.serialize_pem()).expect("write key");
+
+    let auth = std::sync::Arc::new(volucer_core::BasicAuth::new(
+        "Status".to_string(),
+        std::collections::BTreeMap::from([(
+            "alice".to_string(),
+            "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO".to_string(),
+        )]),
+        volucer_core::PathScope::new(&[], &[], "status.basic_auth").expect("scope"),
+        volucer_core::RateLimitPolicy::new(
+            volucer_core::KeyMode::Ip,
+            None,
+            10,
+            Duration::from_secs(60),
+            None,
+            None,
+        )
+        .expect("policy"),
+    ));
+    let running = volucer_http::RunningStatus::start(
+        "127.0.0.1:0",
+        volucer_http::StatusServices {
+            readiness: Some(std::sync::Arc::new(volucer_http::AlwaysReady)),
+            auth: Some(auth),
+            tls: Some(volucer_core::config::StatusTls {
+                certificate: certificate.clone(),
+                key,
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("start");
+    let url = format!("https://{}/health", running.local_addr());
+
+    // Without credentials the listener answers 401, and the error names the flags that fix it.
+    let no_credentials = ProbeAuth {
+        ca: Some(certificate.clone()),
+        ..Default::default()
+    };
+    let err =
+        health(Some(&url), None, false, 2000, &no_credentials).expect_err("401 without a password");
+    let message = err.to_string();
+    assert!(message.contains("401"), "{message}");
+    assert!(message.contains("--user"), "{message}");
+
+    // With credentials and the certificate as trust anchor the probe is healthy.
+    let right = ProbeAuth {
+        user: Some("alice".to_string()),
+        password: Some("open sesame".to_string()),
+        ca: Some(certificate.clone()),
+    };
+    health(Some(&url), None, false, 2000, &right).expect("healthy with credentials");
+
+    // Without the trust anchor the public roots do not trust a self-signed certificate.
+    let untrusted = ProbeAuth {
+        ca: None,
+        ..right.clone()
+    };
+    let err = health(Some(&url), None, false, 2000, &untrusted).expect_err("untrusted cert");
+    assert!(matches!(err, HealthError::Tls { .. }), "{err}");
+
+    // One flag without the other is refused before a request is sent.
+    let half = ProbeAuth {
+        user: Some("alice".to_string()),
+        ..Default::default()
+    };
+    let err = health(Some(&url), None, false, 2000, &half).expect_err("half a credential");
+    assert!(err.to_string().contains("--password"), "{err}");
+
+    // `--config` derives `https://` and the trust anchor from `[status.tls]`.
+    let config_path = dir.join("volucer.toml");
+    std::fs::write(
+        &config_path,
+        "[server]\nhttp = \"127.0.0.1:0\"\n\n[status]\nlisten = \"127.0.0.1:2111\"\n\n\
+         [status.tls]\ncertificate = \"status.crt\"\nkey = \"status.key\"\n",
+    )
+    .expect("write config");
+    let endpoint = status_base(None, Some(&config_path)).expect("status base");
+    assert_eq!(endpoint.base, "https://127.0.0.1:2111");
+    assert_eq!(endpoint.ca.as_deref(), Some(certificate.as_path()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_status_client_flags_parse_on_every_command_that_probes() {
+    for argv in [
+        vec![
+            "volucer",
+            "health",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+            "--ca",
+            "ca.pem",
+        ],
+        vec![
+            "volucer",
+            "workers",
+            "restart",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+        ],
+        vec![
+            "volucer",
+            "workers",
+            "list",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+        ],
+        vec![
+            "volucer",
+            "upstream",
+            "list",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+        ],
+        vec![
+            "volucer",
+            "external",
+            "list",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+        ],
+        vec![
+            "volucer",
+            "cache",
+            "show",
+            "--user",
+            "alice",
+            "--password",
+            "pw",
+        ],
+    ] {
+        Cli::try_parse_from(&argv).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+    }
+}

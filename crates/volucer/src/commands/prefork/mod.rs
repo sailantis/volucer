@@ -1580,6 +1580,7 @@ fn sidecar_main(
         &pair_gates,
         &cache_pools,
         cache_control,
+        config_dir,
     ) {
         Ok(status) => status,
         Err(err) => {

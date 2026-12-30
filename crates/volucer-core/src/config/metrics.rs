@@ -140,6 +140,22 @@ pub struct StatusConfig {
     #[serde(default = "default_health")]
     pub health: StatusHealth,
 
+    /// TLS for this listener. Presence turns HTTPS on for the status socket.
+    ///
+    /// Separate from `[server.tls]`, because the status listener is its own socket and may be bound
+    /// to a loopback or private address where the public certificate does not apply. Both files are
+    /// required and resolve relative to the configuration file's directory, like `[server.tls]`.
+    #[serde(default)]
+    pub tls: Option<StatusTls>,
+
+    /// A password in front of the status routes: `[status.basic_auth]`.
+    ///
+    /// Uses the same table as `[server.basic_auth]` — bcrypt or argon2id hashes, inline or in a
+    /// `users_file`, with `paths` and `except` — so `except = ["/health", "/ready"]` is how an
+    /// orchestrator's probe stays open while `/metrics` and the worker routes ask for a password.
+    #[serde(default)]
+    pub basic_auth: Option<BasicAuthConfig>,
+
     /// The Prometheus exposition at `path`. Absent means this listener serves no metrics.
     ///
     /// Absent is a deployment somebody chose: a process may want a readiness probe without
@@ -232,6 +248,20 @@ pub struct StatusWorkers {
     /// The methods these routes may serve: `"workers.list"`, `"workers.reset"`,
     /// `"workers.restart"`, or a subset of the three.
     pub allow: Vec<String>,
+}
+
+/// TLS for the `[status]` listener.
+///
+/// Both keys are required: a table present without either has nothing to present. Paths resolve
+/// relative to the configuration file's directory, as `[server.tls]`'s do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusTls {
+    /// PEM certificate chain, leaf first.
+    pub certificate: PathBuf,
+
+    /// PEM private key.
+    pub key: PathBuf,
 }
 
 fn default_unavailable_status() -> u16 {

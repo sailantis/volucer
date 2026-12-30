@@ -307,6 +307,7 @@ pub fn inspect_with_front_controller(
 
     inspect_programs(config, config_path, &mut warnings);
     inspect_tls_with(config, config_path, &mut warnings);
+    inspect_status(config, &mut warnings);
     inspect_hsts(config, &mut warnings);
     inspect_basic_auth(config, document_root, config_path, &mut warnings);
 
@@ -495,6 +496,48 @@ fn document_root_hint(written: Option<&Path>, resolved: &Path) -> String {
         written.display(),
         resolved.display()
     )
+}
+
+/// Warn when a non-loopback status listener exposes mutating routes without a password.
+///
+/// The worker-control, cache and pair-switch routes change the running process. On loopback the
+/// operator has already chosen who can reach it; on any other address the listener is reachable
+/// from the network, and `[status.basic_auth]` is what stands between it and a caller who can roll
+/// a worker pool or empty a cache. A warning rather than a refusal: a deployment behind a private
+/// network may deliberately rely on its firewall.
+pub fn inspect_status(config: &Config, warnings: &mut Vec<Warning>) {
+    let Some(status) = &config.status else {
+        return;
+    };
+    if status.basic_auth.is_some() {
+        return;
+    }
+    let mutating = status.allow.as_ref().is_some_and(|allow| {
+        allow.iter().any(|method| {
+            method == "workers.reset"
+                || method == "workers.restart"
+                || method.starts_with("cache.")
+                || method.ends_with(".switch")
+        })
+    });
+    if !mutating {
+        return;
+    }
+    if let Ok(crate::config::Listener::Tcp(address)) = crate::config::parse_listener(&status.listen)
+    {
+        if !address.ip().is_loopback() {
+            warnings.push(Warning::with_hint(
+                format!(
+                    "[status] listens on {} — a non-loopback address — and grants mutating routes \
+                     with no password ([status.basic_auth] is absent)",
+                    status.listen
+                ),
+                "add [status.basic_auth] with `except = [\"/health\", \"/ready\"]` (and \
+                 [status.tls] if the socket is not on a private network), or bind [status] to \
+                 loopback",
+            ));
+        }
+    }
 }
 
 /// Report TLS settings whose files are missing or unusable.

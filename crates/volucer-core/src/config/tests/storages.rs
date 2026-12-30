@@ -523,9 +523,9 @@ fn the_example_configuration_parses_and_validates() {
         path.display()
     );
     assert!(
-        text.contains("There is no authentication"),
-        "{} no longer says that the worker routes are unauthenticated, which is the reason the \
-         grant is absent by default",
+        text.contains("does not exist until its method is") && text.contains("[status.basic_auth]"),
+        "{} no longer says that a worker route exists only when granted and can be put behind \
+         [status.basic_auth], which is the reason the grant is absent by default",
         path.display()
     );
     // And the file driver, whose two facts a reader must find *before* choosing it: that a

@@ -764,6 +764,11 @@ volucer health --url http://127.0.0.1:2114/ready    # should traffic be sent her
 ```
 
 Use `curl -sf` or `volucer health`; the latter also works in minimal containers without curl.
+When the listener is configured with `[status.tls]` and/or `[status.basic_auth]`, `volucer health`
+reads `https://` and the trust anchor from `[status.tls].certificate` through `--config`
+automatically. With `--url`, pass `--ca <PEM>` for a self-signed certificate, and `--user` /
+`--password` (or `VOLUCER_STATUS_USER` / `VOLUCER_STATUS_PASSWORD`) when the route is protected.
+The same flags work on `volucer workers`, `upstream`, `external` and `cache`.
 See [Health checks in the image](#health-checks-in-the-image).
 
 `/health` returns 200 while the process is running, even if its services are not ready. Use
@@ -1030,6 +1035,8 @@ The command chooses its probe target using these settings, in order of increasin
 | `VOLUCER_CONFIG`        | Config file used by `serve` |
 | `VOLUCER_HEALTH_CONFIG` | Config file for this probe; defaults to `/etc/volucer/volucer.toml` in the image |
 | `VOLUCER_HEALTH_URL`    | URL to probe instead of reading config |
+| `VOLUCER_STATUS_USER`   | User name for `[status.basic_auth]` when `--user` is absent |
+| `VOLUCER_STATUS_PASSWORD` | Password for `[status.basic_auth]` when `--password` is absent |
 | `--url` / `--config`    | Flags that override the environment and default file |
 
 The built-in image check uses `/health`, which reports process liveness. Use `/ready` for a

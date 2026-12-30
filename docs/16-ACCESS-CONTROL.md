@@ -15,6 +15,9 @@ users = { alice = "$2y$12$..." }
 Every request to the site now needs a user name and password. Without one, or with a wrong one, the
 answer is `401` with a `WWW-Authenticate` header, which makes a browser show its password prompt.
 
+The `[status]` listener uses the same table as `[status.basic_auth]` for its own routes (`/metrics`,
+the worker-control routes); see [`[status]`](01-CONFIGURATION.md#status).
+
 | Key | Default | Meaning |
 |---|---|---|
 | `realm` | `"Restricted"` | The name the browser shows in the prompt. Printable ASCII without `"` or `\`. |

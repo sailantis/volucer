@@ -12,7 +12,7 @@
 //! `curl`, a JSON encoder and an address computed from a TOML file — which is the same reason `workers restart` exists
 //! beside `POST /workers/restart`.
 
-use crate::commands::workers::{round_trip, status_base};
+use crate::commands::workers::{round_trip, status_base, ProbeAuth};
 use crate::*;
 
 /// Which cache route a subcommand drives.
@@ -78,6 +78,7 @@ pub(crate) struct CacheRequest {
     pub(crate) config: Option<PathBuf>,
     pub(crate) json: bool,
     pub(crate) timeout: u64,
+    pub(crate) auth: ProbeAuth,
 }
 
 /// Run one cache command against a listening server.
@@ -95,13 +96,20 @@ pub(crate) fn cache(request: CacheRequest) -> Result<(), HealthError> {
         });
     }
 
-    let (base, _) = status_base(request.url.as_deref(), request.config.as_deref())?;
+    let endpoint = status_base(request.url.as_deref(), request.config.as_deref())?;
     // **`status_base` answers a URL**, so the path is appended rather than the base rewritten. It used to be treated
     // as a bare authority here, which produced `http:///a/cache/purge` — a request line with the purge target where
     // the host belonged.
     let (path, method, body) = plan(&request)?;
-    let target = format!("{}{path}", base.trim_end_matches('/'));
-    let (_, status, text) = round_trip(&target, method, body.as_deref(), request.timeout)?;
+    let target = format!("{}{path}", endpoint.base.trim_end_matches('/'));
+    let (_, status, text) = round_trip(
+        &target,
+        method,
+        body.as_deref(),
+        request.timeout,
+        &request.auth,
+        endpoint.ca.as_deref(),
+    )?;
     if request.json {
         println!("{}", text.trim());
     } else {

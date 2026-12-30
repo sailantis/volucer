@@ -639,6 +639,7 @@ pub(crate) fn serve(
         &cache_gate,
         &pair_gates,
         &cache_pools,
+        config_dir,
     )?;
 
     // The consumer side of the queues, when the deployment consumes anything. **Started before the

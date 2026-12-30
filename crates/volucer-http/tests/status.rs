@@ -2494,3 +2494,220 @@ fn the_purge_parameter_the_cli_builds_is_the_one_the_route_reads() {
         );
     }
 }
+
+// ------------------------------------------------------------ authentication and TLS
+//
+// `[status.basic_auth]` and `[status.tls]`: a password in front of the routes that change the
+// process, and HTTPS for a listener that leaves the loopback interface. The probes stay reachable
+// with `except`, which is why `paths`/`except` are the same `PathScope` the site listener uses.
+
+/// `open sesame`, hashed at bcrypt's lowest cost so the test does not spend seconds hashing.
+const STATUS_HASH: &str = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO";
+/// `alice:open sesame`
+const STATUS_RIGHT: &str = "Basic YWxpY2U6b3BlbiBzZXNhbWU=";
+
+fn status_auth(except: &[&str], attempts: u32) -> Arc<volucer_core::BasicAuth> {
+    let except: Vec<String> = except.iter().map(|path| path.to_string()).collect();
+    Arc::new(volucer_core::BasicAuth::new(
+        "Status".to_string(),
+        std::collections::BTreeMap::from([("alice".to_string(), STATUS_HASH.to_string())]),
+        volucer_core::PathScope::new(&[], &except, "status.basic_auth").expect("scope"),
+        volucer_core::RateLimitPolicy::new(
+            volucer_core::KeyMode::Ip,
+            None,
+            attempts,
+            Duration::from_secs(60),
+            None,
+            None,
+        )
+        .expect("policy"),
+    ))
+}
+
+fn ready_services(auth: Arc<volucer_core::BasicAuth>) -> StatusServices {
+    StatusServices {
+        metrics: Some(Arc::new(FixedSource::at("/metrics"))),
+        readiness: Some(Arc::new(Flappable {
+            ready: AtomicBool::new(true),
+            reasons: Vec::new(),
+        })),
+        auth: Some(auth),
+        ..StatusServices::default()
+    }
+}
+
+fn request_with_auth(
+    address: std::net::SocketAddr,
+    path: &str,
+    authorization: Option<&str>,
+) -> (String, String) {
+    let mut stream = TcpStream::connect(address).expect("connect to the listener");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    let authorization = authorization
+        .map(|value| format!("Authorization: {value}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\n\r\n"
+    )
+    .expect("write the request");
+    stream.flush().expect("flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read the response");
+    let raw = String::from_utf8(raw).expect("the response is UTF-8");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("a header/body split");
+    (head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_password_protects_the_status_routes_and_can_leave_the_probes_open() {
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        ready_services(status_auth(&["/health", "/ready"], 10)),
+    )
+    .expect("start");
+
+    let (head, _) = request_with_auth(running.local_addr(), "/metrics", None);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("www-authenticate: basic realm=\"status\""),
+        "the browser prompt has to carry the configured realm: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "a 401 must not be cached: {head}"
+    );
+
+    let (head, _) = request_with_auth(running.local_addr(), "/metrics", Some(STATUS_RIGHT));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    // The probes are excepted and stay open for the orchestrator.
+    let (head, _) = request_with_auth(running.local_addr(), "/health", None);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    // An ungranted route is refused with the same 401, so the password gate does not reveal
+    // whether the route exists.
+    let (head, _) = request_with_auth(running.local_addr(), "/workers", None);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+}
+
+#[test]
+fn guessing_a_status_password_is_cut_off_with_a_429() {
+    let running =
+        RunningStatus::start("127.0.0.1:0", ready_services(status_auth(&[], 2))).expect("start");
+
+    // `alice:a`, `alice:b`, `alice:c`
+    let statuses: Vec<u16> = ["YWxpY2U6YQ==", "YWxpY2U6Yg==", "YWxpY2U6Yw=="]
+        .iter()
+        .map(|guess| {
+            let (head, _) = request_with_auth(
+                running.local_addr(),
+                "/metrics",
+                Some(&format!("Basic {guess}")),
+            );
+            head.split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .expect("a status code")
+        })
+        .collect();
+    assert_eq!(statuses, [401, 401, 429]);
+
+    // A fourth wrong password, well-formed this time, is still limited.
+    let (head, _) = request_with_auth(running.local_addr(), "/metrics", Some("Basic YWxpY2U6ZA=="));
+    assert!(head.starts_with("HTTP/1.1 429"), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after:"),
+        "the limiter's wait has to be stated: {head}"
+    );
+}
+
+/// A synchronous TLS GET, trusting exactly `cert_der`.
+fn tls_get(
+    address: std::net::SocketAddr,
+    path: &str,
+    authorization: Option<&str>,
+    cert_der: &[u8],
+) -> (String, String) {
+    volucer_http::tls::install_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
+        .expect("the fixture certificate parses");
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name =
+        rustls::pki_types::ServerName::try_from("127.0.0.1".to_string()).expect("a server name");
+    let connection = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
+    let tcp = TcpStream::connect(address).expect("connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("a read timeout");
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    let authorization = authorization
+        .map(|value| format!("Authorization: {value}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}Connection: close\r\n\r\n"
+    )
+    .expect("write the request");
+    stream.flush().expect("flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read the response");
+    let raw = String::from_utf8(raw).expect("the response is UTF-8");
+    let (head, body) = raw.split_once("\r\n\r\n").expect("a header/body split");
+    (head.to_string(), body.to_string())
+}
+
+#[test]
+fn the_status_listener_serves_https_with_a_password() {
+    let dir = std::env::temp_dir().join(format!(
+        "volucer-status-tls-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+        .expect("generate a self-signed certificate");
+    let certificate = dir.join("status.crt");
+    let key = dir.join("status.key");
+    std::fs::write(&certificate, generated.cert.pem()).expect("write cert");
+    std::fs::write(&key, generated.key_pair.serialize_pem()).expect("write key");
+
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            tls: Some(volucer_core::config::StatusTls {
+                certificate: certificate.clone(),
+                key,
+            }),
+            ..ready_services(status_auth(&["/health"], 10))
+        },
+    )
+    .expect("start");
+
+    let cert_der = generated.cert.der().to_vec();
+    let (head, _) = tls_get(running.local_addr(), "/health", None, &cert_der);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    let (head, _) = tls_get(running.local_addr(), "/metrics", None, &cert_der);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+
+    let (head, _) = tls_get(
+        running.local_addr(),
+        "/metrics",
+        Some(STATUS_RIGHT),
+        &cert_der,
+    );
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

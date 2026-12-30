@@ -2394,6 +2394,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 name = "volucer"
 version = "0.10.0-rc.8"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "ctrlc",
  "flate2",
@@ -2425,6 +2426,7 @@ dependencies = [
  "volucer-server",
  "volucer-testkit",
  "volucer-websocket",
+ "webpki-roots 1.0.11",
  "windows-service",
  "x509-parser",
 ]

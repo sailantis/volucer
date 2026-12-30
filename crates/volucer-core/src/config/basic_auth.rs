@@ -227,6 +227,13 @@ impl Config {
         if let Some(BasicAuthSetting::Table(table)) = &mut self.server.basic_auth {
             table.read_users("server.basic_auth", config_dir)?;
         }
+        if let Some(table) = self
+            .status
+            .as_mut()
+            .and_then(|status| status.basic_auth.as_mut())
+        {
+            table.read_users("status.basic_auth", config_dir)?;
+        }
         for (name, site) in &mut self.sites {
             if let Some(BasicAuthSetting::Table(table)) = &mut site.basic_auth {
                 table.read_users(&format!("sites.{name}.basic_auth"), config_dir)?;
