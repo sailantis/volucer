@@ -955,6 +955,18 @@ impl Config {
                 }
             }
         }
+        let tables = std::iter::once(("server".to_string(), self.server.headers.as_ref())).chain(
+            self.sites
+                .iter()
+                .map(|(name, site)| (format!("sites.{name}"), site.headers.as_ref())),
+        );
+        for (where_, table) in tables {
+            if let Some(table) = table {
+                table
+                    .rules(&format!("{where_}.headers"))
+                    .map_err(Error::Config)?;
+            }
+        }
         // **A closed default beside a listener with no peer address refuses every request it
         // receives.** A unix socket has no client address, so no rule can ever match one and
         // `default = "deny"` would decide every request. That is a deployment that believes it

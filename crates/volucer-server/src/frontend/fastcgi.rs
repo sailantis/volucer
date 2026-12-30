@@ -25,6 +25,7 @@ use volucer_fcgi::{
 };
 
 use crate::error::{Result, ServerError};
+use volucer_core::ResponseHeaders;
 
 /// What the front-end learned about a request.
 #[derive(Debug, Clone)]
@@ -390,7 +391,16 @@ pub fn write_error<W: Write>(
     message: &str,
     reason: ServerErrorKind,
 ) -> Result<()> {
-    write_error_with(writer, request_id, message, reason, None, None, None)
+    write_error_with(
+        writer,
+        request_id,
+        message,
+        reason,
+        None,
+        None,
+        None,
+        &ResponseHeaders::default(),
+    )
 }
 
 /// [`write_error`] with the deployment's page for the status this failure means.
@@ -406,6 +416,7 @@ pub fn write_error_page<W: Write>(
     reason: ServerErrorKind,
     retry_after_secs: Option<u64>,
     page: Option<Page<'_>>,
+    headers: &ResponseHeaders,
 ) -> Result<()> {
     write_error_with(
         writer,
@@ -415,6 +426,7 @@ pub fn write_error_page<W: Write>(
         retry_after_secs,
         None,
         page,
+        headers,
     )
 }
 
@@ -439,6 +451,7 @@ pub fn write_rate_limited<W: Write>(
     request_id: u16,
     message: &str,
     retry_after_secs: u64,
+    headers: &ResponseHeaders,
 ) -> Result<()> {
     write_error_with(
         writer,
@@ -448,6 +461,7 @@ pub fn write_rate_limited<W: Write>(
         Some(retry_after_secs.max(1)),
         None,
         None,
+        headers,
     )
 }
 
@@ -466,6 +480,7 @@ pub fn write_forbidden<W: Write>(writer: &mut W, request_id: u16, message: &str)
         None,
         None,
         None,
+        &ResponseHeaders::default(),
     )
 }
 
@@ -479,6 +494,7 @@ pub fn write_forbidden_page<W: Write>(
     request_id: u16,
     message: &str,
     page: Option<Page<'_>>,
+    headers: &ResponseHeaders,
 ) -> Result<()> {
     write_error_with(
         writer,
@@ -488,6 +504,7 @@ pub fn write_forbidden_page<W: Write>(
         None,
         None,
         page,
+        headers,
     )
 }
 
@@ -500,6 +517,7 @@ pub fn write_unauthorized<W: Write>(
     request_id: u16,
     challenge: &str,
     page: Option<Page<'_>>,
+    headers: &ResponseHeaders,
 ) -> Result<()> {
     write_error_with(
         writer,
@@ -509,6 +527,7 @@ pub fn write_unauthorized<W: Write>(
         None,
         Some(challenge),
         page,
+        headers,
     )
 }
 
@@ -549,6 +568,7 @@ pub fn write_redirect<W: Write>(
     keep_conn: bool,
     // Whether the path is not open to everybody, so no shared cache may keep even its redirect.
     restricted: bool,
+    headers: &ResponseHeaders,
 ) -> Result<()> {
     let cache = match status {
         301 | 308 if restricted => "private",
@@ -560,8 +580,9 @@ pub fn write_redirect<W: Write>(
          Location: {location}\r\nCache-Control: {cache}\r\n\r\n",
         crate::frontend::fastcgi::reason_phrase(status)
     );
+    let body = with_rules(body.into_bytes(), headers);
     write_assembled(writer, |out| {
-        record::append_records(out, RecordType::Stdout, request_id, body.as_bytes(), true);
+        record::append_records(out, RecordType::Stdout, request_id, &body, true);
         out.extend_from_slice(&record::Header::new(RecordType::EndRequest, request_id, 8).encode());
         out.extend_from_slice(
             &EndRequest {
@@ -577,6 +598,15 @@ pub fn write_redirect<W: Write>(
     Ok(())
 }
 
+/// An answer of this server's own with the site's `[headers]` applied.
+fn with_rules(response: Vec<u8>, headers: &ResponseHeaders) -> Vec<u8> {
+    if headers.is_empty() {
+        return response;
+    }
+    volucer_fcgi::edit_response_headers(&response, |list| headers.apply_to_cgi(list))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_error_with<W: Write>(
     writer: &mut W,
     request_id: u16,
@@ -585,6 +615,7 @@ fn write_error_with<W: Write>(
     retry_after_secs: Option<u64>,
     challenge: Option<&str>,
     page: Option<Page<'_>>,
+    headers: &ResponseHeaders,
 ) -> Result<()> {
     // `no-store` on **every** generated error, which is the rule the HTTP path already applies in
     // `plain_error_page`: a 502 or a 403 is as cacheable-looking as a 429, and a shared cache that
@@ -618,6 +649,7 @@ fn write_error_with<W: Write>(
         Some(page) => body.extend_from_slice(page.body),
         None => body.extend_from_slice(format!("volucer: {message}\r\n").as_bytes()),
     }
+    let body = with_rules(body, headers);
 
     // A failed request also gets one assembled write, and its END_REQUEST carries the
     // *reason's* protocol status rather than `RequestComplete` — that is what tells nginx
@@ -1079,7 +1111,14 @@ mod tests {
         //    rate-limited caller is rate-limited at every one of them, and `Overloaded` would put
         //    nginx into a retry loop the limit exists to prevent.
         let mut wire = Vec::new();
-        write_rate_limited(&mut wire, 1, "the ip rate limit refused this request", 42).unwrap();
+        write_rate_limited(
+            &mut wire,
+            1,
+            "the ip rate limit refused this request",
+            42,
+            &ResponseHeaders::default(),
+        )
+        .unwrap();
 
         let mut cursor = wire.as_slice();
         let stdout = next_non_empty(&mut cursor).unwrap();
@@ -1113,7 +1152,7 @@ mod tests {
         // floor lives in the writer rather than in each caller. The limiter already refuses to
         // report zero; this is the second half of the same promise.
         let mut wire = Vec::new();
-        write_rate_limited(&mut wire, 1, "limited", 0).unwrap();
+        write_rate_limited(&mut wire, 1, "limited", 0, &ResponseHeaders::default()).unwrap();
 
         let mut cursor = wire.as_slice();
         let stdout = next_non_empty(&mut cursor).unwrap();
@@ -1184,6 +1223,7 @@ mod tests {
                 body: page,
                 content_type: "application/xml",
             }),
+            &ResponseHeaders::default(),
         )
         .unwrap();
 
@@ -1213,6 +1253,7 @@ mod tests {
                 body: b"",
                 content_type: "text/html; charset=utf-8",
             }),
+            &ResponseHeaders::default(),
         )
         .unwrap();
 
@@ -1238,6 +1279,7 @@ mod tests {
                 body: b"",
                 content_type: "text/html; charset=utf-8",
             }),
+            &ResponseHeaders::default(),
         )
         .unwrap();
 

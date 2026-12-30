@@ -258,6 +258,8 @@ a site can set `precompressed` while inheriting the server's `cache_control`.
 merge precedes wildcard expansion, so a server's specific `"404"` takes precedence over a
 site's broader `"4xx"` entry.
 
+[`headers`](01-CONFIGURATION.md#serverheaders) is an overlay too, header by header.
+
 ```toml
 [server.error_pages]
 "404" = "pages/404.html"

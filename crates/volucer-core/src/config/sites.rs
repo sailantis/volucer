@@ -111,6 +111,10 @@ pub struct SiteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_access: Option<PathAccessSetting>,
 
+    /// Response header rules laid over `[server.headers]`, header by header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HeadersConfig>,
+
     /// Directory that this site's scripts and files resolve against.
     ///
     /// Absolutised at startup for the same reason `server.document_root` is:

@@ -10,6 +10,7 @@ mod endpoints;
 mod external;
 mod grpc;
 mod grpc_proto;
+mod headers;
 mod http3;
 mod includes;
 mod metrics;

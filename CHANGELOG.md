@@ -21,6 +21,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   restrict a site or some of its paths to address ranges, on the HTTP and FastCGI front ends,
   before any password is asked for. See
   [Access Control](docs/16-ACCESS-CONTROL.md#restricting-paths-by-address).
+- **Response headers.** `[server.headers]` and `[sites.<name>.headers]` set, default or remove
+  headers on every response, error pages included, on the HTTP and FastCGI front ends. See
+  [Configuration](docs/01-CONFIGURATION.md#serverheaders).
 
 ## [0.10.0-rc.8] - 2026-12-28
 

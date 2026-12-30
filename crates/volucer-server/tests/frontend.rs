@@ -2734,6 +2734,59 @@ socket = "{backend}"
 }
 
 #[test]
+fn response_headers_apply_behind_nginx_too() {
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-headers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let text = format!(
+        r#"
+[server]
+default_backend = "echo"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.headers]
+set = {{ "X-Frame-Options" = "DENY" }}
+default = {{ "Cache-Control" = "no-cache" }}
+
+[server.path_access]
+default = "deny"
+paths = ["/internal"]
+
+[[server.routes]]
+path_prefix = "/old"
+redirect = {{ status = 301, to = "/new" }}
+
+[backends.echo]
+kind = "external"
+socket = "{backend}"
+"#,
+        root = root.to_string_lossy(),
+        backend = user_echo_backend(),
+    );
+    let (address, stop) = fastcgi_server(&text, &root);
+    let mut connection = fastcgi_connection(address);
+
+    for (id, path, status) in [
+        (1, "/page", "Status: 200"),
+        (2, "/internal", "Status: 403"),
+        (3, "/old", "Status: 301"),
+    ] {
+        let answer = request_with(&mut connection, id, &[("REQUEST_URI", path)]);
+        assert!(answer.contains(status), "{path}: {answer}");
+        assert!(answer.contains("X-Frame-Options: DENY"), "{path}: {answer}");
+    }
+    let page = request_with(&mut connection, 4, &[("REQUEST_URI", "/page")]);
+    assert!(page.contains("Cache-Control: public, max-age=60"), "{page}");
+    assert!(!page.contains("no-cache"), "{page}");
+
+    drop(connection);
+    stop();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn path_access_holds_behind_nginx_too() {
     let root = std::env::temp_dir().join(format!("volucer-fcgi-access-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

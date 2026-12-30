@@ -245,6 +245,24 @@ async fn handle_over(
         }
     }
 
+    // **`[headers]`**, of the site that answered, or of the default site for a failure that belongs
+    // to none. After the policy above, so a table can override it, and before the rewrite below, so
+    // none can undo it.
+    let current;
+    let (state, site) = match &resolved_error_pages {
+        Some((state, site)) => (state, site.as_str()),
+        None => {
+            current = front_end.state();
+            (&current, volucer_watch::DEFAULT_SITE_KEY)
+        }
+    };
+    let sites = state.sites();
+    let site = sites
+        .named()
+        .get(site)
+        .unwrap_or_else(|| sites.default_site());
+    apply_response_headers(response.headers_mut(), &site.headers);
+
     if admission.restricted {
         keep_private(response.headers_mut());
     }
@@ -549,5 +567,32 @@ pub(super) fn redirect_authority(
         name.to_string()
     } else {
         format!("{name}:{port}")
+    }
+}
+
+/// `[headers]` on a response about to leave.
+fn apply_response_headers(headers: &mut hyper::HeaderMap, rules: &volucer_core::ResponseHeaders) {
+    use volucer_core::HeaderRule;
+
+    for (name, rule) in rules.rules() {
+        // Both conversions were checked when the configuration was loaded.
+        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        match rule {
+            HeaderRule::Remove => {
+                headers.remove(name);
+            }
+            HeaderRule::Set(value) => {
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    headers.insert(name, value);
+                }
+            }
+            HeaderRule::Default(value) => {
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    headers.entry(name).or_insert(value);
+                }
+            }
+        }
     }
 }

@@ -400,6 +400,10 @@ pub struct ServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_access: Option<PathAccessSetting>,
 
+    /// Headers added to, replaced on or taken from every response. A site's table is laid over this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HeadersConfig>,
+
     /// Let a backend serve a file by naming it, instead of by producing its bytes.
     ///
     /// **Absent is what turns it off**, and absent is the default for a reason worth stating: this

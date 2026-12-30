@@ -447,6 +447,7 @@ cache](#servercache).
 | `access` | table | absent | IP allow/deny rules. Presence enables them. See [`[server.access]`](#serveraccess). |
 | `basic_auth` | table or `false` | absent | A password in front of the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#basic-authentication). |
 | `path_access` | table or `false` | absent | Which addresses may reach the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#restricting-paths-by-address). |
+| `headers` | table | absent | Headers added to, replaced on or taken from every response. Per site too. See [`[server.headers]`](#serverheaders). |
 | `sendfile` | table | absent | Directories a backend may serve a file from. Presence enables `X-Sendfile`. |
 | `trace_context` | string | `"extract"` | How the client's trace context is handled when setting a backend's `traceparent`: `"ignore"`, `"extract"`, `"inject"` or `"propagate"`. See [Observability](06-OBSERVABILITY.md#trace-context). |
 
@@ -1134,6 +1135,44 @@ proxies you control, since trusted proxies can supply the client address. Withou
 
 A refused gRPC call returns `PERMISSION_DENIED` (code 7) in the trailers with HTTP `200`.
 The code is non-retryable, unlike the rate limiter's `RESOURCE_EXHAUSTED`.
+
+## `[server.headers]`
+
+Headers added to, replaced on or taken from every response: a backend's, a static file's, a
+redirect, and the server's own error pages, on both front ends.
+
+```toml
+[server.headers]
+set     = { "X-Frame-Options" = "DENY" }          # replaces whatever the response said
+default = { "Referrer-Policy" = "same-origin" }   # only if the response has none
+remove  = ["X-Powered-By"]
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `set` | empty | The response carries this value, whatever it said before. |
+| `default` | empty | The response carries this value unless it already has the header. |
+| `remove` | empty | The response does not carry the header. |
+
+Names are compared without regard to case, and one table names a header at most once. Values are
+printable ASCII. `Content-Length`, `Content-Encoding`, `Content-Range`, `Transfer-Encoding`,
+`Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, the `Proxy-*` connection headers and `Status`
+frame the response and cannot be configured.
+
+`set` and `remove` act on error pages too, so setting `Cache-Control` there also replaces their
+`no-store`; use `default` to fill only what nobody set. On a path that `basic_auth` or `path_access`
+restricts, no rule lets a shared cache keep the answer: `private` is applied afterwards. The `101`
+that opens a WebSocket is left alone.
+
+A site's `[sites.<name>.headers]` is laid over this table header by header:
+
+```toml
+[sites.embed.headers]
+set = { "X-Frame-Options" = "SAMEORIGIN" }
+```
+
+This adds headers; it does not answer a CORS preflight. An `OPTIONS` request reaches the backend as
+it always did.
 
 ## `[server.sendfile]`
 

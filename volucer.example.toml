@@ -1044,6 +1044,21 @@ fastcgi = "127.0.0.1:9080"
 # in `[server.basic_auth]`. Inherited, replaced or turned off per site the same
 # way. See docs/16-ACCESS-CONTROL.md.
 # ---------------------------------------------------------------------------
+# Headers added to, replaced on or taken from every response: backends', static
+# files', redirects' and error pages'. A site's `[sites.<name>.headers]` is laid
+# over this header by header.
+#
+# ```toml
+# [server.headers]
+# set     = { "X-Frame-Options" = "DENY" }        # replaces the response's
+# default = { "Referrer-Policy" = "same-origin" } # only if it has none
+# remove  = ["X-Powered-By"]
+# ```
+#
+# Headers that frame the response (Content-Length, Transfer-Encoding, ...) are
+# refused. On a path restricted by password or address no rule can make the answer
+# cacheable by a CDN. See docs/01-CONFIGURATION.md.
+# ---------------------------------------------------------------------------
 # Let a backend answer with a PATH instead of a body: `X-Sendfile` and `X-Accel-Redirect`.
 #
 # A worker, spawn_cgi and external backend buffer their whole response, so a 1 GB

@@ -198,6 +198,8 @@ pub struct ResolvedSite {
     pub basic_auth: Option<std::sync::Arc<crate::basic_auth::BasicAuth>>,
     /// Which addresses may reach which of this site's paths.
     pub path_access: Option<std::sync::Arc<crate::access::PathAccess>>,
+    /// What this site's `[headers]` tables do to its responses.
+    pub headers: crate::headers::ResponseHeaders,
     /// This site's own rate limit, if it stated one.
     ///
     /// Carried as the *configuration table* rather than a built policy, because the policies are
@@ -316,6 +318,7 @@ impl Sites {
             None,
             "server.path_access",
         );
+        let default_headers = response_headers(config.server.headers.as_ref(), "server.headers");
 
         let mut default = ResolvedSite {
             name: "<default>".to_string(),
@@ -354,6 +357,7 @@ impl Sites {
             rate_limit: None,
             basic_auth: default_auth.clone(),
             path_access: default_access.clone(),
+            headers: default_headers.clone(),
             // The default site is `[server]`, which has no WebSocket table: an endpoint belongs to a
             // named site with its own document root and backend.
             websockets: None,
@@ -385,6 +389,7 @@ impl Sites {
                 default.hsts.as_ref(),
                 default_auth.as_ref(),
                 default_access.as_ref(),
+                &default_headers,
             );
             // **A site's root is absolutised here, exactly as the default site's is.** A site states
             // its own root, and the command line that absolutised the default site's root does not
@@ -730,6 +735,7 @@ fn resolve_site(
     default_hsts: Option<&crate::config::HstsPolicy>,
     default_auth: Option<&std::sync::Arc<crate::basic_auth::BasicAuth>>,
     default_access: Option<&std::sync::Arc<crate::access::PathAccess>>,
+    default_headers: &crate::headers::ResponseHeaders,
 ) -> ResolvedSite {
     let front_controller = match &site.front_controller {
         Some(controller) => controller.as_path().map(str::to_string),
@@ -833,6 +839,10 @@ fn resolve_site(
         // make the site's own bucket a copy of the process-wide one, and a site that states nothing
         // would pay a second identical gate for no protection at all.
         rate_limit: site.rate_limit.clone(),
+        headers: default_headers.overlaid_with(&response_headers(
+            site.headers.as_ref(),
+            &format!("sites.{name}.headers"),
+        )),
         path_access: crate::config::site_path_access(
             site.path_access.as_ref(),
             default_access,
@@ -856,6 +866,22 @@ fn resolve_site(
 /// normalise a header identically; re-exported here because callers of this module had it.
 #[allow(unused_imports)]
 pub(crate) use crate::hostmap::strip_port;
+
+/// The rules of a `headers` table. Validation has already refused a bad one to anyone who loads a
+/// configuration the ordinary way.
+fn response_headers(
+    table: Option<&crate::config::HeadersConfig>,
+    where_: &str,
+) -> crate::headers::ResponseHeaders {
+    table
+        .map(|table| {
+            table.rules(where_).unwrap_or_else(|reason| {
+                tracing::error!(%reason, "headers could not be built and are not applied");
+                Default::default()
+            })
+        })
+        .unwrap_or_default()
+}
 
 #[cfg(test)]
 mod tests {

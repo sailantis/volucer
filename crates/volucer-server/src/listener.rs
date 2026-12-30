@@ -846,24 +846,32 @@ fn basic_auth_gate(
     }
 }
 
-/// The answer to a restricted path, with a shared cache's permission to keep it taken back.
-fn keep_private(stdout: &[u8]) -> Vec<u8> {
+/// A backend's header block with the site's `[headers]` applied, and then, on a restricted path,
+/// a shared cache's permission to keep the answer taken back.
+fn finish_head(stdout: &[u8], rules: &volucer_core::ResponseHeaders, restricted: bool) -> Vec<u8> {
     volucer_fcgi::edit_response_headers(stdout, |headers| {
-        let is_cache_control = |name: &[u8]| name.eq_ignore_ascii_case(b"cache-control");
-        let stated: Vec<String> = headers
-            .iter()
-            .filter(|(name, _)| is_cache_control(name))
-            .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
-            .collect();
-        headers.retain(|(name, _)| {
-            !is_cache_control(name)
-                && !volucer_core::access::SHARED_CACHE_HEADERS
-                    .iter()
-                    .any(|shared| name.eq_ignore_ascii_case(shared.as_bytes()))
-        });
-        let value = volucer_core::access::private_cache_control(stated.iter().map(String::as_str));
-        headers.push((b"Cache-Control".to_vec(), value.into_bytes()));
+        rules.apply_to_cgi(headers);
+        if restricted {
+            keep_private(headers);
+        }
     })
+}
+
+fn keep_private(headers: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    let is_cache_control = |name: &[u8]| name.eq_ignore_ascii_case(b"cache-control");
+    let stated: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| is_cache_control(name))
+        .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+        .collect();
+    headers.retain(|(name, _)| {
+        !is_cache_control(name)
+            && !volucer_core::access::SHARED_CACHE_HEADERS
+                .iter()
+                .any(|shared| name.eq_ignore_ascii_case(shared.as_bytes()))
+    });
+    let value = volucer_core::access::private_cache_control(stated.iter().map(String::as_str));
+    headers.push((b"Cache-Control".to_vec(), value.into_bytes()));
 }
 
 /// Remove the request headers a client may not assert, keeping everything else.
@@ -1385,7 +1393,13 @@ fn serve_connection(
                         started.elapsed(),
                     );
                 }
-                fastcgi::write_rate_limited(stream.get_mut(), request_id, &reason, retry_after)?;
+                fastcgi::write_rate_limited(
+                    stream.get_mut(),
+                    request_id,
+                    &reason,
+                    retry_after,
+                    &site.site.headers,
+                )?;
                 if !keep_conn {
                     return Ok(());
                 }
@@ -1434,6 +1448,7 @@ fn serve_connection(
                             request_id,
                             &reason,
                             as_page(page.as_ref()),
+                            &site.site.headers,
                         )?;
                         if !keep_conn {
                             return Ok(());
@@ -1514,6 +1529,7 @@ fn serve_connection(
                         request_id,
                         &reason,
                         retry_after.as_secs().max(1),
+                        &site.site.headers,
                     )?;
                     if !keep_conn {
                         return Ok(());
@@ -1551,6 +1567,7 @@ fn serve_connection(
                         request_id,
                         &reason,
                         as_page(page.as_ref()),
+                        &site.site.headers,
                     )?;
                     if !keep_conn {
                         return Ok(());
@@ -1585,6 +1602,7 @@ fn serve_connection(
                     request_id,
                     &challenge,
                     as_page(page.as_ref()),
+                    &site.site.headers,
                 )?;
                 if !keep_conn {
                     return Ok(());
@@ -1606,7 +1624,13 @@ fn serve_connection(
                         started.elapsed(),
                     );
                 }
-                fastcgi::write_rate_limited(stream.get_mut(), request_id, &reason, retry_after)?;
+                fastcgi::write_rate_limited(
+                    stream.get_mut(),
+                    request_id,
+                    &reason,
+                    retry_after,
+                    &site.site.headers,
+                )?;
                 if !keep_conn {
                     return Ok(());
                 }
@@ -1724,6 +1748,7 @@ fn serve_connection(
                 &target,
                 keep_conn,
                 restricted,
+                &site.site.headers,
             )?;
             requests_string = stats.requests.load(Ordering::Relaxed).to_string();
             if !keep_conn {
@@ -1797,8 +1822,8 @@ fn serve_connection(
         );
         match response {
             Ok(crate::pool::Delivery::Buffered(mut response)) => {
-                if restricted {
-                    response.stdout = keep_private(&response.stdout);
+                if restricted || !site.site.headers.is_empty() {
+                    response.stdout = finish_head(&response.stdout, &site.site.headers, restricted);
                 }
                 stats.requests.fetch_add(1, Ordering::Relaxed);
                 requests_string = stats.requests.load(Ordering::Relaxed).to_string();
@@ -1849,8 +1874,8 @@ fn serve_connection(
                 // relayed, so the access record can name the status the client will read without
                 // waiting for a 1 GB response to finish. The byte count is the one the access log
                 // already reports as `0` for a body of unknown size.
-                if restricted {
-                    relayed.head = keep_private(&relayed.head);
+                if restricted || !site.site.headers.is_empty() {
+                    relayed.head = finish_head(&relayed.head, &site.site.headers, restricted);
                 }
                 let (status, _) = relayed.parse();
                 let (relayed_status, relayed_len) =
@@ -1895,6 +1920,7 @@ fn serve_connection(
                     },
                     None,
                     as_page(error_page_for(pages, server_error_status(&err)).as_ref()),
+                    &site.site.headers,
                 )?;
             }
         }
