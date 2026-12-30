@@ -527,6 +527,9 @@ pub struct Store {
     /// epoch is local.
     last_epoch_read: RwLock<Option<Instant>>,
     stats: PoolStats,
+    /// Why requests were not cached, counted per process rather than in the shared region so a
+    /// shared pool needs no layout change. Published as `volucer_cache_bypass_total{pool,reason}`.
+    bypass_reasons: [AtomicU64; crate::metrics::BYPASS_REASON_COUNT],
     /// The disk directory, lock and journal for a disk pool.
     disk: Option<Arc<crate::disk::DiskBacking>>,
     /// Set when this store is dropped, so disk slots left at shutdown keep their files.
@@ -583,6 +586,7 @@ impl Store {
             purged_len: AtomicUsize::new(0),
             last_epoch_read: RwLock::new(None),
             stats: PoolStats::default(),
+            bypass_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
             disk: None,
             keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -618,6 +622,7 @@ impl Store {
             purged_len: AtomicUsize::new(0),
             last_epoch_read: RwLock::new(None),
             stats: PoolStats::default(),
+            bypass_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
             disk: None,
             keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shared: Some(shared),
@@ -658,6 +663,7 @@ impl Store {
             purged_len: AtomicUsize::new(0),
             last_epoch_read: RwLock::new(None),
             stats: PoolStats::default(),
+            bypass_reasons: std::array::from_fn(|_| AtomicU64::new(0)),
             disk: Some(Arc::clone(&backing)),
             keep_files: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -2328,6 +2334,16 @@ impl Store {
             Result::Bypass => &self.stats.bypassed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count why a request was not served by the cache. Process-local, even for a shared pool.
+    pub fn count_bypass_reason(&self, reason: crate::metrics::BypassReason) {
+        self.bypass_reasons[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many requests this process saw for one bypass reason.
+    pub fn bypass_reason_count(&self, reason: crate::metrics::BypassReason) -> u64 {
+        self.bypass_reasons[reason.index()].load(Ordering::Relaxed)
     }
 
     /// Count one stale entry served, and which window permitted it.

@@ -307,14 +307,20 @@ reload does **not** do is free the bytes â€” `max_ttl` is what eventually does â
 *scalar* still applies to entries the old policy would have stored. Purge, or wait out
 `max_ttl`.
 
+## A browser lifetime
+
+A rule's `browser_ttl` writes `Cache-Control: public, max-age=<seconds>` (plus `, immutable` when
+`immutable = true`) on answers served from this cache, replacing the origin's directive; `Age`
+still tells the browser how much of the lifetime is spent. A browser copy cannot be purged, so
+`browser_ttl` above `max_ttl` is refused at check/startup, as is `immutable` without `browser_ttl`
+and either key on a status-only rule. Misses and uncached responses keep the origin's own headers.
+
 ## What it does not do
 
 - It does not cache `POST` or any other method that changes state.
 - It does not make an unwilling origin cacheable. There is no `force_public`.
 - It does not apply heuristic freshness. An origin that states nothing is cached only
   when a rule states a lifetime, and its response was `public`.
-- It does not offer a browser TTL or `immutable` yet. Those change what a browser keeps,
-  which purge cannot reach, so they are a separate decision.
 - It does not support regular-expression path rules. A path pattern is a literal prefix
   or an exact path, so what a rule can match is bounded by what a reader can see.
 - It does not share **entries** across separate Volucer processes (a load-balanced fleet). A shared

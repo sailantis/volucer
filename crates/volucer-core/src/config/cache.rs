@@ -810,6 +810,17 @@ pub struct CacheRuleConfig {
     /// Whether this rule may store a file the static layer served. Inherited when omitted.
     #[serde(default)]
     pub allow_static: Option<bool>,
+
+    /// The `Cache-Control: max-age` a browser is told when this server answers from its cache.
+    ///
+    /// A browser copy cannot be purged, so validation refuses a value above the site's `max_ttl`.
+    /// Refused on a status-only rule, which cannot govern how a response is served.
+    #[serde(default)]
+    pub browser_ttl: Option<TimeSpan>,
+
+    /// Add `immutable` to the browser `Cache-Control`. Requires `browser_ttl`.
+    #[serde(default)]
+    pub immutable: bool,
 }
 
 /// `[sites.<name>.cache]`: this site's own policy, with inheritance applied.

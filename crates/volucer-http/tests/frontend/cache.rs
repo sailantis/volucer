@@ -1901,3 +1901,67 @@ fn a_hit_is_measurably_cheaper_than_a_miss_and_neither_is_slow() {
         );
     }
 }
+
+#[test]
+fn a_rule_browser_ttl_replaces_the_directive_on_a_hit_and_count_is_immutable() {
+    let origin = Origin::start(Answer::Cacheable);
+    let Some(server) = listener_for(&config_for(
+        &origin,
+        "browser_ttl = \"10s\"\nimmutable = true",
+    )) else {
+        return;
+    };
+    let miss = get(&server.address, "/browser");
+    assert_eq!(miss.status, 200);
+    let hit = get(&server.address, "/browser");
+    assert_eq!(hit.status, 200);
+    let directive = hit
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+        .map(|(_, value)| value.as_str());
+    assert_eq!(
+        directive,
+        Some("public, max-age=10, immutable"),
+        "the served copy carries the rule's browser directive"
+    );
+    assert!(
+        hit.headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("age")),
+        "Age tells the browser how much of the lifetime is already spent"
+    );
+}
+
+#[test]
+fn bypass_reasons_are_published_by_pool_and_reason() {
+    let origin = Origin::start(Answer::Cacheable);
+    let Some(server) = listener_for(&config_for(&origin, "")) else {
+        return;
+    };
+    let _ = exchange(
+        &server.address,
+        b"GET /p HTTP/1.1\r\nHost: example.test\r\nCookie: cart=1\r\nConnection: close\r\n\r\n",
+    );
+    let _ = exchange(
+        &server.address,
+        b"GET /p HTTP/1.1\r\nHost: example.test\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n",
+    );
+
+    let registry = volucer_metrics::Registry::new();
+    volucer_cache::metrics::describe(&registry);
+    server.reload.current().pools().publish_metrics(&registry);
+    let page = registry.render();
+    assert!(
+        page.contains("volucer_cache_bypass_total{pool=\"default\",reason=\"cookie\"} 1"),
+        "{page}"
+    );
+    assert!(
+        page.contains("volucer_cache_bypass_total{pool=\"default\",reason=\"authorization\"} 1"),
+        "{page}"
+    );
+    assert!(
+        page.contains("volucer_cache_lookup_total{pool=\"default\",result=\"bypass\"} 2"),
+        "the existing bypass result series is unchanged: {page}"
+    );
+}

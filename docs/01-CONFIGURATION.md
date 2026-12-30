@@ -826,6 +826,8 @@ is written must match.
 | `require_public` | bool | `false` | Store only a response that says `public` or carries `s-maxage`. |
 | `respect_origin_headers` | bool | inheritance | Whether the origin may state a longer lifetime. |
 | `allow_static` | bool | inheritance | Whether this rule may store a static file. |
+| `browser_ttl` | duration | absent | `Cache-Control: public, max-age=<seconds>` written on answers served from this cache. Must not exceed `max_ttl`. Refused on a status-only rule. |
+| `immutable` | bool | `false` | Adds `, immutable` to the browser directive. Requires `browser_ttl`. |
 
 The storability set is `200, 203, 204, 301, 308, 404, 410`. `206` is deliberately absent:
 a partial response is a fragment of a representation, and storing one under the URL that

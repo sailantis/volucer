@@ -215,6 +215,10 @@ pub struct EffectiveCachePolicy<'a> {
     /// is also what decides the header is stripped before the response reaches a client, and a per-rule switch would
     /// make one route leak an invalidation handle the deployment believes is hidden.
     pub enable_tags: bool,
+    /// The browser `max-age` this rule states when serving from this server's cache, if any.
+    pub browser_ttl: Option<TimeSpan>,
+    /// Whether the browser directive carries `immutable`.
+    pub immutable: bool,
 }
 
 /// What one policy says about one response, once its status is known.
@@ -396,6 +400,20 @@ impl ResolvedSiteCache {
             .filter(|rule| rule.is_status_only())
             .cloned()
             .collect();
+        let max_ttl = apply(site.and_then(|site| site.max_ttl), cache.max_ttl);
+        for (index, rule) in compiled_rules.iter().enumerate() {
+            if let Some(browser_ttl) = rule.browser_ttl {
+                if browser_ttl > max_ttl {
+                    return Err(format!(
+                        "{where_}.rules[{index}] ({}) sets browser_ttl = {browser_ttl}, above this \
+                         site's max_ttl = {max_ttl}; a browser copy cannot be purged, so a browser \
+                         lifetime longer than the server's entry would outlive every purge — lower \
+                         browser_ttl or raise max_ttl",
+                        rule.name
+                    ));
+                }
+            }
+        }
 
         Ok(ResolvedSiteCache {
             enabled: site.and_then(|site| site.enabled).unwrap_or(cache.enabled),
@@ -406,7 +424,7 @@ impl ResolvedSiteCache {
             negative_ttl: site
                 .and_then(|site| site.negative_ttl)
                 .or(cache.negative_ttl),
-            max_ttl: apply(site.and_then(|site| site.max_ttl), cache.max_ttl),
+            max_ttl,
             stale_while_revalidate: apply(
                 site.and_then(|site| site.stale_while_revalidate),
                 cache.stale_while_revalidate,
@@ -498,6 +516,8 @@ impl ResolvedSiteCache {
             negative_ttl: self.negative_ttl,
             status_rules: self.status_rules(),
             enable_tags: self.enable_tags,
+            browser_ttl: None,
+            immutable: false,
         }
     }
 
@@ -735,6 +755,10 @@ pub struct CompiledCacheRule {
     respect_origin_headers: Option<bool>,
     /// Whether this rule may store a static file.
     allow_static: Option<bool>,
+    /// Browser `max-age` stated when serving from the server cache.
+    browser_ttl: Option<TimeSpan>,
+    /// Whether the browser directive carries `immutable`.
+    immutable: bool,
 }
 
 impl CompiledCacheRule {
@@ -813,6 +837,31 @@ impl CompiledCacheRule {
             Some(list) => list.clone(),
             None => DEFAULT_STATUSES.to_vec(),
         };
+        if rule.immutable && rule.browser_ttl.is_none() {
+            return Err(format!(
+                "{at} sets immutable = true without a browser_ttl; `immutable` only adds a word to \
+                 the browser Cache-Control, so write the browser_ttl it applies to or remove \
+                 immutable"
+            ));
+        }
+        if rule.browser_ttl.is_some_and(TimeSpan::is_zero) {
+            return Err(format!(
+                "{at} sets browser_ttl = 0, which would tell a browser never to reuse the response; \
+                 remove the key to leave the origin's Cache-Control in place"
+            ));
+        }
+        let status_only = paths.is_empty()
+            && extensions.is_none()
+            && rule.hosts.is_empty()
+            && methods.len() == CACHED_METHODS.len()
+            && !explicit_statuses.is_empty();
+        if status_only && (rule.browser_ttl.is_some() || rule.immutable) {
+            return Err(format!(
+                "{at} is a status-only rule and sets browser_ttl or immutable, which describe how a \
+                 response is served and need a rule that matches requests; move it to the rule that \
+                 governs the request"
+            ));
+        }
 
         Ok(CompiledCacheRule {
             name: rule.name.clone(),
@@ -829,6 +878,8 @@ impl CompiledCacheRule {
             require_public: rule.require_public,
             respect_origin_headers: rule.respect_origin_headers,
             allow_static: rule.allow_static,
+            browser_ttl: rule.browser_ttl,
+            immutable: rule.immutable,
         })
     }
 
@@ -890,6 +941,8 @@ impl CompiledCacheRule {
             negative_ttl: base.negative_ttl,
             status_rules: base.status_rules(),
             enable_tags: base.enable_tags,
+            browser_ttl: self.browser_ttl,
+            immutable: self.immutable,
         }
     }
 

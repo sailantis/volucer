@@ -1549,3 +1549,56 @@ max_bytes = "1GiB"
         "two workers must not take the same exclusive disk lock"
     );
 }
+
+#[test]
+fn browser_ttl_must_not_exceed_max_ttl_and_needs_a_matching_rule() {
+    let base = |extra: &str| {
+        format!(
+            r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+max_ttl = "10s"
+
+[[server.cache.rules]]
+name = "static"
+paths = ["/static/*"]
+ttl = "10s"
+{extra}
+"#
+        )
+    };
+    let config = |text: &str| Config::from_toml(text).expect("parses");
+    config(&base("browser_ttl = \"10s\"\nimmutable = true"))
+        .validate()
+        .expect("a browser ttl within max_ttl is valid");
+
+    let err = config(&base("browser_ttl = \"1h\""))
+        .validate()
+        .expect_err("a browser ttl longer than max_ttl is refused");
+    assert!(err.to_string().contains("browser_ttl"), "{err}");
+
+    let err = config(&base("immutable = true"))
+        .validate()
+        .expect_err("immutable without browser_ttl is refused");
+    assert!(err.to_string().contains("immutable"), "{err}");
+
+    let status_only = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[[server.cache.rules]]
+name = "by-status"
+status_codes = [404]
+browser_ttl = "5s"
+"#;
+    let err = config(status_only)
+        .validate()
+        .expect_err("a status-only rule cannot carry browser_ttl");
+    assert!(err.to_string().contains("status-only"), "{err}");
+}

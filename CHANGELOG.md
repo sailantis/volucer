@@ -9,6 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Cache bypass reasons and browser directives.** `volucer_cache_bypass_total{pool,reason}` counts
+  why requests were not served by the cache (`disabled`, `method`, `authorization`, `cookie`,
+  `range`, `header`, `path`, `status`); `volucer_cache_lookup_total{result="bypass"}` is unchanged.
+  Cache rules gain `browser_ttl` (rewrites `Cache-Control` to `public, max-age=N` on cache-served
+  answers, capped at `max_ttl`) and `immutable` (requires `browser_ttl`; refused on status-only
+  rules).
 - **OTLP metrics push export.** Adding `[telemetry.metrics]` (with `interval`, default `15s`) pushes
   the process's metric registry to the collector's `/v1/metrics` as OTLP/JSON, reusing `[telemetry]`'s
   endpoint, headers and timeout. Counters are cumulative monotonic sums, histograms cumulative with

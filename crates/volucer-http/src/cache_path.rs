@@ -173,6 +173,10 @@ pub(crate) struct Report {
     word: AtomicU8,
     /// The counter this request's traffic belongs to, as a [`volucer_cache::Result::number`], or [`NOT_COUNTED`].
     counter: AtomicU8,
+    /// Why this request was not cached, as `BypassReason::index() + 1`, or `0` when it was not a
+    /// bypass. Carried to [`Report::finish`] so the reason counter moves at the same single point
+    /// the outcome does.
+    bypass_reason: AtomicU8,
     /// Whether this request's response must have `Surrogate-Key` / `Cache-Tag` removed before a client sees it.
     ///
     /// **The half of tag ingestion that a stored copy cannot cover.** `[server.cache.purge] enable_tags` makes those
@@ -199,6 +203,7 @@ impl Report {
             enabled: AtomicBool::new(false),
             word: AtomicU8::new(Outcome::Uncached.number()),
             counter: AtomicU8::new(NOT_COUNTED),
+            bypass_reason: AtomicU8::new(0),
             hides_tags: AtomicBool::new(false),
             settled: AtomicBool::new(false),
         }
@@ -243,6 +248,12 @@ impl Report {
         self.counter.store(counter.number(), Ordering::Relaxed);
     }
 
+    /// Record why this request was not served by the cache, for `volucer_cache_bypass_total`.
+    fn bypass(&self, reason: volucer_cache::metrics::BypassReason) {
+        self.bypass_reason
+            .store(reason.index() as u8 + 1, Ordering::Relaxed);
+    }
+
     /// Record this request's outcome and write its word, at the end of the only path every response takes.
     ///
     /// **The counter and the header are settled here together but independently**, which matters: a deployment that
@@ -265,6 +276,14 @@ impl Report {
                 volucer_cache::Result::from_number(self.counter.load(Ordering::Relaxed))
             {
                 store.count_outcome(counter);
+            }
+            let reason = self.bypass_reason.load(Ordering::Relaxed);
+            if reason != 0 {
+                if let Some(reason) =
+                    volucer_cache::metrics::BypassReason::ALL.get(reason as usize - 1)
+                {
+                    store.count_bypass_reason(*reason);
+                }
             }
         }
         if self.enabled.load(Ordering::Relaxed) {
@@ -404,6 +423,7 @@ impl CacheFill<'_> {
             &stale.entry,
             stale.entry.timing.client_age(now),
             &empty,
+            &self.policy,
         ))
     }
 }
@@ -522,8 +542,14 @@ pub(crate) async fn lookup<'a>(
         // Disabled or bypassed: no store is consulted and nothing will be filled, which is the whole cost of a
         // deployment that does not cache. **Stated as `bypass`**, because it is a member of the partition and a
         // deployment whose bypass table refuses everything must be distinguishable from one that serves hits.
-        _ => {
+        CacheDecision::Disabled => {
             report.state(Outcome::Uncached, volucer_cache::Result::Bypass);
+            report.bypass(volucer_cache::metrics::BypassReason::Disabled);
+            return Decision::uncached();
+        }
+        CacheDecision::Bypass(reason) => {
+            report.state(Outcome::Uncached, volucer_cache::Result::Bypass);
+            report.bypass(reason.into());
             return Decision::uncached();
         }
     };
@@ -641,7 +667,7 @@ pub(crate) async fn lookup<'a>(
         match reading {
             Reading::Fresh { entry, age } => {
                 report.state(Outcome::Hit, volucer_cache::Result::Hit);
-                let response = answer(&entry, age, headers);
+                let response = answer(&entry, age, headers, &policy);
                 // **No fill is offered.** A hit is a complete answer: `prepare` returns on `served` before it would
                 // ever look at a fill, so one offered here could only be dropped. The `Vary` case that once seemed to
                 // need it is not this one — a second representation of the same URL is a *miss*, because the store
@@ -677,7 +703,7 @@ pub(crate) async fn lookup<'a>(
                 // **No fill offered, because there is nothing to fill.** The refresh is running; offering this
                 // response would be a second insert for one key, and the entry is already the one being replaced.
                 return Decision {
-                    served: Some(answer(&entry, age, headers)),
+                    served: Some(answer(&entry, age, headers, &policy)),
                     fill: None,
                 };
             }
@@ -833,7 +859,12 @@ impl CacheFill<'_> {
         // The bypass table is consulted here for the same reason: `status_codes` under `[server.cache.bypass]` is
         // the one condition in that table that describes a response rather than a request.
         let response_policy = self.policy.for_status(status);
-        if !response_policy.stores || self.bypass.refuses_status(status) {
+        if !response_policy.stores {
+            return (response, self.kind_outcome());
+        }
+        if self.bypass.refuses_status(status) {
+            self.report
+                .bypass(volucer_cache::metrics::BypassReason::Status);
             return (response, self.kind_outcome());
         }
         let Some(exact) = response.body().size_hint().exact() else {
@@ -1112,6 +1143,7 @@ fn answer(
     entry: &Entry,
     age: std::time::Duration,
     request_headers: &hyper::HeaderMap,
+    policy: &volucer_core::cache::EffectiveCachePolicy<'_>,
 ) -> Response<ResponseBody> {
     // Built directly rather than through `Response::builder`: the builder validates the status and
     // assembles a default `HeaderMap` that is then extended, reallocating as it grows. The stored
@@ -1121,6 +1153,19 @@ fn answer(
         headers.append(name, value.clone());
     }
     headers.insert(AGE, volucer_cache::age_value(age));
+    // A rule-declared browser lifetime replaces the origin's directive on answers served from this
+    // cache; the `Age` header above tells the browser how much of it is already spent.
+    if let Some(ttl) = policy.browser_ttl {
+        let seconds = ttl.as_duration().as_secs();
+        let value = if policy.immutable {
+            format!("public, max-age={seconds}, immutable")
+        } else {
+            format!("public, max-age={seconds}")
+        };
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(CACHE_CONTROL, value);
+        }
+    }
 
     if not_modified(entry, request_headers) {
         // **A `304` carries no body and no length.** RFC 9110 §15.4.5: the response is the header section the

@@ -1806,11 +1806,26 @@ pub(crate) fn check(
                 // to work out which number that is from a different line of the report — while the whole reason they
                 // are reading this is to know what a response will live for. Both are printed: the inherited value is
                 // the answer, and naming where it came from is what makes a surprise traceable to the right key.
-                let effective = rule.policy(policy).ttl;
+                let effective_policy = rule.policy(policy);
+                let effective = effective_policy.ttl;
                 let lifetime = match rule.ttl() {
                     Some(ttl) => ttl.to_string(),
                     None => format!("{effective} (inherited)"),
                 };
+                let browser = effective_policy
+                    .browser_ttl
+                    .map(|ttl| {
+                        format!(
+                            ", browser max-age {}s{}",
+                            ttl.as_duration().as_secs(),
+                            if effective_policy.immutable {
+                                ", immutable"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .unwrap_or_default();
                 // **A rule that overrides `respect_origin_headers` is worth a word, because the pool line above
                 // states the pool's answer and a reader would take it for this rule's.** The two differ on purpose:
                 // the pool's default is to obey an origin's `Cache-Control`, and a rule that says otherwise is
@@ -1822,7 +1837,7 @@ pub(crate) fn check(
                     None => "",
                 };
                 println!(
-                    "        {}: {selector}, ttl {lifetime}, {statuses}{origin}",
+                    "        {}: {selector}, ttl {lifetime}, {statuses}{origin}{browser}",
                     rule.name
                 );
                 if let Some(description) = &rule.description {

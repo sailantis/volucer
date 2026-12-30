@@ -46,6 +46,11 @@ pub fn describe(registry: &Registry) {
         "Cache lookups, by pool and result",
     );
     registry.describe(
+        &name("bypass_total"),
+        Kind::Counter,
+        "Requests not served by the cache, by pool and reason",
+    );
+    registry.describe(
         &name("insert_total"),
         Kind::Counter,
         "Responses stored, by pool",
@@ -85,6 +90,83 @@ const RESULT_HIT: &str = "hit";
 const RESULT_MISS: &str = "miss";
 /// How many lookups were answered by an entry inside a `stale-while-revalidate` window.
 const RESULT_STALE: &str = "stale";
+/// How many distinct bypass reasons there are, for the process-local counter array.
+pub const BYPASS_REASON_COUNT: usize = 8;
+
+/// Why a request was not served by the cache, as the `reason` label of `volucer_cache_bypass_total`.
+///
+/// A closed set: a path or host in this label would be unbounded cardinality. Mirrors
+/// [`volucer_core::cache::BypassReason`] plus `Disabled` (the site's cache is off), which the core
+/// enum deliberately keeps apart from a per-request bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BypassReason {
+    Disabled,
+    Method,
+    Authorization,
+    Cookie,
+    Range,
+    Header,
+    Path,
+    Status,
+}
+
+impl BypassReason {
+    /// Every reason, in index order.
+    pub const ALL: [BypassReason; BYPASS_REASON_COUNT] = [
+        BypassReason::Disabled,
+        BypassReason::Method,
+        BypassReason::Authorization,
+        BypassReason::Cookie,
+        BypassReason::Range,
+        BypassReason::Header,
+        BypassReason::Path,
+        BypassReason::Status,
+    ];
+
+    /// The label this reason carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BypassReason::Disabled => "disabled",
+            BypassReason::Method => "method",
+            BypassReason::Authorization => "authorization",
+            BypassReason::Cookie => "cookie",
+            BypassReason::Range => "range",
+            BypassReason::Header => "header",
+            BypassReason::Path => "path",
+            BypassReason::Status => "status",
+        }
+    }
+
+    /// The index into a store's per-reason counter array.
+    pub fn index(self) -> usize {
+        match self {
+            BypassReason::Disabled => 0,
+            BypassReason::Method => 1,
+            BypassReason::Authorization => 2,
+            BypassReason::Cookie => 3,
+            BypassReason::Range => 4,
+            BypassReason::Header => 5,
+            BypassReason::Path => 6,
+            BypassReason::Status => 7,
+        }
+    }
+}
+
+impl From<volucer_core::cache::BypassReason> for BypassReason {
+    fn from(reason: volucer_core::cache::BypassReason) -> Self {
+        use volucer_core::cache::BypassReason as From;
+        match reason {
+            From::Method => BypassReason::Method,
+            From::Authorization => BypassReason::Authorization,
+            From::Cookie => BypassReason::Cookie,
+            From::Range => BypassReason::Range,
+            From::Header => BypassReason::Header,
+            From::Path => BypassReason::Path,
+            From::Status => BypassReason::Status,
+        }
+    }
+}
+
 /// How many lookups found an entry that needed the origin, and served it under `stale-if-error` after a failure.
 const RESULT_STALE_IF_ERROR: &str = "stale-if-error";
 /// How many lookups found a stale entry with no window permitting it, and reached a producer instead.
@@ -192,6 +274,18 @@ pub fn publish(registry: &Registry, pools: &Pools) {
                 registry.counter_set(
                     &name("lookup_total"),
                     &[("pool", pool.as_str()), ("result", outcome.as_str())],
+                    value,
+                );
+            }
+        }
+        // Bypass reasons are process-local on the store (shared pools would otherwise need a region
+        // format change), so they are read from `Store` rather than from the shared `PoolStats`.
+        for reason in BypassReason::ALL {
+            let value = store.bypass_reason_count(reason);
+            if value > 0 {
+                registry.counter_set(
+                    &name("bypass_total"),
+                    &[("pool", pool.as_str()), ("reason", reason.as_str())],
                     value,
                 );
             }

@@ -478,7 +478,8 @@ same rule `rr_http_*` follows, for the same reason.
 
 | Name                          | Type    | Labels           | What it counts                                  |
 | ----------------------------- | ------- | ---------------- | ----------------------------------------------- |
-| `volucer_cache_lookup_total`  | counter | `pool`, `result` | Lookups, `result` being `hit`, `miss`, `stale`, `stale-if-error` or `revalidated`. |
+| `volucer_cache_lookup_total`  | counter | `pool`, `result` | Lookups, `result` being `hit`, `miss`, `stale`, `stale-if-error`, `revalidated` or `bypass`. |
+| `volucer_cache_bypass_total`  | counter | `pool`, `reason` | Requests not served by the cache, `reason` being `disabled`, `method`, `authorization`, `cookie`, `range`, `header`, `path` or `status`. |
 | `volucer_cache_insert_total`  | counter | `pool`           | Responses stored.                                                       |
 | `volucer_cache_refused_total` | counter | `pool`, `reason` | Responses not stored, `too-large` or `eviction-budget`.                   |
 | `volucer_cache_eviction_total`| counter | `pool`, `reason` | Entries dropped, `expired`, `lru` or `ttl-first`.                         |
