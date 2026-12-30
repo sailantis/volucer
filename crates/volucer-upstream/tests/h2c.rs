@@ -230,20 +230,14 @@ async fn without_the_claim_hyper_speaks_http_1_1() {
     );
 }
 
-/// **A protocol switch to an `h2c` origin speaks HTTP/1.1, even though the configuration says
-/// HTTP/2.**
+/// **A protocol switch to an `h2c` origin uses RFC 8441's extended `CONNECT` over HTTP/2.**
 ///
-/// This is the shape that cannot be fixed by ALPN, because a plaintext origin has no handshake to
-/// narrow: `protocol = "h2c"` makes the connector answer `negotiated_h2()`, and `client-legacy`
-/// dispatches on *that* rather than on the request's version. So the switch client is built from a
-/// connector that declines the claim, and this asserts the decision on the bytes — the preface is
-/// the only direct evidence of which state machine hyper chose.
-///
-/// Without it the request would go out as HTTP/2, `hyper`'s h2 client would strip `Upgrade` and
-/// `Connection` (`CONNECTION_HEADERS` in `proto/h2/mod.rs`), and the origin would receive an
-/// ordinary `GET` for a path it serves a page on: a `200` the browser rejects as a handshake.
+/// An h2c origin has no HTTP/1.1 handshake to narrow, and it is declared to speak HTTP/2 only:
+/// the request must go out as an extended `CONNECT` carrying `:protocol: websocket`, which opens
+/// with the HTTP/2 preface. A WebSocket handshake over h2 then carries its bytes through the
+/// tunnel, which [`an_extended_connect_to_an_h2c_origin_tunnels_bytes`] proves end to end.
 #[tokio::test]
-async fn a_switch_to_an_h2c_origin_speaks_http_1_1() {
+async fn a_switch_to_an_h2c_origin_opens_with_http_2() {
     let origin = PrefetchOrigin::spawn();
     let client = UpstreamClient::<Empty<Bytes>>::new(
         declared_h2c(origin.address),
@@ -274,15 +268,116 @@ async fn a_switch_to_an_h2c_origin_speaks_http_1_1() {
 
     let sent = origin.waited();
     assert!(
-        sent.starts_with(b"GET /ws HTTP/1.1"),
-        "a switch must reach an h2c origin as HTTP/1.1.\n\
+        sent.starts_with(PREFACE),
+        "a switch to an h2c origin must open with the HTTP/2 preface.\n\
          got {:?}",
         String::from_utf8_lossy(&sent)
     );
-    assert!(
-        !sent.starts_with(PREFACE),
-        "and must not open with the HTTP/2 preface"
+}
+
+/// **The tunnel, end to end.** A real HTTP/2 server accepts the extended `CONNECT` with
+/// `:protocol: websocket`, answers `200`, and echoes every byte written to the tunnel.
+#[tokio::test]
+async fn an_extended_connect_to_an_h2c_origin_tunnels_bytes() {
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a free port");
+    let address = listener.local_addr().expect("an address");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(
+                    |mut request: hyper::Request<hyper::body::Incoming>| async move {
+                        let extended = request.method() == hyper::Method::CONNECT
+                            && request.extensions().get::<hyper::ext::Protocol>().is_some();
+                        if !extended {
+                            return Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(404)
+                                    .body(Empty::<Bytes>::new())
+                                    .expect("a response"),
+                            );
+                        }
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = hyper::upgrade::on(&mut request).await {
+                                let mut io = TokioIo::new(upgraded);
+                                loop {
+                                    let mut buffer = [0u8; 1024];
+                                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                    let read = match io.read(&mut buffer).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(read) => read,
+                                    };
+                                    if io.write_all(&buffer[..read]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        Ok(hyper::Response::builder()
+                            .status(200)
+                            .body(Empty::<Bytes>::new())
+                            .expect("a response"))
+                    },
+                );
+                let io = TokioIo::new(stream);
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .enable_connect_protocol()
+                        .serve_connection(io, service)
+                        .await;
+            });
+        }
+    });
+
+    let client =
+        UpstreamClient::<Empty<Bytes>>::new(declared_h2c(address), Some(Duration::from_secs(30)))
+            .expect("an h2c client");
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("upgrade"),
     );
+    headers.insert(
+        hyper::header::UPGRADE,
+        hyper::header::HeaderValue::from_static("websocket"),
+    );
+    let request = UpstreamRequest {
+        method: hyper::Method::GET,
+        uri: "/ws".parse().expect("a valid path"),
+        version: hyper::Version::HTTP_11,
+        headers,
+        body: Empty::<Bytes>::new(),
+        extensions: hyper::http::Extensions::new(),
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(5), client.request(request))
+        .await
+        .expect("the switch completes")
+        .expect("the origin grants the switch");
+    assert_eq!(answer.status, hyper::StatusCode::OK);
+    let mut tunnel = TokioIo::new(
+        answer
+            .extensions
+            .get::<hyper::upgrade::OnUpgrade>()
+            .expect("an upgrade")
+            .clone()
+            .await
+            .expect("the upgraded stream"),
+    );
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tunnel.write_all(b"hello").await.expect("write");
+    let mut echoed = [0u8; 5];
+    tunnel.read_exact(&mut echoed).await.expect("read");
+    assert_eq!(&echoed, b"hello");
+    let _ = answer.body.collect().await;
 }
 
 /// An origin declared `protocol = "h2c"`, built through the configuration model's parser so the

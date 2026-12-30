@@ -144,6 +144,7 @@ struct Fixture {
     /// offered nothing this origin knows.
     agreed: Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>,
     /// One entry per request head, as raw bytes.
+    #[allow(dead_code)]
     requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -152,6 +153,7 @@ impl Fixture {
         self.agreed.lock().expect("not poisoned").clone()
     }
 
+    #[allow(dead_code)]
     fn request_heads(&self) -> Vec<String> {
         self.requests
             .lock()
@@ -512,14 +514,14 @@ fn origin_offering(fixture: &Fixture, chain: &Chain, alpn: &[&[u8]]) -> Origin {
     Origin::from_spec(&spec).expect("a usable origin")
 }
 
-/// **The failing test the fix exists for.** An origin that speaks only HTTP/2 cannot carry an
-/// HTTP/1.1 upgrade, and an operator must be told that rather than being handed a `200` page.
+/// **An origin that speaks only HTTP/2 gets the switch as RFC 8441's extended `CONNECT` over h2.**
 ///
-/// Without the fix the request goes down the h2 connection, `hyper` strips `Upgrade` and
-/// `Connection`, the origin answers its ordinary `200`, and the client's WebSocket library reports
-/// a handshake failure with no server-side symptom at all.
+/// The HTTP/1.1-only probe learns the origin refuses `http/1.1`; the request is then sent through
+/// the h2-capable client, which is why this origin records an `h2` handshake. (The fixture closes
+/// an h2 connection without answering, so the request itself fails — the assertion is on what the
+/// client *did*, not on a response.)
 #[tokio::test]
-async fn a_switch_through_an_h2_only_origin_is_refused_by_name() {
+async fn a_switch_to_an_h2_only_origin_is_attempted_over_http_2() {
     let chain = chain("h2-only");
     let fixture = tls_origin_offering(&chain, &[b"h2"], Behaviour::RecordOnly);
 
@@ -530,30 +532,17 @@ async fn a_switch_through_an_h2_only_origin_is_refused_by_name() {
     let error = client
         .request(upgrade_request())
         .await
-        .expect_err("an h2-only origin cannot carry an HTTP/1.1 switch");
-
+        .expect_err("the fixture closes an h2 connection without answering");
     assert!(
-        matches!(
-            error,
-            volucer_upstream::UpstreamError::UpgradeOverHttp2 { .. }
-        ),
-        "the failure must name the hop rather than the network: {error:?}"
+        !matches!(error, volucer_upstream::UpstreamError::BadResponse { .. }),
+        "a closed h2 connection is a transport failure, not a refused switch: {error:?}"
     );
-    let message = error.to_string();
-    assert!(message.contains("HTTP/2"), "{message}");
-    assert!(message.contains("ALPN"), "{message}");
+    let agreed = fixture.agreed_protocols();
     assert!(
-        !error.is_unreachable(),
-        "a protocol mismatch is not an unreachable origin: {error}"
-    );
-    // **Nothing was sent.** The refusal happens at the handshake, so the origin saw a TLS
-    // connection and not a request — which is what makes this a diagnosis rather than a guess, and
-    // what makes the message trustworthy: there is no `200` page behind it that a client could
-    // mistake for anything else.
-    assert!(
-        fixture.request_heads().is_empty(),
-        "an h2-only origin must be refused before a request is written; it saw {:?}",
-        fixture.request_heads()
+        agreed
+            .iter()
+            .any(|protocol| protocol.as_deref() == Some(b"h2".as_ref())),
+        "an h2-only origin must be reached over h2 for an extended CONNECT; agreed {agreed:?}"
     );
 }
 

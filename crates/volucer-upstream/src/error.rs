@@ -29,41 +29,13 @@ pub enum UpstreamError {
     /// The origin was reached and refused every ALPN protocol this end offered.
     ///
     /// Its own variant rather than an [`UpstreamError::Unreachable`] string, because a protocol
-    /// switch needs to recognise it: a hop that offers only `h2` cannot carry an HTTP/1.1 upgrade,
-    /// and the answer is [`UpstreamError::UpgradeOverHttp2`] — a configuration fix — rather than a
-    /// 502 blaming a network that is working.
+    /// switch uses it to recognise an `https:` origin that speaks only `h2` and send the switch as
+    /// RFC 8441's extended `CONNECT` instead.
     #[error("the origin {origin} refused every protocol this server offered in ALPN")]
     NoSharedAlpn { origin: String },
 
     #[error("the request to the origin could not be built: {0}")]
     BadRequest(String),
-
-    /// A protocol switch can only be carried over HTTP/1.1, and this hop refused to speak it.
-    ///
-    /// **Not a `BadRequest`, and not a `BadResponse`**, because both of those blame a message. This
-    /// blames the *hop*: the request was well-formed and the origin may be perfectly healthy. What
-    /// happened is that this server writes HTTP/1.1's `Connection: upgrade`, so a switch takes a
-    /// connection whose handshake offers `http/1.1` alone — and the origin answered ALPN with
-    /// `no_application_protocol`, meaning it will only ever speak HTTP/2. RFC 8441's extended
-    /// `CONNECT` is the sole way a WebSocket may be switched over HTTP/2, and it is not implemented
-    /// towards an origin.
-    ///
-    /// Sending the HTTP/1.1 form down an h2 connection instead would not work either: `hyper`'s h2
-    /// client strips `Upgrade` and `Connection` before the origin sees them, and an origin cannot
-    /// answer `101` in HTTP/2, so the client would receive an ordinary `200` page — or a `400` —
-    /// instead of a socket, with no server-side symptom explaining why.
-    ///
-    /// The front-end answers `502` with this text. There is **no configuration fix** for an origin
-    /// that genuinely speaks nothing but HTTP/2, and saying so is better than naming a key that
-    /// would not help. A deployment whose origin merely *prefers* HTTP/2 needs nothing: a switch
-    /// takes a connection of its own whose handshake offers `http/1.1` beside `h2`, so ALPN agrees
-    /// and the switch is carried.
-    #[error(
-        "the origin {origin} refused `http/1.1` in ALPN, so it will only speak HTTP/2 — and a \
-         protocol switch cannot be carried over HTTP/2 (RFC 8441's `CONNECT` is not implemented \
-         towards an origin)"
-    )]
-    UpgradeOverHttp2 { origin: String },
 
     #[error("the origin's response is unusable: {0}")]
     BadResponse(String),
@@ -98,12 +70,10 @@ impl UpstreamError {
     /// A `BadResponse` is deliberately *not* unreachable: the origin answered, so the failure is the
     /// origin's rather than the network's, and that is exactly the distinction a client acts on.
     ///
-    /// [`UpstreamError::UpgradeOverHttp2`] and [`UpstreamError::NoSharedAlpn`] are **not**
-    /// unreachable either, and for the same kind of reason: both are configuration answers rather
-    /// than transport failures. The first is never sent to the network at all, and the second is a
-    /// handshake that failed because the two ends were told to speak different protocols — a retry
-    /// repeats it until an operator changes a key. So a gRPC client is told `INTERNAL`, which is
-    /// correct, because retrying cannot help.
+    /// [`UpstreamError::NoSharedAlpn`] is **not** unreachable either, and for the same kind of
+    /// reason: it is a handshake that failed because the two ends were told to speak different
+    /// protocols — a retry repeats it until an operator changes a key. So a gRPC client is told
+    /// `INTERNAL`, which is correct, because retrying cannot help.
     pub fn is_unreachable(&self) -> bool {
         matches!(
             self,

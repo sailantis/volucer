@@ -1844,10 +1844,9 @@ See [Backends](02-BACKENDS.md#request-deadlines).
 | `certificate` | path | absent | PEM client certificate chain presented to an origin that requires one. |
 | `key` | path | absent | PEM private key for `certificate`; the two are a pair. |
 
-`http2 = false` offers only HTTP/1.1 for this TLS connection. WebSocket proxying offers
-HTTP/1.1 and HTTP/2 by default. HTTP/2-only origins are unsupported because RFC 8441 extended
-`CONNECT` is not implemented; such requests return `502`. See
-[Backends](02-BACKENDS.md#backends).
+`http2 = false` offers only HTTP/1.1 for this TLS connection. WebSocket proxying prefers HTTP/1.1
+when the origin accepts it, and falls back to RFC 8441's extended `CONNECT` over HTTP/2 for an
+origin that speaks only HTTP/2. See [Backends](02-BACKENDS.md#backends).
 
 #### An origin pool
 

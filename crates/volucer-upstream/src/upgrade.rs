@@ -24,7 +24,9 @@
 //! `Connection: upgrade` this module writes, plus the token from the client's `Upgrade`. The
 //! origin learns that this client wants a switch and nothing else about the previous hop.
 
-use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, UPGRADE};
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, UPGRADE,
+};
 
 /// The `Upgrade` token a request asks for, if it asks for one.
 ///
@@ -110,6 +112,23 @@ pub fn upgrade_response_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderV
         pairs.push((UPGRADE, value.clone()));
     }
     pairs
+}
+
+/// Rewrite an HTTP/1.1 protocol-switch request into RFC 8441's extended `CONNECT`.
+///
+/// The request keeps its URI (scheme, authority and path — RFC 8441 §4 requires `:path` for an
+/// extended `CONNECT`), drops the HTTP/1.1 hop headers, and carries the upgrade token as
+/// `hyper::ext::Protocol`, which hyper's h2 client emits as `:protocol`. A body is stripped of any
+/// declared length because hyper's h2 client refuses a `CONNECT` with a non-zero body.
+pub fn into_extended_connect<B>(request: hyper::Request<B>, token: &str) -> hyper::Request<B> {
+    let (mut parts, body) = request.into_parts();
+    parts.method = hyper::Method::CONNECT;
+    parts.headers.remove(CONNECTION);
+    parts.headers.remove(UPGRADE);
+    parts.headers.remove(HOST);
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.extensions.insert(hyper::ext::Protocol::from(token));
+    hyper::Request::from_parts(parts, body)
 }
 
 #[cfg(test)]

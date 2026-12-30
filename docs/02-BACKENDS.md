@@ -1189,11 +1189,11 @@ A switch is undone by a restart: `active` says which side a `volucer serve` come
     this limit and the file-descriptor limit for deployments with many sockets.
   - A graceful stop closes tunnels when `shutdown_timeout` expires. Because the connection is
     byte-transparent, Volucer cannot send a WebSocket close frame; clients must reconnect.
-  - The origin must support HTTP/1.1 upgrades. Volucer uses a dedicated connection that offers
-    HTTP/1.1 alongside HTTP/2, so an origin that prefers HTTP/2 needs no configuration change.
-    HTTP/2-only origins are unsupported: RFC 8441 extended `CONNECT` is not implemented toward
-    origins, and the request fails with a `502` identifying the handshake. Set
-    `[backends.<n>.tls] http2 = false` to disable HTTP/2 negotiation for an HTTPS backend.
+  - Volucer prefers an HTTP/1.1 upgrade (a dedicated connection offering `http/1.1` alone) and
+    falls back to RFC 8441's extended `CONNECT` over HTTP/2 for an origin that refuses
+    `http/1.1` in ALPN or is declared `protocol = "h2c"`. The response to the client follows what
+    the client asked for: `101` for an HTTP/1.1 upgrade, `200` for an HTTP/2 extended `CONNECT`.
+    Set `[backends.<n>.tls] http2 = false` to disable HTTP/2 negotiation for an HTTPS backend.
   - HTTP/2 clients can use RFC 8441 extended `CONNECT`; the server advertises support and responds
     with `200` for a successful switch. HTTP/3 clients can also use extended `CONNECT`. After the
     handshake, both protocols use the same tunnel handling as HTTP/1.1.

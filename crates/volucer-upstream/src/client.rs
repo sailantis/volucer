@@ -352,6 +352,11 @@ where
     /// and one that buffers collects it itself. Reading it here would decide that for both.
     pub async fn request(&self, request: UpstreamRequest<B>) -> Result<UpstreamResponse> {
         let switching = request.switches_protocol();
+        let switch_token = if switching {
+            crate::upgrade::requested_upgrade(&request.headers).map(str::to_string)
+        } else {
+            None
+        };
         // Read only when the origin routes on the client's name: otherwise the answer is not used,
         // and cloning the `HeaderValue` would be a refcount pair per request for nothing.
         let host = if self.origin.preserves_host() {
@@ -394,26 +399,59 @@ where
         // `current_thread` field. A `Client` clone is an `Arc` bump, and the map lock is held only
         // for that one lookup.
         let pools = self.pools_for_current_runtime();
-        let answer = match (switching, &pools.switch_client) {
-            // Every ordinary request, and a switch over a transport that can only be HTTP/1.1.
-            (false, _) | (true, None) => self.send(&pools.client, outgoing).await?,
-            (true, Some(client)) => match self.send(client, outgoing).await {
-                Ok(answer) => answer,
-                // This hop offers nothing but `h2`, so an HTTP/1.1 switch has no connection to
-                // travel on. Named as the hop's limitation rather than as an unreachable origin:
-                // the certificate verified and nothing was sent.
-                Err(UpstreamError::NoSharedAlpn { .. }) => {
-                    return Err(UpstreamError::UpgradeOverHttp2 {
-                        origin: self
-                            .origin
-                            .host_port()
-                            .unwrap_or_else(|| "the origin".to_string()),
-                    });
-                }
-                Err(other) => return Err(other),
-            },
+        let use_extended = switching && switch_token.is_some() && self.switch_uses_http2().await?;
+        let answer = if use_extended {
+            // RFC 8441: an origin that speaks only HTTP/2 (or an h2c origin, which has no
+            // HTTP/1.1 handshake at all) gets an extended `CONNECT` with `:protocol`.
+            let token = switch_token.as_deref().unwrap_or_default();
+            let extended = crate::upgrade::into_extended_connect(outgoing, token);
+            let answer = self.send(&pools.client, extended).await?;
+            if !answer.status.is_success()
+                || answer
+                    .extensions
+                    .get::<hyper::upgrade::OnUpgrade>()
+                    .is_none()
+            {
+                return Err(UpstreamError::BadResponse(format!(
+                    "the origin refused the HTTP/2 protocol switch with HTTP {}",
+                    answer.status
+                )));
+            }
+            answer
+        } else {
+            match (switching, &pools.switch_client) {
+                // Every ordinary request, and a switch over a transport that can only be HTTP/1.1.
+                (false, _) | (true, None) => self.send(&pools.client, outgoing).await?,
+                (true, Some(client)) => match self.send(client, outgoing).await {
+                    Ok(answer) => answer,
+                    Err(other) => return Err(other),
+                },
+            }
         };
         Ok(answer)
+    }
+
+    /// Whether a protocol switch to this origin has to use HTTP/2's extended `CONNECT`.
+    ///
+    /// An h2c origin (plaintext or unix socket with `protocol = "h2c"`) always does. An `https:`
+    /// origin is probed once with the HTTP/1.1-only connector: `NoSharedAlpn` means it speaks only
+    /// `h2`, so the request is sent as an extended `CONNECT` over the h2-capable client. An origin
+    /// that still accepts `http/1.1` keeps the ordinary upgrade path.
+    async fn switch_uses_http2(&self) -> Result<bool> {
+        if self.origin.speaks_h2() {
+            return Ok(true);
+        }
+        if self.origin.tls().is_none() {
+            return Ok(false);
+        }
+        let Some(connector) = &self.config.switch_connector else {
+            return Ok(false);
+        };
+        match connector.clone().probe().await {
+            Ok(()) => Ok(false),
+            Err(UpstreamError::NoSharedAlpn { .. }) => Ok(true),
+            Err(other) => Err(other),
+        }
     }
 
     /// Send one already-built request through one client.

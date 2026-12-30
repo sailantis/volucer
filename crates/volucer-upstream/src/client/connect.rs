@@ -80,6 +80,27 @@ impl Connector {
         Self::with_alpn(origin, true)
     }
 
+    /// Dial and handshake once with this connector's ALPN list, then drop the connection.
+    ///
+    /// Used for a protocol switch to learn whether an `https:` origin accepts `http/1.1`: a
+    /// `NoSharedAlpn` error means it speaks only `h2`, so the switch must be sent as RFC 8441's
+    /// extended `CONNECT` over the h2-capable client instead. The probe is never pooled: it exists
+    /// only to make that choice without consuming the request body the real attempt needs.
+    pub async fn probe(&self) -> Result<()> {
+        match tokio::time::timeout(CONNECT_TIMEOUT, dial(&self.inner)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(UpstreamError::Unreachable(message)))
+                if message.contains("NoApplicationProtocol") =>
+            {
+                Err(UpstreamError::NoSharedAlpn {
+                    origin: self.inner.origin.host_port().unwrap_or_default(),
+                })
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(UpstreamError::Timeout),
+        }
+    }
+
     /// A connector that offers **`http/1.1` alone**, on both transports.
     ///
     /// The one thing a protocol switch needs. Through `https:` it is ALPN that has to change: it is
@@ -183,11 +204,11 @@ fn client_config(origin: &Origin, tls: &UpstreamTls, offer_h2: bool) -> Result<A
     // instead of downgrading.
     //
     // **`http2 = false` offers `http/1.1` alone**, and that is the one lever a deployment proxying
-    // WebSockets has. A protocol switch cannot be carried over HTTP/2 by this client (see
-    // `UpstreamError::UpgradeOverHttp2`), so an origin that would negotiate `h2` has to be spoken to
-    // in HTTP/1.1 deliberately rather than by chance — which means not offering `h2` in the first
-    // place, because RFC 9113 §3.1 makes speaking HTTP/1.1 over an `h2` connection a protocol
-    // violation. `offer_h2` is the switch client's own override of the same decision.
+    // WebSockets has when an origin's HTTP/2 WebSocket support is unwanted or broken. A switch
+    // prefers HTTP/1.1 when the origin accepts it, so the switch client offers `http/1.1` alone —
+    // not offering `h2` in the first place, because RFC 9113 §3.1 makes speaking HTTP/1.1 over an
+    // `h2` connection a protocol violation. `offer_h2` is the switch client's own override of the
+    // same decision; an h2-only origin is reached with RFC 8441's extended `CONNECT` instead.
     config.alpn_protocols = if offer_h2 && tls.http2() {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {

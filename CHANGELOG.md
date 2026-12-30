@@ -9,6 +9,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **HTTP/2-only upstream origins for WebSocket proxying.** A protocol switch now falls back to
+  RFC 8441's extended `CONNECT` over HTTP/2 when a TLS origin refuses `http/1.1` in ALPN, and uses
+  it directly for `protocol = "h2c"` origins. The client receives `101` for an HTTP/1.1 upgrade and
+  `200` for an HTTP/2 extended `CONNECT`; the h1-preferred path is unchanged.
 - **gRPC server-streaming replies from workers.** A worker answering a gRPC call with a streamed
   response (`STREAMED` head) now gets its chunks relayed unchanged and a trailer section carrying
   `grpc-status`/`grpc-message` (taken from the response headers, like unary replies) appended when

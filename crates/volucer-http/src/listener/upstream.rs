@@ -69,6 +69,14 @@ pub(super) async fn upstream(
     // because the map it borrows from is handed to the origin below: `HeaderValue` is refcounted, so
     // this is a pointer bump rather than the copy re-assembling a map around a string would be.
     let accept_encoding = parts.headers.get(hyper::header::ACCEPT_ENCODING).cloned();
+    // How the client asked to switch, captured before `parts` moves: the response leg needs it to
+    // decide whether the answer is a `101` (HTTP/1.1 upgrade) or a `200` (RFC 8441 extended CONNECT).
+    let inbound_protocol = parts
+        .extensions
+        .get::<hyper::ext::Protocol>()
+        .map(|protocol| protocol.as_str().to_string());
+    let inbound_upgrade = volucer_upstream::requested_upgrade(&parts.headers).map(str::to_string);
+    let inbound_h2_connect = inbound_protocol.is_some() && parts.method == hyper::Method::CONNECT;
     // **The header is set before `prepare_request` filters the map**, so the injection goes through
     // the same never-forwarded rule as everything else rather than around it: `traceparent` is not
     // on that list, and a value this server assembled cannot be one a client chose. Replacing rather
@@ -170,7 +178,7 @@ pub(super) async fn upstream(
     // deployment's budget.** Every other answer — a chunked export, an SSE feed, a 1 GB download —
     // is passed through untouched, because compressing it would mean holding it, which is the one
     // thing the streaming path exists to avoid.
-    let answer = match crate::compress::compress_upstream(
+    let mut answer = match crate::compress::compress_upstream(
         &crate::compress::Settings::from(compression),
         accept_encoding
             .as_ref()
@@ -188,46 +196,70 @@ pub(super) async fn upstream(
         Err(err) => return Err(HttpError::BadGateway(err.to_string())),
     };
 
-    // **A granted protocol switch ends the request here.** The `101` has no body, so building one
-    // would be a lie, and the two halves of the connection belong in the response extensions rather
-    // than in a response type that cannot express them. `handle` takes the `Tunnel` back out,
-    // spawns the splice and returns this same head.
+    // **A granted protocol switch ends the request here.** The switch response has no body, so
+    // building one would be a lie, and the two halves of the connection belong in the response
+    // extensions rather than in a response type that cannot express them. `handle` takes the
+    // `Tunnel` back out, spawns the splice and returns this same head.
     //
-    // The origin's half is taken from `answer.extensions` — where `UpstreamClient::request` put it,
-    // and where `translate_response` carried it. Its absence means the origin answered `101` without
-    // `hyper` treating it as an upgrade, which is an origin that granted something it did not
-    // implement: refused rather than half-completed, because a client told "101" and then given no
-    // tunnel waits for a response that never comes.
-    if answer.status == hyper::StatusCode::SWITCHING_PROTOCOLS {
+    // Two grants reach here: an HTTP/1.1 origin's `101` with `Upgrade`, and an HTTP/2 origin's
+    // `200` to an extended `CONNECT` (which hyper exposes with an `OnUpgrade` like a `101`). The
+    // response the *client* gets follows what the client asked for: `101` for an HTTP/1.1 upgrade,
+    // `200` for an RFC 8441 extended `CONNECT`, whichever form the origin used.
+    let granted_h2 = answer.status == hyper::StatusCode::OK
+        && answer.extensions.get::<OnUpgrade>().is_some()
+        && (inbound_h2_connect || inbound_upgrade.is_some());
+    if answer.status == hyper::StatusCode::SWITCHING_PROTOCOLS || granted_h2 {
         let Some(origin) = answer.extensions.get::<OnUpgrade>().cloned() else {
             return Err(HttpError::BadGateway(
                 "the origin answered 101 without completing an upgrade".to_string(),
             ));
         };
         let Some(client) = upgrade else {
-            // A `101` for a request that never asked to switch. The origin is confused, and the
+            // A switch for a request that never asked to switch. The origin is confused, and the
             // client has no tunnel to receive.
             return Err(HttpError::BadGateway(
                 "the origin granted a protocol switch the client did not request".to_string(),
             ));
         };
-        let protocol = answer
-            .headers
-            .get(hyper::header::UPGRADE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("unknown")
-            .to_string();
+        let protocol = inbound_protocol
+            .clone()
+            .or_else(|| inbound_upgrade.clone())
+            .or_else(|| {
+                answer
+                    .headers
+                    .get(hyper::header::UPGRADE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "unknown".to_string());
         let host = answer
             .headers
             .get(hyper::header::HOST)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut outgoing = Response::builder().status(answer.status);
+        // `200` for an extended `CONNECT` inbound; `101` for an HTTP/1.1 upgrade. An HTTP/2
+        // origin's answer carries neither `Connection` nor `Upgrade`, so the `101` form writes
+        // them from the token; the `200` form strips them.
+        let status = if inbound_h2_connect {
+            answer.headers.remove(hyper::header::CONNECTION);
+            answer.headers.remove(hyper::header::UPGRADE);
+            hyper::StatusCode::OK
+        } else {
+            if let Ok(value) = hyper::header::HeaderValue::from_str(&protocol) {
+                answer.headers.insert(hyper::header::UPGRADE, value);
+            }
+            answer.headers.insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("upgrade"),
+            );
+            hyper::StatusCode::SWITCHING_PROTOCOLS
+        };
+        let mut outgoing = Response::builder().status(status);
         if let Some(headers) = outgoing.headers_mut() {
             *headers = answer.headers;
         }
-        // An empty body: `hyper` finished the connection's framing at the `101`, and anything put
-        // here would be bytes the client reads as the new protocol's first frames.
+        // An empty body: the switch has no payload, and anything put here would be bytes the client
+        // reads as the new protocol's first frames.
         let mut response = outgoing
             .body(body_of(Bytes::new()))
             .map_err(|err| HttpError::BadGateway(err.to_string()))?;
