@@ -14,14 +14,22 @@ Use a worker SDK to keep a PHP application running between requests. For applica
 
 ## How requests are handled
 
-Volucer supports three application backends. All use the same listener and dispatcher, and
-you can select a different backend for each route in `volucer.toml`.
+Volucer supports seven backend kinds across three execution models. All use the same listener
+and dispatcher, and you can select a different backend for each route in `volucer.toml`.
 
-| Mode          | Application lifetime                 | Request state                            | Use it for                                                      |
-| ------------- | ------------------------------------ | ---------------------------------------- | --------------------------------------------------------------- |
-| **Worker**    | Starts once and stays resident       | The application resets its request state | Persistent PHP, Python, or Ruby apps, or any custom worker      |
-| **FastCGI**   | Managed by the FastCGI backend       | Reset by the backend                     | Existing FastCGI apps and apps that need per-request isolation  |
-| **Embedded**  | The interpreter is in this process   | Reset by the interpreter, per request    | One fewer process and socket, at no cost in throughput          |
+| Model         | Backend kinds                           | Application lifetime               | Request state                              | Use it for                                                                 |
+| ------------- | --------------------------------------- | ---------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------- |
+| **Worker**    | `worker`, `attach`                      | Starts once and stays resident     | The application resets its request state   | Persistent PHP, Python, or Ruby apps, or any custom worker                 |
+| **FastCGI / HTTP** | `external`, `spawn_cgi`, `upstream` | Managed by the backend or origin   | Reset by the backend / origin              | Existing FastCGI apps, HTTP origins (incl. pools with passive health checks) |
+| **Embedded**  | `embedded_language`, `embedded_prefork` | The interpreter is in this process | Reset by the interpreter, per request      | One fewer process and socket, using `volucer-php-plugin`         |
+
+Volucer `0.10.0` also includes a built-in HTTP response cache (`memory`, `disk`, and `redis`,
+with shared memory/disk pools for `embedded_prefork`), access control (`basic_auth`,
+`forward_auth`, `path_access` with `satisfy = "any"`), inbound and upstream mutual TLS, ACME
+DNS-01 / wildcard certificates / EAB / custom directories, PROXY protocol v1 and v2, client
+timeouts and per-IP connection limits, per-site access logs with custom formats, configurable
+`index_files`, opt-in styled HTML and JSON directory listings, custom MIME types, response
+headers, and `well_known = true` for `/.well-known/`.
 
 **Embedded mode removes the transport hop entirely.** A native module is loaded into the
 Volucer process at startup and a request is handed to it through a versioned C ABI, so there
@@ -102,6 +110,14 @@ The installer places the binary in `%LOCALAPPDATA%\volucer\bin` and adds it to y
 `PATH`. Open a new shell for the change to take effect. Pass `-ModifyPath 0` (or set
 `VOLUCER_MODIFY_PATH=0`) to leave `PATH` unchanged.
 
+### Package repository (Linux)
+
+Signed packages for Volucer, its PHP plugin (`volucer-php-plugin` `0.1.0`, NTS and ZTS), and
+the matching PHP stack are published at `https://repo.volucer.dev/<family>/<release>/` for
+Ubuntu, Debian, Fedora, openSUSE, SLES 16, EL 9, and Alpine (`amd64` and `arm64`). See
+[From the package repository](docs/00-GETTING-STARTED.md#from-the-package-repository) for APT,
+DNF, zypper, and APK setup instructions.
+
 ### In a container
 
 Each release publishes `linux/amd64` and `linux/arm64` images to GitHub Container
@@ -112,7 +128,7 @@ docker pull ghcr.io/sailantis/volucer:latest          # musl, scratch-based
 docker pull ghcr.io/sailantis/volucer:latest-glibc    # Debian-based, glibc
 ```
 
-The default image uses musl and is based on `scratch`; the Debian-based glibc image uses the `-glibc` suffix. For reproducible deployments, pin a version tag such as `0.5.0` instead of using `latest`.
+The default image uses musl and is based on `scratch`; the Debian-based glibc image uses the `-glibc` suffix. For reproducible deployments, pin a version tag such as `0.10.0` instead of using `latest`.
 
 To build either image from a checkout, use `packaging/docker/Dockerfile`:
 

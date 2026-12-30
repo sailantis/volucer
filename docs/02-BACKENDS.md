@@ -1830,9 +1830,9 @@ Each rule below cost a wrong answer:
 ### Where the module comes from
 
 The PHP module is built and shipped by the
-[plugin repository](https://github.com/sailantis/volucer-php-plugin), one package per PHP version
-and target. Volucer's binary contains no PHP headers, no PHP libraries and no reference to a PHP
-version: it loads a module and asks it what it is.
+[plugin repository](https://github.com/sailantis/volucer-php-plugin),
+one package per PHP version and target. Volucer's binary contains no PHP headers, no PHP
+libraries and no reference to a PHP version: it loads a module and asks it what it is.
 
 The loader `dlopen` with global visibility, the ABI check, complete symbol resolution and the
 safe request/response types is `crates/volucer-module` in this repository. It is

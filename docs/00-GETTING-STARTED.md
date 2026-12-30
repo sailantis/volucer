@@ -106,7 +106,7 @@ docker pull ghcr.io/sailantis/volucer:latest          # musl, scratch-based: the
 docker pull ghcr.io/sailantis/volucer:latest-glibc    # Debian-based, if you need a libc
 ```
 
-The default image uses musl and is based on `scratch`; the glibc image always carries the `-glibc` suffix. For reproducible deployments, pin a version tag such as `0.5.0` instead of `latest`.
+The default image uses musl and is based on `scratch`; the glibc image always carries the `-glibc` suffix. For reproducible deployments, pin a version tag such as `0.10.0` instead of `latest`.
 
 To build either image from a checkout instead, use `packaging/docker/Dockerfile`:
 
@@ -132,7 +132,7 @@ adjacent `.sha256` file, and put the binary on your `PATH`.
 
 ### From the package repository
 
-Volucer, its PHP plugin (NTS and ZTS) and the matching PHP stack are published for Ubuntu,
+Volucer, its PHP plugin (`volucer-php-plugin`, NTS and ZTS) and the matching PHP stack are published for Ubuntu,
 Debian, Fedora, openSUSE, SLES 16, EL 9 and Alpine, on amd64 and arm64, at
 `https://repo.volucer.dev/<family>/<release>/`. The metadata and every RPM package are signed
 with our own key (`Volucer Repository Signing Key <repo@volucer.dev>`), also published as

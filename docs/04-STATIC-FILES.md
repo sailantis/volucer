@@ -195,7 +195,8 @@ inherited index name is also checked against a site that widened its `script_ext
 `index_files = []` is refused; use `directory_index = false` to serve no index.
 
 The `deny`, `skip` and `only` extension lists apply to each index file as they do to a direct
-request: a denied index answers 403, and a skipped or `only`-excluded index is not served.
+request: an existing denied index answers `403` (an absent denied index name does not shadow a
+later entry in `index_files`), and a skipped or `only`-excluded index is not served.
 `X-Sendfile` is unaffected by directory settings.
 
 ## Directory listing

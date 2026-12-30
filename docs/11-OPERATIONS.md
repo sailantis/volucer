@@ -830,13 +830,13 @@ docker pull ghcr.io/sailantis/volucer:latest-glibc    # Debian-based, if you nee
 The default `musl` image uses a `scratch` base and has no libc dependency. The glibc image
 uses a Debian base and always has a `-glibc` suffix:
 
-| Tag                                        | Image                         |
-| ------------------------------------------ | ----------------------------- |
-| `0.5.0`, `0.5`, `latest`                   | musl, `scratch` base          |
-| `0.5.0-glibc`, `0.5-glibc`, `latest-glibc` | glibc, `debian:bookworm-slim` |
+| Tag                                           | Image                         |
+| --------------------------------------------- | ----------------------------- |
+| `0.10.0`, `0.10`, `latest`                    | musl, `scratch` base          |
+| `0.10.0-glibc`, `0.10-glibc`, `latest-glibc`  | glibc, `debian:bookworm-slim` |
 
-The `latest` tag changes only for final releases. A pre-release such as `v0.5.0-rc.1`
-publishes the `0.5.0` and `0.5` tags without moving `latest`. Pin a version such as `0.5.0`
+The `latest` tag changes only for final releases. A pre-release such as `v0.10.0-rc.1`
+publishes the `0.10.0` and `0.10` tags without moving `latest`. Pin a version such as `0.10.0`
 for deployments that must not change when a new release is published.
 
 After the first release, make the package public so pulls do not require `docker login`.
@@ -949,7 +949,7 @@ RUN apt-get update \
         php8.5-xml php8.5-sqlite3 php8.5-zip unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/sailantis/volucer:0.6.0-glibc /usr/local/bin/volucer /usr/local/bin/volucer
+COPY --from=ghcr.io/sailantis/volucer:0.10.0-glibc /usr/local/bin/volucer /usr/local/bin/volucer
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
 WORKDIR /srv/app
@@ -1082,7 +1082,7 @@ Use a published image or build from the checkout:
 ```yaml
 services:
   app:
-    image: ghcr.io/sailantis/volucer:0.6.0 # or: build: {context: ., target: musl}
+    image: ghcr.io/sailantis/volucer:0.10.0 # or: build: {context: ., target: musl}
     ports:
       - "8080:8080"
       - "9080:9080"
