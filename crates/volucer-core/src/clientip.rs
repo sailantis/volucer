@@ -453,7 +453,9 @@ fn canonical_header_name(name: &str) -> String {
         .map(|part| {
             let mut chars = part.chars();
             match chars.next() {
-                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                Some(first) => {
+                    first.to_ascii_uppercase().to_string() + &chars.as_str().to_ascii_lowercase()
+                }
                 None => String::new(),
             }
         })
@@ -720,12 +722,20 @@ mod tests {
     fn a_blank_or_duplicated_header_name_is_dropped_rather_than_refused() {
         let named = policy(
             &["10.0.0.0/8"],
-            &["", "  ", "x-real-ip", "X-Real-Ip", "X-Forwarded-For"],
+            &[
+                "",
+                "  ",
+                "x-real-ip",
+                "X-Real-Ip",
+                "X-Forwarded-For",
+                "X-CDN-Client",
+                "x-cdn-client",
+            ],
         );
         // Deduplicated case-insensitively and in the order given, with the blanks gone.
         assert_eq!(
             named.header_names(),
-            vec!["X-Real-Ip", "X-Forwarded-For"],
+            vec!["X-Real-Ip", "X-Forwarded-For", "X-Cdn-Client"],
             "a file that means what it says must not fail to start"
         );
 

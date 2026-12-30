@@ -1637,3 +1637,43 @@ fn an_unreadable_directory_answers_403_with_no_store() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_denied_index_name_is_skipped_when_a_later_index_exists() {
+    let root = static_root("index-deny");
+    write_listing_file(&root, "docs/index.htm", "from-htm");
+    write_listing_file(&root, "blocked/index.html", "blocked index");
+    let Some(server) = start_from_toml(&format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.static_files]
+enabled = true
+index_files = ["index.html", "index.htm"]
+
+[server.static_files.extensions]
+deny = [".html"]
+"#,
+        root = root.to_string_lossy(),
+    )) else {
+        return;
+    };
+
+    let served = get(&server.address, "/docs/");
+    assert_eq!(served.status, 200, "{served:?}");
+    assert_eq!(
+        served.text(),
+        "from-htm",
+        "a missing denied index name must not shadow the next index"
+    );
+
+    let refused = get(&server.address, "/blocked/");
+    assert_eq!(
+        refused.status, 403,
+        "a denied index that actually exists is still refused: {refused:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

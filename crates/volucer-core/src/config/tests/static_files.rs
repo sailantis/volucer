@@ -1051,3 +1051,72 @@ directory_listing = true
         "{message}"
     );
 }
+
+/// `index_files` only matters when the static layer and directory indexes are both on, so a
+/// disabled layer must not be refused over an inherited index name that happens to match a script.
+#[test]
+fn index_files_are_not_validated_when_no_directory_index_can_run() {
+    for (where_, text) in [
+        (
+            "server static_files = false",
+            "[server]\nhttp = \"127.0.0.1:8080\"\ndocument_root = \"/srv/app\"\n\
+             static_files = false\nscript_extensions = [\"php\", \"html\"]\n",
+        ),
+        (
+            "server directory_index = false",
+            "[server]\nhttp = \"127.0.0.1:8080\"\ndocument_root = \"/srv/app\"\n\
+             script_extensions = [\"php\", \"html\"]\n\n[server.static_files]\n\
+             directory_index = false\n",
+        ),
+    ] {
+        let config = Config::from_toml(text).unwrap_or_else(|err| panic!("{where_}: {err}"));
+        config
+            .validate()
+            .unwrap_or_else(|err| panic!("{where_} must validate: {err}"));
+    }
+
+    let site = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+static_files = false
+
+[sites.app]
+hosts = ["app.test"]
+document_root = "/srv/app-site"
+script_extensions = ["php", "html"]
+"#;
+    Config::from_toml(site)
+        .expect("parses")
+        .validate()
+        .expect("an inherited index name does not matter for a site with the static layer off");
+
+    let no_index = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[sites.app]
+hosts = ["app.test"]
+document_root = "/srv/app-site"
+script_extensions = ["php", "html"]
+static_files = { directory_index = false }
+"#;
+    Config::from_toml(no_index)
+        .expect("parses")
+        .validate()
+        .expect("a site with directory_index off does not care about index names");
+
+    // The control: with both enabled, the inherited default still fails.
+    let enabled = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+script_extensions = ["php", "html"]
+"#;
+    let err = Config::from_toml(enabled)
+        .expect("parses")
+        .validate()
+        .expect_err("index.html is a script extension here");
+    assert!(err.to_string().contains("script extension"), "{err}");
+}

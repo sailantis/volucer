@@ -134,7 +134,10 @@ pub(super) async fn serve_accepted(
     // exactly the header and nothing after it, so the ClientHello or request that follows is
     // still on the stream for the acceptor or `hyper`. A connection with a missing, truncated or
     // malformed header is closed here and counted; it never reaches an acceptor.
-    let proxied = if front_end.limits.proxy_protocol {
+    // PROXY protocol is a TCP-only feature: a unix-socket listener has no address to replace and
+    // its local clients never send the header. Reading it there would wait out the header timeout
+    // and then close every connection.
+    let proxied = if front_end.limits.proxy_protocol && stream.is_tcp() {
         match read_header(&mut stream, front_end.limits.header_read_timeout).await {
             Ok(header) => header.map(|header| header.src),
             Err(err) => {
@@ -459,6 +462,15 @@ impl Accepted {
     #[cfg(unix)]
     pub(super) fn from_unix(stream: tokio::net::UnixStream) -> Self {
         Accepted::Unix(stream)
+    }
+
+    /// Whether this connection arrived over TCP, the only transport PROXY protocol applies to.
+    pub(super) fn is_tcp(&self) -> bool {
+        match self {
+            Accepted::Tcp(_) => true,
+            #[cfg(unix)]
+            Accepted::Unix(_) => false,
+        }
     }
 
     /// The peer's address, when the transport has one.
@@ -1088,4 +1100,24 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_tcp_transport_accepts_a_proxy_header() {
+        let (unix, _other) = tokio::net::UnixStream::pair().expect("a unix socket pair");
+        assert!(!Accepted::from_unix(unix).is_tcp());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
+        let (stream, _) = listener.accept().await.expect("accept");
+        assert!(Accepted::from_tcp(stream).is_tcp());
+        let _ = client.await;
+    }
 }

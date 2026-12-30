@@ -425,26 +425,28 @@ fn plan(
     // A directory URL is answered before anything else is stat-ed, because the only file it can
     // name is one of its index files. The index is a file with its own extension, so it is judged
     // by that extension rather than by the directory's (absent) one: `only = [".css"]` therefore
-    // does not serve `index.html`, and `deny = [".html"]` refuses it.
+    // does not serve `index.html`, and `deny = [".html"]` refuses an existing `index.html`. A
+    // denied name that is not there does not shadow a later index.
     if path.ends_with('/') {
         if files.config.directory_index {
-            let mut denied = false;
             for name in &files.config.index_files {
-                match files.extensions.decide(name) {
-                    ExtensionVerdict::Deny => {
-                        denied = true;
-                        break;
-                    }
-                    ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => continue,
-                    ExtensionVerdict::NotListed => {}
+                let verdict = files.extensions.decide(name);
+                if matches!(
+                    verdict,
+                    ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly
+                ) {
+                    continue;
                 }
                 let index = resolved.join(name);
+                if verdict == ExtensionVerdict::Deny {
+                    if std::fs::metadata(&index).is_ok_and(|metadata| metadata.is_file()) {
+                        return Plan::Forbidden;
+                    }
+                    continue;
+                }
                 if let Some((file, metadata)) = measure(&index, owned.wanted.revalidating()) {
                     return describe(index, metadata, file, owned, files);
                 }
-            }
-            if denied {
-                return Plan::Forbidden;
             }
         }
         if listing_enabled {

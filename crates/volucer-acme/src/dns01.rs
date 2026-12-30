@@ -214,6 +214,7 @@ impl Dns01Engine {
         let mut backoff = INITIAL_RETRY;
         loop {
             if let Some(cached) = self.read_cached() {
+                let mut install_failed = false;
                 if installed.as_deref() != Some(cached.as_slice()) {
                     match self.sink.install(&cached, &self.domains) {
                         Ok(()) => {
@@ -222,11 +223,20 @@ impl Dns01Engine {
                                 "the cached DNS-01 certificate is installed; the next handshake serves it"
                             );
                             installed = Some(cached.clone());
+                            backoff = INITIAL_RETRY;
                         }
                         Err(err) => {
-                            tracing::error!(%err, "the cached DNS-01 certificate could not be installed")
+                            tracing::error!(%err, "the cached DNS-01 certificate could not be installed");
+                            install_failed = true;
                         }
                     }
+                }
+                if install_failed {
+                    // Retry installation with backoff instead of sleeping until the certificate's
+                    // renewal point while the placeholder keeps serving.
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_RETRY);
+                    continue;
                 }
                 if let Some(renew_at) = renewal_time(&cached) {
                     let now = SystemTime::now();

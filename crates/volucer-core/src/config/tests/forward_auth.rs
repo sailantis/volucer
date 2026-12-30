@@ -101,11 +101,23 @@ http = "127.0.0.1:8080"
         ),
         (
             "origin = \"http://127.0.0.1:9000\"\npath = \"/verify\"\ncopy_headers = [\"Bad Header\"]\n",
-            "copy_headers",
+            ".copy_headers",
+        ),
+        (
+            "origin = \"http://127.0.0.1:9000\"\npath = \"/verify\"\nuser_header = \"Bad Header\"\n",
+            ".user_header",
         ),
         (
             "origin = \"http://127.0.0.1:9000\"\npath = \"/verify\"\nuser_header = \"Content-Length\"\n",
             "frames the response",
+        ),
+        (
+            "origin = \"http://127.0.0.1:9000\"\npath = \"/prüfen\"\n",
+            "not valid in a URI path",
+        ),
+        (
+            "origin = \"http://127.0.0.1:9000\"\npath = \"/verify/{user}\"\n",
+            "not valid in a URI path",
         ),
         (
             "origin = \"http://127.0.0.1:9000\"\npath = \"/verify\"\npaths = [\"admin\"]\n",
@@ -139,4 +151,38 @@ fn a_forward_auth_tls_table_is_checked_like_an_upstreams() {
         let message = err.to_string();
         assert!(message.contains(needle), "{tls:?}: {message}");
     }
+}
+
+/// The forward-auth path must be URI-safe at check time, so covered requests never fail closed
+/// at runtime; and validation messages do not carry source indentation.
+#[test]
+fn a_forward_auth_path_is_checked_against_uri_characters() {
+    parse(&format!("{BASE}\n"))
+        .validate()
+        .expect("a plain path is valid");
+
+    let percent = parse(&BASE.replace("path = \"/verify\"", "path = \"/verify%20now\""));
+    percent.validate().expect("a percent-encoded path is valid");
+
+    for (path, needle) in [
+        ("/prüfen", "not valid in a URI path"),
+        ("/verify/{user}", "not valid in a URI path"),
+        (
+            "/verify now",
+            "no query, fragment, space or control character",
+        ),
+    ] {
+        let config = parse(&BASE.replace("path = \"/verify\"", &format!("path = {path:?}")));
+        let message = config.validate().expect_err("must be refused").to_string();
+        assert!(message.contains(needle), "{path:?}: {message}");
+        assert!(!message.contains("  "), "garbled spacing: {message:?}");
+    }
+
+    let config = parse(&format!("{BASE}\ntimeout = \"0s\"\n"));
+    let message = config
+        .validate()
+        .expect_err("zero timeout refused")
+        .to_string();
+    assert!(message.contains(".timeout"), "{message}");
+    assert!(!message.contains("  "), "garbled spacing: {message:?}");
 }

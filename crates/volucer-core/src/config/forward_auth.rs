@@ -67,6 +67,33 @@ fn default_forward_auth_timeout() -> TimeSpan {
     TimeSpan::from_secs(5)
 }
 
+/// RFC 3986 path characters hyper's `Uri` accepts: unreserved, sub-delims, `:`, `@`, `/` and `%`
+/// for percent-encoded bytes. Anything else would pass validation and then fail at request time.
+fn is_uri_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+                | b'%'
+        )
+}
+
 impl Switchable for ForwardAuthConfig {
     const KEY: &'static str = "forward_auth";
     const INSTEAD_OF_TRUE: &'static str =
@@ -96,19 +123,29 @@ impl ForwardAuthConfig {
             || self.path.chars().any(|ch| ch.is_control() || ch == ' ')
         {
             return Err(format!(
-                "{where_}.path {:?} must be a plain path: no query, fragment, space or control                  character",
+                "{where_}.path {:?} must be a plain path: no query, fragment, space or control character",
+                self.path
+            ));
+        }
+        if !self.path.bytes().all(is_uri_path_byte) {
+            return Err(format!(
+                "{where_}.path {:?} contains a character that is not valid in a URI path; use plain ASCII or percent-encode it, e.g. \"/verify\"",
                 self.path
             ));
         }
         PathScope::new(&self.paths, &self.except, where_)?;
         if self.timeout.is_zero() {
             return Err(format!(
-                "{where_}.timeout is zero, which gives the auth service no time to answer; set a                  duration or remove the key"
+                "{where_}.timeout is zero, which gives the auth service no time to answer; set a duration or remove the key"
             ));
         }
-        for name in self.copy_headers.iter().chain(self.user_header.iter()) {
+        for name in &self.copy_headers {
             check_configurable_header(name)
                 .map_err(|reason| format!("{where_}.copy_headers: {reason}"))?;
+        }
+        if let Some(name) = &self.user_header {
+            check_configurable_header(name)
+                .map_err(|reason| format!("{where_}.user_header: {reason}"))?;
         }
         Ok(())
     }

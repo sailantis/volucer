@@ -181,7 +181,7 @@ impl HealthTable {
     /// Returns `Some(failures)` when this failure ejected the member (or re-ejected it after a
     /// failed trial), so the caller logs the ejection once; `None` when the streak is below the
     /// threshold or the member was already ejected.
-    pub(crate) fn failure_at(&self, index: usize, now: Instant) -> Option<u32> {
+    pub(crate) fn failure_at(&self, index: usize, now: Instant, trial: bool) -> Option<u32> {
         let member = &self.members[index];
         let failures = member
             .failures
@@ -195,7 +195,11 @@ impl HealthTable {
         // cooldown (configuration refuses it; a hand-built table should not misbehave).
         let deadline = now_ms.saturating_add(self.cooldown_ms).max(1);
         let previous = member.ejected_until.swap(deadline, Ordering::AcqRel);
-        member.trial.store(false, Ordering::Release);
+        // Only the trial request itself may release the half-open token. A stale request that was
+        // already in flight before the ejection must not clear a newer trial's token.
+        if trial || previous == 0 {
+            member.trial.store(false, Ordering::Release);
+        }
         if previous == 0 || previous <= now_ms {
             Some(failures)
         } else {
@@ -315,7 +319,7 @@ impl PoolRequest {
         if self.finished.swap(true, Ordering::AcqRel) {
             return None;
         }
-        self.pool.table.failure_at(self.index, now)
+        self.pool.table.failure_at(self.index, now, self.trial)
     }
 }
 
@@ -393,13 +397,17 @@ mod tests {
     #[test]
     fn a_success_resets_the_failure_streak() {
         let (table, now) = table(1, UpstreamStrategy::RoundRobin, 2);
-        assert_eq!(table.failure_at(0, now), None, "one failure is below two");
+        assert_eq!(
+            table.failure_at(0, now, false),
+            None,
+            "one failure is below two"
+        );
         assert!(
             !table.success_at(0),
             "a healthy success reports no recovery"
         );
         assert_eq!(
-            table.failure_at(0, now),
+            table.failure_at(0, now, false),
             None,
             "the streak restarted, so one more failure is still below the threshold"
         );
@@ -408,9 +416,9 @@ mod tests {
     #[test]
     fn failures_eject_for_the_cooldown_then_allow_one_half_open_trial() {
         let (table, base) = table(1, UpstreamStrategy::RoundRobin, 2);
-        assert_eq!(table.failure_at(0, base), None);
+        assert_eq!(table.failure_at(0, base, false), None);
         assert_eq!(
-            table.failure_at(0, base),
+            table.failure_at(0, base, false),
             Some(2),
             "the second consecutive failure ejects the only member"
         );
@@ -433,7 +441,7 @@ mod tests {
 
         // The trial failed: the member is ejected for another cooldown.
         assert!(table
-            .failure_at(0, base + COOLDOWN + Duration::from_millis(1))
+            .failure_at(0, base + COOLDOWN + Duration::from_millis(1), true)
             .is_some());
         assert!(table
             .select_at(base + COOLDOWN + Duration::from_millis(2))
@@ -464,7 +472,7 @@ mod tests {
         // in-flight count the way a finished request would.
         let first = table.select_at(base).expect("a member");
         assert_eq!(first.index, 0);
-        assert_eq!(table.failure_at(0, base), Some(1));
+        assert_eq!(table.failure_at(0, base, false), Some(1));
         table.release_in_flight(0);
         // The next two requests go to member 1, even on rounds where member 0 would be its turn.
         for _ in 0..2 {
@@ -501,8 +509,8 @@ mod tests {
     #[test]
     fn all_members_ejected_refuses_until_a_cooldown_elapses() {
         let (table, base) = table(2, UpstreamStrategy::RoundRobin, 1);
-        assert_eq!(table.failure_at(0, base), Some(1));
-        assert_eq!(table.failure_at(1, base), Some(1));
+        assert_eq!(table.failure_at(0, base, false), Some(1));
+        assert_eq!(table.failure_at(1, base, false), Some(1));
         assert!(
             table.select_at(base + COOLDOWN / 2).is_none(),
             "every member is ejected and no cooldown has elapsed"
@@ -528,9 +536,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_failure_does_not_release_an_in_flight_trial() {
+        let (table, base) = table(1, UpstreamStrategy::RoundRobin, 1);
+        let stale = table
+            .select_at(base)
+            .expect("a request starts while healthy");
+        assert_eq!(table.failure_at(0, base, false), Some(1));
+        let trial = table
+            .select_at(base + COOLDOWN + Duration::from_millis(1))
+            .expect("a half-open trial");
+        assert!(trial.trial);
+
+        // The old request fails while the trial is still running. It pushes the ejection deadline
+        // out, but the trial token belongs to the trial and must stay held.
+        table.failure_at(0, base + COOLDOWN + Duration::from_millis(1), false);
+        let later = base + COOLDOWN * 2 + Duration::from_millis(10);
+        assert!(
+            table.select_at(later).is_none(),
+            "no second trial may start while the first is still in flight"
+        );
+
+        // The trial's own failure releases the token; the next cooldown allows a fresh trial.
+        assert!(table.failure_at(0, later, true).is_some());
+        let next = table
+            .select_at(base + COOLDOWN * 3 + Duration::from_millis(20))
+            .expect("the next trial after the first one ends");
+        assert!(next.trial);
+        release(&table, stale);
+        release(&table, trial);
+        release(&table, next);
+    }
+
+    #[test]
     fn least_connections_probes_an_eligible_ejected_member_once() {
         let (table, base) = table(2, UpstreamStrategy::LeastConnections, 1);
-        assert_eq!(table.failure_at(0, base), Some(1));
+        assert_eq!(table.failure_at(0, base, false), Some(1));
         // Member 1 is healthy; before the cooldown every request goes to it.
         let healthy = table.select_at(base).expect("healthy member");
         assert_eq!(healthy.index, 1);

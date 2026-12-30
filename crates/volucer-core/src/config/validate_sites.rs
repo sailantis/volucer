@@ -194,11 +194,13 @@ impl Config {
                 Some(setting) => setting.applied_to(&self.server.statics()),
                 None => self.server.statics(),
             };
-            crate::config::static_files::validate_index_files(
-                &resolved_statics.index_files,
-                &resolved_scripts,
-                &format!("sites.{name}.static_files"),
-            )?;
+            if resolved_statics.enabled && resolved_statics.directory_index {
+                crate::config::static_files::validate_index_files(
+                    &resolved_statics.index_files,
+                    &resolved_scripts,
+                    &format!("sites.{name}.static_files"),
+                )?;
+            }
             // A site's reload table is resolved over the server's before it is checked, because a
             // site may legitimately state only its own `dirs` and inherit the rest — and the
             // resolved value is what the watcher will actually run with.

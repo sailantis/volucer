@@ -227,20 +227,27 @@ impl ForwardAuthClient {
             }
         };
 
-        let status = answer.status;
-        // The body is read (bounded by the same deadline) for a refusal's reason; an admitted
-        // answer does not need it.
+        let volucer_upstream::UpstreamResponse {
+            status,
+            headers,
+            body,
+            ..
+        } = answer;
+        // Drain the body for every status (bounded by the same deadline), so hyper can return the
+        // connection to the pool instead of closing it after each subrequest. Only a 403's body is
+        // kept as its reason.
+        let bytes = match tokio::time::timeout(self.auth.timeout(), volucer_upstream::collect(body))
+            .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            _ => Bytes::new(),
+        };
         let body = if status == StatusCode::FORBIDDEN {
-            match tokio::time::timeout(self.auth.timeout(), volucer_upstream::collect(answer.body))
-                .await
-            {
-                Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes)
-                    .trim()
-                    .chars()
-                    .take(200)
-                    .collect(),
-                _ => String::new(),
-            }
+            String::from_utf8_lossy(&bytes)
+                .trim()
+                .chars()
+                .take(200)
+                .collect()
         } else {
             String::new()
         };
@@ -251,12 +258,12 @@ impl ForwardAuthClient {
                 let Ok(header) = HeaderName::from_bytes(name.as_bytes()) else {
                     continue;
                 };
-                if let Some(value) = answer.headers.get(&header) {
+                if let Some(value) = headers.get(&header) {
                     copied.push((name.clone(), value.clone()));
                 }
             }
             let user = match self.auth.user_header() {
-                Some(name) => match answer.headers.get(name) {
+                Some(name) => match headers.get(name) {
                     Some(value) => match value.to_str() {
                         Ok(text) => Some(text.to_string()),
                         Err(_) => {
@@ -276,16 +283,14 @@ impl ForwardAuthClient {
 
         match status {
             StatusCode::UNAUTHORIZED => ForwardAuthDecision::Unauthorized {
-                challenge: answer
-                    .headers
+                challenge: headers
                     .get(WWW_AUTHENTICATE)
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_string),
             },
             StatusCode::FORBIDDEN => ForwardAuthDecision::Forbidden { reason: body },
             StatusCode::TOO_MANY_REQUESTS => ForwardAuthDecision::Limited {
-                retry_after: answer
-                    .headers
+                retry_after: headers
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|text| text.trim().parse::<u64>().ok()),
@@ -407,5 +412,69 @@ mod tests {
             "the retired generation's client is pruned"
         );
         assert!(Arc::ptr_eq(&clients[0].0, &live));
+    }
+
+    #[tokio::test]
+    async fn admitted_answers_drain_the_body_so_the_auth_connection_is_reused() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("auth stub binds");
+        let address = listener.local_addr().expect("address");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&accepts);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            head.clear();
+                            let answer = b"HTTP/1.1 200 OK\r\nX-Auth-User: bob\r\nContent-Length: 2\r\n\r\nok";
+                            if stream.write_all(answer).is_err() || stream.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let policy = Arc::new(ForwardAuth::new(
+            OriginSpec::parse(&format!("http://{address}"), None).expect("origin"),
+            "/verify".to_string(),
+            PathScope::default(),
+            Duration::from_secs(2),
+            Vec::new(),
+            Some("X-Auth-User".to_string()),
+        ));
+        let client = ForwardAuthClient::new(policy);
+        let headers = HeaderMap::new();
+        let context = ForwardAuthContext {
+            headers: &headers,
+            method: "GET",
+            target: "/admin",
+            host: Some("example.test"),
+            peer: None,
+            cleartext: true,
+        };
+        for _ in 0..2 {
+            match client.check(&context).await {
+                ForwardAuthDecision::Admitted { user, .. } => {
+                    assert_eq!(user.as_deref(), Some("bob"))
+                }
+                other => panic!("expected admitted, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the second subrequest reuses the pooled connection after the body was drained"
+        );
     }
 }
