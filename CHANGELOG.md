@@ -49,6 +49,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server's whole policy, so a site could serve a file the server refused: a site with
   `skip = [".php"]` lost the server's `deny = [".sql"]`. The rule that `deny` and `only` cannot name
   the same extension is still checked on what each table states.
+- **A prefork deployment prints its banner once it serves.** `embedded_prefork` printed `press
+  Ctrl-C to stop` before any worker listened and before the signal handlers were installed, so a
+  client or a supervisor that acted on the banner could be refused, or have a `SIGHUP`, `SIGUSR2` or
+  `SIGTERM` reach the process before it could handle one. The line now comes last, after the
+  manager reports that its workers are listening.
 
 ## [0.10.0-rc.8] - 2026-12-28
 

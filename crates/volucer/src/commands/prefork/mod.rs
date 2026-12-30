@@ -153,7 +153,6 @@ pub(crate) fn serve(
         None if config.server.tls.is_some() => println!("  https:            (disabled)"),
         None => {}
     }
-    println!("press Ctrl-C to stop");
 
     let stop = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
@@ -209,6 +208,12 @@ pub(crate) fn serve(
         rpc_secret.as_deref(),
         acme_relay.as_deref(),
     )?;
+    // The last line of the banner, printed only now: the signal handlers are installed, the sidecar
+    // has printed its `status:` line, and the manager has reported that every worker is listening.
+    // Before this, a client that read the listener address from the banner could be refused by a
+    // socket no worker had listened on yet, and a `SIGHUP`, `SIGUSR2` or `SIGTERM` sent on the
+    // banner's word could reach the process before its handlers existed.
+    println!("press Ctrl-C to stop");
 
     let mut stopping = false;
     let mut stop_deadline: Option<Instant> = None;
