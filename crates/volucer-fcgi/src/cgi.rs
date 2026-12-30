@@ -72,6 +72,13 @@ pub enum Route {
         script_name: String,
         /// Everything after the script, for `PATH_INFO`. Empty when unused.
         path_info: String,
+        /// Whether the request path named this script (`true`), rather than the front controller
+        /// standing in for a path that names no file (`false`).
+        ///
+        /// The front-end's script-dispatch guard asks only about a path that resolved to a real
+        /// script: the front controller is application input, whose path is not a file the OS
+        /// resolved.
+        resolved: bool,
     },
     /// Nothing matched, and no front controller is configured.
     NotFound,
@@ -129,6 +136,7 @@ pub fn route(path: &str, routing: &Routing) -> Route {
                 script_filename: candidate,
                 script_name: format!("/{relative}"),
                 path_info: String::new(),
+                resolved: true,
             };
         }
     }
@@ -141,6 +149,7 @@ pub fn route(path: &str, routing: &Routing) -> Route {
                 script_filename,
                 script_name: format!("/{script_relative}"),
                 path_info: format!("/{rest}"),
+                resolved: true,
             };
         }
     }
@@ -160,6 +169,7 @@ pub fn route(path: &str, routing: &Routing) -> Route {
                 script_filename,
                 script_name: format!("/{front}"),
                 path_info: format!("/{relative}"),
+                resolved: false,
             }
         }
         None => Route::NotFound,
@@ -320,6 +330,7 @@ pub fn route_or_dispatch(path: &str, routing: &Routing) -> Route {
             script_filename: routing.document_root.join(relative),
             script_name: format!("/{relative}"),
             path_info: String::new(),
+            resolved: true,
         };
     }
 
@@ -328,6 +339,7 @@ pub fn route_or_dispatch(path: &str, routing: &Routing) -> Route {
             script_filename: routing.document_root.join(&script_relative),
             script_name: format!("/{script_relative}"),
             path_info: format!("/{rest}"),
+            resolved: true,
         };
     }
 
@@ -377,6 +389,7 @@ fn dispatch_fallback(relative: &str, routing: &Routing) -> Route {
             script_filename: routing.document_root.join(front),
             script_name: format!("/{front}"),
             path_info: format!("/{relative}"),
+            resolved: false,
         };
     }
 
@@ -520,6 +533,7 @@ pub fn build_params_for(
             script_filename,
             script_name,
             path_info,
+            ..
         } => (
             script_filename.display().to_string(),
             script_name.clone(),
@@ -1525,6 +1539,7 @@ mod tests {
                 script_filename,
                 script_name,
                 path_info,
+                ..
             } => {
                 assert_eq!(script_filename, root.join("app.py"));
                 assert_eq!(script_name, "/app.py");

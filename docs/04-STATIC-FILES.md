@@ -62,6 +62,12 @@ Paths resolving to files under the document root are served from disk. Other pat
 application; for example, `/assets/app.css` may be a file while `/about` goes to the front
 controller.
 
+The static layer resolves files from the **raw** path, deliberately without percent-decoding
+(see [Security rules](#security-rules)). Routes are selected from the decoded canonical path
+(see [Routing and Sites](03-ROUTING-AND-SITES.md#how-the-path-is-matched)); an encoded spelling
+under a route whose `policy = "static"` therefore misses the file and answers `404` rather than
+falling through to the backend.
+
 ## Mount a directory with a route
 
 A `[[server.routes]]` entry with `root` serves its subtree from that directory. Volucer strips

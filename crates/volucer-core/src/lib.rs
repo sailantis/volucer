@@ -10,6 +10,7 @@ pub mod error;
 pub mod extensions;
 pub mod headers;
 pub mod hostmap;
+pub mod path;
 pub mod pathscope;
 pub mod php;
 pub mod preflight;

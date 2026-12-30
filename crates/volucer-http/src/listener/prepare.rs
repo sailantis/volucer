@@ -465,16 +465,21 @@ pub(super) async fn prepare(
     };
 
     // A route that proves its pattern names a script may skip the router's own `stat`:
-    let skips_stat = route.is_some_and(|route| {
-        // A route with no backend cannot reach one, so `interprets_path` has nothing to
-        // answer about: `true` here means "does not interpret", which would skip the stat that
-        // is the only thing resolving a files-only subtree.
-        let interprets = route
-            .backend
-            .as_deref()
-            .is_some_and(|name| front_end.dispatcher.interprets_path(name));
-        volucer_core::config::skip_stat(route, interprets, &site.script_extensions)
-    }) || names_the_front_controller(parts.uri.path(), routing);
+    //
+    // **Only for a plain path.** A path with another spelling (`%` escapes, `..`, `\`, trailing
+    // dots) is resolved on disk so the script-dispatch guard can see which script the OS picked
+    // and refuse one another route owns in a spelling the filesystem resolves.
+    let skips_stat = volucer_core::path::is_plain(parts.uri.path())
+        && (route.is_some_and(|route| {
+            // A route with no backend cannot reach one, so `interprets_path` has nothing to
+            // answer about: `true` here means "does not interpret", which would skip the stat that
+            // is the only thing resolving a files-only subtree.
+            let interprets = route
+                .backend
+                .as_deref()
+                .is_some_and(|name| front_end.dispatcher.interprets_path(name));
+            volucer_core::config::skip_stat(route, interprets, &site.script_extensions)
+        }) || names_the_front_controller(parts.uri.path(), routing));
 
     // **How large a response this deployment is willing to buffer**, read once here rather than
     // inside the blocking task: it is a property of the configuration generation the request is
@@ -1068,6 +1073,7 @@ async fn dispatch_blocking(
                     to_cgi_routed_streaming(
                         &parts,
                         &routing,
+                        &routes,
                         front_end.server_port,
                         remote_addr.as_deref(),
                         declared_len,
@@ -1076,26 +1082,31 @@ async fn dispatch_blocking(
                     to_cgi_streaming(
                         &parts,
                         &routing,
+                        &routes,
                         front_end.server_port,
                         remote_addr.as_deref(),
                         declared_len,
                     )?
                 }
             } else if skips_stat {
-                to_cgi_routed(
+                to_cgi_with_routes(
                     &parts,
                     body.unwrap_or_default(),
                     &routing,
+                    &routes,
                     front_end.server_port,
                     remote_addr.as_deref(),
+                    true,
                 )?
             } else {
-                to_cgi(
+                to_cgi_with_routes(
                     &parts,
                     body.unwrap_or_default(),
                     &routing,
+                    &routes,
                     front_end.server_port,
                     remote_addr.as_deref(),
+                    false,
                 )?
             };
             // Replaces whatever `HTTP_TRACEPARENT` the client's own header produced, rather than

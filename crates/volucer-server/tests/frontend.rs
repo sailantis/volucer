@@ -1046,6 +1046,74 @@ document_root = {root:?}
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn an_encoded_request_uri_cannot_escape_a_route_limit_on_the_fastcgi_front_end() {
+    // The same mismatch behind nginx: `/%61pi/send` decodes to `/api/send`, so the route's limit
+    // must see it. Before canonical route matching the encoded spelling matched no route and
+    // reached the default backend unlimited.
+    let root =
+        std::env::temp_dir().join(format!("volucer-fcgi-route-encoded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let text = format!(
+        r#"
+[server]
+default_backend = "unreachable"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[[server.routes]]
+path_prefix = "/api"
+backend = "unreachable"
+rate_limit = {{ rate = 1, interval = "1h", key = "ip" }}
+"#,
+        root = root.to_string_lossy(),
+    );
+    let config = Config::from_toml(&text).expect("config parses");
+    assert!(
+        config.validate().is_err(),
+        "this fixture deliberately names a backend it does not declare"
+    );
+
+    let dispatcher = Arc::new(
+        Dispatcher::from_config(&config, volucer_fcgi::Routing::default()).expect("dispatcher"),
+    );
+    let sites = SharedState::new(Sites::from_config(&config, &root));
+    let registry = Arc::new(Registry::new(sites));
+    let listener = FastCgiListener::bind_registered(
+        "127.0.0.1:0",
+        Arc::clone(&dispatcher),
+        Arc::clone(&registry),
+        Limits::default(),
+    )
+    .expect("bind the fastcgi listener");
+    let address = listener.local_addr().expect("bound address");
+    let shutdown = listener.shutdown_handle();
+    let handle = std::thread::spawn(move || listener.run());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let stream = TcpStream::connect(address).expect("connect");
+    let mut connection = std::io::BufReader::new(stream);
+
+    let permitted = request_from(&mut connection, 1, "203.0.113.7", "/api/send");
+    assert!(
+        !permitted.contains("429"),
+        "the first request spends the token: {permitted}"
+    );
+    for (id, uri) in [(2, "/%61pi/send"), (3, "/api%2fsend"), (4, "//api/send")] {
+        let refused = request_from(&mut connection, id, "203.0.113.7", uri);
+        assert!(
+            refused.contains("Status: 429 Too Many Requests"),
+            "{uri} is the same route and must be limited: {refused}"
+        );
+    }
+
+    shutdown.shutdown();
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ------------------------------------------------------------ access lists
 //
 // `[server.access]` on the front end behind nginx. The list has to reach this path too, or a client

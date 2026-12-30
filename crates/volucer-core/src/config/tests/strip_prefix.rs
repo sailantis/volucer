@@ -74,6 +74,21 @@ fn a_trailing_slash_on_the_prefix_does_not_change_the_answer() {
 }
 
 #[test]
+fn an_encoded_path_is_stripped_through_its_canonical_form() {
+    // The route matched the canonical path, so the prefix is stripped from that same path and the
+    // remainder is re-encoded for the backend — never the encoded prefix the operator asked to
+    // remove.
+    let strip = |path: &str| strip_route_prefix(path, Some("/analytics"));
+    assert_eq!(strip("/%61nalytics/api/send").as_deref(), Some("/api/send"));
+    assert_eq!(
+        strip("/analytics/api%20send?x=1").as_deref(),
+        Some("/api%20send?x=1")
+    );
+    assert_eq!(strip("/analytics/a/../b").as_deref(), Some("/b"));
+    assert_eq!(strip("/analytics%2fapi").as_deref(), Some("/api"));
+}
+
+#[test]
 fn a_route_without_the_key_or_without_a_prefix_changes_nothing() {
     assert_eq!(strip_route_prefix("/a/b", None), None);
     assert_eq!(

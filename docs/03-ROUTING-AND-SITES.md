@@ -39,6 +39,26 @@ backend = "fpm"
 matches `/private`, `/private/a` and `/private?a=1`, but not `/privatex`. A trailing slash on
 the prefix is equivalent, and `strip_prefix` uses the same boundary rule.
 
+### How the path is matched
+
+Routes match the **canonical request path**: percent-decoded once, `/` and `\` treated as
+separators, empty and `.` segments dropped, `..` resolved (clamped at the root), and trailing dots
+and spaces trimmed. So `/%75ploads/shell.php`, `/uploads%2fshell.php`, `//uploads/shell.php`, and
+`/public/../uploads/shell.php` all select the route written for `/uploads` — and the route's
+`policy`, `rate_limit`, `redirect` and `strip_prefix` see that same path. A pattern must be written
+decoded: `%`, `?`, `#`, `\`, `.` or `..` segments, empty segments and segments ending in a dot or
+space are refused by `volucer check`.
+
+Matching stays **case-sensitive**, as nginx's `location` is. On Windows and macOS, where the
+filesystem ignores case, a *script file* the OS resolves under a spelling another route owns — for
+example `/Uploads/shell.php` when a `/uploads` route is `policy = "static"` — is refused with `404`
+rather than executed; a path that names no file and falls to the front controller is still
+application input.
+
+The [static layer](04-STATIC-FILES.md) resolves files from the **raw** path, still without
+percent-decoding. An encoded spelling under a `policy = "static"` route therefore misses the file
+and answers `404`, never the backend.
+
 `[server]` is the default, unnamed site. Its `default_backend` handles requests without a
 selected backend, including requests unmatched by a `policy = "static"` route. Routes may
 select other backends. If only one backend is configured, Volucer infers it; with multiple

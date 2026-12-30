@@ -463,6 +463,7 @@ fn request_path_allocations(header_count: usize) -> usize {
         script_filename: std::env::temp_dir().join("index.php"),
         script_name: "/index.php".to_string(),
         path_info: String::new(),
+        resolved: false,
     };
 
     let (count, _) = allocations(|| {

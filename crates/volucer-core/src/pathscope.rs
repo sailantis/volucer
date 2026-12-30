@@ -22,6 +22,7 @@
 //! has a second name: a directory index (`/admin/index.html` is also `/admin/`) or a precompressed
 //! variant (`report.pdf.gz`). Protect directories rather than files.
 
+use crate::path::{is_plain, is_short_name, path_of, segments};
 use crate::script::ScriptExtensions;
 
 /// The paths one protection covers, and the ones it lets through.
@@ -163,104 +164,9 @@ fn check_entry(path: &str, where_: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The path part of a request target.
-fn path_of(target: &str) -> &str {
-    target.split(['?', '#']).next().unwrap_or(target)
-}
-
-/// Whether a path has exactly one spelling, so that an exception can safely match it.
-fn is_plain(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix('/') else {
-        return false;
-    };
-    if path.contains(['%', '\\', ':', ';', '~', '\0']) {
-        return false;
-    }
-    // One trailing slash is allowed; an empty segment anywhere else is not.
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    rest.is_empty()
-        || rest
-            .split('/')
-            .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
-}
-
-/// One path as the two segment lists a server or an application might act on.
-struct Spellings {
-    /// With `..` applied, which is what a filesystem or a normalising proxy does.
-    resolved: Vec<String>,
-    /// With `..` kept, which is what an application matching the raw prefix sees.
-    literal: Vec<String>,
-}
-
-/// Canonicalise a path: decoded once, both separators, no empty or `.` segments, no Windows stream
-/// suffix or trailing dots and spaces, and case folded.
-fn segments(target: &str) -> Spellings {
-    let decoded = percent_decode(path_of(target));
-    let mut resolved: Vec<String> = Vec::new();
-    let mut literal: Vec<String> = Vec::new();
-
-    for part in decoded.split(['/', '\\']) {
-        // `name::$DATA` is `name` on NTFS, and a C string ends at a NUL.
-        let part = part.split([':', '\0']).next().unwrap_or(part);
-        // Code points HFS+ ignores when it compares names.
-        let part: String = part
-            .chars()
-            .filter(|c| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'))
-            .collect();
-        match part.trim_end_matches(' ') {
-            "" | "." => continue,
-            ".." => {
-                resolved.pop();
-                literal.push("..".to_string());
-                continue;
-            }
-            _ => {}
-        }
-        let name = part.trim_end_matches(['.', ' ']);
-        if name.is_empty() {
-            continue;
-        }
-        // Upper then lower, so that `ſ` and the Kelvin sign fold the way a case-insensitive
-        // filesystem folds them.
-        let folded = name.to_uppercase().to_lowercase();
-        resolved.push(folded.clone());
-        literal.push(folded);
-    }
-
-    Spellings { resolved, literal }
-}
-
-fn is_short_name(part: &str) -> bool {
-    part.as_bytes()
-        .windows(2)
-        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
-}
-
-/// Percent-decode once, leaving an invalid escape as written, as script resolution does.
-fn percent_decode(input: &str) -> std::borrow::Cow<'_, str> {
-    let bytes = input.as_bytes();
-    if !bytes.contains(&b'%') {
-        return std::borrow::Cow::Borrowed(input);
-    }
-
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let byte = std::str::from_utf8(&bytes[index + 1..index + 3])
-                .ok()
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            if let Some(byte) = byte {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
-}
+// The path part of a request target and the spelling walk live in `crate::path`, shared with
+// routing: decoded once, both separators, no empty or `.` segments, no Windows stream suffix or
+// trailing dots and spaces, and case folded.
 
 #[cfg(test)]
 mod tests {

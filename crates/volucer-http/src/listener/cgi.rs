@@ -25,20 +25,24 @@ pub(super) fn prepare_request(
     strip_prefix: Option<&str>,
 ) -> std::result::Result<(String, volucer_fcgi::Request), BackendFailure> {
     let mut cgi_request = if skips_stat {
-        to_cgi_routed(
+        to_cgi_with_routes(
             parts,
             body.unwrap_or_default(),
             routing,
+            routes,
             server_port,
             remote_addr,
+            true,
         )?
     } else {
-        to_cgi(
+        to_cgi_with_routes(
             parts,
             body.unwrap_or_default(),
             routing,
+            routes,
             server_port,
             remote_addr,
+            false,
         )?
     };
     if let Some(traceparent) = outbound_traceparent {
@@ -105,7 +109,7 @@ pub fn to_cgi(
     server_port: Option<u16>,
     remote_addr: Option<&str>,
 ) -> Result<volucer_fcgi::Request> {
-    to_cgi_with(parts, body, routing, server_port, remote_addr, false)
+    to_cgi_with_routes(parts, body, routing, &[], server_port, remote_addr, false)
 }
 
 /// Build the CGI request for a path that has already been proved not to need a `stat`.
@@ -123,7 +127,7 @@ pub fn to_cgi_routed(
     server_port: Option<u16>,
     remote_addr: Option<&str>,
 ) -> Result<volucer_fcgi::Request> {
-    to_cgi_with(parts, body, routing, server_port, remote_addr, true)
+    to_cgi_with_routes(parts, body, routing, &[], server_port, remote_addr, true)
 }
 
 /// Whether routing this request can be answered without touching the filesystem.
@@ -175,6 +179,13 @@ pub(crate) fn routes_without_a_stat(
         return false;
     }
 
+    // A path with another spelling keeps the hop: the canonical route match has selected the
+    // backend, and the script-dispatch guard in `build_cgi` needs the resolved script this stat
+    // produces to check the spelling the OS resolves.
+    if !volucer_core::path::is_plain(path) {
+        return false;
+    }
+
     let path = path.split(['?', '#']).next().unwrap_or(path);
     // Refusals happen before the stat, but they happen *inside* the routing, which is the thing
     // being skipped — so a path that would be refused keeps its hop.
@@ -213,6 +224,9 @@ pub(crate) fn names_the_front_controller(path: &str, routing: &Routing) -> bool 
     let Some(front) = &routing.front_controller else {
         return false;
     };
+    if !volucer_core::path::is_plain(path) {
+        return false;
+    }
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let decoded = cgi::percent_decode_cow(path);
     // Equality with the configured controller is itself proof the path cannot climb out: the
@@ -236,17 +250,7 @@ pub(crate) fn names_the_front_controller(path: &str, routing: &Routing) -> bool 
 pub fn to_cgi_routed_streaming(
     parts: &hyper::http::request::Parts,
     routing: &Routing,
-    server_port: Option<u16>,
-    remote_addr: Option<&str>,
-    declared_len: Option<u64>,
-) -> Result<volucer_fcgi::Request> {
-    to_cgi_streaming_with(parts, routing, server_port, remote_addr, declared_len, true)
-}
-
-#[doc(hidden)]
-pub fn to_cgi_streaming(
-    parts: &hyper::http::request::Parts,
-    routing: &Routing,
+    routes: &[volucer_core::config::RouteConfig],
     server_port: Option<u16>,
     remote_addr: Option<&str>,
     declared_len: Option<u64>,
@@ -254,6 +258,27 @@ pub fn to_cgi_streaming(
     to_cgi_streaming_with(
         parts,
         routing,
+        routes,
+        server_port,
+        remote_addr,
+        declared_len,
+        true,
+    )
+}
+
+#[doc(hidden)]
+pub fn to_cgi_streaming(
+    parts: &hyper::http::request::Parts,
+    routing: &Routing,
+    routes: &[volucer_core::config::RouteConfig],
+    server_port: Option<u16>,
+    remote_addr: Option<&str>,
+    declared_len: Option<u64>,
+) -> Result<volucer_fcgi::Request> {
+    to_cgi_streaming_with(
+        parts,
+        routing,
+        routes,
         server_port,
         remote_addr,
         declared_len,
@@ -264,6 +289,7 @@ pub fn to_cgi_streaming(
 fn to_cgi_streaming_with(
     parts: &hyper::http::request::Parts,
     routing: &Routing,
+    routes: &[volucer_core::config::RouteConfig],
     server_port: Option<u16>,
     remote_addr: Option<&str>,
     declared_len: Option<u64>,
@@ -277,16 +303,18 @@ fn to_cgi_streaming_with(
         Vec::new(),
         len,
         routing,
+        routes,
         server_port,
         remote_addr,
         allow_no_script,
     )
 }
 
-fn to_cgi_with(
+pub(super) fn to_cgi_with_routes(
     parts: &hyper::http::request::Parts,
     body: Vec<u8>,
     routing: &Routing,
+    routes: &[volucer_core::config::RouteConfig],
     server_port: Option<u16>,
     remote_addr: Option<&str>,
     allow_no_script: bool,
@@ -297,6 +325,7 @@ fn to_cgi_with(
         body,
         body_len,
         routing,
+        routes,
         server_port,
         remote_addr,
         allow_no_script,
@@ -308,11 +337,13 @@ fn to_cgi_with(
 /// `body_len` is passed rather than read from `body` because the streamed case has an empty body and
 /// a length the client declared — the two are genuinely separate facts, and conflating them is how a
 /// streamed request would end up telling PHP it had no body.
+#[allow(clippy::too_many_arguments)]
 fn build_cgi(
     parts: &hyper::http::request::Parts,
     body: Vec<u8>,
     body_len: usize,
     routing: &Routing,
+    routes: &[volucer_core::config::RouteConfig],
     server_port: Option<u16>,
     remote_addr: Option<&str>,
     allow_no_script: bool,
@@ -344,6 +375,9 @@ fn build_cgi(
     };
 
     let host = request_host(&parts.headers, &parts.uri);
+    if let Route::Script { resolved: true, .. } = &route {
+        check_resolved_script(routes, host, path)?;
+    }
     let (server_name, server_port) = split_host(host, server_port);
 
     let body_len_used = body_len;
@@ -411,6 +445,51 @@ fn build_cgi(
         // `Request` without an event says why.
         websocket: None,
     })
+}
+
+/// Refuse a resolved script whose path another route owns in a spelling the OS resolves.
+///
+/// Canonical route matching (`select_route_indexed`) already closes percent-encoded and
+/// dot-segment spellings on every platform. What remains is the filesystem itself: on Windows and
+/// macOS `/Uploads/shell.php` names `uploads/shell.php`, which a static-only `/uploads` route owns
+/// while the case-sensitive route table selects no route for the request — so the script resolver
+/// would find the file under the static-only subtree and PHP would run it.
+///
+/// Only a **resolved script** is checked: a front-controller path is application input, not a file
+/// the OS resolved, and refusing `/Uploads/about` would take a case-sensitive application URL away
+/// from the front controller. A Windows 8.3 short name (`ADMIN~1`) cannot be mapped to its long
+/// name by text, so it is refused rather than guessed at.
+fn check_resolved_script(
+    routes: &[volucer_core::config::RouteConfig],
+    host: Option<&str>,
+    request_path: &str,
+) -> Result<()> {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    if routes.is_empty() || !case_insensitive {
+        return Ok(());
+    }
+    if cfg!(windows) && volucer_core::path::has_short_name(request_path) {
+        tracing::debug!(
+            path = %request_path,
+            "refusing a script named by a Windows 8.3 short name: routes cannot match it"
+        );
+        return Err(HttpError::NotFound(request_path.to_string()));
+    }
+    let selected = volucer_core::config::select_route_indexed(routes, host, request_path)
+        .map(|(_, index)| index);
+    for spelling in volucer_core::path::os_spellings(request_path, true) {
+        let other = volucer_core::config::select_route_indexed(routes, host, &spelling)
+            .map(|(_, index)| index);
+        if other != selected {
+            tracing::debug!(
+                path = %request_path,
+                %spelling,
+                "refusing a script: another route owns its path in a spelling the filesystem resolves"
+            );
+            return Err(HttpError::NotFound(request_path.to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// Split a `Host` header into a name and a port.

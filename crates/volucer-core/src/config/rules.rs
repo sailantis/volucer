@@ -210,6 +210,7 @@ pub(super) fn validate_route(
                 "{where_}[{index}].path_prefix {prefix:?} must start with '/'"
             )));
         }
+        validate_route_pattern(prefix, "path_prefix", where_, index)?;
     }
     if let Some(suffix) = &route.path_suffix {
         // A suffix that does not start with `.` or `/` matches far more than it
@@ -221,6 +222,7 @@ pub(super) fn validate_route(
                  cannot match an unrelated path by accident"
             )));
         }
+        validate_route_pattern(suffix, "path_suffix", where_, index)?;
     }
     if let Some(host) = &route.host {
         validate_host_pattern(host, &format!("{where_}[{index}].host"))?;
@@ -234,6 +236,28 @@ pub(super) fn validate_route(
         limit
             .policy(&format!("{where_}[{index}].rate_limit"))
             .map_err(Error::Config)?;
+    }
+    Ok(())
+}
+
+/// Validate a route's `path_prefix` or `path_suffix` as a canonical path fragment.
+///
+/// Routes match the **canonical** request path — percent-decoded, dot segments and separators
+/// resolved, trailing dots and spaces trimmed — so a pattern written with `%`, a query, a fragment,
+/// a backslash, a `.`/`..` segment, an empty segment or a trailing dot or space could never match.
+/// Refused at `check` rather than left as a route that silently selects nothing.
+fn validate_route_pattern(value: &str, key: &str, where_: &str, index: usize) -> Result<()> {
+    let non_canonical = value.contains(['%', '?', '#', '\\', '\0'])
+        || value.contains("//")
+        || value
+            .split('/')
+            .any(|part| part == "." || part == ".." || part.ends_with(['.', ' ']));
+    if non_canonical {
+        return Err(Error::Config(format!(
+            "{where_}[{index}].{key} {value:?} is not a canonical path. Routes match the decoded, \
+             dot-resolved request path, so `%`, `?`, `#`, `\\`, `.`/`..` or empty segments, and \
+             segments ending in a dot or a space can never match; write the decoded form"
+        )));
     }
     Ok(())
 }
@@ -348,22 +372,23 @@ pub fn strip_route_prefix(path: &str, prefix: Option<&str>) -> Option<String> {
         return None;
     }
 
-    let (path_only, query) = match path.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (path, None),
-    };
-
-    // A segment boundary, so `/analyticsX` is not a match for `/analytics`.
-    let rest = match path_only.strip_prefix(prefix) {
+    // **The canonical path is what was matched**, so it is what is stripped: `/%61nalytics/api`
+    // matched the `/analytics` route, and the backend must receive `/api` rather than the encoded
+    // prefix the operator asked to remove. The remainder is re-encoded so it is a valid request
+    // target. The query is the client's and is preserved verbatim.
+    let canonical = crate::path::canonical_path(path);
+    let rest = match canonical.strip_prefix(prefix) {
         Some("") => "/",
         Some(rest) if rest.starts_with('/') => rest,
         _ => return None,
     };
 
-    Some(match query {
-        Some(query) => format!("{rest}?{query}"),
-        None => rest.to_string(),
-    })
+    let mut out = crate::path::percent_encode_path(rest);
+    if let Some((_, query)) = path.split_once('?') {
+        out.push('?');
+        out.push_str(query);
+    }
+    Some(out)
 }
 
 /// Validate a route's `root`.

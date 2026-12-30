@@ -37,6 +37,7 @@ mod headers;
 mod path_access;
 mod rate_limits;
 mod redirects;
+mod routes;
 mod sendfile;
 mod static_files;
 mod upstream;

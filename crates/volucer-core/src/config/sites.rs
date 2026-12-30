@@ -996,6 +996,11 @@ impl RedirectConfig {
     }
 
     fn expand(&self, path: &str, prefix: Option<&str>) -> String {
+        // `{rest}` is the canonical path after the prefix — the same path the route matched — and
+        // it is re-encoded for `Location`, so a decoded space cannot become an illegal header.
+        // `{path}` and `{query}` stay the request as sent, which is what the docs promise.
+        let canonical = crate::path::canonical_path(path);
+        let query = query_of(path);
         let mut out = String::with_capacity(self.to.len() + path.len());
         let mut rest = self.to.as_str();
         while !rest.is_empty() {
@@ -1010,12 +1015,20 @@ impl RedirectConfig {
                 break;
             };
             out.push_str(&rest[..at]);
-            out.push_str(match token {
-                "{path}" => path,
-                "{rest}" => rest_after(path, prefix),
-                "{query}" => query_of(path),
-                other => other,
-            });
+            match token {
+                "{path}" => out.push_str(path),
+                "{rest}" => {
+                    out.push_str(&crate::path::percent_encode_path(rest_after(
+                        &canonical, prefix,
+                    )));
+                    if !query.is_empty() {
+                        out.push('?');
+                        out.push_str(query);
+                    }
+                }
+                "{query}" => out.push_str(query),
+                other => out.push_str(other),
+            }
             rest = &rest[at + token.len()..];
         }
         out
@@ -1098,7 +1111,10 @@ impl RouteConfig {
             .is_some_and(|host| !host.starts_with("*."))
     }
 
-    /// Whether this route's constraints all match the given host and path.
+    /// Whether this route's constraints all match the given host and **canonical** path.
+    ///
+    /// Callers reach this through [`select_route_indexed`], which canonicalises the request path
+    /// first; `path` here is the decoded, dot-resolved form without its query.
     pub fn matches(&self, host: Option<&str>, path: &str) -> bool {
         if let Some(wanted) = &self.path_prefix {
             // **A segment boundary, not a substring.** `/private` must not match `/privatex`,
@@ -1234,13 +1250,20 @@ pub fn select_route_indexed<'a>(
     host: Option<&str>,
     path: &str,
 ) -> Option<(&'a RouteConfig, usize)> {
+    // **The canonical path, not the raw text.** A route decides which backend answers and which
+    // policy applies, while the script resolver percent-decodes the path and the filesystem
+    // resolves `..`, trailing dots and separators. Matching the raw text let `/%75ploads/shell.php`
+    // miss a `/uploads` static-only route and reach the default backend, which then ran the file.
+    // Every caller goes through here, so both front ends and the route rate limits cannot disagree
+    // about which entry matched. An ordinary path borrows untouched.
+    let path = crate::path::canonical_path(path);
     // Positions rather than the entries, so the winner's index comes back with it. `max_by` compares
     // `(specificity, exact_host)` exactly as before; only what it carries changed, and it carries a
     // `usize` rather than a clone so the comparison is unchanged in cost.
     routes
         .iter()
         .enumerate()
-        .filter(|(_, route)| route.matches(host, path))
+        .filter(|(_, route)| route.matches(host, &path))
         .max_by(|(_, left), (_, right)| {
             let left = (left.specificity(), left.has_exact_host());
             let right = (right.specificity(), right.has_exact_host());

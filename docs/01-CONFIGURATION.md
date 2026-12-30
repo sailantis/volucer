@@ -1072,7 +1072,9 @@ prefix, the rewritten path is `/`, not an empty string.
 `/a` to `/b`, strip `/a` and mount `/b` in the backend.
 
 **The query is preserved** (`/analytics/x?y=1` becomes `/x?y=1`) and the match is on a segment
-boundary, so `/analyticsX` is untouched rather than becoming `X`.
+boundary, so `/analyticsX` is untouched rather than becoming `X`. The prefix is removed from the
+canonical path the route matched — `/%61nalytics/api` reaches the backend as `/api` — and the
+remainder is percent-encoded so it is a valid request target.
 
 The following combinations are rejected at startup:
 
@@ -1084,8 +1086,8 @@ The following combinations are rejected at startup:
 | a script-resolving backend (`spawn_cgi`, `external`) | The stripped path would resolve to a different `SCRIPT_FILENAME`. |
 
 On FastCGI, both `REQUEST_URI` and `PATH_INFO` are rewritten. The static layer, redirect
-`{path}`, route matching, and `key = "header"` rate-limit bucket continue to use the original
-request path. `volucer check` shows the rewrite.
+`{path}`, and the `key = "header"` rate-limit bucket continue to use the original request path;
+route matching and the route's own limit use the canonical path. `volucer check` shows the rewrite.
 
 ## `[server.access]`
 
@@ -1222,8 +1224,8 @@ Volucer strips these headers from every backend response, even when the feature 
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `path_prefix` | string | absent | Match paths starting with this. |
-| `path_suffix` | string | absent | Match paths ending with this. |
+| `path_prefix` | string | absent | Match paths starting with this, in decoded canonical form. |
+| `path_suffix` | string | absent | Match paths ending with this, in decoded canonical form. |
 | `host` | string | absent | Match this `Host` header. |
 | `policy` | string | `"all"` | `"all"`, `"backend"` or `"static"`. |
 | `backend` | string | absent | The backend for matched requests. Required unless `policy = "static"` or `redirect` is set. |
@@ -1232,6 +1234,12 @@ Volucer strips these headers from every backend response, even when the feature 
 
 `[[server.routes]]` defines routes for the unnamed site. A named site's `routes` list
 replaces, rather than extends, this list.
+
+Routes match the **canonical request path** — percent-decoded once, separators normalised, `.`
+segments dropped, `..` resolved, trailing dots and spaces trimmed — not the raw text. Matching is
+case-sensitive. A pattern must therefore be written decoded: `%`, `?`, `#`, `\`, `.` or `..`
+segments, empty segments and segments ending in a dot or space are refused by `volucer check`. See
+[Routing and Sites](03-ROUTING-AND-SITES.md#how-the-path-is-matched).
 
 ### `redirect`
 
@@ -1245,13 +1253,14 @@ its default. Redirects run before static-file handling and request-body reads.
 
 #### The three tokens
 
-`to` may contain these tokens. Each expands to the corresponding part of the request as sent,
-without decoding or re-encoding:
+`to` may contain these tokens. `{path}` and `{query}` expand to the request as sent, without
+decoding or re-encoding; `{rest}` is taken from the canonical path the route matched, with the
+prefix removed, and is percent-encoded for the `Location` header:
 
 | Token | Expands to |
 |---|---|
-| `{path}` | The request's whole path **and query**. |
-| `{rest}` | The request's path and query with the route's own `path_prefix` removed. |
+| `{path}` | The request's whole path **and query**, as sent. |
+| `{rest}` | The canonical path after the route's own `path_prefix`, percent-encoded, plus the query. |
 | `{query}` | The request's query string, without the `?`. |
 
 ```toml

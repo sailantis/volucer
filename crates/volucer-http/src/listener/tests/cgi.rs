@@ -271,6 +271,7 @@ fn a_stat_free_route_resolves_a_script_by_extension_alone() {
             script_filename,
             script_name,
             path_info,
+            ..
         } => {
             assert_eq!(script_filename, root.join("missing.php"));
             assert_eq!(script_name, "/missing.php");

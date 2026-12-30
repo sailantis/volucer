@@ -854,6 +854,118 @@ redirect = { status = 301, to = "/new" }
     );
 }
 
+#[test]
+fn routes_match_the_canonical_path_and_refuse_a_non_canonical_pattern() {
+    // Routes decide `policy`, the backend and the route's rate limit, while the script resolver
+    // decodes the path and the filesystem resolves `.`/`..`, separators and trailing dots. Matching
+    // the raw text let `/%75ploads/shell.php` miss the `/uploads` static-only route and reach the
+    // default backend, which ran the file. Every spelling of a path selects the route its decoded
+    // form selects.
+    let config = Config::from_toml(
+        r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "."
+default_backend = "app"
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+
+[[server.routes]]
+path_prefix = "/uploads"
+policy = "static"
+
+[[server.routes]]
+path_prefix = "/api"
+backend = "app"
+
+[[server.routes]]
+path_suffix = ".php"
+backend = "app"
+"#,
+    )
+    .expect("the fixture parses");
+    config.validate().expect("the fixture validates");
+
+    for path in [
+        "/uploads/shell.php",
+        "/%75ploads/shell.php",
+        "//uploads/shell.php",
+        "/public/../uploads/shell.php",
+        "/uploads/shell.php%2e",
+    ] {
+        let (route, _) = super::select_route_indexed(&config.server.routes, None, path)
+            .unwrap_or_else(|| panic!("{path} selects the /uploads route"));
+        assert_eq!(route.path_prefix.as_deref(), Some("/uploads"), "{path}");
+    }
+    for path in ["/%61pi/x", "/api%2fx", "//api/x"] {
+        let (route, _) = super::select_route_indexed(&config.server.routes, None, path)
+            .unwrap_or_else(|| panic!("{path} selects the /api route"));
+        assert_eq!(route.path_prefix.as_deref(), Some("/api"), "{path}");
+    }
+    for path in ["/other/run%2ephp", "/other/run.PHP"] {
+        let (route, _) = super::select_route_indexed(&config.server.routes, None, path)
+            .unwrap_or_else(|| panic!("{path} selects the .php route"));
+        assert_eq!(route.path_suffix.as_deref(), Some(".php"), "{path}");
+    }
+
+    // A pattern that could never match the canonical path is refused at `check`, naming the key,
+    // rather than left as a route that silently selects nothing.
+    let base = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "."
+default_backend = "app"
+
+[backends.app]
+kind = "worker"
+command = "php worker.php"
+"#;
+    for (line, key) in [
+        ("path_prefix = \"/%61pi\"", "path_prefix"),
+        ("path_prefix = \"/a/../b\"", "path_prefix"),
+        ("path_prefix = \"/a//b\"", "path_prefix"),
+        ("path_prefix = \"/uploads.\"", "path_prefix"),
+        ("path_suffix = \".ph%70\"", "path_suffix"),
+        ("path_suffix = \".php.\"", "path_suffix"),
+    ] {
+        let text = format!("{base}\n[[server.routes]]\n{line}\nbackend = \"app\"\n");
+        let err = Config::from_toml(&text)
+            .expect("the fixture parses")
+            .validate()
+            .expect_err("a non-canonical pattern must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains(key) && message.contains("canonical"),
+            "{line}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_encoded_path_expands_a_redirect_from_its_canonical_form() {
+    // `{rest}` is the canonical path after the prefix, re-encoded for `Location`; `{path}` and
+    // `{query}` stay the request as sent, and the expansion is still a single pass.
+    let redirect = RedirectConfig {
+        status: 308,
+        to: "/news{rest}".to_string(),
+    };
+    assert_eq!(
+        redirect.location_for("/%62log/a%20b?x=1", Some("/blog")),
+        "/news/a%20b?x=1"
+    );
+    assert_eq!(
+        redirect.location_for("/blog/a/../b", Some("/blog")),
+        "/news/b"
+    );
+    assert_eq!(
+        redirect.location_for("/%62log/a?next=/{rest}", Some("/blog")),
+        "/news/a?next=/{rest}",
+        "the client's own `{{rest}}` stays literal"
+    );
+}
+
 /// A route's and a site's limit are validated where they are written, and `0` is refused by name.
 ///
 /// The refusal has to name the line rather than the value, because a deployment with three limits

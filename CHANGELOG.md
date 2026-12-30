@@ -29,6 +29,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refused as dotfiles. Off by default. See
   [Static Files](docs/04-STATIC-FILES.md#well-known).
 
+### Security
+
+- **Routes match the canonical request path, so another spelling cannot escape a route.** Route
+  selection, a route's `rate_limit`, a redirect's `{rest}` and `strip_prefix` now match the
+  percent-decoded, dot-resolved, separator-normalised path instead of the raw text. Before, with
+  `path_prefix = "/uploads"` and `policy = "static"`, `/%75ploads/shell.php` matched no route, the
+  default backend was chosen, and script resolution percent-decoded the path and ran
+  `uploads/shell.php`; route rate limits could be sidestepped the same way. Route patterns
+  containing `%`, `?`, `#`, `\`, `.` or `..` segments, empty segments or segments ending in a dot or
+  space are refused by `volucer check`, redirect `{rest}` and `strip_prefix` re-encode their
+  remainder, and the stat-free fast paths are no longer taken for a non-plain path. On Windows and
+  macOS a resolved script whose case-folded path another route owns — `/Uploads/shell.php` under a
+  `/uploads` static-only route — or a Windows 8.3 short name is refused with `404`. See
+  [Routing and Sites](docs/03-ROUTING-AND-SITES.md#how-the-path-is-matched).
+
 ### Removed
 
 - **Breaking: `dotfiles` is no longer a setting.** It is removed from `[server.static_files]` and
