@@ -108,9 +108,9 @@ At most half the processor's cores hash at once.
 
 `REMOTE_USER` is the user name and `AUTH_TYPE` is `Basic`. A worker receives the name as
 `remote_user` in the request head, so it needs an SDK that reads it: one newer than 0.7.0 of the PHP
-SDK, or 0.4.0 of the Ruby and Python SDKs. Those expose it on HTTP requests; a WebSocket handler
-there still has only the handshake's headers. The `Authorization` header is forwarded as it arrived,
-to upstream origins as well.
+SDK, or 0.4.0 of the Ruby and Python SDKs. Those expose it on HTTP requests and on every event of a
+WebSocket connection (`$socket->remoteUser` in PHP, `remote_user` in Ruby and Python). The
+`Authorization` header is forwarded as it arrived, to upstream origins as well.
 
 The access log records the user in the place nginx's `$remote_user` has, and as `remote_user` in
 JSON.
