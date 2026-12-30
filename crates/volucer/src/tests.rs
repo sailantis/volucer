@@ -907,6 +907,7 @@ fn routing_uses_a_front_controller_by_default() {
         basic_auth: None,
         path_access: None,
         headers: Default::default(),
+        well_known: false,
         websockets: None,
     };
     let routing = routing_of(&site);
@@ -963,6 +964,7 @@ fn an_empty_front_controller_means_files_only() {
         basic_auth: None,
         path_access: None,
         headers: Default::default(),
+        well_known: false,
         websockets: None,
     };
     assert_eq!(routing_of(&site).front_controller, None);

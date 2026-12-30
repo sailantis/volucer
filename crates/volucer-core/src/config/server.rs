@@ -400,6 +400,12 @@ pub struct ServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_access: Option<PathAccessSetting>,
 
+    /// Publish `/.well-known/`: a leading segment of that name is not treated as a dotfile, so the
+    /// files under it are served and the application receives the requests for the rest. Off by
+    /// default.
+    #[serde(default)]
+    pub well_known: bool,
+
     /// Headers added to, replaced on or taken from every response. A site's table is laid over this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HeadersConfig>,

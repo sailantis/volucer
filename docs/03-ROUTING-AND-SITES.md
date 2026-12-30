@@ -260,6 +260,8 @@ site's broader `"4xx"` entry.
 
 [`headers`](01-CONFIGURATION.md#serverheaders) is an overlay too, header by header.
 
+[`well_known`](04-STATIC-FILES.md#well-known) is a single switch a site can set either way.
+
 ```toml
 [server.error_pages]
 "404" = "pages/404.html"

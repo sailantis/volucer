@@ -386,8 +386,8 @@ the TLS listener needs a certificate to serve while ACME validation is in progre
 ### The challenge
 
 Volucer uses the `tls-alpn-01` challenge. The `http-01` challenge requires serving
-`/.well-known/acme-challenge/<token>`, a path the static layer refuses because it begins
-with a dot. TLS-ALPN-01 uses the TLS handshake on the port the site already serves and
+`/.well-known/acme-challenge/<token>`, a path that is hidden unless
+[`well_known`](04-STATIC-FILES.md#well-known) is set, because it begins with a dot. TLS-ALPN-01 uses the TLS handshake on the port the site already serves and
 does not require port 80 or a dotfile policy change.
 
 Under `embedded_prefork` the challenge is answered by the same ACME engine, but that engine runs in

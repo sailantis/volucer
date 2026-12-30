@@ -281,6 +281,22 @@ whether a dotfile exists.
 Use `dotfiles = "allow"` only when the document root contains published assets and no
 sensitive dotfiles.
 
+### `.well-known`
+
+A path such as `/.well-known/openid-configuration` begins with a dot, so it is answered `404` like
+any dotfile. Publish the directory with a switch on the server or on a site:
+
+```toml
+[server]
+well_known = true
+```
+
+With it on, a **leading** `.well-known` segment counts as an ordinary name: a file under it is served
+from the document root, and a request for anything else reaches the application. Other dot segments
+stay hidden, `/.well-known/.env` included, and so does a `.well-known` further down the path. The
+directory is under the same [access rules](16-ACCESS-CONTROL.md) as the rest of the site: behind a
+password, list it in `except` if anybody is to fetch it.
+
 The table lists settings that can override inherited values. Omitting `enabled` preserves
 the inherited value. For example, this disables the static layer:
 

@@ -24,6 +24,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Response headers.** `[server.headers]` and `[sites.<name>.headers]` set, default or remove
   headers on every response, error pages included, on the HTTP and FastCGI front ends. See
   [Configuration](docs/01-CONFIGURATION.md#serverheaders).
+- **`/.well-known`.** `well_known = true`, on `[server]` or a site, serves the files under
+  `/.well-known/` and hands the other requests there to the application, where both used to be
+  refused as dotfiles. Off by default. See
+  [Static Files](docs/04-STATIC-FILES.md#well-known).
 
 ## [0.10.0-rc.8] - 2026-12-28
 

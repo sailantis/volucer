@@ -42,4 +42,5 @@ mod static_files;
 mod upstream;
 mod websocket_events;
 mod websocket_route;
+mod well_known;
 mod worker;

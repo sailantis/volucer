@@ -300,7 +300,9 @@ fn plan(owned: &Owned, files: &StaticFiles, root: Option<(&Path, &str)>) -> Plan
         Some((root, prefix)) => (root, volucer_core::config::path_after_prefix(path, prefix)),
         None => (files.document_root.as_path(), path),
     };
-    let resolved = match resolve_under_root(root, path) {
+    // A route's own `root` is matched after its prefix, where no segment is the URL's first.
+    let well_known = files.well_known && root == files.document_root.as_path();
+    let resolved = match resolve_under_root(root, path, well_known) {
         Resolution::Path(path) => path,
         // A dotfile is reported as missing rather than forbidden, matching how
         // nginx hides one: whether a file exists is not a client's business.
@@ -487,16 +489,19 @@ enum Resolution {
 /// Only `Normal` components are accepted, and nothing is percent-decoded: the raw
 /// text decides which file is served, so an encoded `..` is a file name that
 /// happens not to exist rather than a way out of the root.
-fn resolve_under_root(root: &Path, path: &str) -> Resolution {
+fn resolve_under_root(root: &Path, path: &str, well_known: bool) -> Resolution {
     let mut out = root.to_path_buf();
     let mut saw_dotfile = false;
+    let mut first = true;
 
     for component in Path::new(path).components() {
         match component {
             Component::Normal(segment) => {
-                if segment.to_string_lossy().starts_with('.') {
+                let published = well_known && first && segment == ".well-known";
+                if segment.to_string_lossy().starts_with('.') && !published {
                     saw_dotfile = true;
                 }
+                first = false;
                 out.push(segment);
             }
             // The leading `/`, which is a root marker rather than a segment.
@@ -1417,6 +1422,7 @@ mod tests {
             document_root: root.to_path_buf(),
             server_port: Some(8080),
             script_extensions: volucer_core::ScriptExtensions::default(),
+            well_known: false,
             extensions: volucer_core::ExtensionPolicy::default(),
         }
     }
@@ -1484,24 +1490,42 @@ mod tests {
     fn a_dotfile_is_denied() {
         let root = Path::new("/srv/app");
         assert!(matches!(
-            resolve_under_root(root, "/.env"),
+            resolve_under_root(root, "/.env", false),
             Resolution::Dotfile
         ));
         assert!(matches!(
-            resolve_under_root(root, "/.git/config"),
+            resolve_under_root(root, "/.git/config", false),
             Resolution::Dotfile
         ));
         assert!(matches!(
-            resolve_under_root(root, "/assets/app.js"),
+            resolve_under_root(root, "/assets/app.js", false),
             Resolution::Path(_)
         ));
-        // A leading dot alone is the whole rule, so `.well-known` is denied too.
-        // An operator who publishes there turns dotfiles on, which is the only
-        // way the rule stays predictable from the configuration file.
+        // A leading dot alone is the whole rule, so `.well-known` is hidden too until the site
+        // publishes it.
         assert!(matches!(
-            resolve_under_root(root, "/.well-known/acme-challenge/token"),
+            resolve_under_root(root, "/.well-known/acme-challenge/token", false),
             Resolution::Dotfile
         ));
+    }
+
+    #[test]
+    fn a_published_well_known_is_the_only_dot_segment_let_through() {
+        let root = Path::new("/srv/app");
+        for (path, published) in [
+            ("/.well-known/security.txt", true),
+            ("/.well-known", true),
+            ("/.well-known/.env", false),
+            ("/sub/.well-known/x", false),
+            ("/.Well-Known/x", false),
+            ("/.env", false),
+        ] {
+            assert_eq!(
+                matches!(resolve_under_root(root, path, true), Resolution::Path(_)),
+                published,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1509,14 +1533,14 @@ mod tests {
         let root = Path::new("/srv/app");
         for path in ["/../etc/passwd", "/assets/../../etc/passwd"] {
             assert!(
-                matches!(resolve_under_root(root, path), Resolution::Outside),
+                matches!(resolve_under_root(root, path, false), Resolution::Outside),
                 "{path} must be refused"
             );
         }
         // The percent-encoded form is deliberately *not* decoded. It cannot
         // escape the root, so the only question is which refusal it earns: the
         // directory name starts with a dot, so the dotfile rule catches it.
-        match resolve_under_root(root, "/..%2f..%2fetc/passwd") {
+        match resolve_under_root(root, "/..%2f..%2fetc/passwd", false) {
             Resolution::Dotfile => {}
             Resolution::Path(found) => assert!(found.starts_with(root), "{}", found.display()),
             Resolution::Outside => panic!("an encoded escape must not be treated as traversal"),
@@ -1617,6 +1641,7 @@ mod tests {
                 document_root: root.clone(),
                 server_port: Some(8080),
                 script_extensions: volucer_core::ScriptExtensions::default(),
+                well_known: false,
                 extensions: volucer_core::ExtensionPolicy::default(),
             };
 
@@ -2156,6 +2181,7 @@ mod tests {
             document_root: root.clone(),
             server_port: Some(8080),
             script_extensions: volucer_core::ScriptExtensions::default(),
+            well_known: false,
             extensions: volucer_core::ExtensionPolicy::default(),
         };
         let headers = no_headers();
@@ -2311,6 +2337,7 @@ mod tests {
                 document_root: root.clone(),
                 server_port: Some(8080),
                 script_extensions: volucer_core::ScriptExtensions::default(),
+                well_known: false,
                 extensions: volucer_core::ExtensionPolicy::default(),
             };
             let plain = layer(&root, true);
@@ -2375,6 +2402,7 @@ mod tests {
                 document_root: root.clone(),
                 server_port: Some(8080),
                 script_extensions: volucer_core::ScriptExtensions::default(),
+                well_known: false,
                 extensions: volucer_core::ExtensionPolicy::default(),
             };
 

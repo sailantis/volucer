@@ -51,6 +51,20 @@ fn a_sites_table_is_laid_over_the_servers_header_by_header() {
 }
 
 #[test]
+fn a_site_inherits_or_overrides_well_known() {
+    let config = Config::from_toml(&format!(
+        "{SERVER}well_known = true\n\n[sites.a]\nhosts = [\"a.test\"]\n\
+         document_root = \"/srv/a\"\nwell_known = false\n\n\
+         [sites.b]\nhosts = [\"b.test\"]\ndocument_root = \"/srv/b\"\n"
+    ))
+    .expect("parses");
+    let sites = Sites::from_config(&config, Path::new("/srv/default"));
+    assert!(sites.resolve_str("other.test").well_known);
+    assert!(sites.resolve_str("b.test").well_known);
+    assert!(!sites.resolve_str("a.test").well_known);
+}
+
+#[test]
 fn a_header_that_cannot_be_configured_stops_the_start() {
     let err = Config::from_toml(&format!(
         "{SERVER}\n[server.headers]\nremove = [\"Content-Length\"]\n"

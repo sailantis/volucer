@@ -111,6 +111,10 @@ pub struct SiteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_access: Option<PathAccessSetting>,
 
+    /// Publish `/.well-known/`. Absent inherits `[server]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub well_known: Option<bool>,
+
     /// Response header rules laid over `[server.headers]`, header by header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HeadersConfig>,

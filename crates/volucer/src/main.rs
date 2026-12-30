@@ -1690,6 +1690,7 @@ impl Sizing {
 /// them is how a widened list would be honoured by one and not the other.
 fn routing_of(site: &volucer_core::ResolvedSite) -> Routing {
     Routing {
+        well_known: site.well_known,
         document_root: site.document_root.clone(),
         front_controller: site.front_controller.clone(),
         script_extensions: site.script_extensions.clone(),

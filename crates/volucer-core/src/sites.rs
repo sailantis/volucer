@@ -198,6 +198,8 @@ pub struct ResolvedSite {
     pub basic_auth: Option<std::sync::Arc<crate::basic_auth::BasicAuth>>,
     /// Which addresses may reach which of this site's paths.
     pub path_access: Option<std::sync::Arc<crate::access::PathAccess>>,
+    /// Whether a leading `.well-known` segment is published rather than hidden as a dotfile.
+    pub well_known: bool,
     /// What this site's `[headers]` tables do to its responses.
     pub headers: crate::headers::ResponseHeaders,
     /// This site's own rate limit, if it stated one.
@@ -358,6 +360,7 @@ impl Sites {
             basic_auth: default_auth.clone(),
             path_access: default_access.clone(),
             headers: default_headers.clone(),
+            well_known: config.server.well_known,
             // The default site is `[server]`, which has no WebSocket table: an endpoint belongs to a
             // named site with its own document root and backend.
             websockets: None,
@@ -390,6 +393,7 @@ impl Sites {
                 default_auth.as_ref(),
                 default_access.as_ref(),
                 &default_headers,
+                config.server.well_known,
             );
             // **A site's root is absolutised here, exactly as the default site's is.** A site states
             // its own root, and the command line that absolutised the default site's root does not
@@ -736,6 +740,7 @@ fn resolve_site(
     default_auth: Option<&std::sync::Arc<crate::basic_auth::BasicAuth>>,
     default_access: Option<&std::sync::Arc<crate::access::PathAccess>>,
     default_headers: &crate::headers::ResponseHeaders,
+    default_well_known: bool,
 ) -> ResolvedSite {
     let front_controller = match &site.front_controller {
         Some(controller) => controller.as_path().map(str::to_string),
@@ -839,6 +844,7 @@ fn resolve_site(
         // make the site's own bucket a copy of the process-wide one, and a site that states nothing
         // would pay a second identical gate for no protection at all.
         rate_limit: site.rate_limit.clone(),
+        well_known: site.well_known.unwrap_or(default_well_known),
         headers: default_headers.overlaid_with(&response_headers(
             site.headers.as_ref(),
             &format!("sites.{name}.headers"),

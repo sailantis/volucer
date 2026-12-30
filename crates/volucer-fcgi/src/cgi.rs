@@ -45,11 +45,14 @@ pub struct Routing {
     /// value, because a file that is a script must never be served from disk — that sends
     /// its source to the client. See `volucer_core::script`.
     pub script_extensions: volucer_core::ScriptExtensions,
+    /// Whether a leading `.well-known` segment reaches the front controller.
+    pub well_known: bool,
 }
 
 impl Default for Routing {
     fn default() -> Self {
         Routing {
+            well_known: false,
             document_root: PathBuf::from("."),
             front_controller: Some("index.php".to_string()),
             forbidden_extensions: vec![".htaccess".to_string()],
@@ -149,7 +152,7 @@ pub fn route(path: &str, routing: &Routing) -> Route {
             // so a front controller handed `/.env` as its PATH_INFO answers with
             // whatever is in it. Hiding one is the same decision the static layer
             // makes, for the same reason.
-            if relative.split('/').any(|part| part.starts_with('.')) {
+            if names_a_dotfile(relative, routing.well_known) {
                 return Route::NotFound;
             }
             let script_filename = routing.document_root.join(front);
@@ -367,7 +370,7 @@ fn dispatch_fallback(relative: &str, routing: &Routing) -> Route {
     if let Some(front) = &routing.front_controller {
         // A dotfile must not be handled by the application either: handed `/.env` as
         // its `PATH_INFO`, PHP emits the file's contents as the response body.
-        if relative.split('/').any(|part| part.starts_with('.')) {
+        if names_a_dotfile(relative, routing.well_known) {
             return Route::NotFound;
         }
         return Route::Script {
@@ -378,6 +381,14 @@ fn dispatch_fallback(relative: &str, routing: &Routing) -> Route {
     }
 
     Route::NotFound
+}
+
+/// Whether a path, without its leading `/`, has a segment starting with a dot. A leading
+/// `.well-known` does not count on a site that publishes it (RFC 8615); what follows it still does.
+fn names_a_dotfile(relative: &str, well_known: bool) -> bool {
+    relative.split('/').enumerate().any(|(index, part)| {
+        part.starts_with('.') && !(well_known && index == 0 && part == ".well-known")
+    })
 }
 
 /// Percent-decode a URL path.
@@ -853,6 +864,40 @@ mod tests {
                 other => panic!("{path}: expected a script, got {other:?}"),
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_published_well_known_reaches_the_application_and_nothing_hidden_under_it_does() {
+        let root = fixture("wellknown", &[("index.php", "<?php")]);
+        let routing = Routing {
+            document_root: root.clone(),
+            front_controller: Some("index.php".to_string()),
+            well_known: true,
+            ..Routing::default()
+        };
+
+        for path in [
+            "/.well-known/openid-configuration",
+            "/.well-known",
+            "//.well-known/x",
+        ] {
+            match route(path, &routing) {
+                Route::Script { script_name, .. } => assert_eq!(script_name, "/index.php"),
+                other => panic!("{path}: expected the front controller, got {other:?}"),
+            }
+        }
+        for path in [
+            "/.well-known/.env",
+            "/.well-known/%2e%2e/.env",
+            "/.well-known%2F.env",
+            "/sub/.well-known/x",
+            "/.Well-Known/x",
+            "/.env",
+        ] {
+            assert_eq!(route(path, &routing), Route::NotFound, "{path}");
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

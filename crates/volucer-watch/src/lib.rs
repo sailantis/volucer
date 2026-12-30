@@ -335,6 +335,8 @@ pub struct StaticFiles {
     /// The same value the router uses. See `volucer_core::script` for why this is one list
     /// rather than two.
     pub script_extensions: volucer_core::ScriptExtensions,
+    /// Whether a leading `.well-known` segment is served like any other.
+    pub well_known: bool,
     /// `[server.static_files.extensions]`, resolved once for this generation.
     ///
     /// Carried as a decision rather than as the configuration that produced it, because the
@@ -511,6 +513,7 @@ impl Reloaded {
                     document_root: site.document_root.clone(),
                     front_controller: site.front_controller.clone(),
                     script_extensions: site.script_extensions.clone(),
+                    well_known: site.well_known,
                     ..Routing::default()
                 },
             );
@@ -521,6 +524,7 @@ impl Reloaded {
                     document_root: site.document_root.clone(),
                     server_port,
                     script_extensions: site.script_extensions.clone(),
+                    well_known: site.well_known,
                     extensions: site.static_files.extension_policy(),
                 },
             );

@@ -1044,6 +1044,16 @@ fastcgi = "127.0.0.1:9080"
 # in `[server.basic_auth]`. Inherited, replaced or turned off per site the same
 # way. See docs/16-ACCESS-CONTROL.md.
 # ---------------------------------------------------------------------------
+# `/.well-known/` begins with a dot and is therefore hidden like any dotfile. With
+# this on, a leading `.well-known` segment is published: its files are served and
+# the application receives the other requests under it. Per site too. Put it
+# among the `[server]` keys:
+#
+# ```toml
+# [server]
+# well_known = true
+# ```
+# ---------------------------------------------------------------------------
 # Headers added to, replaced on or taken from every response: backends', static
 # files', redirects' and error pages'. A site's `[sites.<name>.headers]` is laid
 # over this header by header.
