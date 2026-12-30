@@ -124,10 +124,15 @@ impl Dispatcher {
     /// said `false` is still a slot until its replacement handshakes. A `true` from the *kind* alone
     /// would accept a connection and then find nothing to ask.
     pub fn serves_websockets(&self, backend: &str) -> bool {
-        matches!(
-            self.backends.get(backend),
-            Some(Backend::Worker { pool, .. }) if pool.serves_websockets()
-        )
+        match self.backends.get(backend) {
+            Some(Backend::Worker { pool, .. }) => pool.serves_websockets(),
+            // An embedded backend's resident worker loop (`mode = "worker"`) keeps the application
+            // alive between events; a `per_request` pool has no such loop.
+            Some(Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. }) => {
+                pool.is_application_scoped()
+            }
+            _ => false,
+        }
     }
 
     /// Whether the named backend can accept a request body it is told no length for.

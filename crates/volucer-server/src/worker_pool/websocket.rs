@@ -58,7 +58,7 @@ pub(crate) async fn dispatch(
     // `WEBSOCKET_EVENT` variable is for an application that reads the environment; the field is what
     // makes this request *be* an event rather than an HTTP request describing one. Getting only the
     // variable right is the bug a test found: every event arrived as an ordinary `GET`.
-    let mut request = build_request(
+    let mut request = event_request(
         site,
         connection,
         kind,
@@ -103,7 +103,7 @@ pub(crate) async fn dispatch(
 /// the other type does it with `websocket.send`, which takes the flag explicitly.
 ///
 /// Kept as a function so the rule is stated once rather than inferred at each call site.
-fn reply_frame(binary: bool, body: Vec<u8>) -> Option<volucer_websocket::Frame> {
+pub(crate) fn reply_frame(binary: bool, body: Vec<u8>) -> Option<volucer_websocket::Frame> {
     if body.is_empty() {
         return None;
     }
@@ -140,7 +140,7 @@ fn reply_frame(binary: bool, body: Vec<u8>) -> Option<volucer_websocket::Frame> 
 /// reads the environment; a request with the variables and no field is an ordinary `GET` as far as every
 /// shipped SDK is concerned.
 #[allow(clippy::too_many_arguments)]
-fn build_request(
+pub(crate) fn event_request(
     site: &str,
     connection: u64,
     kind: WsKind,
@@ -291,7 +291,7 @@ mod tests {
     use super::*;
 
     fn message(binary: bool, payload: &'static [u8]) -> Request {
-        build_request(
+        event_request(
             "example.com",
             7,
             WsKind::Message,
@@ -324,7 +324,7 @@ mod tests {
             (WsKind::Message, volucer_fcgi::WebSocketEvent::MESSAGE),
             (WsKind::Close, volucer_fcgi::WebSocketEvent::CLOSE),
         ] {
-            let request = build_request("example.com", 7, kind, true, "/ws", &[], None, None, None);
+            let request = event_request("example.com", 7, kind, true, "/ws", &[], None, None, None);
             let event = request
                 .websocket()
                 .expect("every event must mark the request, or an SDK has nothing to dispatch on");
@@ -401,7 +401,7 @@ mod tests {
             (WsKind::Close, "close"),
         ] {
             let request =
-                build_request("example.com", 1, kind, false, "/ws", &[], None, None, None);
+                event_request("example.com", 1, kind, false, "/ws", &[], None, None, None);
             assert_eq!(
                 param(&request, "WEBSOCKET_EVENT"),
                 Some(expected.as_bytes())
@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(event.kind, WsKind::Open);
         assert!(!event.binary);
 
-        let request = build_request(
+        let request = event_request(
             "example.com",
             42,
             WsKind::Open,

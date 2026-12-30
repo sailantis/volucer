@@ -46,25 +46,60 @@ impl Dispatcher {
         client_cert: Option<&volucer_worker::message::ClientCert>,
         payload: Option<bytes::Bytes>,
     ) -> std::result::Result<Option<volucer_websocket::Frame>, String> {
-        let Some(Backend::Worker { pool, .. }) = self.backends.get(backend) else {
-            return Err(format!(
+        match self.backends.get(backend) {
+            Some(Backend::Worker { pool, .. }) => {
+                crate::worker_pool::websocket::dispatch(
+                    pool,
+                    site,
+                    connection,
+                    kind,
+                    binary,
+                    uri,
+                    headers,
+                    protocol,
+                    remote_user,
+                    client_cert,
+                    payload,
+                )
+                .await
+            }
+            Some(Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. }) => {
+                if !pool.is_application_scoped() {
+                    return Err(format!(
+                        "backend {backend:?} runs an embedded interpreter in `per_request` mode, \
+                         which keeps no application alive between events"
+                    ));
+                }
+                // A resident embedded loop sees the event as an ordinary request: the `WEBSOCKET_*`
+                // CGI parameters carry the connection and kind, the payload is the body, and the
+                // response body becomes the reply frame.
+                let mut request = crate::worker_pool::websocket::event_request(
+                    site,
+                    connection,
+                    kind,
+                    binary,
+                    uri,
+                    headers,
+                    protocol,
+                    client_cert,
+                    payload,
+                );
+                if let Some(user) = remote_user {
+                    request
+                        .params
+                        .push((b"REMOTE_USER".to_vec(), user.as_bytes().to_vec()));
+                }
+                let response = pool
+                    .request_async(request)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let body = volucer_fcgi::split_response_body(&response.stdout).to_vec();
+                Ok(crate::worker_pool::websocket::reply_frame(binary, body))
+            }
+            _ => Err(format!(
                 "backend {backend:?} owns no worker pool, so it cannot be asked to serve a \
                  WebSocket connection"
-            ));
-        };
-        crate::worker_pool::websocket::dispatch(
-            pool,
-            site,
-            connection,
-            kind,
-            binary,
-            uri,
-            headers,
-            protocol,
-            remote_user,
-            client_cert,
-            payload,
-        )
-        .await
+            )),
+        }
     }
 }

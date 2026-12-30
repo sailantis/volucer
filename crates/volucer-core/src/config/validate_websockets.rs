@@ -211,15 +211,17 @@ fn websocket_backend_refusal(backend: &BackendConfig) -> Option<&'static str> {
              asked to serve a connection's events; use a `worker` backend, or point the route at an \
              origin that speaks WebSocket itself and let that origin own the socket",
         ),
-        // Contained, but not persistent: a lane executes one request and returns it to the pool, so
-        // there is nothing holding a connection's state between frames and no channel to send an
-        // event down. Named with its own sentence because the fix is different from every arm above —
-        // this one is not about who owns the process, it is about the backend having no application
-        // loop at all.
+        // An embedded interpreter serves WebSocket events only in `mode = "worker"`, where its
+        // entrypoint loops and keeps the application alive between events (like a `worker` backend).
+        // In `per_request` mode a lane runs one request lifecycle and returns to the pool, so there
+        // is no application to hold a connection's state between frames.
+        BackendConfig::EmbeddedLanguage(embedded) if embedded.mode.is_application_scoped() => None,
+        BackendConfig::EmbeddedPrefork(embedded) if embedded.is_application_scoped() => None,
         BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_) => Some(
-            "which is an embedded interpreter backend — it executes one request per call and keeps no \
-             application alive between them, so there is nothing to hold a connection's state; use a \
-             `worker` backend, whose application outlives a request",
+            "which is an embedded interpreter backend in `per_request` mode — it executes one \
+             request per call and keeps no application alive between them, so there is nothing to \
+             hold a connection's state; set `mode = \"worker\"` with an `entrypoint`, or use a \
+             `worker` backend",
         ),
     }
 }
@@ -491,5 +493,57 @@ document_root = "/srv/app"
 {extra}
 "#
         )
+    }
+}
+
+#[cfg(test)]
+mod embedded_websocket_tests {
+    use super::*;
+
+    fn refusal(text: &str) -> String {
+        let config = Config::from_toml(text).expect("parses");
+        match config.validate() {
+            Ok(()) => panic!("the configuration was accepted; it should have been refused"),
+            Err(Error::Config(message)) => message,
+            Err(other) => panic!("expected a configuration refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_embedded_worker_keeps_its_application_alive_and_can_serve_websockets() {
+        let accepted = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[backends.app]
+kind = "embedded_language"
+module = "volucer_php.so"
+request_timeout = "30s"
+mode = "worker"
+entrypoint = "worker.php"
+
+[sites.example]
+hosts = ["example.com"]
+document_root = "/srv/app"
+
+[sites.example.websockets]
+path = "/ws"
+backend = "app"
+"#;
+        Config::from_toml(accepted)
+            .expect("parses")
+            .validate()
+            .expect("an embedded worker loop can hold a WebSocket connection");
+
+        let per_request = accepted.replace(
+            "mode = \"worker\"\nentrypoint = \"worker.php\"",
+            "mode = \"per_request\"",
+        );
+        let message = refusal(&per_request);
+        assert!(
+            message.contains("per_request") && message.contains("mode = \"worker\""),
+            "{message}"
+        );
     }
 }

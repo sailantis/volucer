@@ -1252,11 +1252,17 @@ idle_ping    = "30s"            # 0 disables the protocol-level ping
 subprotocols    = ["chat.v1"]
 ```
 
-Only `worker` and `attach` backends are supported; `spawn_cgi` handles one process per request,
-`external` uses php-fpm, and `upstream` has no worker protocol. The path must start with `/` and have
-no query, `max_connections` must be positive, and `max_message` must be at least
-`max_frame`. The SDK must advertise the `websocket` capability; negotiation is refused if any
-worker in the pool lacks it.
+`worker`, `attach`, and the embedded kinds in `mode = "worker"` (`embedded_language`,
+`embedded_prefork`) are supported; `spawn_cgi` handles one process per request, `external` uses
+php-fpm, `upstream` has no worker protocol, and embedded `per_request` mode keeps no application
+alive between events. The path must start with `/` and have no query, `max_connections` must be
+positive, and `max_message` must be at least `max_frame`. For a `worker`/`attach` backend the SDK
+must advertise the `websocket` capability; negotiation is refused if any worker in the pool lacks
+it. For an embedded worker the event arrives as an ordinary request whose `WEBSOCKET_EVENT`,
+`WEBSOCKET_CONNECTION`, `WEBSOCKET_BINARY` and `WEBSOCKET_PROTOCOL` server parameters say what it
+is, whose body is the payload, and whose response body is sent back as the reply frame. The
+structured `websocket` request field is not yet part of the embedded ABI, so an embedded PHP
+worker reads those parameters rather than dispatching through the SDK's `websocket()` handler.
 
 ### What the application is asked
 

@@ -9,6 +9,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **WebSocket routes for `embedded_language` in `mode = "worker"`.** An embedded worker loop can
+  now be the backend of a `[sites.<n>.websockets]` endpoint: events reach the interpreter as
+  ordinary requests (payload body, `WEBSOCKET_*` server parameters) and the response body becomes
+  the reply frame. `per_request` mode stays refused, and `services = ["websocket"]` reaches live
+  connections over `[rpc]`.
 - **HTTP/2-only upstream origins for WebSocket proxying.** A protocol switch now falls back to
   RFC 8441's extended `CONNECT` over HTTP/2 when a TLS origin refuses `http/1.1` in ALPN, and uses
   it directly for `protocol = "h2c"` origins. The client receives `101` for an HTTP/1.1 upgrade and
