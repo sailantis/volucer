@@ -502,8 +502,8 @@ fn a_snapshot_carries_the_same_series_the_render_does() {
     registry.describe("unused", Kind::Counter, "Never written");
     registry.counter_add("c", &[("b", "2"), ("a", "1")], 4);
     registry.gauge_set("g", &[], 1.5);
-    registry.observe("h", &[], 0.25);
-    registry.observe("h", &[], 0.75);
+    assert!(registry.observe("h", &[], 0.25));
+    assert!(registry.observe("h", &[], 0.75));
 
     let families = registry.snapshot();
     let names: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();

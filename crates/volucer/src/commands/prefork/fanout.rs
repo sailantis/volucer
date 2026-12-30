@@ -861,7 +861,7 @@ fn worker_of(id: ConnectionId) -> usize {
 
 impl LiveConnections for FanOutConnections {
     fn limits(&self) -> RegistryLimits {
-        self.limits.clone()
+        self.limits
     }
 
     fn total(&self) -> usize {
