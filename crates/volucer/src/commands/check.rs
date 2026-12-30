@@ -480,6 +480,15 @@ pub(crate) fn check(
                 );
             }
             print_acme_authority(&acme.resolved_authority());
+            println!("    challenge:        {}", acme.challenge.as_str());
+            print_acme_challenge(
+                acme.challenge,
+                acme.dns_hook.as_ref(),
+                false,
+                acme.eab.as_ref(),
+                false,
+                &config_dir,
+            );
             match (acme.domains.is_empty(), acme.enabled) {
                 // The empty list is legal only here, so it is explained rather than printed as a
                 // blank — an operator who turned the table off and one who forgot `domains` would
@@ -502,16 +511,7 @@ pub(crate) fn check(
             // The cached certificate is *hashed* by the crate, so the file name is not derivable
             // here — what can be said is whether the directory has anything in it, which is the
             // question an operator actually has: has this deployment ever issued?
-            let cached = std::fs::read_dir(&cache)
-                .map(|entries| {
-                    entries.filter_map(Result::ok).any(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with("cached_cert_")
-                    })
-                })
-                .unwrap_or(false);
+            let cached = has_cached_certificate(&cache);
             println!(
                 "      issued before:  {}",
                 match cached {
@@ -548,8 +548,11 @@ pub(crate) fn check(
         let Some(site_acme) = &site.acme else {
             continue;
         };
-        let (names, dropped) = site_acme.resolve_domains(&site.hosts);
+        let challenge = site_acme.resolved_challenge(&config.server.acme);
+        let (names, dropped) = site_acme.resolve_domains(&site.hosts, challenge);
         let authority = site_acme.resolved_authority(&config.server.acme);
+        let resolved_hook = site_acme.resolved_dns_hook(&config.server.acme);
+        let resolved_eab = site_acme.resolved_eab(&config.server.acme);
         println!("  acme ({name}):");
         println!("    enabled:          {}", site_acme.issues());
         if !site_acme.issues() {
@@ -559,6 +562,15 @@ pub(crate) fn check(
             );
         }
         print_acme_authority(&authority);
+        println!("    challenge:        {}", challenge.as_str());
+        print_acme_challenge(
+            challenge,
+            resolved_hook,
+            site_acme.dns_hook.is_none() && resolved_hook.is_some(),
+            resolved_eab,
+            site_acme.eab.is_none() && resolved_eab.is_some(),
+            &config_dir,
+        );
         println!(
             "    domains:          {}{}",
             names.join(", "),
@@ -569,9 +581,15 @@ pub(crate) fn check(
         );
         if site_acme.domains.is_empty() && !dropped.is_empty() {
             println!(
-                "      wildcards left out: {} — a certificate name cannot be one, so this site \
-                 answers to {} that the certificate will not cover",
+                "      wildcards left out: {} — {}, so this site answers to {} that the \
+                 certificate will not cover",
                 dropped.join(", "),
+                match challenge {
+                    volucer_core::config::AcmeChallenge::Dns01 =>
+                        "only a bare `*.` wildcard can be issued with dns-01",
+                    volucer_core::config::AcmeChallenge::TlsAlpn01 =>
+                        "a wildcard needs challenge = \"dns-01\" and a dns_hook",
+                },
                 match dropped.len() {
                     1 => "a name",
                     _ => "names",
@@ -587,6 +605,15 @@ pub(crate) fn check(
         }
         let cache = resolve_tls_path(&site_acme.resolved_cache(&config.server.acme), &config_dir);
         println!("    cache:            {}", cache.display());
+        if site_acme.issues() {
+            println!(
+                "      issued before:  {}",
+                match has_cached_certificate(&cache) {
+                    true => "yes (a cached certificate exists, so a restart will not re-issue)",
+                    false => "no (the first start will place an order)",
+                }
+            );
+        }
     }
 
     println!("  document root: {}", document_root.display());
@@ -2605,6 +2632,67 @@ fn listed_paths(paths: &[String]) -> String {
 /// Print an ACME authority line, with the production warning only for the Let's Encrypt production
 /// endpoint — a custom directory is not Let's Encrypt and carries a different CA's rate limits,
 /// which this server does not know.
+/// Whether a cache directory holds any certificate this deployment could have issued: either
+/// `rustls-acme`'s `cached_cert_` files or the DNS-01 driver's `dns01-cert-` files.
+fn has_cached_certificate(cache: &Path) -> bool {
+    std::fs::read_dir(cache)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("cached_cert_") || name.starts_with("dns01-cert-")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Print the resolved DNS-01 hook and EAB settings for a challenge, marking inherited values.
+///
+/// Only shown for `dns-01`: beside `tls-alpn-01` neither exists (validation refuses them), and
+/// printing two "(none)" lines for the ordinary deployment would bury the values that matter.
+/// The EAB key itself is never printed — only the `kid`, and the key file's path or that the key
+/// is inline.
+fn print_acme_challenge(
+    challenge: volucer_core::config::AcmeChallenge,
+    hook: Option<&volucer_core::config::DnsHookConfig>,
+    hook_inherited: bool,
+    eab: Option<&volucer_core::config::EabConfig>,
+    eab_inherited: bool,
+    config_dir: &Path,
+) {
+    if !challenge.is_dns01() {
+        return;
+    }
+    match hook {
+        Some(hook) => {
+            println!(
+                "    dns_hook:         {}{}",
+                hook.command,
+                if hook_inherited { " (inherited)" } else { "" }
+            );
+            println!("    dns_hook timeout: {}", hook.timeout);
+        }
+        None => println!("    dns_hook:         (missing)"),
+    }
+    match eab {
+        Some(eab) => {
+            println!(
+                "    eab kid:          {}{}",
+                eab.kid,
+                if eab_inherited { " (inherited)" } else { "" }
+            );
+            match &eab.hmac_key_file {
+                Some(path) => println!(
+                    "    eab key file:     {}",
+                    resolve_tls_path(path, config_dir).display()
+                ),
+                None => println!("    eab key:          (inline, redacted)"),
+            }
+        }
+        None => println!("    eab:              (none)"),
+    }
+}
+
 fn print_acme_authority(authority: &volucer_core::config::ResolvedAcmeAuthority) {
     match authority {
         volucer_core::config::ResolvedAcmeAuthority::Named(named) => {

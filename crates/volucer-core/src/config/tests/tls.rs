@@ -349,7 +349,7 @@ domains = ["corp.example.com"]
         .as_ref()
         .expect("the table is kept");
     assert!(!site.issues(), "nothing is ordered");
-    let (names, _) = site.resolve_domains(&config.sites["corp"].hosts);
+    let (names, _) = site.resolve_domains(&config.sites["corp"].hosts, AcmeChallenge::TlsAlpn01);
     assert_eq!(
         names,
         ["corp.example.com"],

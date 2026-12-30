@@ -12,9 +12,9 @@ use crate::runtime::{
 };
 
 use crate::resolution::{
-    absolute_document_root, acme_authority, acme_scopes, contention_line, endpoint, report_tls,
+    absolute_document_root, acme_scopes, build_acme_engine, contention_line, endpoint, report_tls,
     report_websockets, resolve_document_root, resolve_error_pages, resolve_reloads,
-    resolve_sendfile, AcmeScope,
+    resolve_sendfile, AcmeEngine, AcmeScope,
 };
 use crate::*;
 
@@ -472,22 +472,18 @@ pub(crate) fn serve(
     let scopes: Vec<AcmeScope> = acme_scopes(&config, config_dir);
 
     let mut cells: Vec<Arc<std::sync::OnceLock<Arc<volucer_http::SniResolver>>>> = Vec::new();
-    let mut acme: Vec<volucer_acme::Engine> = Vec::new();
+    let mut acme: Vec<AcmeEngine> = Vec::new();
     for scope in &scopes {
         let cell = Arc::new(std::sync::OnceLock::new());
-        let engine = volucer_acme::Engine::new(
-            scope.domains.clone(),
-            acme_authority(&scope.authority),
-            scope.cache.clone(),
-            scope.contact.clone(),
+        let engine = build_acme_engine(
+            scope,
+            config_dir,
             Arc::new(ResolverSink {
                 resolver: Arc::clone(&cell),
                 takes_default: scope.site.is_none(),
             }),
         )
-        .map_err(|err| ServerError::Listener {
-            reason: err.to_string(),
-        })?;
+        .map_err(|reason| ServerError::Listener { reason })?;
         cells.push(cell);
         acme.push(engine);
     }
@@ -505,17 +501,24 @@ pub(crate) fn serve(
             let mut composed =
                 volucer_http::SniResolver::from_shared(resolver.table(), resolver.config_dir());
             for (scope, engine) in scopes.iter().zip(&acme) {
-                composed = match &scope.site {
-                    None => composed.with_acme(Arc::new(engine.challenge_source())),
-                    Some(site) => composed
-                        .with_site_acme(site.clone(), Arc::new(engine.site_challenge_source(site))),
-                };
+                // Only TLS-ALPN-01 is answered on the TLS port; a DNS-01 order is validated
+                // through the operator's hook and has no challenge source to compose.
+                if let AcmeEngine::Tls(engine) = engine {
+                    composed = match &scope.site {
+                        None => composed.with_acme(Arc::new(engine.challenge_source())),
+                        Some(site) => composed.with_site_acme(
+                            site.clone(),
+                            Arc::new(engine.site_challenge_source(site)),
+                        ),
+                    };
+                }
                 println!(
                     "  acme:             ({}) {}",
                     scope.label,
                     scope.domains.join(", ")
                 );
                 println!("    authority:      {}", scope.authority.as_str());
+                println!("    challenge:      {}", scope.challenge.as_str());
             }
             let composed = Arc::new(composed);
             for cell in &cells {
@@ -542,8 +545,8 @@ pub(crate) fn serve(
         other if !acme.is_empty() => {
             let _ = other;
             return Err(ServerError::Listener {
-                reason: "[server.acme] needs [server.tls]: the TLS-ALPN-01 challenge is validated \
-                         on the TLS port"
+                reason: "[server.acme] needs [server.tls]: the issued certificate is served by \
+                         the TLS listener"
                     .to_string(),
             });
         }

@@ -43,9 +43,9 @@ impl Config {
         // listener.
         if any_acme && self.server.tls.is_none() {
             return Err(Error::Config(
-                "an ACME table is set but [server.tls] is not; the TLS-ALPN-01 challenge is \
-                 validated on the TLS port, so add [server.tls] (its certificate and key may be \
-                 left out, and one will be generated)"
+                "an ACME table is set but [server.tls] is not; the issued certificate is served \
+                 by the TLS listener, so add [server.tls] (its certificate and key may be left \
+                 out, and one will be generated)"
                     .to_string(),
             ));
         }
@@ -72,6 +72,14 @@ impl Config {
                 acme.directory.as_deref(),
                 acme.authority.is_some(),
             )?;
+            validate_acme_challenge_and_eab(
+                "server.acme",
+                acme.challenge,
+                acme.dns_hook.as_ref(),
+                acme.dns_hook.as_ref(),
+                acme.eab.as_ref(),
+                acme.eab.as_ref(),
+            )?;
             // Validated even when disabled, because the settings are still in force: a site that
             // inherits them inherits into a table that has to be well formed, and a bad `cache` or
             // `contact` would be reported at whatever point the site finally used it. The domains
@@ -86,7 +94,13 @@ impl Config {
                 ));
             }
             if acme.enabled {
-                validate_acme_table("server.acme", &acme.domains, &acme.contact, &acme.cache)?;
+                validate_acme_table(
+                    "server.acme",
+                    &acme.domains,
+                    &acme.contact,
+                    &acme.cache,
+                    acme.challenge,
+                )?;
             }
         }
 
@@ -110,6 +124,15 @@ impl Config {
                 acme.directory.as_deref(),
                 acme.authority.is_some(),
             )?;
+            let resolved_challenge = acme.resolved_challenge(&self.server.acme);
+            validate_acme_challenge_and_eab(
+                &label,
+                resolved_challenge,
+                acme.dns_hook.as_ref(),
+                acme.resolved_dns_hook(&self.server.acme),
+                acme.eab.as_ref(),
+                acme.resolved_eab(&self.server.acme),
+            )?;
 
             // A site that names its own certificate has decided not to have one issued, so it
             // orders nothing and there is no second answer to refuse. Mechanically the two already
@@ -126,15 +149,15 @@ impl Config {
                 continue;
             }
 
-            let (names, dropped) = acme.resolve_domains(&site.hosts);
+            let (names, dropped) = acme.resolve_domains(&site.hosts, resolved_challenge);
             if names.is_empty() {
                 // The derivation found nothing it could put on a certificate. Reported with the
                 // patterns that were left out, because "which names did I lose?" is the operator's
                 // next question and the answer belongs in this message rather than in a log line.
                 return Err(Error::Config(format!(
                     "{label} has no domains and none of sites.{name}.hosts can go on a certificate \
-                     ({}); a wildcard cannot be a certificate name, so list the real names in \
-                     {label}.domains",
+                     ({}); a wildcard needs challenge = \"dns-01\" and a dns_hook, so either set \
+                     those or list the real names in {label}.domains",
                     dropped.join(", ")
                 )));
             }
@@ -145,9 +168,9 @@ impl Config {
                 tracing::warn!(
                     site = name,
                     pattern = pattern.as_str(),
-                    "this site's ACME table derives its domains from hosts, and a wildcard cannot \
-                     be a certificate name: the site answers to that pattern and the certificate \
-                     will not cover it"
+                    "this site's ACME table derives its domains from hosts, and this wildcard \
+                     pattern cannot be validated with the configured challenge: the site answers \
+                     to that pattern and the certificate will not cover it"
                 );
             }
             let cache = acme.resolved_cache(&self.server.acme);
@@ -156,6 +179,7 @@ impl Config {
                 &names,
                 acme.resolved_contact(&self.server.acme),
                 &cache,
+                resolved_challenge,
             )?;
 
             // A name claimed by two ACME tables cannot be issued twice, and the failure it leads to
@@ -294,4 +318,94 @@ fn validate_acme_directory(label: &str, directory: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validate the challenge, DNS-01 hook and EAB settings of one ACME table.
+///
+/// `own_hook`/`own_eab` are settings written on *this* table; `resolved_hook`/`resolved_eab`
+/// include values inherited from `[server.acme]`. `dns-01` requires a resolved hook (whichever
+/// table supplies it); `tls-alpn-01` refuses a hook or EAB written on this table, because it
+/// would never run there — an inherited value stays in force for the table that supplied it and
+/// is not inherited into this table's orders. Structurally every resolved hook/EAB is validated,
+/// so a site that inherits a malformed value fails by name too.
+fn validate_acme_challenge_and_eab(
+    label: &str,
+    challenge: AcmeChallenge,
+    own_hook: Option<&DnsHookConfig>,
+    resolved_hook: Option<&DnsHookConfig>,
+    own_eab: Option<&EabConfig>,
+    resolved_eab: Option<&EabConfig>,
+) -> Result<()> {
+    if challenge.is_dns01() {
+        if resolved_hook.is_none() {
+            return Err(Error::Config(format!(
+                "{label}.challenge is \"dns-01\", which needs a `dns_hook` command to publish and \
+                 remove the _acme-challenge TXT records; add [server.acme.dns_hook] (or this \
+                 table's own dns_hook), or use challenge = \"tls-alpn-01\""
+            )));
+        }
+    } else if own_hook.is_some() {
+        return Err(Error::Config(format!(
+            "{label}.dns_hook is set but the challenge is tls-alpn-01, where no TXT record is \
+             published and the hook would never run; set challenge = \"dns-01\" or remove dns_hook"
+        )));
+    }
+    if let Some(hook) = resolved_hook {
+        if hook.command.trim().is_empty() {
+            return Err(Error::Config(format!(
+                "{label}.dns_hook.command is empty; name the hook program that publishes and \
+                 removes the TXT records"
+            )));
+        }
+        crate::program::split_command(&hook.command)
+            .map_err(|reason| Error::Config(format!("{label}.dns_hook.command: {reason}")))?;
+        if hook.timeout.is_zero() {
+            return Err(Error::Config(format!(
+                "{label}.dns_hook.timeout is 0, so every hook invocation would fail before it \
+                 could run; remove the key for the 60 second default"
+            )));
+        }
+    }
+    if !challenge.is_dns01() && own_eab.is_some() {
+        return Err(Error::Config(format!(
+            "{label}.eab is set but external account binding is supported only with \
+             challenge = \"dns-01\" in this release; set challenge = \"dns-01\" and a dns_hook, \
+             or remove eab"
+        )));
+    }
+    if let Some(eab) = resolved_eab {
+        validate_eab(label, eab)?;
+    }
+    Ok(())
+}
+
+/// Validate one EAB table structurally and decode an inline key.
+fn validate_eab(label: &str, eab: &EabConfig) -> Result<()> {
+    if eab.kid.trim().is_empty() {
+        return Err(Error::Config(format!(
+            "{label}.eab.kid is empty; give the external account identifier the CA issued"
+        )));
+    }
+    match (&eab.hmac_key, &eab.hmac_key_file) {
+        (Some(_), Some(_)) => Err(Error::Config(format!(
+            "{label}.eab sets both `hmac_key` and `hmac_key_file`; give the key one way"
+        ))),
+        (None, None) => Err(Error::Config(format!(
+            "{label}.eab has neither `hmac_key` nor `hmac_key_file`; give the HMAC key the CA \
+             issued"
+        ))),
+        (Some(key), None) => {
+            crate::config::decode_hmac_key(key)
+                .map_err(|reason| Error::Config(format!("{label}.eab.hmac_key {reason}")))?;
+            Ok(())
+        }
+        (None, Some(path)) => {
+            if path.as_os_str().is_empty() {
+                return Err(Error::Config(format!(
+                    "{label}.eab.hmac_key_file is empty; name the file holding the base64url key"
+                )));
+            }
+            Ok(())
+        }
+    }
 }

@@ -376,7 +376,12 @@ enabled = true                 # false = keep these settings, order nothing
 domains = ["example.com", "www.example.com"]
 contact = ["mailto:ops@example.com"]
 # authority = "production"      # staging by default; see below
+# challenge = "tls-alpn-01"     # or "dns-01" with a dns_hook below
 # cache = "acme-cache"          # relative to this file
+
+# [server.acme.dns_hook]        # required for challenge = "dns-01"
+# command = "/usr/local/bin/acme-dns-hook"
+# timeout = "60s"
 ```
 
 | Key | Type | Default | What it does |
@@ -384,9 +389,14 @@ contact = ["mailto:ops@example.com"]
 | `enabled` | bool | `true` | Issue certificates when enabled. |
 | `authority` | string | `"staging"` | Select `"staging"` or `"production"`. |
 | `directory` | string | absent | A custom ACME directory URL, instead of `authority` (mutually exclusive). Must be `https://`; `http://` is accepted only for a loopback address such as Pebble. |
-| `domains` | array of strings | Derived from the site's hosts | Names to include in the certificate. |
+| `challenge` | string | `"tls-alpn-01"` | `"tls-alpn-01"` or `"dns-01"`. DNS-01 is required for wildcard names and needs `dns_hook`. |
+| `dns_hook` | table | absent | Required with `challenge = "dns-01"`, refused otherwise: `command` and optional `timeout` (default `"60s"`). See [DNS-01 and the hook command](#dns-01-and-the-hook-command). |
+| `eab` | table | absent | External account binding: `kid` and exactly one of `hmac_key` or `hmac_key_file`. Supported with `challenge = "dns-01"` in this release. See [External account binding](#external-account-binding). |
+| `domains` | array of strings | Derived from the site's hosts | Names to include in the certificate. May contain a bare `*.example.com` only with `challenge = "dns-01"`. |
 | `contact` | array of strings | absent | Contact addresses for CA notifications about renewal failures. |
 | `cache` | path | `"acme-cache"` | Directory for issued certificates and account data. |
+
+Site tables inherit `authority`/`directory`, `contact`, `cache`, `challenge`, `dns_hook` and `eab` when omitted; a site's own value replaces the inherited one.
 
 The table's presence configures ACME; `enabled` controls whether Volucer uses those
 settings to issue certificates. This allows you to retain settings while issuance is
@@ -408,21 +418,69 @@ the TLS listener needs a certificate to serve while ACME validation is in progre
 
 ### The challenge
 
-Volucer uses the `tls-alpn-01` challenge. The `http-01` challenge requires serving
-`/.well-known/acme-challenge/<token>`, a path that is hidden unless
-[`well_known`](04-STATIC-FILES.md#well-known) is set, because it begins with a dot. TLS-ALPN-01 uses the TLS handshake on the port the site already serves and
-does not require port 80 or a dotfile policy change.
+Two challenges are available: `tls-alpn-01` (the default) and `dns-01`. HTTP-01 is not offered.
+The default `tls-alpn-01` challenge proves control of one exact name during the TLS handshake on
+the port the site already serves, so it needs neither port 80 nor a `well_known` dotfile policy
+change. A `dns-01` order proves control by publishing a TXT record instead — it is the only way to
+validate a wildcard, and works for hosts behind NAT because no inbound connection to the TLS port
+is needed for validation.
 
-Under `embedded_prefork` the challenge is answered by the same ACME engine, but that engine runs in
-the sidecar process rather than in a worker. The sidecar listens on a private unix socket for
-challenge handshakes, and a worker that sees a handshake offering exactly `acme-tls/1` forwards the
-connection to it. Every other handshake stays in the worker, so the listening port, the certificates
-and the configuration are unchanged; the only difference is which process holds the in-flight
-challenge key.
+Under `embedded_prefork`, a `tls-alpn-01` challenge is answered by the ACME engine in the sidecar
+process rather than in a worker. The sidecar listens on a private unix socket for challenge
+handshakes, and a worker that sees a handshake offering exactly `acme-tls/1` forwards the connection
+to it. Every other handshake stays in the worker, so the listening port, the certificates and the
+configuration are unchanged; the only difference is which process holds the in-flight challenge
+key. A `dns-01` order needs no relay: the sidecar runs the DNS-01 engine and the hook, and the
+workers pick the issued certificate up through the shared cache.
 
-The TLS port must be publicly reachable, and each name must resolve to this machine.
-Volucer does not support DNS-01 validation, which is commonly used for hosts behind NAT
-and requires DNS API credentials on the server.
+For `tls-alpn-01`, the TLS port must be publicly reachable and each name must resolve to this
+machine. For `dns-01`, the hook must be able to reach your DNS provider's API; the TLS port does not
+need to accept validation connections.
+
+#### DNS-01 and the hook command
+
+Volucer does not embed DNS provider SDKs. Instead it runs an operator-supplied hook command for
+every challenge record:
+
+```toml
+[server.acme]
+challenge = "dns-01"
+domains = ["example.com", "*.example.com"]
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook --zone example.com"
+timeout = "60s"      # default: one invocation's limit; 0 is refused
+```
+
+`dns_hook` is required with `challenge = "dns-01"` and refused with `tls-alpn-01`. The command is
+split with the same tokenizer as every other `command` key (`volucer-core`'s `split_command`):
+double-quoted arguments are one argument, and no shell is involved. The hook is called once for
+`create` and once for `delete` per authorization, with these environment variables:
+
+| Variable | Value |
+|---|---|
+| `VOLUCER_ACME_ACTION` | `create` or `delete` |
+| `VOLUCER_ACME_DOMAIN` | The identifier without `*.` — the zone the TXT record belongs to |
+| `VOLUCER_ACME_TXT_NAME` | `_acme-challenge.<domain>` |
+| `VOLUCER_ACME_TXT_VALUE` | `base64url(SHA-256(key authorization))` |
+
+- **`create`** must exit `0` only once the record is visible to the CA's resolvers. Waiting for
+  propagation is the hook's job; Volucer does not poll DNS itself.
+- **`delete`** is idempotent and is always invoked after validation, including when validation
+  failed or another authorization's hook failed. It receives the same `DOMAIN` and `TXT_NAME`, and
+  the value that was published.
+- A non-zero exit or an invocation exceeding `timeout` kills the hook, logs its captured output, and
+  fails the order; the engine retries with backoff. Under `embedded_prefork` the hook runs in the
+  sidecar process.
+- More than one authorization may share a domain — for example `example.com` and `*.example.com`
+  both publish `_acme-challenge.example.com` with different values. Each gets its own `create` and
+  `delete`; keep all records published until the order finishes.
+
+Wildcard names (`*.example.com`) are accepted only with `dns-01`, and must be a bare `*.` followed
+by one ordinary domain name. **A wildcard does not cover the apex**: list both `example.com` and
+`*.example.com` in `domains` if the certificate must cover both. A site table that derives its
+domains from `hosts` includes wildcard hosts when its challenge is `dns-01`; with `tls-alpn-01`
+they are left out and reported in `volucer check` and the log.
 
 ### Staging is the default
 
@@ -474,8 +532,10 @@ volucer check --config volucer.toml
 
 Use `volucer check` to monitor issuance. A failed renewal may not immediately affect
 service because the previous certificate remains available, so check reports the
-authority, configured names, whether a certificate has been cached, and the remaining
-validity of each certificate in use. It also warns when production is selected.
+authority (or custom directory), challenge type, configured names (including wildcards),
+DNS-01 hook command and timeout, EAB `kid` (never the key), whether a certificate has been
+cached, and the remaining validity of each certificate in use. It also warns when Let's
+Encrypt production is selected.
 
 The check also reports when no `contact` is configured. Contact details give the CA a
 way to notify you about renewal failures.
@@ -503,14 +563,18 @@ document_root = "/srv/corp"
 # domains omitted: derived from this site's hosts
 ```
 
-If omitted, `domains` is derived from the site's `hosts`. Wildcard entries are excluded
-and logged because a certificate must contain concrete names, not patterns such as
-`*.corp.internal`. If no names remain, Volucer reports an error listing the wildcards
-rather than submitting an empty request.
+If omitted, `domains` is derived from the site's `hosts`. With the default `tls-alpn-01`
+challenge, wildcard entries are excluded and logged because TLS-ALPN-01 cannot validate a
+pattern such as `*.corp.internal`. With `challenge = "dns-01"`, a wildcard host such as
+`*.corp.internal` is kept on the certificate (it does not cover the apex `corp.internal`; list
+both hosts if both are needed). If no names remain, Volucer reports an error listing the
+dropped entries rather than submitting an empty request.
 
-`authority`, `contact`, and `cache` are also optional. If omitted, they inherit the
-deployment-level values. This allows sites to share a cache directory and, when they use
-the same contact, an ACME account.
+`authority`/`directory`, `contact`, `cache`, `challenge`, `dns_hook` and `eab` are also
+optional. If omitted, they inherit the deployment-level values. This allows sites to share a
+cache directory and, when they use the same contact, an ACME account. A site may override the
+inherited `challenge` to `tls-alpn-01` without a `dns_hook`; a `dns_hook` or `eab` written on a
+site's own `tls-alpn-01` table is refused, because it would never run there.
 
 The contact list and ACME directory URL determine the account key; the account file is
 named using a hash of those values. Sites with the same contact and authority therefore
@@ -559,3 +623,41 @@ The account and certificate cache files are keyed by the directory URL as well a
 list or domains, so a custom authority has its own account in the cache directory and never
 shares one with Let's Encrypt or with another directory. `volucer check` prints the directory URL
 and does not show the Let's Encrypt production warning for a custom authority.
+
+### External account binding
+
+Some certificate authorities (for example commercial providers or an internal CA) require
+**external account binding** (EAB): the CA issues an account key identifier (`kid`) and an
+HMAC key, and the ACME account registration is signed with that key. EAB is supported with the
+DNS-01 driver in this release and is refused beside `tls-alpn-01`:
+
+```toml
+[server.acme]
+challenge = "dns-01"
+domains = ["example.com"]
+eab = { kid = "kid-from-the-ca", hmac_key_file = "eab.key" }
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook"
+```
+
+| Key | Type | What it does |
+|---|---|---|
+| `kid` | string | The external account identifier the CA issued. |
+| `hmac_key` | string | The base64url-encoded HMAC key inline. Mutually exclusive with `hmac_key_file`. |
+| `hmac_key_file` | path | A file holding the base64url-encoded HMAC key, resolved relative to the configuration file. Read and decoded at load, so a missing or malformed file fails `check`/startup. |
+
+Exactly one of `hmac_key` and `hmac_key_file` is required; the key is decoded at validation/load
+(padded and unpadded base64url are accepted). The key is never printed: `Debug` output and
+`volucer check` show only the `kid` and whether the key is inline or a file (with its resolved
+path). Site tables inherit `eab` from `[server.acme]` and may replace it. The account is cached
+after the first successful registration, so the EAB key is only needed when the account file does
+not exist yet.
+
+### What DNS-01 stores
+
+The DNS-01 driver shares the configured `cache` directory with the TLS-ALPN-01 engine but uses
+its own file names — `dns01-account-<hash>.json` for the account and `dns01-cert-<hash>.pem` for
+the certificate-and-key bundle — so the two can never read or overwrite each other's files. The
+hash incorporates the domains and the directory URL (and the contact list for the account), just
+as the TLS-ALPN-01 cache does. Certificates are renewed two-thirds through their lifetime.

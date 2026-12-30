@@ -1656,6 +1656,7 @@ impl Source {
         config.validate()?;
         config.expand_grpc_proto(&self.dir())?;
         config.expand_basic_auth(&self.dir())?;
+        config.expand_acme(&self.dir())?;
         tracing::info!(source = %self.describe(), files = files.len(), "configuration loaded");
         Ok((config, files))
     }

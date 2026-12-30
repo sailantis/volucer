@@ -371,6 +371,214 @@ pub struct AcmeConfig {
     /// which is where an operator looks for it.
     #[serde(default = "default_acme_cache")]
     pub cache: PathBuf,
+
+    /// Which challenge validates each name: `"tls-alpn-01"` (the default) or `"dns-01"`.
+    ///
+    /// `dns-01` requires [`dns_hook`](Self::dns_hook) and is what makes a wildcard domain
+    /// (`*.example.com`) issuable; `tls-alpn-01` cannot validate a wildcard. A site table inherits
+    /// this like `authority`.
+    #[serde(default)]
+    pub challenge: AcmeChallenge,
+
+    /// The command that publishes and removes `_acme-challenge` TXT records for `dns-01`.
+    ///
+    /// Required when [`challenge`](Self::challenge) is `"dns-01"` and refused otherwise. See
+    /// [`DnsHookConfig`] for the environment variables the hook is called with.
+    #[serde(default)]
+    pub dns_hook: Option<DnsHookConfig>,
+
+    /// External account binding (EAB) credentials, for a CA that requires them.
+    ///
+    /// Supported with `challenge = "dns-01"` in this release; refused with `tls-alpn-01`. A site
+    /// table inherits this like `authority`.
+    #[serde(default)]
+    pub eab: Option<EabConfig>,
+}
+
+/// Which ACME challenge validates a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AcmeChallenge {
+    /// The TLS-ALPN-01 challenge: validated on the TLS port with a special certificate. The default.
+    #[default]
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    /// The DNS-01 challenge: a TXT record published by [`DnsHookConfig`]. Required for wildcards.
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+impl AcmeChallenge {
+    /// The name as it is written in configuration, for `check` and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AcmeChallenge::TlsAlpn01 => "tls-alpn-01",
+            AcmeChallenge::Dns01 => "dns-01",
+        }
+    }
+
+    /// Whether this is the DNS-01 challenge.
+    pub fn is_dns01(self) -> bool {
+        matches!(self, AcmeChallenge::Dns01)
+    }
+}
+
+/// How a `dns-01` hook command is run.
+///
+/// The command is split by the same tokenizer every other `command` key uses
+/// ([`crate::program::split_command`]) — no shell — and is invoked once for `create` and once for
+/// `delete` per authorization with these environment variables:
+///
+/// - `VOLUCER_ACME_ACTION`: `create` or `delete`
+/// - `VOLUCER_ACME_DOMAIN`: the identifier without `*.` (the TXT record's zone)
+/// - `VOLUCER_ACME_TXT_NAME`: `_acme-challenge.<domain>`
+/// - `VOLUCER_ACME_TXT_VALUE`: base64url(SHA-256(key authorization))
+///
+/// `create` must exit 0 only once the record is visible (the hook owns any propagation wait);
+/// `delete` is idempotent and is always invoked after validation, including on failure. A non-zero
+/// exit or a timeout fails the order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsHookConfig {
+    /// The hook program and its arguments.
+    pub command: String,
+
+    /// How long one hook invocation may run before it is killed and the order fails.
+    ///
+    /// Defaults to 60 seconds; `0` is refused.
+    #[serde(default = "default_dns_hook_timeout")]
+    pub timeout: TimeSpan,
+}
+
+/// The DNS-01 hook timeout when configuration says nothing, in milliseconds.
+pub const DEFAULT_DNS_HOOK_TIMEOUT_MS: u64 = 60_000;
+
+fn default_dns_hook_timeout() -> TimeSpan {
+    TimeSpan::from_millis(DEFAULT_DNS_HOOK_TIMEOUT_MS)
+}
+
+/// External account binding (EAB) credentials for a CA that requires them.
+///
+/// `kid` names the external account; exactly one of `hmac_key` (inline base64url) or
+/// `hmac_key_file` (a file holding the base64url key, resolved against the configuration file's
+/// directory) supplies the HMAC-SHA256 key. The key is never printed: custom `Debug` redacts it,
+/// `config.describe` elides a key named `hmac_key`, and `volucer check` prints only the `kid` and
+/// the file path.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EabConfig {
+    /// The external account identifier issued by the CA.
+    pub kid: String,
+
+    /// The inline base64url-encoded HMAC key. Mutually exclusive with `hmac_key_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_key: Option<String>,
+
+    /// A file holding the base64url-encoded HMAC key, relative to the configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_key_file: Option<PathBuf>,
+
+    /// The decoded key, filled by [`Config::expand_acme`] when `hmac_key_file` is used.
+    #[serde(skip)]
+    hmac_key_bytes: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for EabConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EabConfig")
+            .field("kid", &self.kid)
+            .field("hmac_key", &self.hmac_key.as_ref().map(|_| "<redacted>"))
+            .field("hmac_key_file", &self.hmac_key_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EabConfig {
+    /// The decoded HMAC key, reading `hmac_key_file` when it was not already expanded.
+    ///
+    /// Returns a sentence naming the problem, suitable for a startup error or `volucer check`.
+    pub fn key_bytes(&self, config_dir: &Path) -> std::result::Result<Vec<u8>, String> {
+        if let Some(bytes) = &self.hmac_key_bytes {
+            return Ok(bytes.clone());
+        }
+        if let Some(key) = &self.hmac_key {
+            return decode_hmac_key(key).map_err(|reason| format!("eab.hmac_key {reason}"));
+        }
+        let Some(path) = &self.hmac_key_file else {
+            return Err("eab has neither `hmac_key` nor `hmac_key_file`".to_string());
+        };
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            config_dir.join(path)
+        };
+        let contents = std::fs::read_to_string(&resolved)
+            .map_err(|err| format!("{}: {err}", resolved.display()))?;
+        decode_hmac_key(&contents).map_err(|reason| format!("{}: {reason}", resolved.display()))
+    }
+}
+
+/// Decode a base64url-encoded EAB key, accepting the padded and unpadded spellings.
+pub(crate) fn decode_hmac_key(encoded: &str) -> std::result::Result<Vec<u8>, String> {
+    use base64::prelude::{Engine, BASE64_STANDARD, BASE64_URL_SAFE, BASE64_URL_SAFE_NO_PAD};
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() {
+        return Err("is empty".to_string());
+    }
+    let bytes = BASE64_URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| BASE64_URL_SAFE.decode(trimmed))
+        .or_else(|_| BASE64_STANDARD.decode(trimmed))
+        .map_err(|err| format!("is not base64url: {err}"))?;
+    if bytes.is_empty() {
+        return Err("decodes to no bytes".to_string());
+    }
+    Ok(bytes)
+}
+
+impl Config {
+    /// Read every `[server.acme]`/`[sites.<name>.acme]` `eab.hmac_key_file`, relative to `config_dir`.
+    ///
+    /// Called once per load beside [`Config::expand_basic_auth`], so a file that cannot be read or
+    /// decoded fails the load (and therefore `volucer check`) with the table that named it rather
+    /// than surfacing weeks later when the first order runs. An inline `hmac_key` is decoded by
+    /// validation.
+    pub fn expand_acme(&mut self, config_dir: &Path) -> Result<()> {
+        fn expand(label: &str, eab: &mut Option<EabConfig>, config_dir: &Path) -> Result<()> {
+            let Some(eab) = eab else { return Ok(()) };
+            if eab.hmac_key.is_some() || eab.hmac_key_file.is_none() {
+                return Ok(());
+            }
+            let path = eab.hmac_key_file.as_ref().expect("checked above");
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                config_dir.join(path)
+            };
+            let contents = std::fs::read_to_string(&resolved).map_err(|err| {
+                Error::Config(format!(
+                    "{label}.eab.hmac_key_file {}: {err}",
+                    resolved.display()
+                ))
+            })?;
+            let bytes = decode_hmac_key(&contents).map_err(|reason| {
+                Error::Config(format!(
+                    "{label}.eab.hmac_key_file {}: {reason}",
+                    resolved.display()
+                ))
+            })?;
+            eab.hmac_key_bytes = Some(bytes);
+            Ok(())
+        }
+        if let Some(acme) = &mut self.server.acme {
+            expand("server.acme", &mut acme.eab, config_dir)?;
+        }
+        for (name, site) in self.sites.iter_mut() {
+            if let Some(acme) = &mut site.acme {
+                expand(&format!("sites.{name}.acme"), &mut acme.eab, config_dir)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl AcmeConfig {
@@ -480,6 +688,18 @@ pub struct SiteAcmeConfig {
     /// Where the account and issued certificates are cached; absent inherits `[server.acme]`.
     #[serde(default)]
     pub cache: Option<PathBuf>,
+
+    /// Which challenge validates this site's names; absent inherits `[server.acme]`.
+    #[serde(default)]
+    pub challenge: Option<AcmeChallenge>,
+
+    /// The DNS-01 hook command for this site; absent inherits `[server.acme]`.
+    #[serde(default)]
+    pub dns_hook: Option<DnsHookConfig>,
+
+    /// External account binding credentials for this site; absent inherits `[server.acme]`.
+    #[serde(default)]
+    pub eab: Option<EabConfig>,
 }
 
 impl SiteAcmeConfig {
@@ -506,24 +726,59 @@ impl SiteAcmeConfig {
     ///
     /// Returns the names and the wildcard patterns that were dropped, so a caller can report them
     /// rather than let the omission pass unmentioned.
-    pub fn resolve_domains(&self, hosts: &[String]) -> (Vec<String>, Vec<String>) {
+    pub fn resolve_domains(
+        &self,
+        hosts: &[String],
+        challenge: AcmeChallenge,
+    ) -> (Vec<String>, Vec<String>) {
         if !self.domains.is_empty() {
             return (self.domains.clone(), Vec::new());
         }
         let mut names = Vec::new();
         let mut dropped = Vec::new();
         for host in hosts {
-            // A wildcard is a *pattern*, not a name, and `validate_acme_domain` refuses it. Split
-            // rather than filtered, so the caller can say which ones were left out.
+            // A wildcard is a *pattern*, not a name. With DNS-01 it can go on a certificate as
+            // `*.example.com` (a wildcard host is a valid wildcard DNS identifier); with TLS-ALPN-01
+            // it cannot be validated, so it is split out for the caller to report.
             if host.contains('*') {
-                dropped.push(host.clone());
-                continue;
+                let dns_wildcard = challenge.is_dns01()
+                    && host.starts_with("*.")
+                    && !host[2..].contains('*')
+                    && host.len() > 2;
+                if !dns_wildcard {
+                    dropped.push(host.clone());
+                    continue;
+                }
             }
             if !names.contains(host) {
                 names.push(host.clone());
             }
         }
         (names, dropped)
+    }
+
+    /// This site's challenge; its own, or the deployment's.
+    pub fn resolved_challenge(&self, global: &Option<AcmeConfig>) -> AcmeChallenge {
+        self.challenge
+            .or_else(|| global.as_ref().map(|acme| acme.challenge))
+            .unwrap_or_default()
+    }
+
+    /// This site's DNS-01 hook; its own, or the deployment's.
+    pub fn resolved_dns_hook<'a>(
+        &'a self,
+        global: &'a Option<AcmeConfig>,
+    ) -> Option<&'a DnsHookConfig> {
+        self.dns_hook
+            .as_ref()
+            .or_else(|| global.as_ref().and_then(|acme| acme.dns_hook.as_ref()))
+    }
+
+    /// This site's EAB credentials; its own, or the deployment's.
+    pub fn resolved_eab<'a>(&'a self, global: &'a Option<AcmeConfig>) -> Option<&'a EabConfig> {
+        self.eab
+            .as_ref()
+            .or_else(|| global.as_ref().and_then(|acme| acme.eab.as_ref()))
     }
 
     /// This site's contact list: its own, or the deployment's.
@@ -583,9 +838,10 @@ pub(super) fn validate_acme_table(
     domains: &[String],
     contact: &[String],
     cache: &Path,
+    challenge: AcmeChallenge,
 ) -> Result<()> {
     for domain in domains {
-        validate_acme_domain(domain).map_err(|err| match err {
+        validate_acme_domain(domain, challenge).map_err(|err| match err {
             Error::Config(message) => Error::Config(message.replace("server.acme", label)),
             other => other,
         })?;
@@ -676,31 +932,43 @@ fn default_acme_cache() -> PathBuf {
 ///
 /// The last is the reason this exists at all: every rule here is something the CA would reject
 /// *after* an order had been started, and an error that arrives before the network is free.
-pub(super) fn validate_acme_domain(domain: &str) -> Result<()> {
+pub(super) fn validate_acme_domain(domain: &str, challenge: AcmeChallenge) -> Result<()> {
     if domain.is_empty() {
         return Err(Error::Config(
             "server.acme.domains contains an empty name".to_string(),
         ));
     }
-    if domain.starts_with("*.") || domain.contains('*') {
-        return Err(Error::Config(format!(
-            "server.acme.domains {domain:?} is a wildcard; the TLS-ALPN-01 challenge proves control \
-             of one exact name, so a wildcard cannot be validated this way — list the names \
-             individually, or use a DNS-01 client instead"
-        )));
-    }
-    if domain.contains(':') {
+    let name = if domain.contains('*') {
+        if !challenge.is_dns01() {
+            return Err(Error::Config(format!(
+                "server.acme.domains {domain:?} is a wildcard; the TLS-ALPN-01 challenge proves \
+                 control of one exact name, so a wildcard cannot be validated this way — set \
+                 challenge = \"dns-01\" (with a dns_hook), or list the names individually"
+            )));
+        }
+        if !domain.starts_with("*.") || domain[2..].contains('*') {
+            return Err(Error::Config(format!(
+                "server.acme.domains {domain:?} is not a valid wildcard name; a wildcard must be \
+                 `*.` followed by one domain, such as `*.example.com`"
+            )));
+        }
+        // The apex cannot contain a wildcard; the part after `*.` follows the ordinary rules.
+        &domain[2..]
+    } else {
+        domain
+    };
+    if name.contains(':') {
         return Err(Error::Config(format!(
             "server.acme.domains {domain:?} contains a port; a certificate names a host, not an \
              address"
         )));
     }
-    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
         return Err(Error::Config(format!(
             "server.acme.domains {domain:?} has an empty label; check the name"
         )));
     }
-    if !domain.contains('.') {
+    if !name.contains('.') {
         // Not fatal for a CA — a single-label name is valid in some setups — but it is a mistake
         // in every deployment shape this server is for, and the failure it leads to (the CA cannot
         // resolve it) arrives after a round trip.

@@ -996,15 +996,22 @@ differs from the TCP path.
 | `enabled` | bool | `true` | Issue certificates. |
 | `authority` | string | `"staging"` | `"staging"` or `"production"`. Mutually exclusive with `directory`. |
 | `directory` | string | absent | A custom ACME directory URL instead of a Let's Encrypt endpoint. Absolute `https://`, or `http://` only for a loopback host. Mutually exclusive with `authority`; inherited by site tables. See [TLS and ACME](05-TLS-AND-ACME.md#acme-provider). |
-| `domains` | array of strings | derived from the site's hosts | The names to issue for. |
+| `challenge` | string | `"tls-alpn-01"` | `"tls-alpn-01"` or `"dns-01"`. DNS-01 is required for wildcards and needs `dns_hook`; inherited by site tables. |
+| `dns_hook` | table | absent | DNS-01 hook: `command` (required, split without a shell) and `timeout` (default `"60s"`; `0` refused). Required with `challenge = "dns-01"`, refused with `tls-alpn-01`; inherited by site tables. The hook receives `VOLUCER_ACME_ACTION`, `VOLUCER_ACME_DOMAIN`, `VOLUCER_ACME_TXT_NAME` and `VOLUCER_ACME_TXT_VALUE`, as described in [DNS-01 and the hook command](05-TLS-AND-ACME.md#dns-01-and-the-hook-command). |
+| `eab` | table | absent | External account binding, supported with `challenge = "dns-01"` in this release: `kid`, plus exactly one of `hmac_key` (inline base64url) or `hmac_key_file` (base64url key file relative to the configuration file). The key is never printed. Inherited by site tables. See [External account binding](05-TLS-AND-ACME.md#external-account-binding). |
+| `domains` | array of strings | derived from the site's hosts | The names to issue for. A wildcard `*.example.com` is allowed only with `challenge = "dns-01"` and does not cover the apex. |
 | `contact` | array of strings | absent | Addresses the CA warns about failing renewals. |
-| `cache` | path | `"acme-cache"` | Where issued certificates are kept, relative to the configuration file. |
+| `cache` | path | `"acme-cache"` | Where issued certificates are kept, relative to the configuration file. TLS-ALPN-01 and DNS-01 each use their own file names inside it. |
 
 The default authority is `staging`. Production certificate authorities enforce rate
 limits, so validate the configuration with staging before switching to `production`.
 
 Setting `enabled = false` retains the ACME settings but disables certificate issuance.
 Use this to prepare contact details or pause an order without removing the configuration.
+
+A site's `[sites.<name>.acme]` table accepts the same keys (except `enabled` defaults and
+`domains` may be derived from the site's `hosts`); omitted `authority`/`directory`, `contact`,
+`cache`, `challenge`, `dns_hook` and `eab` inherit from `[server.acme]`.
 
 ## `[server.access_log]`
 

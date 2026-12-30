@@ -38,8 +38,9 @@ use volucer_http::{HttpLimits, HttpListener, ListenerSettings, ReloadHandles};
 use volucer_server::Dispatcher;
 
 use crate::resolution::{
-    acme_authority, acme_issues, acme_scopes, resolve_document_root, resolve_error_pages,
-    resolve_reloads, resolve_sendfile, split_pem_pair, AcmeScope,
+    acme_authority, acme_issues, acme_scopes, acme_uses_tls_alpn, build_acme_engine,
+    resolve_document_root, resolve_error_pages, resolve_reloads, resolve_sendfile, split_pem_pair,
+    AcmeEngine, AcmeScope,
 };
 use crate::runtime::build_observability_with_exporter;
 use crate::*;
@@ -1143,7 +1144,9 @@ fn prefork_rpc_secret(config: &Config) -> Option<String> {
 /// can traverse, so no other local user can connect to or replace the relay. `None` when this
 /// configuration issues no certificate, which is the ordinary case and forks nothing extra for it.
 fn acme_relay_path(config: &Config, existing: Option<&Path>) -> Result<Option<PathBuf>> {
-    if !acme_issues(config) {
+    // A DNS-01-only deployment is validated through its hook, so no CA opens an `acme-tls/1`
+    // handshake and there is nothing to relay.
+    if !acme_uses_tls_alpn(config) {
         return Ok(None);
     }
     if let Some(path) = existing {
@@ -1209,49 +1212,52 @@ fn start_sidecar_acme(
     if !acme_issues(config) {
         return Ok(None);
     }
-    let Some(relay_path) = relay_path else {
-        return Err(ServerError::Listener {
-            reason: "ACME is configured but the prefork sidecar was given no relay socket path"
-                .to_string(),
-        });
-    };
     // The challenge-only listener signs with rustls' process provider, the same one the certificate
     // loader uses; install it before any engine or certificate is touched.
     volucer_http::tls::install_crypto_provider();
     let scopes = acme_scopes(config, config_dir);
-    let mut engines = Vec::with_capacity(scopes.len());
+    let mut engines: Vec<AcmeEngine> = Vec::with_capacity(scopes.len());
     let mut composite = volucer_acme::CompositeChallengeSource::new();
+    let mut needs_relay = false;
     for scope in &scopes {
-        let engine = volucer_acme::Engine::new(
-            scope.domains.clone(),
-            acme_authority(&scope.authority),
-            scope.cache.clone(),
-            scope.contact.clone(),
-            Arc::new(CacheOnlySink),
-        )
-        .map_err(|err| ServerError::Listener {
-            reason: err.to_string(),
-        })?;
-        composite = match &scope.site {
-            None => composite.with_unscoped(Arc::new(engine.challenge_source())),
-            Some(site) => {
-                composite.with_site(site.clone(), Arc::new(engine.site_challenge_source(site)))
-            }
-        };
+        let engine = build_acme_engine(scope, config_dir, Arc::new(CacheOnlySink))
+            .map_err(|reason| ServerError::Listener { reason })?;
+        if let AcmeEngine::Tls(engine) = &engine {
+            needs_relay = true;
+            composite = match &scope.site {
+                None => composite.with_unscoped(Arc::new(engine.challenge_source())),
+                Some(site) => {
+                    composite.with_site(site.clone(), Arc::new(engine.site_challenge_source(site)))
+                }
+            };
+        }
         println!(
             "  acme:             ({}) {}",
             scope.label,
             scope.domains.join(", ")
         );
         println!("    authority:      {}", scope.authority.as_str());
+        println!("    challenge:      {}", scope.challenge.as_str());
         engines.push(engine);
     }
 
-    let relay = volucer_acme::ChallengeRelay::start(relay_path.to_path_buf(), composite).map_err(
-        |err| ServerError::Listener {
-            reason: format!("the ACME challenge relay could not bind: {err}"),
-        },
-    )?;
+    let relay = if needs_relay {
+        let Some(relay_path) = relay_path else {
+            return Err(ServerError::Listener {
+                reason: "ACME is configured but the prefork sidecar was given no relay socket path"
+                    .to_string(),
+            });
+        };
+        Some(
+            volucer_acme::ChallengeRelay::start(relay_path.to_path_buf(), composite).map_err(
+                |err| ServerError::Listener {
+                    reason: format!("the ACME challenge relay could not bind: {err}"),
+                },
+            )?,
+        )
+    } else {
+        None
+    };
 
     for engine in engines {
         std::thread::Builder::new()
@@ -1271,7 +1277,7 @@ fn start_sidecar_acme(
                 reason: format!("the ACME task could not be started: {err}"),
             })?;
     }
-    Ok(Some(relay))
+    Ok(relay)
 }
 
 /// Fork the sidecar — the one process of a prefork deployment that owns the process-wide services.
@@ -2279,7 +2285,9 @@ fn worker_main(
     // the sidecar that does — on every TLS listener here, including the one `http` doubles as.
     #[cfg(unix)]
     let base_handles = match acme_relay {
-        Some(path) if acme_issues(config) => base_handles.with_acme_relay(path.to_path_buf()),
+        Some(path) if acme_uses_tls_alpn(config) => {
+            base_handles.with_acme_relay(path.to_path_buf())
+        }
         _ => base_handles,
     };
 
@@ -2498,11 +2506,22 @@ fn install_cached_certificate(
     last_seen: &mut Option<Vec<u8>>,
 ) -> bool {
     let authority = acme_authority(&scope.authority);
-    let pem = match futures::executor::block_on(volucer_acme::load_cached_pem(
-        &scope.cache,
-        &scope.domains,
-        &authority,
-    )) {
+    // Each driver stores under its own file name in the shared cache; reading with the wrong
+    // one's name would quietly find nothing and serve the placeholder for ever.
+    let cached = if scope.challenge.is_dns01() {
+        futures::executor::block_on(volucer_acme::load_cached_dns01_pem(
+            &scope.cache,
+            &scope.domains,
+            &authority,
+        ))
+    } else {
+        futures::executor::block_on(volucer_acme::load_cached_pem(
+            &scope.cache,
+            &scope.domains,
+            &authority,
+        ))
+    };
+    let pem = match cached {
         Ok(Some(pem)) => pem,
         Ok(None) => return false,
         Err(err) => {

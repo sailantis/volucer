@@ -115,7 +115,8 @@ domains = ["example.com"]
 /// The answer to "one is writing host and the other domain": they are not the same thing, so
 /// rather than renaming either, the site's table *derives* from the one an operator has already
 /// written. The wildcard is the whole reason this is a rule rather than a default — `*.x` is a
-/// host pattern, and a CA has no `dns-01` here, so it must be dropped **and** reported.
+/// host pattern, and with the default TLS-ALPN-01 challenge it cannot go on a certificate, so it
+/// must be dropped **and** reported.
 #[test]
 fn a_site_domain_list_is_derived_from_its_hosts_without_the_wildcard() {
     let text = r#"
@@ -137,7 +138,7 @@ document_root = "/srv/corp"
         .expect("a derivation that leaves a real name is valid");
     let site = config.sites.get("corp").expect("site present");
     let acme = site.acme.as_ref().expect("the site has its own table");
-    let (names, dropped) = acme.resolve_domains(&site.hosts);
+    let (names, dropped) = acme.resolve_domains(&site.hosts, AcmeChallenge::TlsAlpn01);
     assert_eq!(
         names,
         vec!["corp.internal".to_string()],
@@ -295,7 +296,7 @@ domains = ["corp.internal"]
 
     let site = config.sites.get("corp").expect("site present");
     let acme = site.acme.as_ref().expect("site table");
-    let (names, dropped) = acme.resolve_domains(&site.hosts);
+    let (names, dropped) = acme.resolve_domains(&site.hosts, AcmeChallenge::TlsAlpn01);
     assert_eq!(names, vec!["corp.internal".to_string()]);
     assert!(
         dropped.is_empty(),
@@ -646,4 +647,416 @@ domains = ["corp.internal"]
     let message = err.to_string();
     assert!(message.contains("sites.corp.acme"), "{message}");
     assert!(message.contains("`authority` and `directory`"), "{message}");
+}
+
+// ---- DNS-01 hook, wildcards and EAB ------------------------------------------------
+
+/// A `dns-01` table requires a hook, and the default `tls-alpn-01` refuses one: either way a hook
+/// that never runs (or a challenge with no way to answer it) would be a silent no-op.
+#[test]
+fn dns01_requires_a_hook_and_tls_alpn_refuses_one() {
+    let missing = acme_config(
+        r#"
+challenge = "dns-01"
+domains = ["example.com"]
+"#,
+    );
+    let err = missing.validate().expect_err("dns-01 has no way to answer");
+    assert!(err.to_string().contains("dns_hook"), "{err}");
+
+    let text = r#"
+[server]
+http = "0.0.0.0:443"
+document_root = "/srv/app"
+
+[server.tls]
+certificate = "fallback.crt"
+key = "fallback.key"
+
+[server.acme]
+challenge = "tls-alpn-01"
+domains = ["example.com"]
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook"
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("a hook beside tls-alpn-01 never runs");
+    assert!(err.to_string().contains("never run"), "{err}");
+
+    // A well-formed dns-01 table validates, for the apex and a bare wildcard alike.
+    let valid = acme_config(
+        r#"
+challenge = "dns-01"
+domains = ["example.com", "*.example.com"]
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook --zone example.com"
+timeout = "30s"
+"#,
+    );
+    valid
+        .validate()
+        .expect("a dns-01 table with a hook is valid");
+
+    // An empty command, an unclosed quote and a zero timeout are each refused before an order.
+    for (body, needle) in [
+        ("command = \"  \"\n", "dns_hook.command is empty"),
+        ("command = \"hook \\\"unclosed\"\n", "dns_hook.command"),
+        ("command = \"hook\"\ntimeout = \"0s\"\n", "timeout is 0"),
+    ] {
+        let text = format!(
+            r#"
+[server]
+http = "0.0.0.0:443"
+document_root = "/srv/app"
+
+[server.tls]
+certificate = "fallback.crt"
+key = "fallback.key"
+
+[server.acme]
+challenge = "dns-01"
+domains = ["example.com"]
+
+[server.acme.dns_hook]
+{body}"#
+        );
+        let config = Config::from_toml(&text).expect("parses");
+        let err = config.validate().expect_err("must be refused");
+        assert!(err.to_string().contains(needle), "{body}: {err}");
+    }
+}
+
+/// A wildcard name is accepted only with `dns-01`, and the part after `*.` follows the ordinary
+/// rules (dot, labels, no port).
+#[test]
+fn wildcards_are_allowed_only_with_dns01_and_follow_the_name_rules() {
+    let text = r#"
+[server]
+http = "0.0.0.0:443"
+document_root = "/srv/app"
+
+[server.tls]
+certificate = "fallback.crt"
+key = "fallback.key"
+
+[server.acme]
+challenge = "dns-01"
+domains = ["*.example.com"]
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook"
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config
+        .validate()
+        .expect("a bare wildcard under dns-01 is valid");
+
+    for (domain, needle) in [
+        ("*example.com", "not a valid wildcard"),
+        ("a.*.example.com", "not a valid wildcard"),
+        ("*.example.*", "not a valid wildcard"),
+        ("*.", "empty label"),
+        ("*.localhost", "no dot"),
+        ("*.example.com:443", "port"),
+    ] {
+        let config = acme_config(&format!(
+            r#"
+challenge = "dns-01"
+domains = [{domain:?}]
+
+[server.acme.dns_hook]
+command = "hook"
+"#
+        ));
+        let err = config.validate().expect_err("must be refused");
+        assert!(
+            err.to_string().contains(needle),
+            "{domain}: expected {needle:?}, got: {err}"
+        );
+    }
+}
+
+/// With `dns-01`, a site's wildcard host is kept when deriving its domains instead of dropped.
+#[test]
+fn a_dns01_site_derives_wildcard_hosts_into_its_domains() {
+    let text = r#"
+[server]
+http = "127.0.0.1:443"
+document_root = "/srv/app"
+
+[server.tls]
+
+[server.acme]
+challenge = "dns-01"
+domains = ["example.com"]
+contact = ["mailto:ops@example.com"]
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook"
+
+[sites.corp]
+hosts = ["corp.internal", "*.corp.internal"]
+document_root = "/srv/corp"
+
+[sites.corp.acme]
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config
+        .validate()
+        .expect("wildcard hosts validate under dns-01");
+    let site = config.sites["corp"].acme.as_ref().expect("site table");
+    let challenge = site.resolved_challenge(&config.server.acme);
+    assert_eq!(challenge, AcmeChallenge::Dns01);
+    let (names, dropped) = site.resolve_domains(&config.sites["corp"].hosts, challenge);
+    assert_eq!(
+        names,
+        vec!["corp.internal".to_string(), "*.corp.internal".to_string()]
+    );
+    assert!(dropped.is_empty(), "nothing was dropped");
+}
+
+/// A site inherits the hook and EAB like the authority; a site that overrides the challenge to
+/// TLS-ALPN-01 while still inheriting a hook is refused, because the hook would never run.
+#[test]
+fn a_site_inherits_dns01_settings_and_still_refuses_an_unused_hook() {
+    let base = r#"
+[server]
+http = "127.0.0.1:443"
+document_root = "/srv/app"
+
+[server.tls]
+
+[server.acme]
+challenge = "dns-01"
+domains = ["example.com"]
+contact = ["mailto:ops@example.com"]
+eab = { kid = "kid-1", hmac_key = "AQIDBA" }
+
+[server.acme.dns_hook]
+command = "/usr/local/bin/acme-dns-hook"
+
+[sites.corp]
+hosts = ["corp.internal"]
+document_root = "/srv/corp"
+
+[sites.corp.acme]
+"#
+    .to_string();
+    let config = Config::from_toml(&base).expect("parses");
+    config
+        .validate()
+        .expect("a site inherits dns-01, hook and EAB");
+    let site = config.sites["corp"].acme.as_ref().expect("site table");
+    assert_eq!(
+        site.resolved_dns_hook(&config.server.acme)
+            .map(|hook| hook.command.as_str()),
+        Some("/usr/local/bin/acme-dns-hook")
+    );
+    assert_eq!(
+        site.resolved_eab(&config.server.acme)
+            .map(|eab| eab.kid.as_str()),
+        Some("kid-1")
+    );
+
+    let override_hook = base.replace(
+        "[sites.corp.acme]",
+        "[sites.corp.acme]\ndns_hook = { command = \"/usr/local/bin/other-hook\", timeout = \"5s\" }",
+    );
+    let config = Config::from_toml(&override_hook).expect("parses");
+    config.validate().expect("a site may replace the hook");
+    let site = config.sites["corp"].acme.as_ref().expect("site table");
+    assert_eq!(
+        site.resolved_dns_hook(&config.server.acme)
+            .map(|hook| hook.command.as_str()),
+        Some("/usr/local/bin/other-hook")
+    );
+
+    // A site may override the challenge to TLS-ALPN-01: the inherited hook stays in force for the
+    // deployment table that supplied it, and this site simply does not use it.
+    let override_challenge = base.replace(
+        "[sites.corp.acme]",
+        "[sites.corp.acme]\nchallenge = \"tls-alpn-01\"",
+    );
+    let config = Config::from_toml(&override_challenge).expect("parses");
+    config
+        .validate()
+        .expect("a site can override the inherited challenge to tls-alpn-01");
+
+    // But a hook written on the site's own TLS-ALPN-01 table would never run; refused.
+    let own_hook_on_tls = base.replace(
+        "[sites.corp.acme]",
+        "[sites.corp.acme]\nchallenge = \"tls-alpn-01\"\ndns_hook = { command = \"hook\" }",
+    );
+    let config = Config::from_toml(&own_hook_on_tls).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("a site's own hook beside tls-alpn-01 never runs");
+    assert!(err.to_string().contains("never run"), "{err}");
+
+    // And a site's own EAB beside TLS-ALPN-01 is refused too.
+    let own_eab_on_tls = base.replace(
+        "[sites.corp.acme]",
+        "[sites.corp.acme]\nchallenge = \"tls-alpn-01\"\neab = { kid = \"kid-2\", hmac_key = \"AQIDBA\" }",
+    );
+    let config = Config::from_toml(&own_eab_on_tls).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("EAB is only supported with dns-01");
+    assert!(
+        err.to_string().contains("only with challenge = \"dns-01\""),
+        "{err}"
+    );
+}
+
+/// EAB needs exactly one key spelling, a valid base64url key, and a `dns-01` challenge; the key is
+/// never shown by `Debug`.
+#[test]
+fn eab_requires_one_valid_key_with_dns01_and_redacts_the_secret() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"eab = { kid = "kid-1" }"#,
+            "neither `hmac_key` nor `hmac_key_file`",
+        ),
+        (
+            r#"eab = { kid = "kid-1", hmac_key = "AQIDBA", hmac_key_file = "key.txt" }"#,
+            "both `hmac_key` and `hmac_key_file`",
+        ),
+        (
+            r#"eab = { kid = "kid-1", hmac_key = "not base64!" }"#,
+            "base64url",
+        ),
+        (
+            r#"eab = { kid = "  ", hmac_key = "AQIDBA" }"#,
+            "kid is empty",
+        ),
+        (r#"eab = { kid = "kid-1", hmac_key = "" }"#, "is empty"),
+    ];
+    for (eab, needle) in cases {
+        let config = acme_config(&format!(
+            r#"
+challenge = "dns-01"
+domains = ["example.com"]
+{eab}
+
+[server.acme.dns_hook]
+command = "hook"
+"#
+        ));
+        let err = config.validate().expect_err("must be refused");
+        assert!(err.to_string().contains(needle), "{eab}: {err}");
+    }
+
+    // EAB is supported only with DNS-01 in this release.
+    let tls_eab = acme_config(
+        r#"
+domains = ["example.com"]
+eab = { kid = "kid-1", hmac_key = "AQIDBA" }
+"#,
+    );
+    let err = tls_eab.validate().expect_err("EAB needs dns-01");
+    assert!(
+        err.to_string().contains("only with challenge = \"dns-01\""),
+        "{err}"
+    );
+
+    let valid = acme_config(
+        r#"
+challenge = "dns-01"
+domains = ["example.com"]
+eab = { kid = "kid-1", hmac_key = "AQIDBA" }
+
+[server.acme.dns_hook]
+command = "hook"
+"#,
+    );
+    valid.validate().expect("valid EAB and dns-01");
+    let acme = valid.server.acme.as_ref().expect("present");
+    let eab = acme.eab.as_ref().expect("eab");
+    assert_eq!(
+        eab.key_bytes(Path::new(".")).expect("inline key decodes"),
+        vec![1, 2, 3, 4]
+    );
+    let debug = format!("{acme:?}");
+    assert!(
+        !debug.contains("AQIDBA"),
+        "the inline key must not appear in Debug: {debug}"
+    );
+    assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+/// A file-backed EAB key is read by `expand_acme` relative to the configuration directory, and a
+/// missing or malformed file fails the load with the table that named it.
+#[test]
+fn an_eab_key_file_is_read_relative_to_the_config_directory() {
+    let dir = std::env::temp_dir().join(format!("volucer-eab-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("eab.key"), "AQIDBA\n").expect("write key");
+
+    let text = r#"
+[server]
+http = "0.0.0.0:443"
+document_root = "/srv/app"
+
+[server.tls]
+certificate = "fallback.crt"
+key = "fallback.key"
+
+[server.acme]
+challenge = "dns-01"
+domains = ["example.com"]
+eab = { kid = "kid-file", hmac_key_file = "eab.key" }
+
+[server.acme.dns_hook]
+command = "hook"
+"#;
+    let mut config = Config::from_toml(text).expect("parses");
+    config.validate().expect("valid");
+    let before = config
+        .server
+        .acme
+        .as_ref()
+        .expect("acme")
+        .eab
+        .as_ref()
+        .expect("eab")
+        .key_bytes(&dir)
+        .expect("key_bytes reads the file itself");
+    assert_eq!(before, vec![1, 2, 3, 4]);
+
+    config.expand_acme(&dir).expect("expand reads the key file");
+    let after = config
+        .server
+        .acme
+        .as_ref()
+        .expect("acme")
+        .eab
+        .as_ref()
+        .expect("eab")
+        .key_bytes(Path::new("a-directory-that-is-not-used"))
+        .expect("expanded bytes are used");
+    assert_eq!(after, vec![1, 2, 3, 4]);
+
+    std::fs::remove_file(dir.join("eab.key")).expect("remove");
+    let mut missing = Config::from_toml(text).expect("parses");
+    let err = missing
+        .expand_acme(&dir)
+        .expect_err("a missing key file fails the load");
+    assert!(
+        err.to_string().contains("server.acme.eab.hmac_key_file"),
+        "{err}"
+    );
+
+    std::fs::write(dir.join("eab.key"), "not base64!").expect("write bad key");
+    let mut bad = Config::from_toml(text).expect("parses");
+    let err = bad
+        .expand_acme(&dir)
+        .expect_err("a malformed key file fails the load");
+    assert!(err.to_string().contains("base64url"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

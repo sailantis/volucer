@@ -29,6 +29,10 @@ use std::sync::Arc;
 
 use rustls::server::ClientHello;
 
+mod dns01;
+
+pub use dns01::{load_cached_dns01_pem, Dns01Engine, DnsHook, ExternalAccount};
+
 /// The certificate a validation handshake is answered with, or nothing.
 ///
 /// A type alias rather than a newtype so that a caller passes it straight to
@@ -461,6 +465,12 @@ pub enum AcmeError {
 
     #[error("the ACME state could not be started")]
     State,
+
+    #[error("the ACME DNS-01 configuration is unusable: {0}")]
+    Config(String),
+
+    #[error("the ACME DNS-01 order failed: {0}")]
+    Order(String),
 }
 
 /// Which certificate authority to talk to.

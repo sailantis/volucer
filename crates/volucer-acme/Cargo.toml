@@ -11,10 +11,25 @@ repository.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-acme.workspace = true
+# The DNS-01 order driver and EAB: a second ACME client beside rustls-acme, which speaks only
+# TLS-ALPN-01/HTTP-01. Configured on the same rustls 0.23 / hyper 1.x stack the workspace already
+# builds (no second TLS stack — `tests/one_rustls.rs` pins that).
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs"] }
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "native-tokio", "tls12", "rustls-platform-verifier"] }
+bytes.workspace = true
+rcgen = "0.14"
+sha2.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+x509-parser.workspace = true
+volucer-core.workspace = true
 futures.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+http-body-util.workspace = true

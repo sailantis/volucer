@@ -9,6 +9,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **ACME DNS-01, wildcard certificates and external account binding.** `[server.acme]` and
+  `[sites.<name>.acme]` gain `challenge = "tls-alpn-01" | "dns-01"` (default `tls-alpn-01`).
+  `dns-01` requires `dns_hook = { command, timeout = "60s" }` (refused beside `tls-alpn-01`),
+  which is run once for `create` and once for `delete` per authorization — always including after
+  a failed validation — with `VOLUCER_ACME_ACTION`, `VOLUCER_ACME_DOMAIN` (without `*.`),
+  `VOLUCER_ACME_TXT_NAME` (`_acme-challenge.<domain>`) and
+  `VOLUCER_ACME_TXT_VALUE` (`base64url(SHA-256(key authorization))`); a non-zero exit or timeout
+  fails the order with its output logged. Wildcard `domains` (`*.example.com`, not covering the
+  apex) are accepted only with `dns-01`, and a site deriving domains from `hosts` keeps wildcard
+  hosts under `dns-01`. `eab = { kid, hmac_key | hmac_key_file }` adds external account binding
+  (base64url key decoded at load; redacted from `Debug` and `check`; supported with `dns-01` in
+  this release). A new `volucer_acme::Dns01Engine` drives these orders through `instant-acme` on
+  the workspace's rustls 0.23 / hyper 1.x stack, sharing the configured cache directory under its
+  own `dns01-account-*` / `dns01-cert-*` names and renewing two-thirds through the certificate's
+  lifetime; `embedded_prefork` runs it in the sidecar without a challenge relay, and workers read
+  its cache. `volucer check` reports the challenge, hook command and timeout, EAB `kid` (never the
+  key) and DNS-01 cached certificates. See [TLS and ACME](docs/05-TLS-AND-ACME.md#dns-01-and-the-hook-command).
 - **Mutual TLS, inbound and to upstreams.** `[server.tls].client_ca` (a PEM of trusted client
   CAs) and `require_client_cert` make the TLS listener verify — or require — a client
   certificate, on TCP and HTTP/3; a verified certificate reaches CGI as `SSL_CLIENT_VERIFY`,

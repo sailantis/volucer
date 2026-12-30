@@ -109,6 +109,24 @@ pub(crate) fn acme_issues(config: &Config) -> bool {
             .any(|site| site.acme.as_ref().is_some_and(|acme| acme.issues()))
 }
 
+/// Whether any issuing ACME table uses TLS-ALPN-01, and so needs the validation-handshake resolver
+/// (and, in prefork, the sidecar challenge relay). A DNS-01-only deployment needs neither: no CA
+/// connects to the TLS port to validate it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn acme_uses_tls_alpn(config: &Config) -> bool {
+    let server = config.server.acme.as_ref();
+    if let Some(acme) = server {
+        if acme.enabled && !acme.challenge.is_dns01() {
+            return true;
+        }
+    }
+    config.sites.values().any(|site| {
+        site.acme.as_ref().is_some_and(|acme| {
+            acme.issues() && !acme.resolved_challenge(&config.server.acme).is_dns01()
+        })
+    })
+}
+
 /// One ACME table: the deployment's, or a site's.
 ///
 /// Collected before any engine is built, because the engines and the resolver that carries their
@@ -141,6 +159,104 @@ pub(crate) struct AcmeScope {
     pub(crate) contact: Vec<String>,
     /// Whether the deployment's contact list is empty, for the one warning worth emitting.
     pub(crate) contact_missing: bool,
+    /// Which challenge this table uses, resolved from `challenge` and inheritance.
+    pub(crate) challenge: volucer_core::config::AcmeChallenge,
+    /// The DNS-01 hook, resolved from `dns_hook` and inheritance; `None` for TLS-ALPN-01.
+    pub(crate) dns_hook: Option<volucer_core::config::DnsHookConfig>,
+    /// External account binding credentials, resolved from `eab` and inheritance.
+    pub(crate) eab: Option<volucer_core::config::EabConfig>,
+}
+
+/// One ACME table's driver: the TLS-ALPN-01 engine, or the DNS-01 engine.
+///
+/// The two share a cache directory but nothing else: TLS-ALPN-01 is answered on the TLS port and
+/// needs a challenge source composed into the resolver; DNS-01 is answered by the operator's hook
+/// and installs through the same [`CertificateSink`](volucer_acme::CertificateSink). An enum rather
+/// than a trait object because each engine's `run` owns its state and the caller has no reason to
+/// reach past what the loops call.
+pub(crate) enum AcmeEngine {
+    Tls(volucer_acme::Engine),
+    Dns(volucer_acme::Dns01Engine),
+}
+
+impl AcmeEngine {
+    pub(crate) fn domains(&self) -> &[String] {
+        match self {
+            AcmeEngine::Tls(engine) => engine.domains(),
+            AcmeEngine::Dns(engine) => engine.domains(),
+        }
+    }
+
+    pub(crate) async fn install_cached(&self) -> bool {
+        match self {
+            AcmeEngine::Tls(engine) => engine.install_cached().await,
+            AcmeEngine::Dns(engine) => engine.install_cached(),
+        }
+    }
+
+    pub(crate) async fn run(self) {
+        match self {
+            AcmeEngine::Tls(engine) => engine.run().await,
+            AcmeEngine::Dns(engine) => engine.run().await,
+        }
+    }
+}
+
+/// Build the engine for one scope, choosing the driver from its resolved challenge.
+pub(crate) fn build_acme_engine(
+    scope: &AcmeScope,
+    config_dir: &Path,
+    sink: std::sync::Arc<dyn volucer_acme::CertificateSink>,
+) -> std::result::Result<AcmeEngine, String> {
+    if scope.challenge.is_dns01() {
+        build_dns01_engine(scope, config_dir, sink).map(AcmeEngine::Dns)
+    } else {
+        volucer_acme::Engine::new(
+            scope.domains.clone(),
+            acme_authority(&scope.authority),
+            scope.cache.clone(),
+            scope.contact.clone(),
+            sink,
+        )
+        .map(AcmeEngine::Tls)
+        .map_err(|err| format!("{}: {err}", scope.label))
+    }
+}
+
+/// Build a DNS-01 engine from a resolved scope: parse the hook, decode the EAB key and hand both to
+/// the engine. Errors are plain sentences naming the scope, for a startup failure.
+pub(crate) fn build_dns01_engine(
+    scope: &AcmeScope,
+    config_dir: &Path,
+    sink: std::sync::Arc<dyn volucer_acme::CertificateSink>,
+) -> std::result::Result<volucer_acme::Dns01Engine, String> {
+    let hook = scope.dns_hook.as_ref().ok_or_else(|| {
+        format!(
+            "{} uses challenge = \"dns-01\" but has no dns_hook command",
+            scope.label
+        )
+    })?;
+    let hook = volucer_acme::DnsHook::parse(&hook.command, hook.timeout.as_duration())
+        .map_err(|err| format!("{}: {err}", scope.label))?;
+    let eab = match &scope.eab {
+        Some(eab) => {
+            let key = eab
+                .key_bytes(config_dir)
+                .map_err(|reason| format!("{}: {reason}", scope.label))?;
+            Some(volucer_acme::ExternalAccount::new(eab.kid.clone(), key))
+        }
+        None => None,
+    };
+    volucer_acme::Dns01Engine::new(
+        scope.domains.clone(),
+        acme_authority(&scope.authority),
+        scope.cache.clone(),
+        scope.contact.clone(),
+        hook,
+        eab,
+        sink,
+    )
+    .map_err(|err| format!("{}: {err}", scope.label))
 }
 
 /// Every ACME table that issues certificates, in the order engines are built.
@@ -164,6 +280,9 @@ pub(crate) fn acme_scopes(config: &Config, config_dir: &Path) -> Vec<AcmeScope> 
                 site: None,
                 contact: acme.contact.clone(),
                 contact_missing,
+                challenge: acme.challenge,
+                dns_hook: acme.dns_hook.clone(),
+                eab: acme.eab.clone(),
             });
         }
     }
@@ -174,7 +293,8 @@ pub(crate) fn acme_scopes(config: &Config, config_dir: &Path) -> Vec<AcmeScope> 
         if !site_acme.issues() {
             continue;
         }
-        let (names, _dropped) = site_acme.resolve_domains(&site.hosts);
+        let challenge = site_acme.resolved_challenge(&config.server.acme);
+        let (names, _dropped) = site_acme.resolve_domains(&site.hosts, challenge);
         let contact = site_acme.resolved_contact(&config.server.acme).to_vec();
         scopes.push(AcmeScope {
             label: name.clone(),
@@ -184,6 +304,9 @@ pub(crate) fn acme_scopes(config: &Config, config_dir: &Path) -> Vec<AcmeScope> 
             site: Some(name.clone()),
             contact_missing: contact.is_empty(),
             contact,
+            challenge,
+            dns_hook: site_acme.resolved_dns_hook(&config.server.acme).cloned(),
+            eab: site_acme.resolved_eab(&config.server.acme).cloned(),
         });
     }
     scopes
