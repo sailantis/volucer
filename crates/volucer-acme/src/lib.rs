@@ -469,7 +469,7 @@ pub enum AcmeError {
 /// a reader skims: `directory(true)` says nothing about what `true` means, and getting it wrong
 /// means a *real* certificate for a test. Every example of this crate defaults to staging, and this
 /// type is what carries that decision so it cannot be made by omission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Authority {
     /// Let's Encrypt's staging endpoint: real protocol, certificates no browser trusts, and
     /// generous rate limits. The default.
@@ -477,22 +477,33 @@ pub enum Authority {
     Staging,
     /// Let's Encrypt production. Only ever reached by naming it.
     Production,
+    /// A custom ACME directory URL — another CA, an internal CA, or a local test CA such as
+    /// Pebble.
+    ///
+    /// The URL is passed to `rustls-acme` unchanged and is part of both cache keys (the account
+    /// file is hashed from the contact list and the directory URL, the certificate file from the
+    /// domains and the directory URL), so a custom authority never shares an account or a cached
+    /// certificate with Let's Encrypt or with another directory.
+    Directory(String),
 }
 
 impl Authority {
     /// The directory URL, which is what `rustls-acme` takes.
-    pub fn directory(self) -> &'static str {
+    pub fn directory(&self) -> &str {
         match self {
             Authority::Staging => "https://acme-staging-v02.api.letsencrypt.org/directory",
             Authority::Production => "https://acme-v02.api.letsencrypt.org/directory",
+            Authority::Directory(directory) => directory,
         }
     }
 
-    /// The name as it is written in configuration, for logs.
-    pub fn as_str(self) -> &'static str {
+    /// The name as it is written in configuration, for logs — or the directory URL for a custom
+    /// authority.
+    pub fn as_str(&self) -> &str {
         match self {
             Authority::Staging => "staging",
             Authority::Production => "production",
+            Authority::Directory(directory) => directory,
         }
     }
 }
@@ -608,8 +619,8 @@ impl Engine {
     }
 
     /// The authority being used.
-    pub fn authority(&self) -> Authority {
-        self.authority
+    pub fn authority(&self) -> &Authority {
+        &self.authority
     }
 
     /// The challenge source to compose into the deployment's resolver.
@@ -657,7 +668,7 @@ impl Engine {
     /// A cache read that fails is reported and treated as "no cache": the alternative is refusing
     /// to start a server that has a perfectly good certificate on disk, which is the worse failure.
     pub async fn install_cached(&self) -> bool {
-        match load_cached_pem(&self.cache_dir, &self.domains, self.authority).await {
+        match load_cached_pem(&self.cache_dir, &self.domains, &self.authority).await {
             Ok(Some(pem)) => match self.sink.install(&pem, &self.domains) {
                 Ok(()) => {
                     tracing::info!(
@@ -778,7 +789,7 @@ impl Engine {
 pub async fn load_cached_pem(
     cache_dir: &Path,
     domains: &[String],
-    authority: Authority,
+    authority: &Authority,
 ) -> Result<Option<Vec<u8>>, std::io::Error> {
     use rustls_acme::CertCache;
 
@@ -940,6 +951,99 @@ mod tests {
             Authority::Production.directory()
         );
         assert_eq!(Authority::default().as_str(), "staging");
+    }
+
+    /// A custom directory flows to the engine and is part of both cache keys: the certificate is
+    /// looked up under the custom URL rather than staging's, and the account file is hashed from
+    /// the contact list *and* the directory URL, so a custom CA never shares an account with
+    /// Let's Encrypt.
+    #[tokio::test]
+    async fn a_custom_directory_flows_to_the_engine_and_keys_the_cache_by_url() {
+        use rustls_acme::{AccountCache, CertCache};
+
+        let dir = std::env::temp_dir().join(format!("volucer-acme-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let custom = "https://ca.example.test/acme/directory".to_string();
+        let authority = Authority::Directory(custom.clone());
+        assert_eq!(authority.directory(), custom);
+        assert_eq!(authority.as_str(), custom);
+        assert_ne!(authority, Authority::Staging);
+
+        let sink = Arc::new(Recording::default());
+        let engine = Engine::new(
+            vec!["example.test".to_string()],
+            authority.clone(),
+            &dir,
+            Vec::new(),
+            Arc::clone(&sink) as Arc<dyn CertificateSink>,
+        )
+        .expect("an engine for a custom directory");
+        assert_eq!(engine.authority(), &authority);
+
+        let cache = rustls_acme::caches::DirCache::new(&dir);
+        let domains = vec!["example.test".to_string()];
+        cache
+            .store_cert(&domains, &custom, b"-----BEGIN CERTIFICATE-----\ncustom\n")
+            .await
+            .expect("store the custom-directory certificate");
+        cache
+            .store_cert(
+                &domains,
+                Authority::Staging.directory(),
+                b"-----BEGIN CERTIFICATE-----\nstaging\n",
+            )
+            .await
+            .expect("store a staging certificate for the same domains");
+
+        // The same domains under two directories must not collide: the engine reads the custom
+        // one, proving the directory URL is part of the certificate cache key.
+        assert!(engine.install_cached().await);
+        let installed = sink.installed.lock().expect("not poisoned").clone();
+        assert_eq!(
+            installed[0].0,
+            b"-----BEGIN CERTIFICATE-----\ncustom\n".to_vec()
+        );
+
+        let contact = vec!["mailto:ops@example.test".to_string()];
+        cache
+            .store_account(&contact, &custom, b"account-custom")
+            .await
+            .expect("store the custom-directory account");
+        cache
+            .store_account(&contact, Authority::Staging.directory(), b"account-staging")
+            .await
+            .expect("store a staging account");
+        assert_eq!(
+            cache
+                .load_account(&contact, &custom)
+                .await
+                .expect("load the custom account"),
+            Some(b"account-custom".to_vec())
+        );
+        assert_eq!(
+            cache
+                .load_account(&contact, Authority::Staging.directory())
+                .await
+                .expect("load the staging account"),
+            Some(b"account-staging".to_vec())
+        );
+        let account_files = std::fs::read_dir(&dir)
+            .expect("read the cache directory")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("cached_account_")
+            })
+            .count();
+        assert_eq!(
+            account_files, 2,
+            "the directory URL must be part of the account file key"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The cached certificate is read from the cache and installed, and a **missing** one is

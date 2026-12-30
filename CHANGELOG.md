@@ -44,6 +44,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   [Access Control](docs/16-ACCESS-CONTROL.md).
 - The worker protocol's request head has an optional `remote_user` field, present only on an
   authenticated request.
+- **Custom ACME directory.** `[server.acme]` and `[sites.<name>.acme]` accept
+  `directory = "https://..."` (mutually exclusive with `authority`; absolute `https://`, with
+  `http://` allowed only for a loopback host for local test CAs such as Pebble) and inherit it like
+  `authority`. `volucer_acme::Authority` gains a `Directory` variant carrying the URL; the account
+  and certificate cache keys include the directory URL, so a custom CA never shares an account
+  with Let's Encrypt. `volucer check` prints the directory URL and keeps the production warning
+  only for Let's Encrypt production. See [TLS and ACME](docs/05-TLS-AND-ACME.md#acme-provider).
 - **Upstream origin pools with passive health checks.** `[backends.<n>]` with `kind = "upstream"`
   accepts `origins = [...]` (two or more addresses; mutually exclusive with `origin`, a blue/green
   pair, `active`, `command` and `reload`) and balances requests across them with

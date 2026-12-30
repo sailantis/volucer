@@ -994,7 +994,8 @@ differs from the TCP path.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `enabled` | bool | `true` | Issue certificates. |
-| `authority` | string | `"staging"` | `"staging"` or `"production"`. |
+| `authority` | string | `"staging"` | `"staging"` or `"production"`. Mutually exclusive with `directory`. |
+| `directory` | string | absent | A custom ACME directory URL instead of a Let's Encrypt endpoint. Absolute `https://`, or `http://` only for a loopback host. Mutually exclusive with `authority`; inherited by site tables. See [TLS and ACME](05-TLS-AND-ACME.md#acme-provider). |
 | `domains` | array of strings | derived from the site's hosts | The names to issue for. |
 | `contact` | array of strings | absent | Addresses the CA warns about failing renewals. |
 | `cache` | path | `"acme-cache"` | Where issued certificates are kept, relative to the configuration file. |

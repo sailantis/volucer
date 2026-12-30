@@ -80,11 +80,18 @@ pub(crate) fn acme_cache(config_dir: &Path, cache: &Path) -> PathBuf {
 
 /// The ACME engine's view of which authority to talk to.
 pub(crate) fn acme_authority(
-    authority: volucer_core::config::Authority,
+    authority: &volucer_core::config::ResolvedAcmeAuthority,
 ) -> volucer_acme::Authority {
     match authority {
-        volucer_core::config::Authority::Staging => volucer_acme::Authority::Staging,
-        volucer_core::config::Authority::Production => volucer_acme::Authority::Production,
+        volucer_core::config::ResolvedAcmeAuthority::Named(
+            volucer_core::config::Authority::Staging,
+        ) => volucer_acme::Authority::Staging,
+        volucer_core::config::ResolvedAcmeAuthority::Named(
+            volucer_core::config::Authority::Production,
+        ) => volucer_acme::Authority::Production,
+        volucer_core::config::ResolvedAcmeAuthority::Directory(directory) => {
+            volucer_acme::Authority::Directory(directory.clone())
+        }
     }
 }
 
@@ -118,8 +125,8 @@ pub(crate) struct AcmeScope {
     pub(crate) label: String,
     /// The names to issue for, already resolved.
     pub(crate) domains: Vec<String>,
-    /// Which authority.
-    pub(crate) authority: volucer_core::config::Authority,
+    /// Which authority, resolved from `directory`/`authority` and inheritance.
+    pub(crate) authority: volucer_core::config::ResolvedAcmeAuthority,
     /// The cache directory, already absolute.
     pub(crate) cache: PathBuf,
     /// `Some(site)` when this is a site's own table. The site name is what scopes its challenge
@@ -152,7 +159,7 @@ pub(crate) fn acme_scopes(config: &Config, config_dir: &Path) -> Vec<AcmeScope> 
             scopes.push(AcmeScope {
                 label: "server.acme".to_string(),
                 domains: acme.domains.clone(),
-                authority: acme.authority,
+                authority: acme.resolved_authority(),
                 cache: acme_cache(config_dir, &acme.cache),
                 site: None,
                 contact: acme.contact.clone(),

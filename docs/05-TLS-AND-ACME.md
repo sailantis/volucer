@@ -383,6 +383,7 @@ contact = ["mailto:ops@example.com"]
 |---|---|---|---|
 | `enabled` | bool | `true` | Issue certificates when enabled. |
 | `authority` | string | `"staging"` | Select `"staging"` or `"production"`. |
+| `directory` | string | absent | A custom ACME directory URL, instead of `authority` (mutually exclusive). Must be `https://`; `http://` is accepted only for a loopback address such as Pebble. |
 | `domains` | array of strings | Derived from the site's hosts | Names to include in the certificate. |
 | `contact` | array of strings | absent | Contact addresses for CA notifications about renewal failures. |
 | `cache` | path | `"acme-cache"` | Directory for issued certificates and account data. |
@@ -536,5 +537,25 @@ does not match the site's order.
 
 ## ACME provider
 
-Let's Encrypt is the only supported ACME provider. `authority` is an enum rather than a
-URL, so select `"production"` explicitly when needed.
+By default Volucer talks to Let's Encrypt: `authority` selects `"staging"` (the default) or
+`"production"`, and is an enum rather than a URL so production is only reached by naming it.
+
+For any other RFC 8555 certificate authority — an internal CA, a commercial ACME provider, or a
+local test CA such as Pebble — name its directory URL instead:
+
+```toml
+[server.acme]
+directory = "https://acme.internal.example/directory"
+domains = ["example.com"]
+```
+
+`directory` is mutually exclusive with `authority` on the same table: a table naming both states
+two authorities and is refused at `check`. The URL must be an absolute `https://` URL; `http://`
+is accepted only for a loopback host (`localhost`, `127.0.0.0/8` or `[::1]`), which is what a
+local test CA uses. Site tables inherit `directory` from `[server.acme]` like `authority`, and a
+site's own `directory` or `authority` replaces the inherited one.
+
+The account and certificate cache files are keyed by the directory URL as well as the contact
+list or domains, so a custom authority has its own account in the cache directory and never
+shares one with Let's Encrypt or with another directory. `volucer check` prints the directory URL
+and does not show the Let's Encrypt production warning for a custom authority.

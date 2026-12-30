@@ -54,7 +54,7 @@ key = "fallback.key"
 fn acme_defaults_to_staging_and_production_is_named() {
     let default = acme_config(r#"domains = ["example.com"]"#);
     assert_eq!(
-        default.server.acme.as_ref().expect("present").authority,
+        default.server.acme.as_ref().expect("present").authority(),
         Authority::Staging,
         "an authority that is not named must be staging"
     );
@@ -66,7 +66,7 @@ domains = ["example.com"]
 "#,
     );
     assert_eq!(
-        named.server.acme.as_ref().expect("present").authority,
+        named.server.acme.as_ref().expect("present").authority(),
         Authority::Production
     );
     assert_eq!(Authority::Production.as_str(), "production");
@@ -225,7 +225,7 @@ domains = ["corp.internal"]
     );
     assert_eq!(
         acme.resolved_authority(&config.server.acme),
-        Authority::Staging,
+        ResolvedAcmeAuthority::Named(Authority::Staging),
         "and the authority, since a site has no reason to differ by default"
     );
 }
@@ -269,7 +269,7 @@ cache = "corp-cache"
     );
     assert_eq!(
         acme.resolved_authority(&config.server.acme),
-        Authority::Production
+        ResolvedAcmeAuthority::Named(Authority::Production)
     );
 }
 
@@ -494,4 +494,156 @@ domain = ["example.com"]
         err.to_string().contains("domain"),
         "the error must name the key it did not recognise: {err}"
     );
+}
+
+#[test]
+fn a_custom_directory_is_the_authority_and_conflicts_with_authority() {
+    let config = acme_config(
+        r#"
+directory = "https://ca.example.test/acme/directory"
+domains = ["example.com"]
+"#,
+    );
+    config
+        .validate()
+        .expect("a custom https directory is valid");
+    let acme = config.server.acme.as_ref().expect("present");
+    assert_eq!(
+        acme.resolved_authority(),
+        ResolvedAcmeAuthority::Directory("https://ca.example.test/acme/directory".to_string())
+    );
+    assert_eq!(
+        acme.resolved_authority().as_str(),
+        "https://ca.example.test/acme/directory"
+    );
+    assert!(!acme.resolved_authority().is_production());
+
+    let both = acme_config(
+        r#"
+authority = "production"
+directory = "https://ca.example.test/acme/directory"
+domains = ["example.com"]
+"#,
+    );
+    let err = both
+        .validate()
+        .expect_err("two authorities cannot both be meant");
+    let message = err.to_string();
+    assert!(message.contains("server.acme"), "{message}");
+    assert!(message.contains("`authority` and `directory`"), "{message}");
+}
+
+#[test]
+fn a_custom_directory_must_be_absolute_https_with_http_only_for_loopback() {
+    for valid in [
+        "https://ca.example.test/acme/directory",
+        "https://127.0.0.1:14000/dir",
+        "http://127.0.0.1:14000/dir",
+        "http://127.0.0.2:14000/dir",
+        "http://localhost:14000/dir",
+        "http://[::1]:14000/dir",
+    ] {
+        let config = acme_config(&format!(
+            "directory = {valid:?}\ndomains = [\"example.com\"]\n"
+        ));
+        config
+            .validate()
+            .unwrap_or_else(|err| panic!("{valid} must be accepted: {err}"));
+    }
+
+    for (invalid, needle) in [
+        ("http://ca.example.test/dir", "not a loopback address"),
+        ("https://", "has no host"),
+        ("https:///dir", "has no host"),
+        ("ftp://ca.example.test/dir", "absolute URL"),
+        ("ca.example.test/dir", "absolute URL"),
+        ("/acme/directory", "absolute URL"),
+        ("", "is empty"),
+        ("https://ca example.test/dir", "whitespace"),
+        ("https://user:pass@ca.example.test/dir", "credentials"),
+        ("https://ca.example.test:notaport/dir", "not a port"),
+        ("https://[not-ipv6]:14000/dir", "not an IPv6 address"),
+        ("https://2001:db8::1/dir", "unbracketed IPv6"),
+    ] {
+        let config = acme_config(&format!(
+            "directory = {invalid:?}\ndomains = [\"example.com\"]\n"
+        ));
+        let err = config.validate().expect_err("must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("server.acme.directory") && message.contains(needle),
+            "{invalid:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_site_inherits_replaces_and_can_override_a_custom_directory() {
+    let inherited = r#"
+[server]
+http = "127.0.0.1:443"
+document_root = "/srv/app"
+
+[server.tls]
+
+[server.acme]
+directory = "https://ca.example.test/acme/directory"
+domains = ["example.com"]
+
+[sites.corp]
+hosts = ["corp.internal"]
+document_root = "/srv/corp"
+
+[sites.corp.acme]
+domains = ["corp.internal"]
+"#
+    .to_string();
+    let config = Config::from_toml(&inherited).expect("parses");
+    config.validate().expect("valid");
+    let site = config.sites["corp"].acme.as_ref().expect("site table");
+    assert_eq!(
+        site.resolved_authority(&config.server.acme),
+        ResolvedAcmeAuthority::Directory("https://ca.example.test/acme/directory".to_string()),
+        "a site without its own authority inherits the deployment's directory"
+    );
+
+    let replaced = inherited.replace(
+        "domains = [\"corp.internal\"]",
+        "domains = [\"corp.internal\"]\ndirectory = \"http://127.0.0.1:14000/dir\"",
+    );
+    let config = Config::from_toml(&replaced).expect("parses");
+    config
+        .validate()
+        .expect("a loopback http directory on a site is valid");
+    let site = config.sites["corp"].acme.as_ref().expect("site table");
+    assert_eq!(
+        site.resolved_authority(&config.server.acme),
+        ResolvedAcmeAuthority::Directory("http://127.0.0.1:14000/dir".to_string())
+    );
+
+    // A site's own `authority` replaces the inherited directory, like every per-site key.
+    let override_authority = inherited.replace(
+        "domains = [\"corp.internal\"]",
+        "domains = [\"corp.internal\"]\nauthority = \"production\"",
+    );
+    let config = Config::from_toml(&override_authority).expect("parses");
+    config
+        .validate()
+        .expect("the site states its own authority");
+    let site = config.sites["corp"].acme.as_ref().expect("site table");
+    assert_eq!(
+        site.resolved_authority(&config.server.acme),
+        ResolvedAcmeAuthority::Named(Authority::Production)
+    );
+
+    // Both on the *same* site table is the contradiction, and it is refused by name.
+    let both = inherited.replace(
+        "domains = [\"corp.internal\"]",
+        "domains = [\"corp.internal\"]\nauthority = \"staging\"\ndirectory = \"https://other.example/dir\"",
+    );
+    let config = Config::from_toml(&both).expect("parses");
+    let err = config.validate().expect_err("must be refused");
+    let message = err.to_string();
+    assert!(message.contains("sites.corp.acme"), "{message}");
+    assert!(message.contains("`authority` and `directory`"), "{message}");
 }

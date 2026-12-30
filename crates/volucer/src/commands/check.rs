@@ -479,10 +479,7 @@ pub(crate) fn check(
                      inherits them still issues."
                 );
             }
-            println!("    authority:        {}", acme.authority.as_str());
-            if acme.authority == volucer_core::config::Authority::Production {
-                println!("      PRODUCTION:     real certificates, against per-week rate limits");
-            }
+            print_acme_authority(&acme.resolved_authority());
             match (acme.domains.is_empty(), acme.enabled) {
                 // The empty list is legal only here, so it is explained rather than printed as a
                 // blank — an operator who turned the table off and one who forgot `domains` would
@@ -561,10 +558,7 @@ pub(crate) fn check(
                  deployment's certificate"
             );
         }
-        println!("    authority:        {}", authority.as_str());
-        if authority == volucer_core::config::Authority::Production {
-            println!("      PRODUCTION:     real certificates, against per-week rate limits");
-        }
+        print_acme_authority(&authority);
         println!(
             "    domains:          {}{}",
             names.join(", "),
@@ -2605,5 +2599,23 @@ fn listed_paths(paths: &[String]) -> String {
         "every path".to_string()
     } else {
         paths.join(", ")
+    }
+}
+
+/// Print an ACME authority line, with the production warning only for the Let's Encrypt production
+/// endpoint — a custom directory is not Let's Encrypt and carries a different CA's rate limits,
+/// which this server does not know.
+fn print_acme_authority(authority: &volucer_core::config::ResolvedAcmeAuthority) {
+    match authority {
+        volucer_core::config::ResolvedAcmeAuthority::Named(named) => {
+            println!("    authority:        {}", named.as_str());
+            if *named == volucer_core::config::Authority::Production {
+                println!("      PRODUCTION:     real certificates, against per-week rate limits");
+            }
+        }
+        volucer_core::config::ResolvedAcmeAuthority::Directory(directory) => {
+            println!("    authority:        custom ACME directory");
+            println!("    directory:        {directory}");
+        }
     }
 }

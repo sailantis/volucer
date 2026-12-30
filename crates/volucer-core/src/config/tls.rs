@@ -310,13 +310,29 @@ pub struct AcmeConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// Which authority to talk to.
+    /// Which Let's Encrypt authority to talk to.
     ///
     /// Defaults to staging, and production must be named. The reason is a rate limit as much as a
     /// safety one: a production account has weekly limits, and a first deployment that reached
     /// production by omission would spend them on its own mistakes.
-    #[serde(default)]
-    pub authority: Authority,
+    ///
+    /// An `Option` so writing it beside [`directory`](Self::directory) can be refused: a table that
+    /// names both a Let's Encrypt endpoint and a custom directory states two authorities, and
+    /// picking one silently would send orders to the wrong CA. [`Self::authority`] is the resolved
+    /// answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Authority>,
+
+    /// A custom ACME directory URL, instead of a Let's Encrypt endpoint.
+    ///
+    /// Must be an absolute `https://` URL; `http://` is accepted only for a loopback address
+    /// (`localhost`, `127.0.0.0/8` or `[::1]`), for a local test CA such as Pebble. Mutually
+    /// exclusive with [`authority`](Self::authority), and inherited by `[sites.<name>.acme]`
+    /// tables like `authority`. The account and certificate cache files are keyed by this URL, so
+    /// a custom authority gets its own account in the cache directory rather than sharing Let's
+    /// Encrypt's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
 
     /// The names to issue for.
     ///
@@ -357,6 +373,56 @@ pub struct AcmeConfig {
     pub cache: PathBuf,
 }
 
+impl AcmeConfig {
+    /// The Let's Encrypt authority this table names, with the staging default resolved.
+    pub fn authority(&self) -> Authority {
+        self.authority.unwrap_or_default()
+    }
+
+    /// The authority this table talks to: a custom `directory` when named, else the named (or
+    /// default staging) Let's Encrypt endpoint.
+    pub fn resolved_authority(&self) -> ResolvedAcmeAuthority {
+        match &self.directory {
+            Some(directory) => ResolvedAcmeAuthority::Directory(directory.clone()),
+            None => ResolvedAcmeAuthority::Named(self.authority()),
+        }
+    }
+}
+
+/// The ACME authority a table resolves to, after `directory`/`authority` and inheritance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAcmeAuthority {
+    /// A Let's Encrypt endpoint, staging or production.
+    Named(Authority),
+    /// A custom ACME directory URL.
+    Directory(String),
+}
+
+impl ResolvedAcmeAuthority {
+    /// The name as it is written in configuration, for logs and diagnostics — or the directory URL
+    /// for a custom authority.
+    pub fn as_str(&self) -> &str {
+        match self {
+            ResolvedAcmeAuthority::Named(authority) => authority.as_str(),
+            ResolvedAcmeAuthority::Directory(directory) => directory,
+        }
+    }
+
+    /// The custom directory URL, when this is not a Let's Encrypt endpoint.
+    pub fn directory(&self) -> Option<&str> {
+        match self {
+            ResolvedAcmeAuthority::Directory(directory) => Some(directory),
+            ResolvedAcmeAuthority::Named(_) => None,
+        }
+    }
+
+    /// Whether this is the Let's Encrypt production endpoint. A custom directory is never
+    /// "production": the warning it carries is about Let's Encrypt's per-week rate limits.
+    pub fn is_production(&self) -> bool {
+        matches!(self, ResolvedAcmeAuthority::Named(Authority::Production))
+    }
+}
+
 /// `[sites.<name>.acme]`: this site's certificates, obtained automatically.
 ///
 /// The same table as [`AcmeConfig`] with one difference and one addition:
@@ -381,9 +447,19 @@ pub struct SiteAcmeConfig {
     #[serde(default)]
     pub enabled: Option<bool>,
 
-    /// Which authority to talk to; absent inherits `[server.acme]`.
+    /// Which Let's Encrypt authority to talk to; absent inherits `[server.acme]`.
+    ///
+    /// Mutually exclusive with [`directory`](Self::directory) on the same table. A site's own
+    /// `authority` or `directory` replaces the deployment's, exactly like every other per-site key.
     #[serde(default)]
     pub authority: Option<Authority>,
+
+    /// A custom ACME directory URL; absent inherits `[server.acme]`.
+    ///
+    /// Same rules as [`AcmeConfig::directory`]: absolute `https://`, `http://` only for a loopback
+    /// address, and mutually exclusive with [`authority`](Self::authority) on this table.
+    #[serde(default)]
+    pub directory: Option<String>,
 
     /// The names to issue for; absent or empty derives them from this site's `hosts`.
     ///
@@ -478,12 +554,21 @@ impl SiteAcmeConfig {
     }
 
     /// This site's authority: its own, or the deployment's.
-    pub fn resolved_authority(&self, global: &Option<AcmeConfig>) -> Authority {
-        match self.authority {
-            Some(authority) => authority,
-            None => global
-                .as_ref()
-                .map_or(Authority::default(), |acme| acme.authority),
+    ///
+    /// A custom `directory` on either table wins over a named authority on the *more distant*
+    /// table: the site's own `authority`/`directory` replaces whatever the deployment states, and
+    /// otherwise the deployment's `directory`/`authority` is inherited. `Config::validate` refuses
+    /// a table that states both.
+    pub fn resolved_authority(&self, global: &Option<AcmeConfig>) -> ResolvedAcmeAuthority {
+        if let Some(directory) = &self.directory {
+            return ResolvedAcmeAuthority::Directory(directory.clone());
+        }
+        if let Some(authority) = self.authority {
+            return ResolvedAcmeAuthority::Named(authority);
+        }
+        match global {
+            Some(acme) => acme.resolved_authority(),
+            None => ResolvedAcmeAuthority::Named(Authority::default()),
         }
     }
 }

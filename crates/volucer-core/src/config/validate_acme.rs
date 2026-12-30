@@ -67,6 +67,11 @@ impl Config {
         }
 
         if let Some(acme) = &self.server.acme {
+            validate_acme_directory_table(
+                "server.acme",
+                acme.directory.as_deref(),
+                acme.authority.is_some(),
+            )?;
             // Validated even when disabled, because the settings are still in force: a site that
             // inherits them inherits into a table that has to be well formed, and a bad `cache` or
             // `contact` would be reported at whatever point the site finally used it. The domains
@@ -97,6 +102,14 @@ impl Config {
         for (name, site) in &self.sites {
             let Some(acme) = &site.acme else { continue };
             let label = format!("sites.{name}.acme");
+            // Checked for every site table, enabled or not: a disabled table's settings are still
+            // inherited by nothing, but a contradictory or malformed authority is a mistake in the
+            // file whether or not an order runs today.
+            validate_acme_directory_table(
+                &label,
+                acme.directory.as_deref(),
+                acme.authority.is_some(),
+            )?;
 
             // A site that names its own certificate has decided not to have one issued, so it
             // orders nothing and there is no second answer to refuse. Mechanically the two already
@@ -168,4 +181,117 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// Check a table's `directory` and its exclusivity with `authority`.
+///
+/// One helper for the deployment's table and every site's, so a missing scheme or a `http://` URL
+/// pointing off the loopback is refused with the same words wherever it was written.
+fn validate_acme_directory_table(
+    label: &str,
+    directory: Option<&str>,
+    has_authority: bool,
+) -> Result<()> {
+    let Some(directory) = directory else {
+        return Ok(());
+    };
+    if has_authority {
+        return Err(Error::Config(format!(
+            "{label} sets both `authority` and `directory`; `authority` names a Let's Encrypt \
+             endpoint and `directory` names a custom ACME directory — two answers to which CA to \
+             talk to. Keep one, and remove the other"
+        )));
+    }
+    validate_acme_directory(label, directory)
+}
+
+/// Validate a custom ACME directory URL.
+///
+/// Absolute `https://` only, with `http://` allowed solely for a loopback address (a local test CA
+/// such as Pebble). The URL is parsed by hand rather than with a URL crate because the workspace
+/// has none and this needs only the scheme, host and port: everything the ACME client needs is the
+/// string itself.
+fn validate_acme_directory(label: &str, directory: &str) -> Result<()> {
+    let refuse = |reason: String| {
+        Err(Error::Config(format!(
+            "{label}.directory {directory:?} {reason}; give an absolute https:// URL, or \
+             http:// only for a loopback address such as http://127.0.0.1:14000/dir"
+        )))
+    };
+    if directory.is_empty() {
+        return refuse("is empty".to_string());
+    }
+    if directory
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return refuse("contains whitespace or control characters".to_string());
+    }
+    let (scheme, rest) = if let Some(rest) = directory.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = directory.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return refuse("is not an absolute URL with an `https://` scheme".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return refuse("has no host".to_string());
+    }
+    if authority.contains('@') {
+        return refuse("carries credentials, which ACME directory URLs do not use".to_string());
+    }
+    let host: String;
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((inside, tail)) = bracketed.split_once(']') else {
+            return refuse("has an unclosed IPv6 literal".to_string());
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return refuse(format!(
+                "has {inside:?} inside brackets, which is not an IPv6 address"
+            ));
+        }
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return refuse("has text after the IPv6 literal".to_string());
+            };
+            if port.parse::<u16>().is_err() {
+                return refuse(format!(
+                    "has {port:?} as a port, which is not a port number"
+                ));
+            }
+        }
+        host = inside.to_string();
+    } else {
+        if authority.matches(':').count() > 1 {
+            return refuse("has an unbracketed IPv6 literal".to_string());
+        }
+        let (name, port) = match authority.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (authority, None),
+        };
+        if name.is_empty() {
+            return refuse("has no host".to_string());
+        }
+        if let Some(port) = port {
+            if port.parse::<u16>().is_err() {
+                return refuse(format!(
+                    "has {port:?} as a port, which is not a port number"
+                ));
+            }
+        }
+        host = name.to_string();
+    }
+    if scheme == "http" {
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if !loopback {
+            return refuse(format!(
+                "uses http:// for {host:?}, which is not a loopback address"
+            ));
+        }
+    }
+    Ok(())
 }

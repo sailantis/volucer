@@ -1224,7 +1224,7 @@ fn start_sidecar_acme(
     for scope in &scopes {
         let engine = volucer_acme::Engine::new(
             scope.domains.clone(),
-            acme_authority(scope.authority),
+            acme_authority(&scope.authority),
             scope.cache.clone(),
             scope.contact.clone(),
             Arc::new(CacheOnlySink),
@@ -2497,10 +2497,11 @@ fn install_cached_certificate(
     scope: &AcmeScope,
     last_seen: &mut Option<Vec<u8>>,
 ) -> bool {
+    let authority = acme_authority(&scope.authority);
     let pem = match futures::executor::block_on(volucer_acme::load_cached_pem(
         &scope.cache,
         &scope.domains,
-        acme_authority(scope.authority),
+        &authority,
     )) {
         Ok(Some(pem)) => pem,
         Ok(None) => return false,

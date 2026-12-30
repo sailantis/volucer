@@ -436,6 +436,10 @@ fastcgi = "127.0.0.1:9080"
 #                                                # this is what the cert must COVER
 # contact = ["mailto:ops@example.com"]           # the CA's only way to warn you
 # authority = "staging"                          # or "production"; staging default
+# directory = "https://acme.internal/directory"  # a custom ACME directory instead of
+#                                                # `authority` (mutually exclusive): absolute
+#                                                # https://, or http:// only for a loopback
+#                                                # host (e.g. Pebble). Site tables inherit it.
 # cache = "acme-cache"                           # relative to this file
 
 # ---------------------------------------------------------------------------

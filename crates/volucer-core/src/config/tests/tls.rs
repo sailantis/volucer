@@ -309,7 +309,7 @@ document_root = "/srv/corp"
     );
     assert_eq!(
         site.resolved_authority(&config.server.acme),
-        Authority::Production,
+        ResolvedAcmeAuthority::Named(Authority::Production),
         "but the deployment's authority is still what the site talks to"
     );
     assert_eq!(

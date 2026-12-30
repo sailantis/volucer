@@ -477,7 +477,7 @@ pub(crate) fn serve(
         let cell = Arc::new(std::sync::OnceLock::new());
         let engine = volucer_acme::Engine::new(
             scope.domains.clone(),
-            acme_authority(scope.authority),
+            acme_authority(&scope.authority),
             scope.cache.clone(),
             scope.contact.clone(),
             Arc::new(ResolverSink {
