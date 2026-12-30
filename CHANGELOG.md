@@ -34,6 +34,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unreadable directory answers `403` with `no-store`. `volucer check` prints the resolved index
   files, listing setting and route override. See
   [Static files](docs/04-STATIC-FILES.md#directory-listing).
+- **Detailed directory listings and a JSON listing format.** The generated HTML listing is now a
+  lightly styled table (`directory_listing_format = "html"`, the default) showing each entry's
+  human-readable size (directories show `—`) and UTC modified time, with the same escaping and
+  filtering as before. `directory_listing_format = "json"` answers the same entries as a JSON
+  array (`name`, `type`, `size` in bytes or `null` for directories, `modified` in Unix seconds or
+  `null`). The format is a `[server.static_files]` / `[sites.<name>.static_files]` setting and is
+  printed by `volucer check`. See
+  [Static files](docs/04-STATIC-FILES.md#directory-listing).
 - **Operator-defined MIME types.** `[server.static_files.mime_types]` and
   `[sites.<name>.static_files.mime_types]` map extensions to `Content-Type` values, checked before
   the built-in table (overriding a built-in or supplying an unknown extension). Keys accept an

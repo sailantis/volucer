@@ -1415,9 +1415,12 @@ pub(crate) fn check(
         println!(
             "      directory listing: {}",
             if server_statics.directory_listing {
-                "yes (directories with no index serve a generated listing)"
+                format!(
+                    "yes ({}, directories with no index serve a generated listing)",
+                    server_statics.directory_listing_format.as_str()
+                )
             } else {
-                "no"
+                "no".to_string()
             }
         );
         println!("      cache-control:   {}", server_statics.cache_control);
@@ -1492,14 +1495,19 @@ pub(crate) fn check(
                 site.static_files.index_files.join(", ")
             );
         }
-        if site.static_files.directory_listing != default_static.directory_listing {
+        if site.static_files.directory_listing != default_static.directory_listing
+            || site.static_files.directory_listing_format != default_static.directory_listing_format
+        {
             println!(
                 "    {}: directory listing: {}",
                 site.name,
                 if site.static_files.directory_listing {
-                    "yes"
+                    format!(
+                        "yes ({})",
+                        site.static_files.directory_listing_format.as_str()
+                    )
                 } else {
-                    "no"
+                    "no".to_string()
                 }
             );
         }

@@ -47,6 +47,13 @@ pub struct StaticConfig {
     #[serde(default)]
     pub directory_listing: bool,
 
+    /// How a generated directory listing is rendered.
+    ///
+    /// `html` (the default) is a styled table with name, size and modified time for people;
+    /// `json` is an array of entries for tools. Only read when `directory_listing` is on.
+    #[serde(default)]
+    pub directory_listing_format: ListFormat,
+
     /// `Cache-Control` for files served from here.
     ///
     /// One value for everything, deliberately: a per-extension policy is a
@@ -175,11 +182,33 @@ impl Default for StaticConfig {
             max_multirange: default_max_multirange(),
             index_files: default_index_files(),
             directory_listing: false,
+            directory_listing_format: ListFormat::Html,
             mime_types: BTreeMap::new(),
             extensions: ExtensionOverrides::default(),
             forbid: None,
             allow: None,
             skip: None,
+        }
+    }
+}
+
+/// How a generated directory listing is rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ListFormat {
+    /// A styled HTML table: name, size and modified time, for people.
+    #[default]
+    Html,
+    /// A JSON array of entries, for tools.
+    Json,
+}
+
+impl ListFormat {
+    /// The name as written in configuration, for logs and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListFormat::Html => "html",
+            ListFormat::Json => "json",
         }
     }
 }

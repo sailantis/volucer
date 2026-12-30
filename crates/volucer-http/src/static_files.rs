@@ -49,6 +49,7 @@ use hyper::{HeaderMap, Method, Response, StatusCode};
 
 use crate::error::HttpError;
 use crate::listener::{body_of, ResponseBody};
+use volucer_core::config::ListFormat;
 use volucer_core::ExtensionVerdict;
 /// The boundary a multi-range answer declares its parts with.
 ///
@@ -176,6 +177,10 @@ struct ServeFile {
 struct ListingEntry {
     name: String,
     is_dir: bool,
+    /// File size in bytes; 0 for directories.
+    size: u64,
+    /// Last modification time, when the filesystem reports one.
+    modified: Option<SystemTime>,
 }
 
 /// A directory listing ready to render.
@@ -187,6 +192,8 @@ struct Listing {
     show_parent: bool,
     /// Entries already filtered and sorted: directories first, then files, by name.
     entries: Vec<ListingEntry>,
+    /// The rendering chosen by `directory_listing_format`.
+    format: ListFormat,
 }
 
 /// A directory whose listing must be read off the runtime thread.
@@ -554,13 +561,19 @@ fn read_listing(request: ListingRequest, files: &StaticFiles) -> Plan {
                 }
             }
         }
-        entries.push(ListingEntry { name, is_dir });
+        entries.push(ListingEntry {
+            name,
+            is_dir,
+            size: if is_dir { 0 } else { metadata.len() },
+            modified: metadata.modified().ok(),
+        });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     Plan::Listing(Listing {
         path: request.path,
         show_parent: request.show_parent,
         entries,
+        format: files.config.directory_listing_format,
     })
 }
 
@@ -580,17 +593,30 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// Render a listing as the generated HTML page.
-fn render_listing(listing: &Listing) -> String {
+/// Render a listing as the generated HTML page: a small table with name, size and modified time.
+fn render_listing_html(listing: &Listing) -> String {
+    const STYLE: &str = "\
+body{font-family:system-ui,-apple-system,\"Segoe UI\",sans-serif;background:#f6f7f9;color:#1f2328;margin:0;padding:2rem 1rem}\
+main{max-width:56rem;margin:0 auto;background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:1.5rem}\
+h1{font-size:1.25rem;margin:0 0 1rem}\
+table{border-collapse:collapse;width:100%;font-size:.95rem}\
+th,td{padding:.4rem .6rem;text-align:left;border-bottom:1px solid #eaeef2;white-space:nowrap}\
+th{font-weight:600;color:#57606a;font-size:.8rem;text-transform:uppercase;letter-spacing:.04em}\
+th.size,td.size{text-align:right;font-variant-numeric:tabular-nums}\
+td.time{color:#57606a}\
+tr:hover td{background:#f6f8fa}\
+a{color:#0969da;text-decoration:none}\
+a:hover{text-decoration:underline}";
     let title = escape_html(&listing.path);
     let mut out = String::new();
     out.push_str("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     out.push_str(&format!(
-        "<title>Index of {title}</title>\n</head>\n<body>\n"
+        "<title>Index of {title}</title>\n<style>\n{STYLE}\n</style>\n</head>\n<body>\n<main>\n"
     ));
-    out.push_str(&format!("<h1>Index of {title}</h1>\n<ul>\n"));
+    out.push_str(&format!("<h1>Index of {title}</h1>\n<table>\n<thead>\n<tr><th>Name</th><th class=\"size\">Size</th><th>Modified</th></tr>\n</thead>\n<tbody>\n"));
     if listing.show_parent {
-        out.push_str("<li><a href=\"../\">../</a></li>\n");
+        out.push_str("<tr><td><a href=\"../\">../</a></td><td class=\"size\">\u{2014}</td><td class=\"time\">\u{2014}</td></tr>\n");
     }
     for entry in &listing.entries {
         let mut encoded = volucer_core::path::percent_encode_path(&entry.name);
@@ -602,21 +628,82 @@ fn render_listing(listing: &Listing) -> String {
         } else {
             entry.name.clone()
         };
+        let size = if entry.is_dir {
+            "\u{2014}".to_string()
+        } else {
+            format_size(entry.size)
+        };
+        let modified = entry
+            .modified
+            .map(httpdate::fmt_http_date)
+            .unwrap_or_else(|| "\u{2014}".to_string());
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a></li>\n",
+            "<tr><td><a href=\"{}\">{}</a></td><td class=\"size\">{}</td><td class=\"time\">{}</td></tr>\n",
             escape_html(&encoded),
-            escape_html(&display)
+            escape_html(&display),
+            escape_html(&size),
+            escape_html(&modified),
         ));
     }
-    out.push_str("</ul>\n</body>\n</html>\n");
+    out.push_str("</tbody>\n</table>\n</main>\n</body>\n</html>\n");
     out
 }
 
-/// Answer a generated directory listing: HTML, no-store, and a HEAD/OPTIONS without the body.
+/// Render a listing as a JSON array of entries, for tools.
+fn render_listing_json(listing: &Listing) -> String {
+    let entries: Vec<serde_json::Value> = listing
+        .entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "name": entry.name,
+                "type": if entry.is_dir { "directory" } else { "file" },
+                "size": if entry.is_dir {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::from(entry.size)
+                },
+                "modified": entry.modified.and_then(unix_seconds),
+            })
+        })
+        .collect();
+    serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Format a byte count for people: whole bytes below 1 KiB, one decimal above.
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Seconds since the Unix epoch, or `None` for a time before it or a clock error.
+fn unix_seconds(time: SystemTime) -> Option<u64> {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
+}
+
+/// Answer a generated directory listing: HTML or JSON, no-store, and a HEAD/OPTIONS without the body.
 fn listing_response(request: &Request<'_>, listing: Listing) -> Result<StaticResponse, HttpError> {
-    let body = render_listing(&listing);
+    let (body, content_type) = match listing.format {
+        ListFormat::Html => (render_listing_html(&listing), "text/html; charset=utf-8"),
+        ListFormat::Json => (
+            render_listing_json(&listing),
+            "application/json; charset=utf-8",
+        ),
+    };
     let mut builder = build(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CONTENT_TYPE, content_type)
         .header(CACHE_CONTROL, "no-store");
     if request.method == Method::OPTIONS {
         builder = builder.header(ALLOW, "GET, HEAD, OPTIONS");
@@ -2835,20 +2922,29 @@ mod tests {
         let listing = Listing {
             path: "/docs/ <&>".to_string(),
             show_parent: true,
+            format: ListFormat::Html,
             entries: vec![
                 ListingEntry {
                     name: "sub".to_string(),
                     is_dir: true,
+                    size: 0,
+                    modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1024)),
                 },
                 ListingEntry {
                     name: "a b&<\"'>#.txt".to_string(),
                     is_dir: false,
+                    size: 1536,
+                    modified: Some(SystemTime::UNIX_EPOCH),
                 },
             ],
         };
-        let html = render_listing(&listing);
+        let html = render_listing_html(&listing);
         assert!(html.starts_with("<!doctype html>\n"));
         assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(
+            html.contains("<style>\n"),
+            "inline style is present: {html}"
+        );
         assert!(
             html.contains("<title>Index of /docs/ &lt;&amp;&gt;</title>"),
             "{html}"
@@ -2857,21 +2953,71 @@ mod tests {
             html.contains("<h1>Index of /docs/ &lt;&amp;&gt;</h1>"),
             "{html}"
         );
-        assert!(html.contains("<li><a href=\"../\">../</a></li>"));
         assert!(
-            html.contains("<li><a href=\"sub/\">sub/</a></li>"),
-            "directory links end in a slash: {html}"
+            html.contains("<tr><td><a href=\"../\">../</a></td><td class=\"size\">\u{2014}</td><td class=\"time\">\u{2014}</td></tr>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<tr><td><a href=\"sub/\">sub/</a></td><td class=\"size\">\u{2014}</td><td class=\"time\">Thu, 01 Jan 1970 00:17:04 GMT</td></tr>"
+            ),
+            "directory links end in a slash and show no size: {html}"
         );
         let encoded = "a%20b&amp;%3C%22&#39;%3E%23.txt";
         let display = "a b&amp;&lt;&quot;&#39;&gt;#.txt";
         assert!(
-            html.contains(&format!("<li><a href=\"{encoded}\">{display}</a></li>")),
-            "href encoded and escaped, name escaped: {html}"
+            html.contains(&format!(
+                "<tr><td><a href=\"{encoded}\">{display}</a></td><td class=\"size\">1.5 KiB</td><td class=\"time\">Thu, 01 Jan 1970 00:00:00 GMT</td></tr>"
+            )),
+            "href encoded and escaped, name escaped, size and time shown: {html}"
         );
 
         let mut rootless = listing;
         rootless.show_parent = false;
-        let html = render_listing(&rootless);
+        let html = render_listing_html(&rootless);
         assert!(!html.contains("href=\"../\""), "no parent link at the root");
+    }
+
+    #[test]
+    fn render_listing_json_lists_entries_with_exact_fields() {
+        let listing = Listing {
+            path: "/docs/".to_string(),
+            show_parent: true,
+            format: ListFormat::Json,
+            entries: vec![
+                ListingEntry {
+                    name: "sub".to_string(),
+                    is_dir: true,
+                    size: 0,
+                    modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(42)),
+                },
+                ListingEntry {
+                    name: "a\"b.txt".to_string(),
+                    is_dir: false,
+                    size: 1536,
+                    modified: None,
+                },
+            ],
+        };
+        let json = render_listing_json(&listing);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                {"name": "sub", "type": "directory", "size": null, "modified": 42},
+                {"name": "a\"b.txt", "type": "file", "size": 1536, "modified": null},
+            ])
+        );
+        assert!(!json.contains(".."), "the parent link is HTML-only: {json}");
+    }
+
+    #[test]
+    fn format_size_is_readable_and_exact_below_a_kib() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.0 KiB");
+        assert_eq!(format_size(1536), "1.5 KiB");
+        assert_eq!(format_size(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
     }
 }

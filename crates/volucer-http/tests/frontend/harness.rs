@@ -564,11 +564,13 @@ pub(crate) fn toml_for(routing: &Routing, statics: &volucer_core::config::Static
         "[server]\nhttp = \"127.0.0.1:0\"\ndocument_root = {root:?}\n{files_only}\
          \n[server.static_files]\nenabled = {enabled}\nprecompressed = {precompressed}\n\
          directory_index = {directory_index}\nindex_files = [{index_files}]\n\
-         directory_listing = {directory_listing}\n{extensions}{mime_types}{site}",
+         directory_listing = {directory_listing}\n\
+         directory_listing_format = {directory_listing_format:?}\n{extensions}{mime_types}{site}",
         enabled = statics.enabled,
         precompressed = statics.precompressed,
         directory_index = statics.directory_index,
         directory_listing = statics.directory_listing,
+        directory_listing_format = statics.directory_listing_format.as_str(),
     );
     text
 }

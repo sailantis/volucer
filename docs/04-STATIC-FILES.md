@@ -210,13 +210,18 @@ directory_listing = true
 
 With it on and no index file found, `GET` (and `HEAD`, which returns headers only) answers with:
 
-- `200`, `Content-Type: text/html; charset=utf-8`, `Content-Length`, and `Cache-Control: no-store`;
-- a page starting `<!doctype html>` with `<meta charset="utf-8">`, `<title>Index of <path></title>`
-  and `<h1>Index of <path></h1>`;
-- a `<ul>` of entries sorted by name, **directories first**, with directory links ending in `/`;
+- `200`, `Content-Length`, and `Cache-Control: no-store`;
+- `Content-Type: text/html; charset=utf-8` by default, or `application/json; charset=utf-8` with
+  [`directory_listing_format = "json"`](#json-format);
+- for HTML: a page starting `<!doctype html>` with `<meta charset="utf-8">`,
+  `<title>Index of <path></title>`, a small inline `<style>` (no external assets or scripts) and a
+  table with **Name**, **Size** and **Modified** columns; sizes are human-readable (bytes below
+  1 KiB, then KiB/MiB/GiB/TiB with one decimal) and directories show `—`; modified times are UTC
+  (`httpdate` format), or `—` when the filesystem reports none;
+- entries sorted by name, **directories first**, with directory links ending in `/`;
 - entry hrefs percent-encoded for the URL path, and names/attribute values HTML-escaped
   (`& < > " '`);
-- a parent `../` link unless the listing is of the document root or a route `root` itself (never
+- a parent `../` row unless the listing is of the document root or a route `root` itself (never
   above it).
 
 `/docs` still redirects to `/docs/` (301) when the directory is listable, so relative links work.
@@ -224,6 +229,20 @@ With it on and no index file found, `GET` (and `HEAD`, which returns headers onl
 files shown as ordinary entries. A listing of a directory that cannot be read answers `403` with
 `Cache-Control: no-store` (the same refusal as other static-layer refusals); a path that does not
 exist is not listed and falls through as before.
+
+### JSON format
+
+`directory_listing_format = "json"` (default `"html"`) renders the same filtered, sorted entries as
+a JSON array for tools, with `application/json; charset=utf-8`:
+
+```json
+[{"name":"docs","type":"directory","size":null,"modified":1767117536},
+ {"name":"a.txt","type":"file","size":1536,"modified":1767117536}]
+```
+
+`type` is `"file"` or `"directory"`; `size` is exact bytes (`null` for directories); `modified` is
+Unix seconds (`null` when unavailable). The HTML-only parent `../` entry is omitted. The format is a
+`static_files` setting (server or site), not a route override.
 
 What is listed is what the static layer would serve:
 
@@ -271,7 +290,7 @@ These protections apply even when static serving is disabled:
 | Ranges | Supports single and multiple byte ranges, such as `bytes=0-99`, `bytes=100-`, and `bytes=-500`. Returns 416 for ranges beyond the file and supports `If-Range`. |
 | Precompressed files | Tries `file.br`, then `file.gz`, when requested by the client. Disabled by default; the requested file must exist. |
 | Directory indexes | Serves the first existing `index_files` entry (default `index.html`) for directories and redirects `/docs` to `/docs/` with a 301 response. |
-| Directory listing | Opt-in HTML listing of a directory with no index file (`directory_listing = true` on `static_files` or a route). Off by default. |
+| Directory listing | Opt-in listing of a directory with no index file (`directory_listing = true` on `static_files` or a route): a styled HTML table with name, size and modified time, or JSON with `directory_listing_format = "json"`. Off by default. |
 | Caching | Applies the configured `Cache-Control` value to all served files. |
 | Refusals | Returns 404 for dotfiles and 403 for paths containing a `..` segment. Both carry `Cache-Control: no-store`, so a refusal is never heuristically cached. |
 | Scripts | Never serves `.php`, `.php3`, or `.phtml` files from disk, preventing source disclosure. |
@@ -389,7 +408,8 @@ larger.
 | `precompressed` | bool | `false` | Serve `file.br` or `file.gz` when the client accepts that encoding. |
 | `directory_index` | bool | `true` | Serve an index file for a directory. |
 | `index_files` | array of strings | `["index.html"]` | Index file names tried in order; each must be a plain single file name and not a script extension. See [Directory indexes](#directory-indexes). |
-| `directory_listing` | bool | `false` | Answer a directory with no index file with a generated HTML listing. See [Directory listing](#directory-listing). |
+| `directory_listing` | bool | `false` | Answer a directory with no index file with a generated listing. See [Directory listing](#directory-listing). |
+| `directory_listing_format` | string | `"html"` | Generated listing output: `"html"` (styled table with size and modified time) or `"json"` (array of entries). |
 | `cache_control` | string | `"public, max-age=3600"` | Set the `Cache-Control` response header for served files. |
 | `max_multirange` | integer | `1048576` | Limit the total size requested by a multi-range request. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists; see [above](#which-extensions-may-be-served). |

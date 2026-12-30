@@ -476,6 +476,9 @@ pub struct StaticOverrides {
     /// Answer directories without an index with a generated listing.
     #[serde(default)]
     pub directory_listing: Option<bool>,
+    /// How a generated listing is rendered: `html` or `json`.
+    #[serde(default)]
+    pub directory_listing_format: Option<ListFormat>,
     #[serde(default)]
     pub cache_control: Option<String>,
     #[serde(default)]
@@ -590,6 +593,9 @@ impl StaticOverrides {
                 .clone()
                 .unwrap_or_else(|| base.index_files.clone()),
             directory_listing: self.directory_listing.unwrap_or(base.directory_listing),
+            directory_listing_format: self
+                .directory_listing_format
+                .unwrap_or(base.directory_listing_format),
             cache_control: self
                 .cache_control
                 .clone()

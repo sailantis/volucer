@@ -676,7 +676,8 @@ This section can also be set to a plain `true` or `false`, as shorthand for `ena
 | `precompressed` | bool | `false` | Serve `file.gz` or `file.br` when the client accepts that encoding. |
 | `directory_index` | bool | `true` | Serve an index file for a directory. |
 | `index_files` | array of strings | `["index.html"]` | Index file names tried in order; each must be a plain single file name and not a script extension of the site. Refused when empty. See [Directory indexes](04-STATIC-FILES.md#directory-indexes). |
-| `directory_listing` | bool | `false` | Answer a directory with no index file with a generated HTML listing (opt-in). See [Directory listing](04-STATIC-FILES.md#directory-listing). |
+| `directory_listing` | bool | `false` | Answer a directory with no index file with a generated listing (opt-in). See [Directory listing](04-STATIC-FILES.md#directory-listing). |
+| `directory_listing_format` | string | `"html"` | Generated listing output: `"html"` (styled table with name, size and modified time) or `"json"` (array of entries). |
 | `cache_control` | string | `"public, max-age=3600"` | The `Cache-Control` header on served files. |
 | `max_multirange` | integer | `1048576` (1 MiB) | The largest total a multi-range request may ask for. |
 | `extensions` | table | *(none)* | `deny`, `skip` and `only` lists. See [Static files](04-STATIC-FILES.md#which-extensions-may-be-served). |

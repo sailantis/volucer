@@ -909,6 +909,65 @@ directory_listing = false
     assert!(!overridden.static_files.directory_listing);
 }
 
+/// `directory_listing_format` defaults to `html`, accepts `json`, inherits/overrides per site, and
+/// an unknown value is refused at parse time.
+#[test]
+fn directory_listing_format_defaults_inherits_and_refuses_unknown() {
+    let defaults = Config::from_toml("[server]\nhttp = \"127.0.0.1:8080\"\n").expect("parses");
+    assert_eq!(
+        defaults.server.statics().directory_listing_format,
+        crate::config::ListFormat::Html
+    );
+
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "/srv/app"
+
+[server.static_files]
+enabled = true
+directory_listing = true
+directory_listing_format = "json"
+
+[sites.inherit]
+hosts = ["inherit.test"]
+document_root = "/srv/inherit"
+
+[sites.override]
+hosts = ["override.test"]
+document_root = "/srv/override"
+
+[sites.override.static_files]
+directory_listing_format = "html"
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config.validate().expect("valid");
+    let sites = crate::sites::Sites::from_config(&config, Path::new("/srv/app"));
+    assert_eq!(
+        sites
+            .resolve_str("inherit.test")
+            .static_files
+            .directory_listing_format,
+        crate::config::ListFormat::Json
+    );
+    assert_eq!(
+        sites
+            .resolve_str("override.test")
+            .static_files
+            .directory_listing_format,
+        crate::config::ListFormat::Html
+    );
+
+    let bad = "[server]\nhttp = \"127.0.0.1:8080\"\ndocument_root = \"/srv/app\"\n\n\
+               [server.static_files]\nenabled = true\ndirectory_listing_format = \"xml\"\n";
+    let err = Config::from_toml(bad).expect_err("unknown format is refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("server.static_files"),
+        "the refusal names the table: {message}"
+    );
+}
+
 /// A malformed `index_files` list is refused at `check`, naming the table and why; a name that is a
 /// script extension of the site is refused too, including an inherited name beside a site that
 /// widened `script_extensions`.

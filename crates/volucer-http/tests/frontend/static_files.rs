@@ -1317,21 +1317,32 @@ fn an_enabled_listing_answers_with_html_headers_and_sorted_links() {
     let body = response.text();
     assert!(body.starts_with("<!doctype html>"), "{body}");
     assert!(body.contains("<meta charset=\"utf-8\">"), "{body}");
+    assert!(body.contains("<style>\n"), "{body}");
     assert!(body.contains("<title>Index of /docs/</title>"), "{body}");
     assert!(body.contains("<h1>Index of /docs/</h1>"), "{body}");
-    assert!(body.contains("<li><a href=\"../\">../</a></li>"), "{body}");
-    let sub = body
-        .find("<li><a href=\"sub/\">sub/</a></li>")
-        .expect("sub dir");
-    let a = body
-        .find("<li><a href=\"a.txt\">a.txt</a></li>")
-        .expect("a.txt");
-    let b = body
-        .find("<li><a href=\"b.txt\">b.txt</a></li>")
-        .expect("b.txt");
+    assert!(
+        body.contains("<tr><td><a href=\"../\">../</a></td>"),
+        "{body}"
+    );
+    let sub = body.find("href=\"sub/\">sub/</a>").expect("sub dir");
+    let a = body.find("href=\"a.txt\">a.txt</a>").expect("a.txt");
+    let b = body.find("href=\"b.txt\">b.txt</a>").expect("b.txt");
     assert!(
         sub < a && a < b,
         "directories first then files by name: {body}"
+    );
+    assert!(
+        body.contains("<th>Name</th><th class=\"size\">Size</th><th>Modified</th>"),
+        "size and modified columns are shown: {body}"
+    );
+    assert!(body.contains(">1 B</td>"), "files show sizes: {body}");
+    assert!(
+        body.contains("<td class=\"size\">\u{2014}</td>"),
+        "directories show no size: {body}"
+    );
+    assert!(
+        body.contains("<td class=\"time\">") && body.contains(" GMT</td>"),
+        "files show a UTC modified time: {body}"
     );
 
     let bare = get(&server.address, "/docs");
@@ -1354,6 +1365,50 @@ fn an_enabled_listing_answers_with_html_headers_and_sorted_links() {
         "HEAD keeps the length of the listing it would send"
     );
     assert!(head.body.is_empty(), "HEAD sends no listing body");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_json_listing_answers_with_entries_for_tools() {
+    let root = static_root("listing-json");
+    write_listing_file(&root, "docs/a.txt", "hello");
+    write_listing_file(&root, "docs/.secret", "hidden");
+    write_listing_file(&root, "docs/sub/nested.txt", "nested");
+    let config = volucer_core::config::StaticConfig {
+        enabled: true,
+        directory_listing: true,
+        directory_listing_format: volucer_core::config::ListFormat::Json,
+        ..Default::default()
+    };
+    let Some(server) = static_server(&root, config) else {
+        return;
+    };
+
+    let response = get(&server.address, "/docs/");
+    assert_eq!(response.status, 200, "{response:?}");
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(&response.text()).expect("valid JSON array");
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("name is a string"))
+        .collect();
+    assert_eq!(names, vec!["sub", "a.txt"], "dirs first, dotfile hidden");
+    assert_eq!(entries[0]["type"], "directory");
+    assert_eq!(entries[0]["size"], serde_json::Value::Null);
+    assert_eq!(entries[1]["type"], "file");
+    assert_eq!(entries[1]["size"], 5);
+    assert!(entries[1]["modified"].is_u64(), "modified is unix seconds");
+    assert!(
+        !response.text().contains("\"..\""),
+        "no parent entry in JSON: {:?}",
+        response.text()
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1509,7 +1564,7 @@ fn directory_index_off_serves_the_listing_and_a_root_listing_has_no_parent_link(
         "index.html is listed as an ordinary file when directory_index is off: {body}"
     );
     assert!(
-        body.contains("<li><a href=\"../\">../</a></li>"),
+        body.contains("<tr><td><a href=\"../\">../</a></td>"),
         "a subdirectory listing has a parent link: {body}"
     );
 
