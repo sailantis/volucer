@@ -543,6 +543,27 @@ pub fn grpc_reply<I>(headers: I, body: Vec<u8>) -> (hyper::StatusCode, HeaderMap
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    let (headers, trailers) = grpc_headers(headers);
+    (
+        hyper::StatusCode::OK,
+        headers,
+        GrpcReplyBody {
+            data: Some(bytes::Bytes::from(body)),
+            trailers: Some(trailers),
+        },
+    )
+}
+
+/// The header block and trailer map an application's gRPC response headers become.
+///
+/// Shared by [`grpc_reply`] (buffered/unary) and the front-end's streamed gRPC path, so both
+/// construct the same response head: outcome headers moved to the trailers, hop-by-hop and
+/// `Content-Length` stripped, `Content-Type: application/grpc` ensured, and `Trailer`/`TE` declared
+/// so HTTP/1.1 writes the trailer section.
+pub fn grpc_headers<I>(headers: I) -> (HeaderMap, HeaderMap)
+where
+    I: IntoIterator<Item = (String, String)>,
+{
     let headers = headers.into_iter();
     // Two passes over the application's headers are needed — one to take the outcome, one to build
     // what is left — so they are collected once rather than iterated twice. The list is a response's
@@ -628,14 +649,7 @@ where
         None => grpc_trailers(GrpcStatus::Internal),
     };
 
-    (
-        hyper::StatusCode::OK,
-        outgoing,
-        GrpcReplyBody {
-            data: Some(bytes::Bytes::from(body)),
-            trailers: Some(trailers),
-        },
-    )
+    (outgoing, trailers)
 }
 
 /// Make a string safe to send as `grpc-message`.

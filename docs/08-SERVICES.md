@@ -559,6 +559,13 @@ these values in response headers, which Volucer moves into the gRPC trailer sect
 Volucer sets `Content-Type: application/grpc` on the response. gRPC clients require this
 header to recognize the response.
 
+**Server-streaming replies** are supported too: return a streamed response (the worker protocol's
+`STREAMED` head) whose chunks are gRPC length-delimited messages and whose response headers carry
+`grpc-status`/`grpc-message` exactly as a unary reply does. Volucer streams the chunks and appends
+the trailer section when the stream ends; a stream that ends without its `END` frame is a truncated
+response, not a successful call. In PHP, `GrpcResponse::stream($chunks)` (SDK) returns such a
+response with `grpc-status: 0`.
+
 ## Serving gRPC from an origin
 
 A gRPC origin that already implements the protocol can be configured as an `upstream`

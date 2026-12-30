@@ -328,8 +328,8 @@ pub fn from_cgi(
 /// **A refusal to even try.** The body has to be a `Vec` rather than the borrowed slice `from_cgi`
 /// relays, because an HTTP/1.1 body with a trailer section is chunked and hyper needs it as frames;
 /// and a gRPC message is small enough that the copy is not the interesting cost. A *streamed* gRPC
-/// reply — a server-streaming method — is not supported yet, and it is where this type would have to
-/// change.
+/// reply — a server-streaming method — does not come through here: it is relayed and handled by
+/// [`grpc_stream_answer`], which shares the same header builder and appends the trailers.
 fn grpc_answer(response: volucer_fcgi::Response) -> Result<Response<ResponseBody>> {
     let (status, headers, body) = response.parse();
 
@@ -365,6 +365,51 @@ fn grpc_answer(response: volucer_fcgi::Response) -> Result<Response<ResponseBody
         builder = builder.header(name, value);
     }
     builder.body(ResponseBody::new(body)).map_err(|err| {
+        HttpError::BadGateway(format!("the application sent an unusable header: {err}"))
+    })
+}
+
+/// A worker's streamed answer to a gRPC call: frames passed through, then the outcome trailers.
+///
+/// The application streams raw gRPC length-delimited messages as body chunks (the worker protocol's
+/// `STREAMED` response) and states its status with the same `grpc-status`/`grpc-message` response
+/// headers a unary reply uses. This path shares [`volucer_upstream::grpc_headers`] with
+/// [`grpc_answer`], so both build the same head and trailer section; the body is a
+/// [`GrpcStreamBody`](crate::relay_body::GrpcStreamBody) that appends the trailers after the last
+/// chunk.
+pub(super) fn grpc_stream_answer(
+    relayed: volucer_server::Relayed,
+) -> Result<Response<ResponseBody>> {
+    let (status, owned) = {
+        let (status, headers) = relayed.parse();
+        let owned: Vec<(String, String)> = headers
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        (status, owned)
+    };
+    if status != 200 {
+        tracing::warn!(
+            status,
+            "an application answered a streamed gRPC call with an HTTP status other than 200; \
+             reporting it as INTERNAL in the trailers"
+        );
+        return Err(grpc_refusal(
+            volucer_upstream::GrpcStatus::Internal,
+            format!(
+                "the application answered a gRPC call with HTTP {status} rather than a gRPC status \
+                 in the trailers"
+            ),
+        ));
+    }
+    let (headers, trailers) = volucer_upstream::grpc_headers(owned);
+    let finished = relayed.finished_flag();
+    let body = crate::relay_body::GrpcStreamBody::new(relayed.body, finished, trailers);
+    let mut builder = Response::builder().status(hyper::StatusCode::OK);
+    for (name, value) in headers.iter() {
+        builder = builder.header(name, value);
+    }
+    builder.body(body.boxed()).map_err(|err| {
         HttpError::BadGateway(format!("the application sent an unusable header: {err}"))
     })
 }

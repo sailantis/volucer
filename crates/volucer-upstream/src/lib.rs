@@ -42,9 +42,9 @@ pub use error::{Result, UpstreamError};
 pub use idle_body::with_idle_timeout;
 pub use origin::{Origin, UpstreamTls};
 pub use translate::{
-    grpc_error, grpc_reply, grpc_trailers, is_grpc, is_grpc_media_type, is_never_forwarded,
-    prepare_request, translate_response, ForwardedFor, GrpcErrorBody, GrpcOutcome, GrpcReplyBody,
-    GrpcStatus, GRPC_MESSAGE, GRPC_STATUS,
+    grpc_error, grpc_headers, grpc_reply, grpc_trailers, is_grpc, is_grpc_media_type,
+    is_never_forwarded, prepare_request, translate_response, ForwardedFor, GrpcErrorBody,
+    GrpcOutcome, GrpcReplyBody, GrpcStatus, GRPC_MESSAGE, GRPC_STATUS,
 };
 pub use upgrade::{is_granted, requested_upgrade};
 

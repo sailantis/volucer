@@ -9,6 +9,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **gRPC server-streaming replies from workers.** A worker answering a gRPC call with a streamed
+  response (`STREAMED` head) now gets its chunks relayed unchanged and a trailer section carrying
+  `grpc-status`/`grpc-message` (taken from the response headers, like unary replies) appended when
+  the stream completes; a truncated stream ends as an error rather than a successful call.
 - **Cache bypass reasons and browser directives.** `volucer_cache_bypass_total{pool,reason}` counts
   why requests were not served by the cache (`disabled`, `method`, `authorization`, `cookie`,
   `range`, `header`, `path`, `status`); `volucer_cache_lookup_total{result="bypass"}` is unchanged.

@@ -1092,6 +1092,10 @@ async fn dispatch_awaited(
             }
             // A relayed response is never stored: its length is unknown, which is the property that put it on
             // this path, and reading it to find out would turn a stream into an out-of-memory.
+            // A streamed gRPC reply still needs the protocol's head and trailers.
+            if answer.is_grpc {
+                return response::grpc_stream_answer(relayed);
+            }
             return relayed_response(relayed, answer.compression);
         }
         Err(BackendFailure::Request(err)) => return Err(err),
@@ -1234,7 +1238,8 @@ async fn dispatch_blocking(
     // **A relayed response is answered from its head, then streamed from the channel.** It cannot be
     // either of the two branches below: `Relay::unknown_length` already refused to relay a response
     // that declared its own length — which is what a `X-Sendfile` answer does — and refused one that
-    // was not 2xx, so nothing here can be a sendfile or a gRPC reply.
+    // was not 2xx, so nothing here can be a sendfile; a 200 streamed reply to a gRPC call is
+    // translated by `grpc_stream_answer`.
     let response = match response {
         volucer_server::Delivery::Buffered(response) => response,
         volucer_server::Delivery::Relayed(relayed) => {
@@ -1243,6 +1248,9 @@ async fn dispatch_blocking(
                     stderr = %String::from_utf8_lossy(&relayed.stderr()).trim_end(),
                     "backend wrote to STDERR"
                 );
+            }
+            if answer.is_grpc {
+                return response::grpc_stream_answer(relayed);
             }
             return relayed_response(relayed, answer.compression);
         }

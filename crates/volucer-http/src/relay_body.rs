@@ -57,6 +57,80 @@ impl RelayBody {
     }
 }
 
+/// A relayed gRPC response body: the application's frames, then one trailer section.
+///
+/// The chunks are passed through untouched (the application owns gRPC's length-delimited framing);
+/// the trailers come from the application's `grpc-status`/`grpc-message` response headers and are
+/// emitted only when the relayed body ended cleanly. A truncated stream ends with the inner error,
+/// so no success status is appended to an incomplete reply.
+pub struct GrpcStreamBody {
+    inner: RelayBody,
+    trailers: Option<hyper::HeaderMap>,
+    done: bool,
+}
+
+impl GrpcStreamBody {
+    /// Wrap a relayed body and the trailers to emit once it ends.
+    pub fn new(
+        chunks: volucer_server::relay::Chunks,
+        finished: Arc<AtomicBool>,
+        trailers: hyper::HeaderMap,
+    ) -> Self {
+        GrpcStreamBody {
+            inner: RelayBody::new(chunks, finished),
+            trailers: Some(trailers),
+            done: false,
+        }
+    }
+
+    /// Box it as the response body type.
+    pub fn boxed(self) -> ResponseBody {
+        http_body_util::BodyExt::boxed_unsync(self)
+    }
+}
+
+impl Body for GrpcStreamBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(err))) => {
+                self.done = true;
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                match self.trailers.take() {
+                    Some(trailers) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+                    None => Poll::Ready(None),
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if self.done {
+            SizeHint::with_exact(0)
+        } else {
+            // Unknown, like `RelayBody`: HTTP/1.1 needs chunked framing to write trailers.
+            SizeHint::default()
+        }
+    }
+}
+
 /// The error a truncated relayed response ends with.
 ///
 /// A sentence rather than a code, because the only thing a reader of it can learn is which of the two
@@ -103,5 +177,59 @@ impl Body for RelayBody {
         // property that put it on this path — so `hyper` frames it as chunked. Reporting an exact
         // length here would be a length the response has already contradicted.
         SizeHint::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    fn trailers() -> hyper::HeaderMap {
+        let mut map = hyper::HeaderMap::new();
+        map.insert("grpc-status", hyper::header::HeaderValue::from_static("0"));
+        map
+    }
+
+    #[tokio::test]
+    async fn a_streamed_grpc_body_forwards_chunks_and_appends_trailers() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        sender.send(Bytes::from_static(b"one")).await.expect("send");
+        sender.send(Bytes::from_static(b"two")).await.expect("send");
+        drop(sender);
+        let finished = Arc::new(AtomicBool::new(true));
+        let mut body = GrpcStreamBody::new(receiver, Arc::clone(&finished), trailers());
+
+        let mut data = Vec::new();
+        let mut seen_trailers = None;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("no error");
+            match frame.into_data() {
+                Ok(bytes) => data.extend_from_slice(&bytes),
+                Err(frame) => {
+                    seen_trailers = Some(frame.into_trailers().expect("trailers"));
+                }
+            }
+        }
+        assert_eq!(data, b"onetwo");
+        assert_eq!(
+            seen_trailers
+                .expect("a trailer section")
+                .get("grpc-status")
+                .and_then(|value| value.to_str().ok()),
+            Some("0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_grpc_stream_ends_with_an_error_and_no_trailers() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        drop(sender);
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut body = GrpcStreamBody::new(receiver, finished, trailers());
+
+        let frame = body.frame().await.expect("a frame");
+        assert!(frame.is_err(), "truncation must surface as an error");
+        assert!(body.frame().await.is_none(), "and not as a trailer section");
     }
 }
