@@ -1458,7 +1458,7 @@ fn version() {
     // deployment's own answer is printed. Saying "traceparent" by name matters because it is the
     // W3C header a client or an nginx in front would send, and an operator comparing against
     // another server needs to know which spelling this one reads.
-    println!("  observability:    access log (combined or json), W3C tracecontext");
+    println!("  observability:    access log (combined, json or custom), W3C tracecontext");
     // OTLP is advertised as *available* for the same reason ACME and the access log are: whether it
     // is in use is a property of the configuration. The endpoint is named because the port is the
     // one fact an operator needs to compare against their collector's own configuration.
@@ -2773,7 +2773,7 @@ pub fn restart_only() -> Vec<&'static str> {
         "a reload does not change: [server.http3] listen, idle_timeout and max_field_section_size (the QUIC endpoint and the h3 settings are built once, so a new address, timeout or header cap is a new socket)",
         "a reload does not change: [server.proxy] (whose forwarded headers are believed is a statement about this deployment's topology, not about a request)",
         "a reload does not change: [server] max_connections_per_ip, header_read_timeout, http2_keepalive_interval, http2_keepalive_timeout, body_read_timeout, send_timeout and proxy_protocol (the accept loop's counters, each connection's timeouts and the header reader are chosen when a connection is accepted)",
-        "a reload does not change: [server.access_log] path, format and request_id_header (SIGHUP closes and reopens the log a rotation moved, but the destination is chosen at startup)",
+        "a reload does not change: [server.access_log] and [sites.<name>.access_log] path, format, template and request_id_header (SIGHUP closes and reopens every log a rotation moved, but the destination and format are chosen at startup)",
         "a reload does not change: [server.cache.pools], max_bytes, driver and shards (the stores are allocated once and own bytes, so replacing one would empty it — the cache *rules* and bypass tables are reloadable, and `volucer check` reports which pool each site uses)",
         "a reload does not change: [status] listen (the listener is bound, so a new address is a new socket)",
         "a reload does not change: an upstream backend's `origin`, `origins`, `strategy`, `health`, blue/green sides and `active` — a side is a process and a client, both built once, a pool's clients and health state are built at startup, and `active` is the side a *restart* starts on. Use `POST /upstream/switch` (or `volucer upstream switch`) to move traffic in a running process; only the status grants above move on a reload",

@@ -1023,11 +1023,17 @@ A site's `[sites.<name>.acme]` table accepts the same keys (except `enabled` def
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `path` | path | **required** | Where the log is written. `-` means the process's stdout. |
-| `format` | string | `"combined"` | `"combined"` or `"json"`. |
+| `format` | string | `"combined"` | `"combined"`, `"json"` or `"custom"`. |
+| `template` | string | absent | The format string for `format = "custom"` (literal text, `$variable` tokens, `$$` for a literal `$`); required only for `custom` and refused otherwise. Unknown or malformed variables are refused at `check`. See [Custom format](06-OBSERVABILITY.md#custom-format). |
 | `request_id_header` | string | `"X-Request-Id"` | The header to adopt a request id from. |
 
 The `combined` format follows nginx's log format and appends request and origin timings.
-The `json` format writes one JSON object per line.
+The `json` format writes one JSON object per line. The `custom` format renders `template`; see
+[the variable table](06-OBSERVABILITY.md#custom-format).
+
+A site may override the server's access log as a whole with `[sites.<name>.access_log]` (same keys;
+omitted keys take table defaults), or turn logging off for that site with `access_log = false`.
+Absence inherits `[server.access_log]`. See [Per-site logs](06-OBSERVABILITY.md#per-site-logs).
 
 **`path = "-"` writes to the process's stdout**, which is what a container expects: the
 runtime's log driver captures it, no volume is needed, and `docker logs` shows the access
@@ -1464,6 +1470,7 @@ If you specify `addresses`, `hosts` becomes optional.
 | `serve_only` | string | inherited | This site's serving policy. |
 | `tls` | table | inherited | This site's certificate and key. |
 | `acme` | table | inherited | This site's ACME settings. |
+| `access_log` | table or false | inherited | This site's own access log (replaces `[server.access_log]` as a whole), or `false` to disable logging for this site. See [Per-site logs](06-OBSERVABILITY.md#per-site-logs). |
 
 ### `addresses` and `protocols`
 

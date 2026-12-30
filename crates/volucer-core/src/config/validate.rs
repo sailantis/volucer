@@ -3,9 +3,7 @@
 //! The per-family halves are the `validate_*` modules beside this one, so a rule and the keys it reads
 //! are always in the same place. What is left here is the order they run in.
 
-use super::rules::{
-    is_header_name, is_header_name_byte, is_metric_name, is_metric_name_prefix, validate_route,
-};
+use super::rules::{is_header_name_byte, is_metric_name, is_metric_name_prefix, validate_route};
 use super::services::default_kv_max_bytes;
 #[cfg(feature = "amqp")]
 use super::services::validate_amqp;
@@ -670,24 +668,7 @@ impl Config {
         // question, and a warning that fires on a directory that exists but is not writable would
         // teach an operator to ignore it.
         if let Some(log) = &self.server.access_log {
-            if !log.request_id_header.is_empty() && !is_header_name(&log.request_id_header) {
-                return Err(Error::Config(format!(
-                    "server.access_log.request_id_header {:?} is not a valid header name; leave it \
-                     empty to always generate a request id instead of adopting one",
-                    log.request_id_header
-                )));
-            }
-            // **A `-` path is stdout, and that is legal.** Checked only so the *refusal* of an empty
-            // path can name it: an empty `path` is a key an operator wrote expecting a destination,
-            // and it used to be accepted and then fail at startup as "the access log could not be
-            // written" — a warning about a file nobody tried to name.
-            if log.path.as_os_str().is_empty() {
-                return Err(Error::Config(
-                    "[server.access_log] has an empty `path`, so there is no destination; write a \
-                     file path, or \"-\" for the process's stdout"
-                        .to_string(),
-                ));
-            }
+            log.validate("server.access_log").map_err(Error::Config)?;
         }
 
         // **`threads = 0` is refused, not read as "no threads".** A runtime whose worker count is

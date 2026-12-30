@@ -18,47 +18,34 @@ use crate::*;
 pub(crate) fn build_observability_with_exporter(
     config: &Config,
     config_dir: &Path,
-) -> (volucer_observe::Observability, Telemetry) {
-    let mut observe = match &config.server.access_log {
-        Some(log) => {
-            let path = resolve_access_log_path(&log.path, config_dir);
-            let format = match log.format {
-                AccessLogFormat::Combined => volucer_observe::access_log::Format::Combined,
-                AccessLogFormat::Json => volucer_observe::access_log::Format::Json,
-            };
-            // An empty header means "never adopt", which is nginx's `$request_id` behaviour and is
-            // reachable by emptying one string rather than by a second boolean that could disagree
-            // with this one.
-            let header = match log.request_id_header.trim() {
-                "" => None,
-                name => Some(name.to_string()),
-            };
-            // **`-` is the process's stdout**, which is what a container expects and what nginx
-            // spells the same way. The decision is made here rather than in `AccessLog::open`
-            // because opening a file named `-` would succeed on every platform and produce a log
-            // nobody reads — a failure that looks like logging being off.
-            let logging = if volucer_core::config::is_stdout_log(&path) {
-                tracing::info!(
-                    format = ?log.format,
-                    adopt = header.as_deref().unwrap_or("(never)"),
-                    "access logging enabled to stdout"
-                );
-                volucer_observe::access_log::AccessLog::to_stdout(format)
-            } else {
-                tracing::info!(
-                    path = %path.display(),
-                    format = ?log.format,
-                    adopt = header.as_deref().unwrap_or("(never)"),
-                    "access logging enabled"
-                );
-                volucer_observe::access_log::AccessLog::open(&path, format)
-            };
-            volucer_observe::Observability::new(logging, header)
-        }
-        // Not `disabled()` and then patched: a deployment with spans and no access log is a
-        // supported shape, and this is where that is expressed.
-        None => volucer_observe::Observability::disabled(),
+) -> std::result::Result<(volucer_observe::Observability, Telemetry), String> {
+    let (default_log, id_header) = match &config.server.access_log {
+        Some(log) => open_access_log(log, config_dir, "server.access_log")?,
+        None => (volucer_observe::access_log::AccessLog::disabled(), None),
     };
+    // A site's table replaces the server log as a whole; `false` is a disabled log in the map so
+    // `access_log_for` tells "turned off here" apart from "inherits the server log".
+    let mut site_logs = std::collections::BTreeMap::new();
+    let mut site_id_headers = std::collections::BTreeMap::new();
+    for (name, site) in &config.sites {
+        match &site.access_log {
+            Some(volucer_core::config::TableOrOff::Off) => {
+                site_logs.insert(
+                    name.clone(),
+                    std::sync::Arc::new(volucer_observe::access_log::AccessLog::disabled()),
+                );
+            }
+            Some(volucer_core::config::TableOrOff::Table(log)) => {
+                let where_ = format!("sites.{name}.access_log");
+                let (log, header) = open_access_log(log, config_dir, &where_)?;
+                site_logs.insert(name.clone(), std::sync::Arc::new(log));
+                site_id_headers.insert(name.clone(), header);
+            }
+            None => {}
+        }
+    }
+    let mut observe = volucer_observe::Observability::new(default_log, id_header)
+        .with_site_logs(site_logs, site_id_headers);
     // Set before the exporter is attached, because they are independent and the *earlier* one is
     // the one a deployment without `[telemetry]` still needs: `propagate` writes the header a
     // backend's spans hang from, and that is a request-path fact whether or not this process
@@ -75,7 +62,7 @@ pub(crate) fn build_observability_with_exporter(
     );
 
     let Some(telemetry) = &config.telemetry else {
-        return (observe, Telemetry { exporter: None });
+        return Ok((observe, Telemetry { exporter: None }));
     };
 
     match volucer_otlp::Exporter::start(telemetry) {
@@ -93,7 +80,7 @@ pub(crate) fn build_observability_with_exporter(
                 "trace export enabled"
             );
             observe = observe.with_spans(exporter.recorder());
-            (
+            Ok((
                 observe,
                 Telemetry {
                     // Kept as an `Arc` rather than unwrapped: the recorder the front-ends hold is a
@@ -101,7 +88,7 @@ pub(crate) fn build_observability_with_exporter(
                     // The `Arc` is also what lets `Telemetry::stop(&self)` reach the thread.
                     exporter: Some(exporter),
                 },
-            )
+            ))
         }
         // **A bad endpoint is reported, not fatal.** The alternative is a server that refuses to
         // start because its telemetry collector is misconfigured — which inverts the priority the
@@ -114,9 +101,58 @@ pub(crate) fn build_observability_with_exporter(
                 "trace export could not start, so no spans will be exported; the server is \
                  unaffected"
             );
-            (observe, Telemetry { exporter: None })
+            Ok((observe, Telemetry { exporter: None }))
         }
     }
+}
+
+/// Open one access log from its configuration: path, format/template and adoption header.
+fn open_access_log(
+    log: &volucer_core::config::AccessLogConfig,
+    config_dir: &Path,
+    where_: &str,
+) -> std::result::Result<(volucer_observe::access_log::AccessLog, Option<String>), String> {
+    let path = resolve_access_log_path(&log.path, config_dir);
+    let name = match log.format {
+        AccessLogFormat::Combined => "combined",
+        AccessLogFormat::Json => "json",
+        AccessLogFormat::Custom => "custom",
+    };
+    let format =
+        volucer_observe::access_log::Format::parse_with_template(name, log.template.as_deref())
+            .map_err(|reason| format!("{where_}.template {reason}"))?;
+    // An empty header means "never adopt", which is nginx's `$request_id` behaviour and is
+    // reachable by emptying one string rather than by a second boolean that could disagree with
+    // this one.
+    // Lowercased once here: HTTP header lookup and the echoed response header are both
+    // case-insensitive in the end, and FastCGI's param name is built from this spelling.
+    let header = match log.request_id_header.trim() {
+        "" => None,
+        name => Some(name.to_ascii_lowercase()),
+    };
+    // **`-` is the process's stdout**, which is what a container expects and what nginx spells the
+    // same way. The decision is made here rather than in `AccessLog::open` because opening a file
+    // named `-` would succeed on every platform and produce a log nobody reads — a failure that
+    // looks like logging being off.
+    let logging = if volucer_core::config::is_stdout_log(&path) {
+        tracing::info!(
+            where_,
+            format = ?log.format,
+            adopt = header.as_deref().unwrap_or("(never)"),
+            "access logging enabled to stdout"
+        );
+        volucer_observe::access_log::AccessLog::to_stdout(format)
+    } else {
+        tracing::info!(
+            where_,
+            path = %path.display(),
+            format = ?log.format,
+            adopt = header.as_deref().unwrap_or("(never)"),
+            "access logging enabled"
+        );
+        volucer_observe::access_log::AccessLog::open(&path, format)
+    };
+    Ok((logging, header))
 }
 
 /// The configuration enum as the behaviour enum.

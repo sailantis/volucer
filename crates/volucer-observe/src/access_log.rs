@@ -98,8 +98,205 @@ impl Record<'_> {
     }
 }
 
+/// One piece of a compiled custom access-log template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TemplatePart {
+    Literal(String),
+    Variable(Variable),
+}
+
+/// A variable a custom access-log template may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Variable {
+    RemoteAddr,
+    RemoteUser,
+    TimeLocal,
+    Request,
+    RequestMethod,
+    RequestUri,
+    Host,
+    Status,
+    BodyBytesSent,
+    HttpReferer,
+    HttpUserAgent,
+    RequestId,
+    RequestTime,
+    OriginResponseTime,
+    TraceId,
+}
+
+/// The variables a custom template may use, in documentation order.
+///
+/// Mirrors `volucer_core::config::ACCESS_LOG_TEMPLATE_VARIABLES`; the core crate is a leaf and
+/// cannot depend on this crate, so the list is stated in both and pinned by tests.
+pub const KNOWN_VARIABLES: [&str; 15] = [
+    "$remote_addr",
+    "$remote_user",
+    "$time_local",
+    "$request",
+    "$request_method",
+    "$request_uri",
+    "$host",
+    "$status",
+    "$body_bytes_sent",
+    "$http_referer",
+    "$http_user_agent",
+    "$request_id",
+    "$request_time",
+    "$origin_response_time",
+    "$trace_id",
+];
+
+impl Variable {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "remote_addr" => Self::RemoteAddr,
+            "remote_user" => Self::RemoteUser,
+            "time_local" => Self::TimeLocal,
+            "request" => Self::Request,
+            "request_method" => Self::RequestMethod,
+            "request_uri" => Self::RequestUri,
+            "host" => Self::Host,
+            "status" => Self::Status,
+            "body_bytes_sent" => Self::BodyBytesSent,
+            "http_referer" => Self::HttpReferer,
+            "http_user_agent" => Self::HttpUserAgent,
+            "request_id" => Self::RequestId,
+            "request_time" => Self::RequestTime,
+            "origin_response_time" => Self::OriginResponseTime,
+            "trace_id" => Self::TraceId,
+            _ => return None,
+        })
+    }
+
+    fn render(self, record: &Record<'_>, out: &mut String) {
+        match self {
+            Self::RemoteAddr => match record.peer {
+                Some(peer) => {
+                    let _ = write!(out, "{peer}");
+                }
+                None => out.push('-'),
+            },
+            Self::RemoteUser => value_or_dash(out, record.remote_user),
+            Self::TimeLocal => out.push_str(&timestamp()),
+            Self::Request => {
+                escape_into(out, record.method);
+                out.push(' ');
+                escape_into(out, record.target);
+                out.push(' ');
+                escape_into(out, record.protocol);
+            }
+            Self::RequestMethod => escape_into(out, record.method),
+            Self::RequestUri => escape_into(out, record.target),
+            Self::Host => value_or_dash(out, record.host),
+            Self::Status => {
+                let _ = write!(out, "{}", record.status);
+            }
+            Self::BodyBytesSent => {
+                let _ = write!(out, "{}", record.bytes_sent);
+            }
+            Self::HttpReferer => value_or_dash(out, record.referer),
+            Self::HttpUserAgent => value_or_dash(out, record.user_agent),
+            Self::RequestId => escape_into(out, record.id),
+            Self::RequestTime => {
+                let _ = write!(out, "{:.3}", record.total_seconds);
+            }
+            Self::OriginResponseTime => out.push_str(&record.origin_seconds()),
+            Self::TraceId => value_or_dash(out, record.trace_id),
+        }
+    }
+}
+
+/// A custom access-log template compiled into literal text and variable tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledTemplate {
+    parts: Vec<TemplatePart>,
+}
+
+impl CompiledTemplate {
+    /// Compile a template: literal text, `$variable` tokens and `$$` for a literal `$`.
+    ///
+    /// The grammar mirrors `volucer_core::config::validate_access_log_template`, which validates the
+    /// same text at `check`; this is the runtime compile and the error text is the same.
+    pub fn parse(template: &str) -> Result<Self, String> {
+        if template.is_empty() {
+            return Err("is empty; give at least one variable or literal character".to_string());
+        }
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        let mut chars = template.chars().peekable();
+        while let Some(character) = chars.next() {
+            if character != '$' {
+                literal.push(character);
+                continue;
+            }
+            match chars.next() {
+                Some('$') => literal.push('$'),
+                Some(next) if next.is_ascii_alphanumeric() || next == '_' => {
+                    let mut name = String::new();
+                    name.push(next);
+                    while let Some(&following) = chars.peek() {
+                        if following.is_ascii_alphanumeric() || following == '_' {
+                            name.push(following);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(variable) = Variable::from_name(&name) else {
+                        return Err(format!(
+                            "names unknown variable ${name}; known variables are {}",
+                            KNOWN_VARIABLES.join(", ")
+                        ));
+                    };
+                    if !literal.is_empty() {
+                        parts.push(TemplatePart::Literal(std::mem::take(&mut literal)));
+                    }
+                    parts.push(TemplatePart::Variable(variable));
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "has `$` followed by {other:?}, which is not a variable; write `$$` for a \
+                         literal dollar sign"
+                    ));
+                }
+                None => {
+                    return Err(
+                        "ends with a bare `$`; write `$$` for a literal dollar sign".to_string()
+                    );
+                }
+            }
+        }
+        if !literal.is_empty() {
+            parts.push(TemplatePart::Literal(literal));
+        }
+        Ok(CompiledTemplate { parts })
+    }
+
+    /// Render one record through this template.
+    pub fn render(&self, record: &Record<'_>) -> String {
+        let mut out = String::with_capacity(160);
+        for part in &self.parts {
+            match part {
+                TemplatePart::Literal(text) => out.push_str(text),
+                TemplatePart::Variable(variable) => variable.render(record, &mut out),
+            }
+        }
+        out.push('\n');
+        out
+    }
+}
+
+/// Write an optional text field, escaped, or `-` when absent.
+fn value_or_dash(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(value) => escape_into(out, value),
+        None => out.push('-'),
+    }
+}
+
 /// How a record is rendered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Format {
     /// nginx's `combined` shape, with the two timings appended.
     ///
@@ -115,10 +312,15 @@ pub enum Format {
     /// For a collector that reads the file rather than a human. Every value is a string or a
     /// number, and the two timings are numbers so a query can sum them.
     Json,
+    /// An operator-defined template; see [`CompiledTemplate::parse`].
+    Custom(CompiledTemplate),
 }
 
 impl Format {
-    /// Parse a format name from configuration.
+    /// Parse a name-only format (`"combined"` or `"json"`).
+    ///
+    /// `"custom"` needs a template, so it is accepted by [`Format::parse_with_template`] only;
+    /// use that when converting configuration.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -128,8 +330,37 @@ impl Format {
         }
     }
 
+    /// Parse a format name together with its optional template, as configuration states it.
+    pub fn parse_with_template(name: &str, template: Option<&str>) -> Result<Self, String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "combined" | "json" => {
+                if template.is_some() {
+                    return Err(format!(
+                        "format {name:?} does not take a `template`; `template` is only used with \
+                         format = \"custom\""
+                    ));
+                }
+                Ok(match name.trim().to_ascii_lowercase().as_str() {
+                    "combined" => Self::Combined,
+                    _ => Self::Json,
+                })
+            }
+            "custom" => {
+                let template = template.ok_or_else(|| {
+                    "format \"custom\" needs a `template` of literal text and $variables"
+                        .to_string()
+                })?;
+                Ok(Self::Custom(CompiledTemplate::parse(template)?))
+            }
+            other => Err(format!(
+                "unknown access-log format {other:?}; known formats are {}",
+                Self::NAMES.join(", ")
+            )),
+        }
+    }
+
     /// The names this understands, for an error message that lists them.
-    pub const NAMES: [&'static str; 2] = ["combined", "json"];
+    pub const NAMES: [&'static str; 3] = ["combined", "json", "custom"];
 }
 
 /// The access log's destination.
@@ -353,9 +584,10 @@ impl AccessLog {
     /// broken so the next call is cheap, and is reported once.
     pub fn record(&self, record: &Record<'_>) {
         let mut sink = self.sink.lock().unwrap_or_else(|err| err.into_inner());
-        let line = match self.format {
+        let line = match &self.format {
             Format::Combined => combined(record),
             Format::Json => json(record),
+            Format::Custom(template) => template.render(record),
         };
         match &mut *sink {
             // One `write_all` of one line, then a flush. The flush is what makes the record survive a
@@ -903,6 +1135,130 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_template_renders_every_variable() {
+        assert_eq!(
+            KNOWN_VARIABLES,
+            [
+                "$remote_addr",
+                "$remote_user",
+                "$time_local",
+                "$request",
+                "$request_method",
+                "$request_uri",
+                "$host",
+                "$status",
+                "$body_bytes_sent",
+                "$http_referer",
+                "$http_user_agent",
+                "$request_id",
+                "$request_time",
+                "$origin_response_time",
+                "$trace_id",
+            ]
+        );
+        let mut full = record();
+        full.remote_user = Some("alice");
+        let template = KNOWN_VARIABLES.join("|");
+        let compiled = CompiledTemplate::parse(&template).expect("all known variables parse");
+        let line = compiled.render(&full);
+        assert!(line.ends_with('\n'), "{line:?}");
+        let fields: Vec<&str> = line.trim_end().split('|').collect();
+        assert_eq!(fields.len(), 15, "{fields:?}");
+        assert_eq!(fields[0], "203.0.113.7");
+        assert_eq!(fields[1], "alice");
+        assert_eq!(fields[2].len(), 26, "nginx's $time_local: {}", fields[2]);
+        assert_eq!(fields[3], "GET /about?x=1 HTTP/1.1");
+        assert_eq!(fields[4], "GET");
+        assert_eq!(fields[5], "/about?x=1");
+        assert_eq!(fields[6], "example.test");
+        assert_eq!(fields[7], "200");
+        assert_eq!(fields[8], "1234");
+        assert_eq!(fields[9], "https://example.test/");
+        assert_eq!(fields[10], "curl/8.0");
+        assert_eq!(fields[11], "00112233445566778899aabbccddeeff");
+        assert_eq!(fields[12], "0.012");
+        assert_eq!(fields[13], "0.004");
+        assert_eq!(fields[14], "4bf92f3577b34da6a3ce929d0e0e4736");
+    }
+
+    #[test]
+    fn a_custom_template_renders_absent_fields_as_dashes() {
+        let mut bare = record();
+        bare.peer = None;
+        bare.remote_user = None;
+        bare.host = None;
+        bare.referer = None;
+        bare.user_agent = None;
+        bare.origin_seconds = None;
+        bare.trace_id = None;
+        let compiled = CompiledTemplate::parse(
+            "$remote_addr|$remote_user|$host|$http_referer|$http_user_agent|$origin_response_time|$trace_id",
+        )
+        .expect("parses");
+        assert_eq!(
+            compiled.render(&bare),
+            "-|-|-|-|-|-|-\n",
+            "absent values are dashes, matching the combined format"
+        );
+    }
+
+    #[test]
+    fn a_custom_template_escapes_fields_and_doubles_dollar() {
+        let mut hostile = record();
+        hostile.user_agent = Some("a b\"c\nforged");
+        let compiled = CompiledTemplate::parse("UA=$$$http_user_agent").expect("parses");
+        let line = compiled.render(&hostile);
+        assert_eq!(
+            line, "UA=$a\\x20b\\x22c\\nforged\n",
+            "dollar escaping and header escaping both apply"
+        );
+    }
+
+    #[test]
+    fn a_custom_template_matches_combined_exactly() {
+        let template = r#"$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_time $origin_response_time $trace_id $request_id"#;
+        let compiled = CompiledTemplate::parse(template).expect("parses");
+        let mut full = record();
+        full.remote_user = Some("alice");
+        let mask_time = |line: &str| {
+            let (before, rest) = line.split_once('[').expect("a bracketed timestamp");
+            let (_, after) = rest.split_once(']').expect("a closing bracket");
+            format!("{before}[TIME]{after}")
+        };
+        assert_eq!(
+            mask_time(&compiled.render(&full)),
+            mask_time(&combined(&full)),
+            "the documented template reproduces the combined format"
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_malformed_template_variable_is_refused_with_the_known_list() {
+        let unknown = CompiledTemplate::parse("$status $nope").expect_err("unknown variable");
+        assert!(unknown.contains("unknown variable $nope"), "{unknown}");
+        assert!(unknown.contains("$remote_addr"), "{unknown}");
+        assert!(unknown.contains("$trace_id"), "{unknown}");
+
+        let bare = CompiledTemplate::parse("status=$").expect_err("bare dollar");
+        assert!(bare.contains("bare `$`"), "{bare}");
+        assert!(bare.contains("$$"), "{bare}");
+
+        let bad = CompiledTemplate::parse("$ status").expect_err("not a variable");
+        assert!(bad.contains("followed by"), "{bad}");
+        assert!(CompiledTemplate::parse("").is_err());
+    }
+
+    #[test]
+    fn format_parsing_requires_a_template_exactly_for_custom() {
+        let custom = Format::parse_with_template("custom", Some("$status")).expect("custom");
+        assert!(matches!(custom, Format::Custom(_)));
+        assert!(Format::parse_with_template("custom", None).is_err());
+        assert!(Format::parse_with_template("combined", Some("$status")).is_err());
+        assert!(Format::parse_with_template("json", Some("$status")).is_err());
+        assert!(Format::parse_with_template("clf", None).is_err());
+    }
+
+    #[test]
     fn a_format_name_is_read_strictly() {
         assert_eq!(Format::parse("combined"), Some(Format::Combined));
         assert_eq!(Format::parse("JSON"), Some(Format::Json));
@@ -911,7 +1267,8 @@ mod tests {
         // choosing a format the operator did not ask for.
         assert_eq!(Format::parse("clf"), None);
         assert_eq!(Format::parse(""), None);
-        assert_eq!(Format::NAMES.len(), 2);
+        assert_eq!(Format::NAMES, ["combined", "json", "custom"]);
+        assert_eq!(Format::parse("custom"), None, "custom needs a template");
     }
 
     /// A reopen follows a rotation: the records after it land in the file at the path, not in the

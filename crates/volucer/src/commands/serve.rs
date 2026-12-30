@@ -300,7 +300,8 @@ pub(crate) fn serve(
     // The exporter comes back with it and is held for the rest of the run: dropping it stops the
     // thread, and its last flush is what puts the final seconds of a deployment's traffic into its
     // traces. `telemetry` is therefore deliberately *not* a local of a helper.
-    let (observe, telemetry) = build_observability_with_exporter(&config, &source.dir());
+    let (observe, telemetry) = build_observability_with_exporter(&config, &source.dir())
+        .map_err(|reason| ServerError::Listener { reason })?;
     let observe = Arc::new(observe);
     if let Some(endpoint) = telemetry.endpoint() {
         println!("  telemetry:        {endpoint}");

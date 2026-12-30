@@ -1954,8 +1954,12 @@ pub(crate) fn check(
                 match log.format {
                     AccessLogFormat::Combined => "combined (nginx's shape, plus two timings)",
                     AccessLogFormat::Json => "json (one object per line)",
+                    AccessLogFormat::Custom => "custom (the template below)",
                 }
             );
+            if let Some(template) = &log.template {
+                println!("    template: {template}");
+            }
             println!(
                 "    request id: {}",
                 match log.request_id_header.trim() {
@@ -2000,6 +2004,55 @@ pub(crate) fn check(
             }
         }
         None => println!("  access log: none (server.access_log is unset)"),
+    }
+
+    // Per-site access logs: a table replaces the server log as a whole, `false` disables it, and
+    // absence inherits. Printed only when a site states one, so an ordinary deployment's report is
+    // unchanged; the path resolves by the same helper `serve` uses.
+    let site_logs: Vec<(&String, &volucer_core::config::AccessLogSetting)> = config
+        .sites
+        .iter()
+        .filter_map(|(name, site)| site.access_log.as_ref().map(|log| (name, log)))
+        .collect();
+    if !site_logs.is_empty() {
+        println!("  site access logs:");
+        for (name, setting) in site_logs {
+            match setting {
+                volucer_core::config::TableOrOff::Off => {
+                    println!("    {name}: disabled (false: requests to this site are not logged)");
+                }
+                volucer_core::config::TableOrOff::Table(log) => {
+                    let resolved = resolve_access_log_path(&log.path, &config_dir);
+                    let to_stdout = volucer_core::config::is_stdout_log(&resolved);
+                    println!(
+                        "    {name}: {}",
+                        if to_stdout {
+                            "- (stdout)".to_string()
+                        } else {
+                            resolved.display().to_string()
+                        }
+                    );
+                    println!(
+                        "      format: {}",
+                        match log.format {
+                            AccessLogFormat::Combined => "combined",
+                            AccessLogFormat::Json => "json",
+                            AccessLogFormat::Custom => "custom",
+                        }
+                    );
+                    if let Some(template) = &log.template {
+                        println!("      template: {template}");
+                    }
+                    println!(
+                        "      request id: {}",
+                        match log.request_id_header.trim() {
+                            "" => "always generated (adoption off)".to_string(),
+                            header => format!("adopt and echo {header}"),
+                        }
+                    );
+                }
+            }
+        }
     }
     // Trace propagation, printed from the configured value rather than from a constant, so an
     // operator can confirm the decision without reading the source. `extract` and `propagate` both

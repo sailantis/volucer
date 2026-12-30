@@ -170,6 +170,11 @@ impl Config {
                 self.resolve_default_backend(backend, &format!("sites.{name}.default_backend"))?;
             }
 
+            if let Some(AccessLogSetting::Table(log)) = &site.access_log {
+                log.validate(&format!("sites.{name}.access_log"))
+                    .map_err(Error::Config)?;
+            }
+
             if let Some(statics) = &site.static_files {
                 if let StaticsSetting::Table(overrides) = statics {
                     let where_ = format!("sites.{name}.static_files");

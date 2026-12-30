@@ -302,7 +302,7 @@ These settings require a restart; Volucer reports them during reload:
 | `[server.tls]` `min_version`, `alpn`, `client_ca` and `require_client_cert` | They are baked into the `rustls` server config the acceptor holds                                                              |
 | `[server.proxy]`                                        | Whose forwarded headers are believed is a statement about this deployment's topology                                           |
 | `[server]` `max_connections_per_ip`, `header_read_timeout`, `http2_keepalive_interval`, `http2_keepalive_timeout`, `body_read_timeout`, `send_timeout`, `proxy_protocol` | The per-IP counter lives on the shared listener, each connection's keep-alive, body and send timers are built when it is accepted, and the PROXY header reader is chosen then too |
-| `[server.access_log]` path, format, `request_id_header` | Chosen at startup. **The log file is reopened on every `SIGHUP` regardless**                                                   |
+| `[server.access_log]` and `[sites.<name>.access_log]` path, format, `template`, `request_id_header` | Chosen at startup. **Every log file is reopened on `SIGHUP` regardless**                                                   |
 | `[server.cache.pools]` and `[server.cache]` `max_bytes`, `max_object_bytes`, `driver` | The stores are allocated once and own bytes, so replacing one would empty it. **There is no `shards` key**: the count is derived from how many pools exist, evenly (a `scope = "shared"` pool divides 64, a worker pool 16), so it is not something a file can set. The cache **policy** is reloadable — see above |
 | `[status]` `listen`                                     | The listener is bound                                                                                                          |
 | An `upstream` backend's `origin`, `origins`, `strategy`, `health`, `active` and blue/green side tables | A side is a process and a client, both built once, and `active` states which side a *restart* starts on. A pool's clients and health state are built at startup too. Use `POST /upstream/switch` to move traffic in a running process |
@@ -1111,8 +1111,8 @@ Volucer does not load `.env` files.
 
 ## The access log and logrotate
 
-On `SIGHUP`, Volucer reopens the access log. Configure `logrotate` to send the signal after
-rotation:
+On `SIGHUP`, Volucer reopens every access log — the server's and each site's. Configure `logrotate`
+to send the signal after rotation (and include each configured site log path in its rules):
 
 ```text
 /var/log/volucer/access.log {

@@ -1029,8 +1029,10 @@ fn as_page<'a>(page: Option<&'a (Vec<u8>, &'static str)>) -> Option<fastcgi::Pag
 /// one is configured. If this listener is ever put behind something that forwards raw FastCGI
 /// without setting `REMOTE_ADDR`, that deployment is unaddressed — and it would need the *socket*
 /// peer to be trusted, which is a different check from the one `[server.proxy]` makes.
+#[allow(clippy::too_many_arguments)]
 fn record_fastcgi(
     observe: &Observability,
+    site: &str,
     context: &RequestContext,
     request: &volucer_fcgi::Request,
     peer: Option<std::net::IpAddr>,
@@ -1068,17 +1070,18 @@ fn record_fastcgi(
     );
 
     let id = context.id.as_str();
-    // The access log is separately configured, so it is written only when *it* is on: a deployment
-    // with `[telemetry]` and no `[server.access_log]` must get spans and no log file, and
-    // `AccessLog::record` on a disabled log is a lock and a match for nothing.
-    if observe.is_enabled() {
+    // The access log is separately configured, so it is written only when the selected log — this
+    // site's table, or the server's when it has none — is on. A site with `access_log = false` maps
+    // to a disabled log and records nothing.
+    let log = observe.access_log_for(Some(site));
+    if log.is_enabled() {
         // Rendered inside the guard, and from this hop's context rather than from the
         // `HTTP_TRACEPARENT` param: behind nginx that param is *nginx's*, where the span this record
         // describes is this hop's. Reading the param would log a trace this server's span does not
         // belong to whenever the two differ — which is exactly the deployment
         // `trace_context = "propagate"` exists for.
         let trace_id = context.trace.trace_id_hex();
-        observe.access_log().record(&Record {
+        log.record(&Record {
             id: &id,
             method: param(params, b"REQUEST_METHOD").unwrap_or("-"),
             target: param(params, b"REQUEST_URI").unwrap_or("-"),
@@ -1369,8 +1372,16 @@ fn serve_connection(
         // alive, so the next request very often arrives on a connection accepted long before it; a
         // per-connection id would give two requests the same id, which is worse than no id at all
         // because it looks like correlation and is not.
-        let context = observe.begin(
-            || param(request.params.as_slice(), b"HTTP_X_REQUEST_ID"),
+        let id_header = observe.id_header_for_site(Some(&site.site.name));
+        let id_param =
+            id_header.map(|name| format!("HTTP_{}", name.to_ascii_uppercase().replace('-', "_")));
+        let context = observe.begin_with_header(
+            id_header,
+            || {
+                id_param
+                    .as_deref()
+                    .and_then(|name| param(request.params.as_slice(), name.as_bytes()))
+            },
             || param(request.params.as_slice(), b"HTTP_TRACEPARENT"),
         );
         let started = Instant::now();
@@ -1392,6 +1403,7 @@ fn serve_connection(
                 if observe.is_active() {
                     record_fastcgi(
                         &observe,
+                        &site.site.name,
                         &context,
                         &request,
                         resolved_peer,
@@ -1441,6 +1453,7 @@ fn serve_connection(
                         if observe.is_active() {
                             record_fastcgi(
                                 &observe,
+                                &site.site.name,
                                 &context,
                                 &request,
                                 resolved_peer,
@@ -1523,6 +1536,7 @@ fn serve_connection(
                     if observe.is_active() {
                         record_fastcgi(
                             &observe,
+                            &site.site.name,
                             &context,
                             &request,
                             resolved_peer,
@@ -1575,6 +1589,7 @@ fn serve_connection(
             if observe.is_active() {
                 record_fastcgi(
                     &observe,
+                    &site.site.name,
                     &context,
                     &request,
                     resolved_peer,
@@ -1612,6 +1627,7 @@ fn serve_connection(
                     if observe.is_active() {
                         record_fastcgi(
                             &observe,
+                            &site.site.name,
                             &context,
                             &request,
                             resolved_peer,
@@ -1640,6 +1656,7 @@ fn serve_connection(
                     if observe.is_active() {
                         record_fastcgi(
                             &observe,
+                            &site.site.name,
                             &context,
                             &request,
                             resolved_peer,
@@ -1711,6 +1728,7 @@ fn serve_connection(
                         if observe.is_active() {
                             record_fastcgi(
                                 &observe,
+                                &site.site.name,
                                 &context,
                                 &request,
                                 resolved_peer,
@@ -1743,6 +1761,7 @@ fn serve_connection(
                         if observe.is_active() {
                             record_fastcgi(
                                 &observe,
+                                &site.site.name,
                                 &context,
                                 &request,
                                 resolved_peer,
@@ -1774,6 +1793,7 @@ fn serve_connection(
                         if observe.is_active() {
                             record_fastcgi(
                                 &observe,
+                                &site.site.name,
                                 &context,
                                 &request,
                                 resolved_peer,
@@ -1801,6 +1821,7 @@ fn serve_connection(
                         if observe.is_active() {
                             record_fastcgi(
                                 &observe,
+                                &site.site.name,
                                 &context,
                                 &request,
                                 resolved_peer,
@@ -1929,6 +1950,7 @@ fn serve_connection(
                 // one would log nothing.
                 record_fastcgi(
                     &observe,
+                    &site.site.name,
                     &context,
                     &request,
                     resolved_peer,
@@ -2047,6 +2069,7 @@ fn serve_connection(
                     let (status, _, body) = response.parse();
                     record_fastcgi(
                         &observe,
+                        &site.site.name,
                         &context,
                         &request,
                         resolved_peer,
@@ -2080,6 +2103,7 @@ fn serve_connection(
                 if observe.is_active() {
                     record_fastcgi(
                         &observe,
+                        &site.site.name,
                         &context,
                         &request,
                         resolved_peer,
@@ -2098,6 +2122,7 @@ fn serve_connection(
                 if observe.is_active() {
                     record_fastcgi(
                         &observe,
+                        &site.site.name,
                         &context,
                         &request,
                         resolved_peer,

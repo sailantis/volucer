@@ -1522,3 +1522,79 @@ max_object_bytes = "8MiB"
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `check` reports the custom access-log template and per-site access-log tables, disabled sites,
+/// and resolves site log paths against the configuration directory like the server's.
+#[test]
+fn check_reports_custom_and_per_site_access_logs() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-check-logs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+    let config_path = root.join("volucer.toml");
+    let config = r#"
+[server]
+http = "127.0.0.1:8080"
+document_root = "."
+
+[server.access_log]
+path = "server.log"
+format = "custom"
+template = "$remote_addr $status"
+
+[sites.alpha]
+hosts = ["alpha.test"]
+document_root = "alpha"
+
+[sites.alpha.access_log]
+path = "alpha.log"
+format = "json"
+request_id_header = "X-Alpha-Id"
+
+[sites.quiet]
+hosts = ["quiet.test"]
+document_root = "quiet"
+access_log = false
+"#;
+    std::fs::write(&config_path, config).expect("write config");
+    for name in ["alpha", "quiet"] {
+        std::fs::create_dir_all(root.join(name)).expect("create a site root");
+    }
+
+    let output = Command::new(&binary)
+        .arg("check")
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .expect("check runs");
+    assert!(
+        output.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("format: custom (the template below)"),
+        "custom server format is named: {text}"
+    );
+    assert!(
+        text.contains("template: $remote_addr $status"),
+        "the custom template is printed: {text}"
+    );
+    assert!(text.contains("site access logs:"), "{text}");
+    let alpha_line = format!("alpha: {}", root.join("alpha.log").display());
+    assert!(
+        text.contains(&alpha_line),
+        "the site path resolves against the config directory ({alpha_line}): {text}"
+    );
+    assert!(
+        text.contains("request id: adopt and echo X-Alpha-Id"),
+        "{text}"
+    );
+    assert!(
+        text.contains("quiet: disabled (false"),
+        "a disabled site is reported as disabled: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

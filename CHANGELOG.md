@@ -9,6 +9,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Per-site access logs and a custom log format.** `[sites.<name>.access_log]` accepts the same
+  keys as `[server.access_log]` (`path`, `format`, `template`, `request_id_header`) and replaces the
+  server log as a whole for that site; absence inherits, and `access_log = false` disables logging
+  for the site. Each request records into the log of its resolved site (HTTP and FastCGI), a site's
+  own `request_id_header` controls adoption/echo for its requests, and `SIGHUP` reopens every log.
+  `format = "custom"` renders an operator `template` of literal text and `$variable` tokens
+  (`$remote_addr`, `$remote_user`, `$time_local`, `$request`, `$request_method`, `$request_uri`,
+  `$host`, `$status`, `$body_bytes_sent`, `$http_referer`, `$http_user_agent`, `$request_id`,
+  `$request_time`, `$origin_response_time`, `$trace_id`), with `$$` for a literal `$`; templates are
+  required only for `custom`, refused otherwise, and unknown/malformed variables are refused at
+  `check` with the known list. `volucer check` reports site log tables and custom templates. See
+  [Observability](docs/06-OBSERVABILITY.md#per-site-logs).
 - **Configurable directory index files and opt-in directory listing.**
   `[server.static_files]` and `[sites.<name>.static_files]` gain `index_files` (default
   `["index.html"]`, tried in order; names must be plain single file segments and not script

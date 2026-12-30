@@ -232,3 +232,193 @@ fn a_bare_access_log_boolean_is_not_a_table_and_is_refused() {
     let text = "[server]\nhttp = \"127.0.0.1:8080\"\naccess_log = true\n";
     assert!(Config::from_toml(text).is_err());
 }
+
+/// A custom format parses, requires a template, refuses a template with combined/json, and refuses
+/// an unknown or malformed template variable with the list of known names.
+#[test]
+fn a_custom_access_log_format_requires_a_valid_template() {
+    let good = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.access_log]
+path = "access.log"
+format = "custom"
+template = '$remote_addr "$request" $status $$literal'
+"#;
+    let config = Config::from_toml(good).expect("parses");
+    config.validate().expect("a valid custom template");
+    let log = config.server.access_log.expect("present");
+    assert_eq!(log.format, AccessLogFormat::Custom);
+    assert_eq!(
+        log.template.as_deref(),
+        Some(r#"$remote_addr "$request" $status $$literal"#)
+    );
+
+    let missing = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.access_log]
+path = "access.log"
+format = "custom"
+"#;
+    let err = Config::from_toml(missing)
+        .expect("parses")
+        .validate()
+        .expect_err("custom needs a template");
+    assert!(err.to_string().contains("`template` is missing"), "{err}");
+
+    for format in ["combined", "json"] {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\n\n[server.access_log]\npath = \"a.log\"\n\
+             format = \"{format}\"\ntemplate = \"$status\"\n"
+        );
+        let err = Config::from_toml(&text)
+            .expect("parses")
+            .validate()
+            .expect_err("template is only for custom");
+        let message = err.to_string();
+        assert!(
+            message.contains("template") && message.contains("only used with format = \"custom\""),
+            "{format}: {message}"
+        );
+    }
+
+    let cases: &[(&str, &str)] = &[
+        ("''", "is empty"),
+        ("'status=$'", "bare `$`"),
+        ("'$ status'", "followed by"),
+        ("'$status $nope'", "unknown variable $nope"),
+    ];
+    for (template, needle) in cases {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\n\n[server.access_log]\npath = \"a.log\"\n\
+             format = \"custom\"\ntemplate = {template}\n"
+        );
+        let err = Config::from_toml(&text)
+            .expect("parses")
+            .validate()
+            .expect_err("malformed template must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("server.access_log.template") && message.contains(needle),
+            "{template}: expected {needle:?}: {message}"
+        );
+        if needle.contains("unknown variable") {
+            assert!(
+                message.contains("$remote_addr") && message.contains("$trace_id"),
+                "the error lists the known variables: {message}"
+            );
+        }
+    }
+}
+
+/// A site's `access_log` table replaces the server's as a whole, `false` disables it, and absence
+/// inherits; a site's own table is validated and errors name the site.
+#[test]
+fn a_site_access_log_inherits_replaces_or_disables_and_is_validated() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.access_log]
+path = "server.log"
+format = "json"
+
+[sites.alpha]
+hosts = ["alpha.test"]
+document_root = "/srv/alpha"
+
+[sites.alpha.access_log]
+path = "alpha.log"
+format = "custom"
+template = "$request_method $status"
+request_id_header = "X-Alpha-Id"
+
+[sites.beta]
+hosts = ["beta.test"]
+document_root = "/srv/beta"
+access_log = false
+
+[sites.gamma]
+hosts = ["gamma.test"]
+document_root = "/srv/gamma"
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config.validate().expect("valid site access logs");
+    let alpha = config.sites["alpha"]
+        .access_log
+        .as_ref()
+        .expect("alpha table");
+    match alpha {
+        TableOrOff::Table(log) => {
+            assert_eq!(log.path, PathBuf::from("alpha.log"));
+            assert_eq!(log.format, AccessLogFormat::Custom);
+            assert_eq!(log.request_id_header, "X-Alpha-Id");
+        }
+        other => panic!("expected a table, got {other:?}"),
+    }
+    assert!(matches!(
+        config.sites["beta"].access_log,
+        Some(TableOrOff::Off)
+    ));
+    assert!(config.sites["gamma"].access_log.is_none());
+
+    // `true` is refused by the table-or-off parser, with the key named.
+    let err = Config::from_toml(
+        "[server]\nhttp = \"127.0.0.1:8080\"\n\n[sites.alpha]\nhosts = [\"a.test\"]\n\
+         document_root = \"/srv/a\"\naccess_log = true\n",
+    )
+    .expect_err("access_log = true turns nothing on");
+    assert!(
+        err.to_string().contains("access_log") && err.to_string().contains("table"),
+        "{err}"
+    );
+
+    // A malformed site table names the site in the error.
+    let bad = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[sites.alpha]
+hosts = ["alpha.test"]
+document_root = "/srv/alpha"
+
+[sites.alpha.access_log]
+path = "alpha.log"
+format = "custom"
+template = "$nope"
+"#;
+    let err = Config::from_toml(bad)
+        .expect("parses")
+        .validate()
+        .expect_err("unknown site template variable");
+    let message = err.to_string();
+    assert!(
+        message.contains("sites.alpha.access_log.template")
+            && message.contains("unknown variable $nope"),
+        "{message}"
+    );
+
+    let empty_path = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[sites.alpha]
+hosts = ["alpha.test"]
+document_root = "/srv/alpha"
+
+[sites.alpha.access_log]
+path = ""
+"#;
+    let err = Config::from_toml(empty_path)
+        .expect("parses")
+        .validate()
+        .expect_err("empty site log path");
+    assert!(
+        err.to_string().contains("sites.alpha.access_log")
+            && err.to_string().contains("empty `path`"),
+        "{err}"
+    );
+}

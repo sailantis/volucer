@@ -131,6 +131,167 @@ format = "combined"
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Per-site access logs: two sites with their own path/format, one inheriting the server log, and
+/// one with `access_log = false`, each selected by the resolved site's host.
+///
+/// The requests go through the shipped binary because only the whole process wires the site table
+/// (`Sites::from_config`), the runtime (`build_observability_with_exporter`) and the HTTP front-end
+/// together; a test of any one alone could pass with the site never reaching the writer.
+#[test]
+fn per_site_access_logs_replace_inherit_and_can_be_disabled() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-site-logs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for site in ["default", "alpha", "beta", "inherit", "quiet"] {
+        let dir = root.join(site);
+        std::fs::create_dir_all(&dir).expect("create a site root");
+        std::fs::write(dir.join("index.html"), format!("{site} page")).expect("write index");
+    }
+
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = "{root}/default"
+
+[server.access_log]
+path = "server.log"
+format = "combined"
+
+[sites.alpha]
+hosts = ["alpha.test"]
+document_root = "{root}/alpha"
+
+[sites.alpha.access_log]
+path = "alpha.log"
+format = "json"
+request_id_header = "X-Alpha-Id"
+
+[sites.beta]
+hosts = ["beta.test"]
+document_root = "{root}/beta"
+
+[sites.beta.access_log]
+path = "beta.log"
+format = "custom"
+template = "$request_method $request_uri $status $request_id"
+request_id_header = "X-Beta-Id"
+
+[sites.inherit]
+hosts = ["inherit.test"]
+document_root = "{root}/inherit"
+
+[sites.quiet]
+hosts = ["quiet.test"]
+document_root = "{root}/quiet"
+access_log = false
+"#,
+        root = root.to_string_lossy().replace('\\', "/"),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let Some(server) = Server::start(&binary, &config_path) else {
+        panic!("the server did not start with per-site access logs configured");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the configuration asked for an HTTP listener");
+
+    let alpha = http_get_with(
+        &address,
+        "/",
+        &[("Host", "alpha.test"), ("X-Alpha-Id", "alpha-123")],
+    );
+    assert_eq!(alpha.status, 200, "{alpha:?}");
+    assert_eq!(
+        alpha.header("x-alpha-id"),
+        Some("alpha-123"),
+        "the site's own request-id header is adopted and echoed: {alpha:?}"
+    );
+
+    let beta = http_get_with(
+        &address,
+        "/",
+        &[("Host", "beta.test"), ("X-Beta-Id", "beta-456")],
+    );
+    assert_eq!(beta.status, 200, "{beta:?}");
+    assert_eq!(beta.header("x-beta-id"), Some("beta-456"), "{beta:?}");
+
+    let inherit = http_get_with(
+        &address,
+        "/",
+        &[("Host", "inherit.test"), ("X-Request-Id", "inherit-789")],
+    );
+    assert_eq!(inherit.status, 200, "{inherit:?}");
+    assert_eq!(
+        inherit.header("x-request-id"),
+        Some("inherit-789"),
+        "{inherit:?}"
+    );
+
+    let quiet = http_get_with(
+        &address,
+        "/",
+        &[("Host", "quiet.test"), ("X-Request-Id", "quiet-000")],
+    );
+    assert_eq!(quiet.status, 200, "{quiet:?}");
+    assert_eq!(
+        quiet.header("x-request-id"),
+        Some("quiet-000"),
+        "the server's id header still applies to a site with logging off: {quiet:?}"
+    );
+
+    let alpha_log = std::fs::read_to_string(root.join("alpha.log")).expect("alpha log written");
+    let alpha_lines: Vec<&str> = alpha_log.lines().collect();
+    assert_eq!(alpha_lines.len(), 1, "one alpha line: {alpha_log:?}");
+    let alpha_json: serde_json::Value =
+        serde_json::from_str(alpha_lines[0]).expect("alpha log is JSON");
+    assert_eq!(alpha_json["id"], "alpha-123");
+    assert_eq!(alpha_json["status"], 200);
+    assert_eq!(alpha_json["target"], "/");
+
+    let beta_log = std::fs::read_to_string(root.join("beta.log")).expect("beta log written");
+    assert_eq!(
+        beta_log, "GET / 200 beta-456\n",
+        "the custom template renders"
+    );
+
+    let server_log = std::fs::read_to_string(root.join("server.log")).expect("server log written");
+    let server_lines: Vec<&str> = server_log.lines().collect();
+    assert_eq!(
+        server_lines.len(),
+        1,
+        "only the inheriting site uses the server log: {server_log:?}"
+    );
+    assert!(server_lines[0].contains("inherit-789"), "{server_log}");
+    for absent in ["alpha-123", "beta-456", "quiet-000"] {
+        assert!(
+            !server_log.contains(absent),
+            "the server log must not receive a site's own-logged request: {absent}"
+        );
+    }
+    for absent in ["beta-456", "inherit-789", "quiet-000"] {
+        assert!(
+            !alpha_log.contains(absent),
+            "the alpha log must not receive another site's request: {absent}"
+        );
+    }
+    for absent in ["alpha-123", "inherit-789", "quiet-000"] {
+        assert!(
+            !beta_log.contains(absent),
+            "the beta log must not receive another site's request: {absent}"
+        );
+    }
+    assert!(
+        !root.join("quiet.log").exists(),
+        "a site with access_log = false must not create a log file"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A deployment with no `[server.access_log]` writes nothing and still serves.
 ///
 /// The control for "off by default changes nothing", asserted as a request rather than as a config

@@ -2132,7 +2132,8 @@ fn worker_main(
         config, routing, config_dir, None, rpc_secret,
     )?);
 
-    let (observe, telemetry) = build_observability_with_exporter(config, config_dir);
+    let (observe, telemetry) = build_observability_with_exporter(config, config_dir)
+        .map_err(|reason| ServerError::Listener { reason })?;
     let observe = Arc::new(observe);
 
     let (site_cache, cache_pools) =

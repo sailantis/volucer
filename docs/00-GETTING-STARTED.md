@@ -560,7 +560,7 @@ volucer 0.10.0-rc.8
   php floor:        8.2
   backends:         worker, attach, external fpm, spawn_cgi, upstream, embedded_language, embedded_prefork
   certificates:     ACME (RFC 8555), the tls-alpn-01 challenge
-  observability:    access log (combined or json), W3C tracecontext
+  observability:    access log (combined, json or custom), W3C tracecontext
   traces:           OTLP/HTTP export (POST /v1/traces, default port 4318)
 ```
 

@@ -160,6 +160,12 @@ pub struct SiteConfig {
     #[serde(default)]
     pub static_files: Option<StaticsSetting>,
 
+    /// This site's access log: a table (same keys as `[server.access_log]`) that replaces the
+    /// server's log as a whole, or `false` to disable logging for this site. Absent inherits
+    /// `[server.access_log]`.
+    #[serde(default)]
+    pub access_log: Option<AccessLogSetting>,
+
     /// This site's reload table. Absent inherits `[server.reload]`, key by key.
     ///
     /// Key by key rather than wholesale, because a site naming its own `dirs` must keep the

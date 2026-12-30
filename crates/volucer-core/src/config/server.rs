@@ -869,13 +869,20 @@ pub struct AccessLogConfig {
     /// start is a footgun. `volucer check` prints the path it resolved.
     pub path: PathBuf,
 
-    /// `"combined"` (nginx's shape plus two timings, the default) or `"json"`.
+    /// `"combined"` (nginx's shape plus two timings, the default), `"json"` or `"custom"`.
     ///
     /// Parsed strictly rather than defaulted on a typo: quietly choosing a format the operator did
     /// not ask for produces a log their queries do not match, which is worse than refusing to
     /// start.
     #[serde(default)]
     pub format: AccessLogFormat,
+
+    /// The template for `format = "custom"`: nginx-style `$variable` tokens and literal text.
+    ///
+    /// Required only with `format = "custom"` and refused with the other formats. `$$` writes a
+    /// literal `$`; unknown variables are refused at `check` with the list of known names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 
     /// The header an inbound request id is adopted from, and echoed back on.
     ///
@@ -887,6 +894,10 @@ pub struct AccessLogConfig {
     #[serde(default = "default_request_id_header")]
     pub request_id_header: String,
 }
+
+/// A site's own access log: a table replacing `[server.access_log]` as a whole, or `false` to
+/// disable logging for that site.
+pub type AccessLogSetting = TableOrOff<AccessLogConfig>;
 
 /// The header a request id is adopted from, unless a deployment says otherwise.
 fn default_request_id_header() -> String {
@@ -903,6 +914,128 @@ pub enum AccessLogFormat {
     /// One JSON object per line.
     #[serde(rename = "json")]
     Json,
+    /// An operator template of literal text and `$variable` tokens, in `template`.
+    #[serde(rename = "custom")]
+    Custom,
+}
+
+/// The variables a custom access-log template may name, in documentation order.
+pub const ACCESS_LOG_TEMPLATE_VARIABLES: [&str; 15] = [
+    "$remote_addr",
+    "$remote_user",
+    "$time_local",
+    "$request",
+    "$request_method",
+    "$request_uri",
+    "$host",
+    "$status",
+    "$body_bytes_sent",
+    "$http_referer",
+    "$http_user_agent",
+    "$request_id",
+    "$request_time",
+    "$origin_response_time",
+    "$trace_id",
+];
+
+/// Validate an access-log table, wherever it was written.
+impl AccessLogConfig {
+    pub fn validate(&self, where_: &str) -> std::result::Result<(), String> {
+        if !self.request_id_header.is_empty()
+            && !super::rules::is_header_name(&self.request_id_header)
+        {
+            return Err(format!(
+                "{where_}.request_id_header {:?} is not a valid header name; leave it empty to always generate a request id instead of adopting one",
+                self.request_id_header
+            ));
+        }
+        if self.path.as_os_str().is_empty() {
+            return Err(format!(
+                "{where_} has an empty `path`, so there is no destination; write a file path, or \"-\" for the process's stdout"
+            ));
+        }
+        match (self.format, self.template.as_deref()) {
+            (AccessLogFormat::Custom, None) => {
+                return Err(format!(
+                    "{where_}.format is \"custom\" but `template` is missing; give the template of literal text and $variables"
+                ));
+            }
+            (AccessLogFormat::Custom, Some(template)) => {
+                validate_access_log_template(template)
+                    .map_err(|reason| format!("{where_}.template {reason}"))?;
+            }
+            (format, Some(_)) => {
+                let name = match format {
+                    AccessLogFormat::Combined => "combined",
+                    AccessLogFormat::Json => "json",
+                    AccessLogFormat::Custom => unreachable!(),
+                };
+                return Err(format!(
+                    "{where_}.template is set but format is {name:?}; `template` is only used with format = \"custom\""
+                ));
+            }
+            (_, None) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Validate a custom access-log template: balanced `$$` escapes and known `$variables`.
+///
+/// Mirrors `volucer_observe::access_log::CompiledTemplate::parse`, which compiles the same grammar
+/// at runtime; the core crate is a leaf and cannot depend on `volucer-observe`, so the variable
+/// list is stated in both and pinned by tests.
+pub(crate) fn validate_access_log_template(template: &str) -> std::result::Result<(), String> {
+    if template.is_empty() {
+        return Err("is empty; give at least one variable or literal character".to_string());
+    }
+    let unknown = |name: &str| {
+        format!(
+            "names unknown variable ${name}; known variables are {}",
+            ACCESS_LOG_TEMPLATE_VARIABLES.join(", ")
+        )
+    };
+    let mut chars = template.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '$' {
+            continue;
+        }
+        match chars.next() {
+            Some('$') => {}
+            Some(next) if next.is_ascii_alphanumeric() || next == '_' => {
+                let mut name = String::new();
+                name.push(next);
+                while let Some(&following) = chars.peek() {
+                    if following.is_ascii_alphanumeric() || following == '_' {
+                        name.push(following);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let variable = format!("${name}");
+                if !ACCESS_LOG_TEMPLATE_VARIABLES.contains(&variable.as_str()) {
+                    return Err(unknown(&name));
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "has `$` followed by {other:?}, which is not a variable; write `$$` for a literal dollar sign"
+                ));
+            }
+            None => {
+                return Err(
+                    "ends with a bare `$`; write `$$` for a literal dollar sign".to_string()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Switchable for AccessLogConfig {
+    const KEY: &'static str = "access_log";
+    const INSTEAD_OF_TRUE: &'static str = "write a table naming the log `path` and format";
 }
 
 /// The front controller used when neither the config nor the command line says.

@@ -12,14 +12,16 @@ The access log is disabled by default. Add `[server.access_log]` to enable it:
 ```toml
 [server.access_log]
 path = "logs/access.log"          # relative resolves against the config file's directory
-format = "combined"               # or "json"
+format = "combined"               # "combined", "json" or "custom"
+# template = "$remote_addr $status"   # required only for format = "custom"
 request_id_header = "X-Request-Id"
 ```
 
 | Key                 | Type   | Default          | What it does                                              |
 | ------------------- | ------ | ---------------- | --------------------------------------------------------- |
 | `path`              | path   | **required**     | Where the log is written. `-` means the process's stdout. |
-| `format`            | string | `"combined"`     | `"combined"` or `"json"`.                                 |
+| `format`            | string | `"combined"`     | `"combined"`, `"json"` or `"custom"`.                     |
+| `template`          | string | absent           | The format string for `format = "custom"`; required with it and refused otherwise. |
 | `request_id_header` | string | `"X-Request-Id"` | The header to adopt a request id from.                    |
 
 Volucer does not create the parent directory. If it does not exist or cannot be opened,
@@ -69,6 +71,88 @@ Origin time is `-` when the request has no origin, such as a static-file respons
 origin responds immediately, its measured duration is still recorded. In JSON format, each
 line is an object and `origin_time` is `null` when there was no origin.
 
+### Custom format
+
+`format = "custom"` renders each record through an operator template of literal text and
+nginx-style `$variable` tokens:
+
+```toml
+[server.access_log]
+path = "logs/access.log"
+format = "custom"
+template = '$remote_addr "$request" $status $body_bytes_sent $request_time'
+```
+
+`$$` writes a literal `$`. An unknown variable, a bare `$` not followed by a variable name, and an
+empty template are refused at `check`/startup, with the list of known variables in the message.
+The template is required for `custom` and refused with `combined` or `json`.
+
+The default `combined` format is expressible as this template (the timings and identifiers are the
+last four fields):
+
+```toml
+template = '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_time $origin_response_time $trace_id $request_id'
+```
+
+| Variable | Value |
+|---|---|
+| `$remote_addr` | Client address (peer or the `[server.proxy]`-resolved address), or `-`. |
+| `$remote_user` | Authenticated user from basic auth, forward auth or `REMOTE_USER`, or `-`. |
+| `$time_local` | Local time in nginx's `10/Oct/2000:13:55:36 +0200` shape. |
+| `$request` | `"METHOD target protocol"`, e.g. `GET /about?x=1 HTTP/1.1`. |
+| `$request_method` | Request method, e.g. `GET`. |
+| `$request_uri` | Request target (path and query) as it arrived; same as JSON `target`. |
+| `$host` | `Host` header (or authority), or `-`. |
+| `$status` | Response status code. |
+| `$body_bytes_sent` | Response body bytes sent. |
+| `$http_referer` | `Referer` header, or `-`. |
+| `$http_user_agent` | `User-Agent` header, or `-`. |
+| `$request_id` | The request id, adopted or generated. |
+| `$request_time` | Whole request duration in seconds, three decimals. |
+| `$origin_response_time` | Time to the origin's first byte, or `-` when there was no origin. |
+| `$trace_id` | Trace id, or `-` when the request has no trace. |
+
+Text values are escaped for the line-based format exactly like `combined`: spaces, quotes,
+backslashes and newlines become `\x20`, `\x22`, `\x5C` and `\n`, so a request-controlled header
+cannot add fields or forge a record. `$time_local` is written raw (it contains a space), and
+numeric fields are written unescaped. A custom record ends with a newline.
+
+### Per-site logs
+
+A site can write to its own log with `[sites.<name>.access_log]`, using the same keys as
+`[server.access_log]` (`path`, `format`, `template`, `request_id_header`):
+
+```toml
+[server.access_log]
+path = "logs/server.log"
+format = "combined"
+
+[sites.alpha.access_log]
+path = "logs/alpha.log"
+format = "json"
+request_id_header = "X-Alpha-Id"
+
+[sites.quiet]
+hosts = ["quiet.test"]
+document_root = "/srv/quiet"
+access_log = false
+```
+
+- **A site table replaces the server log as a whole** for that site: it does not inherit the
+  server's `path`, `format`, `template` or `request_id_header`; omitted keys take their table
+  defaults (`format = "combined"`, `request_id_header = "X-Request-Id"`, no template).
+- **Absent** `[sites.<name>.access_log]` inherits `[server.access_log]`.
+- **`access_log = false`** disables logging for that site; its requests are written nowhere (the
+  server log is not used as a fallback).
+- The site is chosen by the resolved site (host/address/protocol), the same selection routing uses.
+  Per-site `request_id_header` applies to requests for that site — adopted from and echoed under
+  that header; `""` means always generate for that site.
+- `volucer check` reports every site's own log table (resolved path, format, template) and
+  `access_log = false`.
+
+All logs are opened at startup and their paths/formats are restart-only; `SIGHUP` closes and reopens
+**every** open log after a rotation (the server log and each site log).
+
 ### Rotation
 
 On Unix, `SIGHUP` closes and reopens the access-log file. This supports rotation tools such
@@ -86,10 +170,11 @@ subsequent writes go to the new file rather than the renamed one.
 }
 ```
 
-The signal reopens the log independently of configuration reloads. Volucer does not rotate
-logs by size or age; use a system log-rotation tool to apply the deployment's retention
-policy. `SIGHUP` does not change the log path, format, or `request_id_header`; these
-settings are read at startup.
+The signal reopens every access log — the server's and each site's — independently of configuration
+reloads. Volucer does not rotate logs by size or age; use a system log-rotation tool to apply the
+deployment's retention policy. `SIGHUP` does not change any log's path, format, template or
+`request_id_header`; these settings are read at startup (for both `[server.access_log]` and
+`[sites.<name>.access_log]`).
 
 ### What it is not
 
@@ -102,9 +187,9 @@ log level. Its behavior has a few important limitations:
   a path that cannot be opened at startup.
 - `bytes_sent` is `0` for streamed bodies, including static files and origin responses.
   Buffered text responses from a backend report their actual size.
-- In the combined format, spaces, quotes, backslashes, and newlines in values are escaped
-  as `\x20`, `\x22`, `\x5C`, and `\n`. This prevents request-controlled values from adding
-  fields or lines to the log.
+- In the combined and custom formats, spaces, quotes, backslashes, and newlines in text values are
+  escaped as `\x20`, `\x22`, `\x5C`, and `\n`. This prevents request-controlled values from
+  adding fields or lines to the log; JSON uses JSON string escaping.
 
 ### The client address behind a proxy
 
@@ -136,10 +221,12 @@ Volucer assigns every request an ID and returns it in the response, including er
 responses. Generated IDs contain 32 hexadecimal characters, matching the shape of nginx's
 `$request_id`.
 
-By default, Volucer adopts an inbound `X-Request-Id` when it contains a valid identifier.
-This lets clients and upstream services correlate logs across tiers. Adopted values are
-preserved verbatim, including UUID hyphens and letter case. Set `request_id_header = ""` to
-always generate a new ID instead.
+By default, Volucer adopts an inbound `X-Request-Id` when it contains a valid identifier. This
+lets clients and upstream services correlate logs across tiers. Adopted values are preserved
+verbatim, including UUID hyphens and letter case. Set `request_id_header = ""` to always generate a
+new ID instead. A site's own `[sites.<name>.access_log]` may name a different
+`request_id_header` for its requests (or `""` to disable adoption there); a site with
+`access_log = false` or no table uses the server's header.
 
 Malformed values are replaced with a generated ID rather than causing the request to fail.
 This prevents newlines or spaces in a client-supplied value from corrupting log records.

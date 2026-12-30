@@ -42,6 +42,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -61,6 +62,14 @@ use std::time::Instant;
 /// listeners must be handed is harder to forget than a convention both are expected to follow.
 pub struct Observability {
     access_log: access_log::AccessLog,
+    /// Per-site access logs, by site name. A site whose table is `false` maps to a disabled log,
+    /// so `access_log_for` can distinguish "this site turned logging off" from "this site inherits
+    /// the server log" — the latter has no entry and falls back to `access_log`.
+    site_access_logs: BTreeMap<String, Arc<access_log::AccessLog>>,
+    /// Per-site request-id adoption headers for sites with an own `access_log` table; `None` in
+    /// the value means that site's table said to always generate ids. A site absent here uses
+    /// `id_header`.
+    site_id_headers: BTreeMap<String, Option<String>>,
     /// The header to adopt and echo, or `None` to always mint our own.
     id_header: Option<String>,
     /// Whether an inbound `traceparent` is read, and whether ours is written for the backend.
@@ -322,11 +331,30 @@ impl Observability {
     pub fn new(access_log: access_log::AccessLog, id_header: Option<String>) -> Self {
         Self {
             access_log,
+            site_access_logs: BTreeMap::new(),
+            site_id_headers: BTreeMap::new(),
             id_header,
             propagation: TracePropagation::default(),
             spans: None,
             sampling: Sampler::default(),
         }
+    }
+
+    /// Attach the per-site access logs and their request-id adoption headers.
+    ///
+    /// Each site's table replaces the server log as a whole; a site with `access_log = false` is in
+    /// `logs` mapped to a disabled log so it records nothing. Sites absent from `logs` inherit
+    /// [`Observability::access_log`]. `id_headers` holds the header chosen by each site's own
+    /// table (`None` meaning never adopt); sites absent from it use the server's `id_header`.
+    #[must_use]
+    pub fn with_site_logs(
+        mut self,
+        logs: BTreeMap<String, Arc<access_log::AccessLog>>,
+        id_headers: BTreeMap<String, Option<String>>,
+    ) -> Self {
+        self.site_access_logs = logs;
+        self.site_id_headers = id_headers;
+        self
     }
 
     /// Also export spans to `recorder`.
@@ -393,6 +421,8 @@ impl Observability {
     pub fn disabled() -> Self {
         Self {
             access_log: access_log::AccessLog::disabled(),
+            site_access_logs: BTreeMap::new(),
+            site_id_headers: BTreeMap::new(),
             // No header means no adoption *and* no echo: a deployment that has not asked for an id
             // should not have one appear on its responses, because a client may act on it.
             id_header: None,
@@ -405,29 +435,64 @@ impl Observability {
         }
     }
 
-    /// The access log, for a caller that wants to check [`access_log::AccessLog::is_enabled`] or
-    /// flush at shutdown.
+    /// The server access log, for a caller that wants to check
+    /// [`access_log::AccessLog::is_enabled`] or flush at shutdown.
     #[must_use]
     pub fn access_log(&self) -> &access_log::AccessLog {
         &self.access_log
     }
 
-    /// The header name this server adopts and echoes, if any.
+    /// The access log a request for `site` records into.
+    ///
+    /// A site with its own table (including `false`, which is a disabled log) gets that log; a site
+    /// with no table, or `None` for a request that never resolved one, gets the server log.
+    #[must_use]
+    pub fn access_log_for(&self, site: Option<&str>) -> &access_log::AccessLog {
+        match site.and_then(|name| self.site_access_logs.get(name)) {
+            Some(log) => log,
+            None => &self.access_log,
+        }
+    }
+
+    /// Whether any access log — the server's or a site's — is writing somewhere.
+    #[must_use]
+    pub fn has_access_log(&self) -> bool {
+        self.access_log.is_enabled() || self.site_access_logs.values().any(|log| log.is_enabled())
+    }
+
+    /// Whether `site`'s selected access log is writing somewhere.
+    #[must_use]
+    pub fn has_access_log_for(&self, site: Option<&str>) -> bool {
+        self.access_log_for(site).is_enabled()
+    }
+
+    /// The header name to adopt and echo for `site`, if any.
+    ///
+    /// A site with its own table inherits that table's choice (including the empty string, which
+    /// disables adoption); other sites use the server's.
+    #[must_use]
+    pub fn id_header_for_site(&self, site: Option<&str>) -> Option<&str> {
+        match site.and_then(|name| self.site_id_headers.get(name)) {
+            Some(header) => header.as_deref(),
+            None => self.id_header.as_deref(),
+        }
+    }
+
+    /// The server's header name, unchanged from before per-site logs.
     #[must_use]
     pub fn id_header(&self) -> Option<&str> {
         self.id_header.as_deref()
     }
 
-    /// Close and reopen the access log, for `logrotate`. See [`access_log::AccessLog::reopen`].
+    /// Close and reopen every access log, for `logrotate`. See [`access_log::AccessLog::reopen`].
     ///
-    /// A forwarder rather than the reload reaching into [`Observability::access_log`], because the
-    /// reload holds this value and not the log: one call says what the *process* is doing, and the
-    /// three-state decision (file, broken, not configured) stays inside the module that holds the
-    /// states.
-    ///
-    /// Returns whether a file is open afterwards.
+    /// Returns whether any file is open afterwards.
     pub fn reopen_access_log(&self) -> bool {
-        self.access_log.reopen()
+        let mut any = self.access_log.reopen();
+        for log in self.site_access_logs.values() {
+            any |= log.reopen();
+        }
+        any
     }
 
     /// The `traceparent` a backend should receive, or `None` when this server is not injecting.
@@ -455,7 +520,7 @@ impl Observability {
     /// allocates — when the deployment has not asked for logging.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.access_log.is_enabled()
+        self.has_access_log()
     }
 
     /// Whether *anything* is recorded — the access log or a span.
@@ -467,7 +532,7 @@ impl Observability {
     /// which is the ordinary way to try tracing first.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.access_log.is_enabled() || self.spans.is_some()
+        self.has_access_log() || self.spans.is_some()
     }
 
     /// Whether a front-end must resolve a request's identity at all.
@@ -488,7 +553,10 @@ impl Observability {
     /// cheap rather than absent.
     #[must_use]
     pub fn needs_request_identity(&self) -> bool {
-        self.is_active() || self.id_header.is_some() || self.propagation.injects()
+        self.is_active()
+            || self.id_header.is_some()
+            || self.site_id_headers.values().any(Option::is_some)
+            || self.propagation.injects()
     }
 
     /// The identity of a request in a deployment that consumes none.
@@ -535,9 +603,23 @@ impl Observability {
         client_id: impl FnOnce() -> Option<&'a str>,
         client_traceparent: impl FnOnce() -> Option<&'a str>,
     ) -> RequestContext {
+        self.begin_with_header(self.id_header.as_deref(), client_id, client_traceparent)
+    }
+
+    /// [`Observability::begin`] with the adoption decision made for a particular site.
+    ///
+    /// `id_header` is the header whose value `client_id` read: `Some` adopts a valid client id,
+    /// `None` always mints one. The front-ends pass [`Observability::id_header_for_site`] here so a
+    /// site's own `access_log.request_id_header` applies to its requests.
+    pub fn begin_with_header<'a>(
+        &self,
+        id_header: Option<&str>,
+        client_id: impl FnOnce() -> Option<&'a str>,
+        client_traceparent: impl FnOnce() -> Option<&'a str>,
+    ) -> RequestContext {
         // A value is only even considered when a header is configured: with none, the client cannot
         // influence the id at all, which is the stricter default.
-        let id = match self.id_header {
+        let id = match id_header {
             Some(_) => client_id()
                 .and_then(RequestId::parse)
                 .unwrap_or_else(RequestId::generate),
@@ -681,7 +763,9 @@ impl std::fmt::Debug for Observability {
         formatter
             .debug_struct("Observability")
             .field("access_log", &self.access_log)
+            .field("site_access_logs", &self.site_access_logs)
             .field("id_header", &self.id_header)
+            .field("site_id_headers", &self.site_id_headers)
             .field("spans", &self.spans.is_some())
             .finish()
     }
@@ -1940,5 +2024,88 @@ mod tests {
             status_message: None,
             extra: &[],
         }
+    }
+
+    #[test]
+    fn per_site_logs_are_selected_and_disabled_sites_drop_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-observe-sites-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let default =
+            access_log::AccessLog::open(&dir.join("server.log"), access_log::Format::Combined);
+        let alpha = Arc::new(access_log::AccessLog::open(
+            &dir.join("alpha.log"),
+            access_log::Format::Json,
+        ));
+        let logs = std::collections::BTreeMap::from([
+            ("alpha".to_string(), Arc::clone(&alpha)),
+            (
+                "quiet".to_string(),
+                Arc::new(access_log::AccessLog::disabled()),
+            ),
+        ]);
+        let headers = std::collections::BTreeMap::from([
+            ("alpha".to_string(), Some("x-alpha-id".to_string())),
+            ("no-adopt".to_string(), None),
+        ]);
+        let observe = Observability::new(default, Some("x-request-id".to_string()))
+            .with_site_logs(logs, headers);
+        assert!(observe.has_access_log());
+        assert!(observe.has_access_log_for(Some("alpha")));
+        assert!(!observe.has_access_log_for(Some("quiet")));
+        assert!(observe.has_access_log_for(Some("unknown")));
+        assert!(observe.has_access_log_for(None));
+        assert_eq!(
+            observe.id_header_for_site(Some("alpha")),
+            Some("x-alpha-id")
+        );
+        assert_eq!(
+            observe.id_header_for_site(Some("quiet")),
+            Some("x-request-id")
+        );
+        assert_eq!(
+            observe.id_header_for_site(Some("unknown")),
+            Some("x-request-id")
+        );
+        assert_eq!(
+            observe.id_header_for_site(Some("no-adopt")),
+            None,
+            "a site table with an empty header never adopts"
+        );
+        assert!(observe.needs_request_identity());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopening_reopens_the_server_and_every_site_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-observe-reopen-sites-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let server_path = dir.join("server.log");
+        let site_path = dir.join("site.log");
+        let default = access_log::AccessLog::open(&server_path, access_log::Format::Combined);
+        let site = Arc::new(access_log::AccessLog::open(
+            &site_path,
+            access_log::Format::Combined,
+        ));
+        let observe = Observability::new(default, Some("x-request-id".to_string())).with_site_logs(
+            std::collections::BTreeMap::from([("site".to_string(), site)]),
+            std::collections::BTreeMap::new(),
+        );
+        // Rotate both: rename the files the handles still point at.
+        std::fs::rename(&server_path, dir.join("server.log.1")).expect("rotate server");
+        std::fs::rename(&site_path, dir.join("site.log.1")).expect("rotate site");
+        assert!(observe.reopen_access_log(), "a file is open afterwards");
+        assert!(server_path.exists(), "the server log was reopened");
+        assert!(site_path.exists(), "the site log was reopened");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

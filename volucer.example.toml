@@ -789,8 +789,9 @@ fastcgi = "127.0.0.1:9080"
 # ---------------------------------------------------------------------------
 # [server.access_log]
 # path = "logs/access.log"
-# format = "combined"            # "combined" (nginx's shape + two timings) or "json"
-# request_id_header = "X-Request-Id"#   The header an inbound request id is adopted from, and echoed back on. Adopting
+# format = "combined"            # "combined" (nginx's shape + two timings), "json" or "custom"
+# template = "$remote_addr $status"  # required only for format = "custom"; $$ for a literal $
+# request_id_header = "X-Request-Id"   The header an inbound request id is adopted from, and echoed back on. Adopting
 #   is the default because "one id across the tiers" is the feature: a request id
 #   that changes at every hop cannot correlate a client's log with this one.
 #   Set it to "" to always generate a fresh one instead, which is what nginx does.
@@ -804,6 +805,11 @@ fastcgi = "127.0.0.1:9080"
 #                                    whole request (includes the client's own upload) -----+     |     |
 #                                    to the origin's first byte, or "-" if there was none ------+     |
 #                                    the request id, exactly as the client sent it ------------------+
+#
+# A site may set its own [sites.<name>.access_log] table (same keys, replacing the server
+# log as a whole for that site) or `access_log = false` to disable logging there; a site
+# without a table inherits [server.access_log]. SIGHUP reopens every log. All log paths,
+# formats, templates and request_id_header values are restart-only.
 #
 # Spaces, quotes, backslashes and newlines inside a header are escaped as
 # \x20, \x22, \x5C and \n, because the format is space-separated and line-based:

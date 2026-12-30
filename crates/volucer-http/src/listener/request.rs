@@ -95,9 +95,29 @@ async fn handle_over(
     // always resolves a caller's id and trace — so the decision to skip it lives here, where the
     // consumers are known.
     let identity = front_end.observe.needs_request_identity();
+    // The site is resolved here as well as in `prepare`, and only when observability consumes an
+    // identity: it decides which site's access log and request-id adoption header apply. Doing it
+    // before `begin` is what lets a request rejected before `prepare` reaches site resolution —
+    // a global rate limit or access rule — still be logged to its site's log under its id header.
+    let site_name = identity.then(|| {
+        let state = front_end.state();
+        let host = request_host(request.headers(), request.uri());
+        let protocol = if cleartext {
+            SiteProtocol::Http
+        } else {
+            SiteProtocol::Https
+        };
+        state
+            .resolve_request(host, local, protocol)
+            .site
+            .name
+            .clone()
+    });
+    let id_header = front_end.observe.id_header_for_site(site_name.as_deref());
     let context = identity.then(|| {
-        front_end.observe.begin(
-            || header_str(request.headers(), volucer_observe::REQUEST_ID_HEADER),
+        front_end.observe.begin_with_header(
+            id_header,
+            || id_header.and_then(|name| header_str(request.headers(), name)),
             || header_str(request.headers(), volucer_observe::TRACEPARENT_HEADER),
         )
     });
@@ -226,7 +246,10 @@ async fn handle_over(
     // Gated on the same condition `begin` used to skip minting: a deployment with no id header gets
     // an all-zero placeholder id from `begin`, and rendering 32 hex characters per request to echo
     // a header nobody configured is the kind of cost that only shows up in a benchmark.
-    if let (Some(name), Some(context)) = (front_end.observe.id_header(), context.as_ref()) {
+    if let (Some(name), Some(context)) = (
+        front_end.observe.id_header_for_site(site_name.as_deref()),
+        context.as_ref(),
+    ) {
         if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
             let rendered = context.id.as_str();
             if let Ok(value) = HeaderValue::from_str(rendered.as_ref()) {
@@ -361,31 +384,29 @@ async fn handle_over(
         // get the real figure would put a task on the hot path for one log field, so this reports
         // what is known and the README says which bodies report zero.
         let bytes_sent = response.body().size_hint().exact().unwrap_or(0);
-        if front_end.observe.is_enabled() {
+        let log = front_end.observe.access_log_for(site_name.as_deref());
+        if log.is_enabled() {
             // Rendered inside the guard: the hex form is an allocation, and a deployment with
             // tracing but no access log must not pay for one it discards.
             let context = context.as_ref().expect("an access log implies an identity");
             let id = context.id.as_str();
             let trace_id = context.trace.trace_id_hex();
-            front_end
-                .observe
-                .access_log()
-                .record(&volucer_observe::access_log::Record {
-                    id: id.as_ref(),
-                    method: method.as_deref().unwrap_or_default(),
-                    target: target.as_deref().unwrap_or("/"),
-                    protocol: protocol.as_deref().unwrap_or_default(),
-                    peer: resolved_peer,
-                    remote_user: admission.user.as_deref(),
-                    host: host.as_ref().and_then(|h| h.as_deref()),
-                    user_agent: user_agent.as_ref().and_then(|u| u.as_deref()),
-                    referer: referer.as_ref().and_then(|r| r.as_deref()),
-                    status: response.status().as_u16(),
-                    total_seconds: started.elapsed().as_secs_f64(),
-                    origin_seconds: None,
-                    bytes_sent,
-                    trace_id: Some(&trace_id),
-                });
+            log.record(&volucer_observe::access_log::Record {
+                id: id.as_ref(),
+                method: method.as_deref().unwrap_or_default(),
+                target: target.as_deref().unwrap_or("/"),
+                protocol: protocol.as_deref().unwrap_or_default(),
+                peer: resolved_peer,
+                remote_user: admission.user.as_deref(),
+                host: host.as_ref().and_then(|h| h.as_deref()),
+                user_agent: user_agent.as_ref().and_then(|u| u.as_deref()),
+                referer: referer.as_ref().and_then(|r| r.as_deref()),
+                status: response.status().as_u16(),
+                total_seconds: started.elapsed().as_secs_f64(),
+                origin_seconds: None,
+                bytes_sent,
+                trace_id: Some(&trace_id),
+            });
         }
     }
     // **`Date`, when the answer does not already carry one.** `hyper` would have added it — it is
