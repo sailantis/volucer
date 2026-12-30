@@ -3105,3 +3105,90 @@ socket = "{backend}"
     stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn satisfy_any_holds_behind_nginx_too() {
+    let root = std::env::temp_dir().join(format!("volucer-fcgi-satisfy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    // `alice` / `open sesame`, at bcrypt's lowest cost.
+    let text = format!(
+        r#"
+[server]
+default_backend = "echo"
+fastcgi = "127.0.0.1:0"
+document_root = {root:?}
+
+[server.path_access]
+default = "deny"
+rules = [{{ action = "allow", range = "10.0.0.0/8" }}]
+paths = ["/admin"]
+satisfy = "any"
+
+[server.basic_auth]
+realm = "Staging"
+users = {{ alice = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO" }}
+paths = ["/admin"]
+
+[backends.echo]
+kind = "external"
+socket = "{backend}"
+"#,
+        root = root.to_string_lossy(),
+        backend = user_echo_backend(),
+    );
+    let (address, stop) = fastcgi_server(&text, &root);
+    let mut connection = fastcgi_connection(address);
+    let right = "Basic YWxpY2U6b3BlbiBzZXNhbWU=";
+
+    // An allowed address skips the password.
+    let allowed = request_with(
+        &mut connection,
+        1,
+        &[("REQUEST_URI", "/admin/users"), ("REMOTE_ADDR", "10.1.2.3")],
+    );
+    assert!(allowed.contains("Status: 200"), "{allowed}");
+    assert!(allowed.contains("user= type="), "{allowed}");
+    assert!(
+        allowed.contains("Cache-Control: private, max-age=60"),
+        "{allowed}"
+    );
+
+    // A refused address is asked for the password, which admits it.
+    let refused = request_with(
+        &mut connection,
+        2,
+        &[
+            ("REQUEST_URI", "/admin/users"),
+            ("REMOTE_ADDR", "192.0.2.1"),
+        ],
+    );
+    assert!(refused.contains("Status: 401"), "{refused}");
+    let admitted = request_with(
+        &mut connection,
+        3,
+        &[
+            ("REQUEST_URI", "/admin/users"),
+            ("REMOTE_ADDR", "192.0.2.1"),
+            ("HTTP_AUTHORIZATION", right),
+        ],
+    );
+    assert!(admitted.contains("Status: 200"), "{admitted}");
+    assert!(admitted.contains("user=alice type=Basic"), "{admitted}");
+    assert!(
+        admitted.contains("Cache-Control: private, max-age=60"),
+        "{admitted}"
+    );
+
+    let open = request_with(
+        &mut connection,
+        4,
+        &[("REQUEST_URI", "/elsewhere"), ("REMOTE_ADDR", "192.0.2.1")],
+    );
+    assert!(open.contains("Cache-Control: public, max-age=60"), "{open}");
+
+    drop(connection);
+    stop();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1059,11 +1059,16 @@ fastcgi = "127.0.0.1:9080"
 # rules   = [{ action = "allow", range = "10.0.0.0/8" }]
 # paths   = ["/admin"]                      # omit for the whole site
 # except  = ["/admin/health"]
+# satisfy = "all"                           # "any": an allowed address OR basic_auth/forward_auth
 # ```
 #
 # `rules` and `default` are read as in `[server.access]`, `paths` and `except` as
-# in `[server.basic_auth]`. Inherited, replaced or turned off per site the same
-# way. See docs/16-ACCESS-CONTROL.md.
+# in `[server.basic_auth]`. With `satisfy = "all"` (the default) a covered path
+# needs an allowed address and every covering authenticator; with
+# `satisfy = "any"`, an allowed address skips the authenticators and a valid
+# basic_auth or forward_auth admits a refused address. `satisfy = "any"` needs
+# one of those authenticators on the resolved site. Inherited, replaced or turned
+# off per site the same way. See docs/16-ACCESS-CONTROL.md.
 # ---------------------------------------------------------------------------
 # `/.well-known/` begins with a dot and is therefore hidden like any dotfile. With
 # this on, a leading `.well-known` segment is published: its files are served and

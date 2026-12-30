@@ -12,6 +12,7 @@ use super::services::validate_amqp;
 #[cfg(feature = "redis")]
 use super::services::validate_redis;
 use super::*;
+use crate::access::Satisfy;
 
 /// Refuse a `unix:` listener on a platform that has no unix sockets.
 ///
@@ -985,6 +986,67 @@ impl Config {
                          socket has no client address. Filter in the proxy in front, or remove the \
                          table"
                     )));
+                }
+            }
+        }
+        // `satisfy = "any"` falls back to an authenticator when the address rules refuse a
+        // client, so a resolved site with none would turn the rules into a plain refusal. Refuse
+        // the key where it could never admit anybody: on `[server]`'s own default site, and on
+        // every site whose resolved site has no authenticator (its own table or the server's).
+        let server_basic = matches!(
+            self.server.basic_auth.as_ref(),
+            Some(BasicAuthSetting::Table(_))
+        );
+        let server_forward = matches!(
+            self.server.forward_auth.as_ref(),
+            Some(ForwardAuthSetting::Table(_))
+        );
+        if let Some(PathAccessSetting::Table(table)) = self.server.path_access.as_ref() {
+            if table.satisfy == Satisfy::Any && !(server_basic || server_forward) {
+                return Err(Error::Config(
+                    "server.path_access: satisfy = \"any\" needs an authenticator on the \
+                     resolved site (basic_auth or forward_auth) to admit a client the address \
+                     rules refuse; add one, or leave satisfy at \"all\""
+                        .to_string(),
+                ));
+            }
+        }
+        for (name, site) in &self.sites {
+            let basic = match site.basic_auth.as_ref() {
+                Some(BasicAuthSetting::Table(_)) => true,
+                Some(BasicAuthSetting::Off) => false,
+                None => server_basic,
+            };
+            let forward = match site.forward_auth.as_ref() {
+                Some(ForwardAuthSetting::Table(_)) => true,
+                Some(ForwardAuthSetting::Off) => false,
+                None => server_forward,
+            };
+            if basic || forward {
+                continue;
+            }
+            match site.path_access.as_ref() {
+                Some(PathAccessSetting::Table(table)) => {
+                    if table.satisfy == Satisfy::Any {
+                        return Err(Error::Config(format!(
+                            "sites.{name}.path_access: satisfy = \"any\" needs an authenticator \
+                             on the resolved site (basic_auth or forward_auth) to admit a client \
+                             the address rules refuse; add one, or leave satisfy at \"all\""
+                        )));
+                    }
+                }
+                Some(PathAccessSetting::Off) => {}
+                None => {
+                    if let Some(PathAccessSetting::Table(table)) = self.server.path_access.as_ref()
+                    {
+                        if table.satisfy == Satisfy::Any {
+                            return Err(Error::Config(format!(
+                                "sites.{name}: inherits server.path_access with satisfy = \"any\", \
+                                 but the site has no basic_auth or forward_auth to admit a client \
+                                 the address rules refuse; add one, or set path_access = false"
+                            )));
+                        }
+                    }
                 }
             }
         }

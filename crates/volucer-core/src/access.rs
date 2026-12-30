@@ -40,17 +40,50 @@ use crate::clientip::Cidr;
 use crate::pathscope::PathScope;
 use crate::script::ScriptExtensions;
 
+/// Whether the address rules and the authenticators both have to admit a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Satisfy {
+    /// The address rules and every covering authenticator must admit the request.
+    #[default]
+    All,
+    /// Either the address rules or the covering authenticators admit the request.
+    Any,
+}
+
+impl Satisfy {
+    /// The word this mode is written as, so a log line and a report cannot spell it differently.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Satisfy::All => "all",
+            Satisfy::Any => "any",
+        }
+    }
+}
+
+impl std::fmt::Display for Satisfy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `[path_access]`: which addresses may reach some paths of a site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathAccess {
     scope: PathScope,
     policy: AccessPolicy,
+    satisfy: Satisfy,
 }
 
 impl PathAccess {
     #[must_use]
-    pub fn new(scope: PathScope, policy: AccessPolicy) -> Self {
-        PathAccess { scope, policy }
+    pub fn new(scope: PathScope, policy: AccessPolicy, satisfy: Satisfy) -> Self {
+        PathAccess {
+            scope,
+            policy,
+            satisfy,
+        }
     }
 
     /// Every path refused to everybody: what a site gets when its table cannot be built.
@@ -62,7 +95,14 @@ impl PathAccess {
                 rules: Vec::new(),
                 default: Action::Deny,
             },
+            satisfy: Satisfy::All,
         }
+    }
+
+    /// How the rules combine with the site's authenticators.
+    #[must_use]
+    pub fn satisfy(&self) -> Satisfy {
+        self.satisfy
     }
 
     /// Whether the rules apply to this request. See [`PathScope::covers_any`].
@@ -75,6 +115,95 @@ impl PathAccess {
     #[must_use]
     pub fn refusal(&self, address: Option<IpAddr>) -> Option<Refusal> {
         self.policy.refusal(address)
+    }
+}
+
+/// Which authenticators cover a request's path.
+///
+/// Resolved by the caller with the same `PathScope` the authenticator itself applies, so [`decide`]
+/// needs to know nothing of `BasicAuth` or `ForwardAuth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AuthCoverage {
+    /// `basic_auth` covers the path.
+    pub basic_auth: bool,
+    /// `forward_auth` covers the path.
+    pub forward_auth: bool,
+}
+
+impl AuthCoverage {
+    /// Whether any authenticator covers the path.
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.basic_auth || self.forward_auth
+    }
+}
+
+/// What the address rules and authenticator coverage require before a request may be served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessDecision {
+    /// An address rule or an authenticator covers the path: the answer must stay out of shared
+    /// caches.
+    pub restricted: bool,
+    /// The covering authenticators must run and admit the request.
+    pub authenticate: bool,
+    /// The address rules refuse the client and no authenticator can admit it: answer `403`.
+    pub refusal: Option<Refusal>,
+}
+
+/// Combine the address rules and authenticator coverage for one request path.
+///
+/// This is the whole of the `satisfy` rule, in one place so the HTTP front end and the FastCGI
+/// front end cannot disagree:
+///
+/// - `satisfy = "all"` (the default): an address the rules refuse is refused with `403` before any
+///   authenticator runs, and an admitted address still has to pass every authenticator covering the
+///   path.
+/// - `satisfy = "any"`: an admitted address skips the authenticators; a refused address may still be
+///   admitted by the covering authenticators and is refused with `403` only when none covers the
+///   path.
+///
+/// `address` is the client address the rules judge, and `authenticators` names which of
+/// `basic_auth` and `forward_auth` cover the path.
+#[must_use]
+pub fn decide(
+    path_access: Option<&PathAccess>,
+    target: &str,
+    others: &[&str],
+    scripts: &ScriptExtensions,
+    address: Option<IpAddr>,
+    authenticators: AuthCoverage,
+) -> AccessDecision {
+    let covered_by_auth = authenticators.any();
+    let Some(access) = path_access else {
+        return AccessDecision {
+            restricted: covered_by_auth,
+            authenticate: covered_by_auth,
+            refusal: None,
+        };
+    };
+    if !access.covers_any(target, others, scripts) {
+        return AccessDecision {
+            restricted: covered_by_auth,
+            authenticate: covered_by_auth,
+            refusal: None,
+        };
+    }
+    match access.refusal(address) {
+        None => AccessDecision {
+            restricted: true,
+            authenticate: covered_by_auth && access.satisfy() == Satisfy::All,
+            refusal: None,
+        },
+        Some(_) if access.satisfy() == Satisfy::Any && covered_by_auth => AccessDecision {
+            restricted: true,
+            authenticate: true,
+            refusal: None,
+        },
+        Some(refusal) => AccessDecision {
+            restricted: true,
+            authenticate: false,
+            refusal: Some(refusal),
+        },
     }
 }
 
@@ -433,5 +562,126 @@ mod tests {
         let policy = policy(&[(Action::Deny, "10.0.0.0/8")], Action::Allow);
         assert!(policy.admits(ip("::ffff:10.1.2.3")));
         assert!(policy.admits(ip("fd00::1")));
+    }
+
+    fn path_access(satisfy: Satisfy) -> PathAccess {
+        let scope =
+            PathScope::new(&["/admin".to_string()], &[], "test").expect("a valid path scope");
+        // Only `10.0.0.0/8` is allowed, and anything else is refused.
+        let policy = policy(&[(Action::Allow, "10.0.0.0/8")], Action::Deny);
+        PathAccess::new(scope, policy, satisfy)
+    }
+
+    fn decision(
+        satisfy: Satisfy,
+        target: &str,
+        address: &str,
+        authenticators: AuthCoverage,
+    ) -> AccessDecision {
+        let access = path_access(satisfy);
+        decide(
+            Some(&access),
+            target,
+            &[],
+            &ScriptExtensions::default(),
+            ip(address),
+            authenticators,
+        )
+    }
+
+    const BASIC: AuthCoverage = AuthCoverage {
+        basic_auth: true,
+        forward_auth: false,
+    };
+
+    #[test]
+    fn satisfy_all_keeps_address_rules_in_front_of_the_authenticators() {
+        let inside = decision(Satisfy::All, "/admin/x", "10.0.0.1", BASIC);
+        assert!(inside.restricted);
+        assert!(inside.authenticate);
+        assert!(inside.refusal.is_none());
+
+        // The right password does not help a refused address; the refusal is decided before it.
+        let outside = decision(Satisfy::All, "/admin/x", "192.0.2.1", BASIC);
+        assert!(outside.restricted);
+        assert!(!outside.authenticate);
+        assert!(outside.refusal.is_some());
+
+        // A path the table does not cover is not restricted by it, and the authenticator decides.
+        let elsewhere = decision(Satisfy::All, "/public/x", "192.0.2.1", BASIC);
+        assert!(elsewhere.restricted);
+        assert!(elsewhere.authenticate);
+        assert!(elsewhere.refusal.is_none());
+    }
+
+    #[test]
+    fn satisfy_any_lets_either_the_address_rules_or_the_authenticators_admit() {
+        // An admitted address skips the authenticators altogether.
+        let inside = decision(Satisfy::Any, "/admin/x", "10.0.0.1", BASIC);
+        assert!(inside.restricted);
+        assert!(!inside.authenticate);
+        assert!(inside.refusal.is_none());
+
+        // A refused address may still be admitted by the covering authenticator.
+        let outside = decision(Satisfy::Any, "/admin/x", "192.0.2.1", BASIC);
+        assert!(outside.restricted);
+        assert!(outside.authenticate);
+        assert!(outside.refusal.is_none());
+
+        let by_forward = decision(
+            Satisfy::Any,
+            "/admin/x",
+            "192.0.2.1",
+            AuthCoverage {
+                basic_auth: false,
+                forward_auth: true,
+            },
+        );
+        assert!(by_forward.authenticate);
+        assert!(by_forward.refusal.is_none());
+
+        // Neither admits: refused by the rules, because nothing else can admit it.
+        let refused = decision(
+            Satisfy::Any,
+            "/admin/x",
+            "192.0.2.1",
+            AuthCoverage::default(),
+        );
+        assert!(!refused.authenticate);
+        assert!(refused.refusal.is_some());
+    }
+
+    #[test]
+    fn an_uncovered_path_leaves_the_authenticators_alone_in_either_mode() {
+        for satisfy in [Satisfy::All, Satisfy::Any] {
+            let open = decision(satisfy, "/public/x", "192.0.2.1", AuthCoverage::default());
+            assert!(!open.restricted);
+            assert!(!open.authenticate);
+            assert!(open.refusal.is_none());
+
+            let asked = decision(satisfy, "/public/x", "192.0.2.1", BASIC);
+            assert!(asked.restricted);
+            assert!(asked.authenticate);
+            assert!(asked.refusal.is_none());
+        }
+    }
+
+    #[test]
+    fn no_path_access_table_leaves_the_authenticators_to_decide() {
+        let auth = AuthCoverage {
+            basic_auth: true,
+            forward_auth: true,
+        };
+        let decision = decide(
+            None,
+            "/anything",
+            &[],
+            &ScriptExtensions::default(),
+            ip("192.0.2.1"),
+            auth,
+        );
+        assert!(decision.restricted);
+        assert!(decision.authenticate);
+        assert!(decision.refusal.is_none());
     }
 }

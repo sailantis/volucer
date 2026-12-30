@@ -449,7 +449,7 @@ cache](#servercache).
 | `access` | table | absent | IP allow/deny rules. Presence enables them. See [`[server.access]`](#serveraccess). |
 | `basic_auth` | table or `false` | absent | A password in front of the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#basic-authentication). |
 | `forward_auth` | table or `false` | absent | Ask an external authentication service about the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#external-authentication). |
-| `path_access` | table or `false` | absent | Which addresses may reach the site or some of its paths. Per site too. See [Access Control](16-ACCESS-CONTROL.md#restricting-paths-by-address). |
+| `path_access` | table or `false` | absent | Which addresses may reach the site or some of its paths; `satisfy = "any"` combines the rules with `basic_auth`/`forward_auth` as OR. Per site too. See [Access Control](16-ACCESS-CONTROL.md#restricting-paths-by-address). |
 | `headers` | table | absent | Headers added to, replaced on or taken from every response. Per site too. See [`[server.headers]`](#serverheaders). |
 | `sendfile` | table | absent | Directories a backend may serve a file from. Presence enables `X-Sendfile`. |
 | `trace_context` | string | `"extract"` | How the client's trace context is handled when setting a backend's `traceparent`: `"ignore"`, `"extract"`, `"inject"` or `"propagate"`. See [Observability](06-OBSERVABILITY.md#trace-context). |

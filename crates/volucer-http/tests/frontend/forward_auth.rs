@@ -544,6 +544,88 @@ users = {{ alice = "$2y$04$XtwCfHXbprk6k8smDTpjfOw09urELyo9mREJ7u8lwzi9wEKqJFrSO
 }
 
 #[test]
+fn satisfy_any_admits_a_refused_address_through_the_auth_service() {
+    let stub = Stub::start(|_| {
+        (
+            200,
+            vec![("X-Auth-User", "alice".to_string())],
+            String::new(),
+        )
+    });
+    let Some((server, calls, root)) = server_with(
+        &format!(
+            r#"
+[server.path_access]
+default = "deny"
+rules = [{{ action = "allow", range = "10.0.0.0/8" }}]
+paths = ["/admin"]
+satisfy = "any"
+
+[server.forward_auth]
+origin = "http://{stub}"
+path = "/verify"
+user_header = "X-Auth-User"
+"#,
+            stub = stub.address
+        ),
+        "",
+    ) else {
+        return;
+    };
+
+    let answer = get_with(&server.address, "/admin", "");
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert!(
+        answer.text().contains("user=alice type=Forward"),
+        "the auth service admitted the refused address: {:?}",
+        answer.text()
+    );
+    let cache = answer.header("cache-control").unwrap_or("");
+    assert!(cache.contains("private"), "{cache}");
+    assert_eq!(stub.requests().len(), 1, "the auth service was asked");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn satisfy_any_admits_an_allowed_address_without_a_subrequest() {
+    let stub = Stub::start(|_| (403, Vec::new(), "no".to_string()));
+    let Some((server, calls, root)) = server_with(
+        &format!(
+            r#"
+[server.path_access]
+default = "deny"
+rules = [{{ action = "allow", range = "127.0.0.1" }}]
+paths = ["/admin"]
+satisfy = "any"
+
+[server.forward_auth]
+origin = "http://{stub}"
+path = "/verify"
+"#,
+            stub = stub.address
+        ),
+        "",
+    ) else {
+        return;
+    };
+
+    let answer = get_with(&server.address, "/admin", "");
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(
+        stub.requests().len(),
+        0,
+        "the allowed address short-circuits the auth service"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let cache = answer.header("cache-control").unwrap_or("");
+    assert!(cache.contains("private"), "{cache}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_grpc_call_is_refused_with_a_status_a_grpc_client_reads() {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(401));
     let shared = Arc::clone(&status);

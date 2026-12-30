@@ -1546,16 +1546,96 @@ fn serve_connection(
             }
         }
 
-        // **Where from**, on the paths a `path_access` table covers, before a password is asked
-        // for. The same check the HTTP front-end makes, at the same point.
+        // **Where from, and who may ask**, at the same point and by the same rule as the HTTP
+        // front end: `access::decide` holds the `satisfy` rule for both front ends. An address the
+        // rules refuse is refused before a password is asked under `satisfy = "all"`; under
+        // `"any"` either the address or a covering authenticator admits.
         let paths = RequestPaths::of(&request);
-        let mut restricted_by_address = false;
-        if let Some(access) = &site.site.path_access {
-            if access.covers_any(&paths.target, &paths.others(), &site.site.script_extensions) {
-                restricted_by_address = true;
-                if let Some(refusal) = access.refusal(resolved_peer) {
+        let auth_covers = volucer_core::access::AuthCoverage {
+            basic_auth: site.site.basic_auth.as_ref().is_some_and(|auth| {
+                auth.covers_any(&paths.target, &paths.others(), &site.site.script_extensions)
+            }),
+            forward_auth: site.site.forward_auth.as_ref().is_some_and(|forward| {
+                forward.covers_any(&paths.target, &paths.others(), &site.site.script_extensions)
+            }),
+        };
+        let access = volucer_core::access::decide(
+            site.site.path_access.as_deref(),
+            &paths.target,
+            &paths.others(),
+            &site.site.script_extensions,
+            resolved_peer,
+            auth_covers,
+        );
+        let mut restricted = access.restricted;
+        if let Some(refusal) = &access.refusal {
+            stats.failed.fetch_add(1, Ordering::Relaxed);
+            let reason = refusal.to_string();
+            tracing::debug!(%reason, "refusing a request");
+            if observe.is_active() {
+                record_fastcgi(
+                    &observe,
+                    &context,
+                    &request,
+                    resolved_peer,
+                    403,
+                    0,
+                    started.elapsed(),
+                );
+            }
+            let page = error_page_for(pages, 403);
+            fastcgi::write_forbidden_page(
+                stream.get_mut(),
+                request_id,
+                &reason,
+                as_page(page.as_ref()),
+                &site.site.headers,
+            )?;
+            if !keep_conn {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // **Who may ask**, after the limits so that a refused client costs no password hash, and
+        // before the redirect and the dispatch, which are both answers.
+        let mut remote_user = None;
+        if access.authenticate {
+            match basic_auth_gate(site.site, &request, &paths, resolved_peer) {
+                Gate::Open => {}
+                Gate::Admitted(user) => {
+                    restricted = true;
+                    remote_user = Some(user);
+                }
+                Gate::Challenge(challenge) => {
                     stats.failed.fetch_add(1, Ordering::Relaxed);
-                    let reason = refusal.to_string();
+                    if observe.is_active() {
+                        record_fastcgi(
+                            &observe,
+                            &context,
+                            &request,
+                            resolved_peer,
+                            401,
+                            0,
+                            started.elapsed(),
+                        );
+                    }
+                    let page = error_page_for(pages, 401);
+                    fastcgi::write_unauthorized(
+                        stream.get_mut(),
+                        request_id,
+                        &challenge,
+                        as_page(page.as_ref()),
+                        &site.site.headers,
+                    )?;
+                    if !keep_conn {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Gate::Limited(retry_after) => {
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    let reason = format!("too many password attempts; retry in {retry_after}s");
                     tracing::debug!(%reason, "refusing a request");
                     if observe.is_active() {
                         record_fastcgi(
@@ -1563,17 +1643,16 @@ fn serve_connection(
                             &context,
                             &request,
                             resolved_peer,
-                            403,
+                            429,
                             0,
                             started.elapsed(),
                         );
                     }
-                    let page = error_page_for(pages, 403);
-                    fastcgi::write_forbidden_page(
+                    fastcgi::write_rate_limited(
                         stream.get_mut(),
                         request_id,
                         &reason,
-                        as_page(page.as_ref()),
+                        retry_after,
                         &site.site.headers,
                     )?;
                     if !keep_conn {
@@ -1584,77 +1663,14 @@ fn serve_connection(
             }
         }
 
-        // **Who may ask**, after the limits so that a refused client costs no password hash, and
-        // before the redirect and the dispatch, which are both answers.
-        let gate = basic_auth_gate(site.site, &request, &paths, resolved_peer);
-        let (restricted, remote_user) = match gate {
-            Gate::Open => (restricted_by_address, None),
-            Gate::Admitted(user) => (true, Some(user)),
-            Gate::Challenge(challenge) => {
-                stats.failed.fetch_add(1, Ordering::Relaxed);
-                if observe.is_active() {
-                    record_fastcgi(
-                        &observe,
-                        &context,
-                        &request,
-                        resolved_peer,
-                        401,
-                        0,
-                        started.elapsed(),
-                    );
-                }
-                let page = error_page_for(pages, 401);
-                fastcgi::write_unauthorized(
-                    stream.get_mut(),
-                    request_id,
-                    &challenge,
-                    as_page(page.as_ref()),
-                    &site.site.headers,
-                )?;
-                if !keep_conn {
-                    return Ok(());
-                }
-                continue;
-            }
-            Gate::Limited(retry_after) => {
-                stats.failed.fetch_add(1, Ordering::Relaxed);
-                let reason = format!("too many password attempts; retry in {retry_after}s");
-                tracing::debug!(%reason, "refusing a request");
-                if observe.is_active() {
-                    record_fastcgi(
-                        &observe,
-                        &context,
-                        &request,
-                        resolved_peer,
-                        429,
-                        0,
-                        started.elapsed(),
-                    );
-                }
-                fastcgi::write_rate_limited(
-                    stream.get_mut(),
-                    request_id,
-                    &reason,
-                    retry_after,
-                    &site.site.headers,
-                )?;
-                if !keep_conn {
-                    return Ok(());
-                }
-                continue;
-            }
-        };
-
         // **External authentication**, after the password and before the redirect and dispatch —
         // the same position as the HTTP front end, so a path covered on one protocol is covered on
         // both. The subrequest runs synchronously here, on the small runtime created for it the
         // first time a FastCGI request needs one.
-        let mut restricted = restricted;
-        let mut remote_user = remote_user;
         let mut auth_type = "Basic";
         let mut copied_headers: Vec<(String, hyper::header::HeaderValue)> = Vec::new();
-        if let Some(forward) = &site.site.forward_auth {
-            if forward.covers_any(&paths.target, &paths.others(), &site.site.script_extensions) {
+        if access.authenticate && auth_covers.forward_auth {
+            if let Some(forward) = &site.site.forward_auth {
                 restricted = true;
                 let mut headers = hyper::header::HeaderMap::new();
                 for (param_name, header_name) in [

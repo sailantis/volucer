@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::access::{AccessPolicy, Action, PathAccess};
+use crate::access::{AccessPolicy, Action, PathAccess, Satisfy};
 use crate::pathscope::PathScope;
 
 /// Which addresses may reach a site, or some of its paths.
@@ -14,6 +14,7 @@ use crate::pathscope::PathScope;
 /// rules   = [{ action = "allow", range = "10.0.0.0/8" }]
 /// paths   = ["/admin"]          # omit for the whole site
 /// except  = ["/admin/health"]
+/// satisfy = "all"               # "any": either the rules or an authenticator admit
 /// ```
 ///
 /// Rules are read as in [`AccessConfig`], and `paths` and `except` as in [`BasicAuthConfig`].
@@ -36,6 +37,12 @@ pub struct PathAccessConfig {
     /// Paths inside those that everybody may reach.
     #[serde(default)]
     pub except: Vec<String>,
+
+    /// Whether the address rules and the site's authenticators both have to admit a request
+    /// (`"all"`, the default) or either may (`"any"`). `"any"` needs an authenticator on the
+    /// resolved site.
+    #[serde(default)]
+    pub satisfy: Satisfy,
 }
 
 /// A `path_access` key: a table, or `false`.
@@ -65,6 +72,7 @@ impl PathAccessConfig {
         Ok(PathAccess::new(
             PathScope::new(&self.paths, &self.except, where_)?,
             policy,
+            self.satisfy,
         ))
     }
 }

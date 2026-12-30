@@ -182,51 +182,73 @@ pub(super) async fn prepare(
     // browser is asked for a password over cleartext; after the limits, so that a refused client
     // costs no password hash; and before the redirect, the cache, the static layer, the WebSocket
     // endpoint and the backend, because each of those is an answer.
-    // **Where from, before who.** An address the rules refuse is never asked for a password.
-    if let Some(access) = &site.path_access {
-        if access.covers_any(parts.uri.path(), &[], &site.script_extensions) {
-            // Set before the refusal, so that the 403 is not cached for everybody either.
-            admission.restricted = true;
-            if let Some(refusal) = access.refusal(resolved_peer) {
-                return Err(forbidden(&parts.headers, &refusal));
-            }
-        }
+    // **Where from, before who.** An address the rules refuse is never asked for a password under
+    // `satisfy = "all"`; under `satisfy = "any"` either an admissible address or a covering
+    // authenticator admits, and `access::decide` is what holds the rule (the FastCGI front end asks
+    // the same function).
+    let auth_covers = volucer_core::access::AuthCoverage {
+        basic_auth: site
+            .basic_auth
+            .as_ref()
+            .is_some_and(|auth| auth.covers_any(parts.uri.path(), &[], &site.script_extensions)),
+        forward_auth: site.forward_auth.as_ref().is_some_and(|forward| {
+            forward.covers_any(parts.uri.path(), &[], &site.script_extensions)
+        }),
+    };
+    let access = volucer_core::access::decide(
+        site.path_access.as_deref(),
+        parts.uri.path(),
+        &[],
+        &site.script_extensions,
+        resolved_peer,
+        auth_covers,
+    );
+    // Set before a refusal, so that the 403 is not cached for everybody either.
+    admission.restricted = access.restricted;
+    if let Some(refusal) = &access.refusal {
+        return Err(forbidden(&parts.headers, refusal));
     }
 
-    if let Some(auth) = &site.basic_auth {
-        if auth.covers_any(parts.uri.path(), &[], &site.script_extensions) {
-            admission.restricted = true;
-            let user = authenticate(auth, &parts.headers, resolved_peer).await?;
-            parts.extensions.insert(RemoteUser {
-                user: user.clone(),
-                auth_type: "Basic",
-            });
-            admission.user = Some(user);
-        }
-    }
-
-    // **External authentication, after the password and before anything that answers.** A path
-    // covered by both `basic_auth` and `forward_auth` must pass both; a subrequest that fails,
-    // times out or answers anything but `2xx` fails closed.
-    if let Some(forward) = &site.forward_auth {
-        if forward.covers_any(parts.uri.path(), &[], &site.script_extensions) {
-            admission.restricted = true;
-            let (user, copied) =
-                forward_authenticate(front_end, forward, &parts, host, resolved_peer, cleartext)
-                    .await?;
-            // The headers the service named travel with the request to every backend: CGI sees
-            // them as `HTTP_*`, an upstream as headers, and a worker in its request head.
-            for (name, value) in copied {
-                if let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
-                    parts.headers.insert(name, value);
-                }
-            }
-            if let Some(user) = user {
+    if access.authenticate {
+        if let Some(auth) = &site.basic_auth {
+            if auth_covers.basic_auth {
+                let user = authenticate(auth, &parts.headers, resolved_peer).await?;
                 parts.extensions.insert(RemoteUser {
                     user: user.clone(),
-                    auth_type: "Forward",
+                    auth_type: "Basic",
                 });
                 admission.user = Some(user);
+            }
+        }
+
+        // **External authentication, after the password and before anything that answers.** A path
+        // covered by both `basic_auth` and `forward_auth` must pass both; a subrequest that fails,
+        // times out or answers anything but `2xx` fails closed.
+        if let Some(forward) = &site.forward_auth {
+            if auth_covers.forward_auth {
+                let (user, copied) = forward_authenticate(
+                    front_end,
+                    forward,
+                    &parts,
+                    host,
+                    resolved_peer,
+                    cleartext,
+                )
+                .await?;
+                // The headers the service named travel with the request to every backend: CGI sees
+                // them as `HTTP_*`, an upstream as headers, and a worker in its request head.
+                for (name, value) in copied {
+                    if let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
+                        parts.headers.insert(name, value);
+                    }
+                }
+                if let Some(user) = user {
+                    parts.extensions.insert(RemoteUser {
+                        user: user.clone(),
+                        auth_type: "Forward",
+                    });
+                    admission.user = Some(user);
+                }
             }
         }
     }

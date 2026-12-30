@@ -190,7 +190,9 @@ without a user.
 The check runs after the [access list](01-CONFIGURATION.md#serveraccess), the rate limits, the
 redirect to HTTPS, [`path_access`](#restricting-paths-by-address) and `basic_auth`; before route
 redirects, the [HTTP cache](15-HTTP-CACHE.md), static files, WebSocket upgrades and every backend.
-When a path is covered by both `basic_auth` and `forward_auth`, both must admit the request.
+When a path is covered by both `basic_auth` and `forward_auth`, both must admit the request (under
+`satisfy = "all"`, the default; [`satisfy = "any"`](#restricting-paths-by-address) lets an allowed
+address skip both).
 
 A site inherits `[server.forward_auth]`, replaces it as a whole with `[sites.<name>.forward_auth]`,
 or turns it off with `forward_auth = false`:
@@ -234,6 +236,7 @@ except  = ["/admin/health"]
 | `rules` | empty | `{ action, range }` entries, read top to bottom; the first match decides. |
 | `paths` | every path | The paths the rules apply to. |
 | `except` | none | Paths inside those that everybody may reach. |
+| `satisfy` | `"all"` | `"all"`: the address rules **and** every covering authenticator must admit. `"any"`: an allowed address, or a covering authenticator, admits. |
 
 `rules` and `default` mean what they do in [`[server.access]`](01-CONFIGURATION.md#serveraccess),
 and `paths` and `except` match as [under basic authentication](#protecting-some-paths). A table that
@@ -243,8 +246,24 @@ A site inherits the table, replaces it as a whole, or turns it off with `path_ac
 has one table, so paths that need different ranges belong to different sites, or are left to the
 application.
 
-The rules are applied before a password is asked for: with both tables on a path, a client needs an
-allowed address **and** a password. The address is the one
+With the default `satisfy = "all"`, the rules are applied before a password is asked for: with both
+tables on a path, a client needs an allowed address **and** a password. The right password does not
+help an address the rules refuse.
+
+With `satisfy = "any"` (nginx's `satisfy any`), either admits the request:
+
+- an allowed address skips the covering `basic_auth` and `forward_auth` altogether, and
+- an address the rules refuse is asked for the authenticator instead; a valid password or a `2xx`
+  from the auth service admits it, and only when no authenticator covers the path is the request
+  refused with `403` (no password prompt).
+
+When both `basic_auth` and `forward_auth` cover a path under `satisfy = "any"`, a refused address
+still has to pass **both** — the mode combines the address rules with the authenticators, not the
+authenticators with each other. `satisfy = "any"` is refused when the resolved site has neither
+`basic_auth` nor `forward_auth` (its own or inherited), since there would be nothing to admit a
+refused address. The answer on a covered path is marked `Cache-Control: private` in either mode.
+
+The address is the one
 [`[server.proxy]`](01-CONFIGURATION.md#serverproxy) resolves, so behind a proxy name it there, or
 every client looks like the proxy. Over FastCGI it is `REMOTE_ADDR`. A unix socket has no client
 address, so a `path_access` table beside a `unix:` `server.http` is refused.

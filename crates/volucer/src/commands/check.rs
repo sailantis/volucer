@@ -2516,6 +2516,7 @@ fn print_path_access(config: &volucer_core::config::Config, sites: &volucer_core
             println!("      {} {}", rule.action, rule.range);
         }
         println!("      otherwise: {}", table.default);
+        println!("      satisfy:   {}", table.satisfy);
         println!("      paths:     {}", listed_paths(&table.paths));
         if !table.except.is_empty() {
             println!("      except:    {}", table.except.join(", "));

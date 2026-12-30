@@ -46,7 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   authenticated request.
 - **Address rules per site and path.** `[server.path_access]` and `[sites.<name>.path_access]`
   restrict a site or some of its paths to address ranges, on the HTTP and FastCGI front ends,
-  before any password is asked for. See
+  before any password is asked for. `satisfy = "any"` admits either an allowed address or a
+  covering `basic_auth`/`forward_auth`, and is refused without one on the resolved site. See
   [Access Control](docs/16-ACCESS-CONTROL.md#restricting-paths-by-address).
 - **Response headers.** `[server.headers]` and `[sites.<name>.headers]` set, default or remove
   headers on every response, error pages included, on the HTTP and FastCGI front ends. See
