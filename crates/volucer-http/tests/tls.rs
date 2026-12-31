@@ -1017,6 +1017,7 @@ async fn a_certificate_reload_is_presented_on_the_next_handshake() {
             }),
             sites: Vec::new(),
             generated_sites: Vec::new(),
+            acme_domains: Vec::new(),
         })
         .expect("the renewed pair loads");
 
@@ -1104,6 +1105,7 @@ key = "certs/shop.key"
                 },
             }],
             generated_sites: Vec::new(),
+            acme_domains: Vec::new(),
         })
         .expect_err("one unreadable certificate must refuse the set");
 
@@ -1239,6 +1241,7 @@ async fn a_server_certificate_that_cannot_load_names_the_layer() {
             }),
             sites: Vec::new(),
             generated_sites: Vec::new(),
+            acme_domains: Vec::new(),
         })
         .expect_err("a certificate that is not there must not be installed");
 
@@ -1794,6 +1797,67 @@ key = "certs/other.key"
             .certificate,
         issued_der,
         "the issued certificate becomes the fallback, so an unlisted name keeps a valid handshake"
+    );
+}
+
+/// A reload beside a named fallback pair keeps the issued certificate for names ACME still issues
+/// for, and lets the named pair win again once ACME no longer manages them.
+#[tokio::test]
+async fn a_reload_keeps_an_issued_certificate_for_names_acme_still_issues_for() {
+    let cert = Cert::new("acme-keep", "default.test");
+    let config = write_config_with(
+        &cert,
+        "[server.acme]\ndomains = [\"default.test\"]\ncontact = [\"mailto:ops@example.test\"]\n",
+        "",
+    );
+    let (addr, reload) = start_keeping(config, cert.dir()).await;
+    let fallback_der = der_of(&cert.dir().join("certs/server.crt"));
+
+    let issued =
+        rcgen::generate_simple_self_signed(vec!["default.test".to_string()]).expect("issued");
+    let issued_der = issued.cert.der().to_vec();
+    assert_ne!(fallback_der, issued_der, "the fixture must differ");
+
+    let resolver = reload
+        .tls()
+        .expect("a TLS listener must expose its resolver");
+    resolver
+        .install_issued(
+            issued.cert.pem().as_bytes(),
+            issued.key_pair.serialize_pem().as_bytes(),
+            &["default.test".to_string()],
+            true,
+        )
+        .expect("an issued certificate installs");
+
+    let text = std::fs::read_to_string(cert.dir().join("volucer.toml")).expect("read config");
+    let config = Config::from_toml(&text).expect("config parses");
+    resolver
+        .refresh(&volucer_http::CertificateSet::from_config(&config))
+        .expect("the table refreshes");
+    assert_eq!(
+        fetch(addr, "default.test", &["http/1.1"]).await.certificate,
+        issued_der,
+        "a reload must keep the issued certificate while [server.acme] still issues for the name"
+    );
+
+    // Once ACME no longer manages the name, the configured pair displaces the carried entry.
+    resolver
+        .refresh(&volucer_http::CertificateSet {
+            server: Some(volucer_http::ServerCertificate {
+                names: vec!["default.test".to_string()],
+                certificate: Some("certs/server.crt".into()),
+                key: Some("certs/server.key".into()),
+            }),
+            sites: Vec::new(),
+            generated_sites: Vec::new(),
+            acme_domains: Vec::new(),
+        })
+        .expect("the table refreshes");
+    assert_eq!(
+        fetch(addr, "default.test", &["http/1.1"]).await.certificate,
+        fallback_der,
+        "without ACME managing the name the configured pair must win"
     );
 }
 

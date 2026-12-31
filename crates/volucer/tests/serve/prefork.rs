@@ -759,14 +759,24 @@ fn a_prefork_deployment_serves_its_cached_acme_certificate_to_every_worker() {
     // the relay cannot act as a second serving port even though it answers TLS.
     let processes = processes_naming(&config_path);
     let supervisor = supervisor_of(&processes, &config_path).expect("the tree has a root");
-    let relay_socket = std::env::temp_dir()
-        .join(format!("volucer-acme-{supervisor}"))
-        .join("relay.sock");
-    assert!(
-        relay_socket.exists(),
-        "a prefork deployment with ACME must bind the challenge relay socket at {}",
-        relay_socket.display()
-    );
+    let relay_prefix = format!("volucer-acme-{supervisor}-");
+    let relay_socket = std::fs::read_dir(std::env::temp_dir())
+        .expect("the temp directory is readable")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&relay_prefix))
+        })
+        .map(|dir| dir.join("relay.sock"))
+        .find(|socket| socket.exists());
+    let relay_socket = match relay_socket {
+        Some(socket) => socket,
+        None => panic!(
+            "a prefork deployment with ACME must bind the challenge relay socket under {}",
+            std::env::temp_dir().join(relay_prefix).display()
+        ),
+    };
     assert!(
         normal_handshake_refused_at(&relay_socket),
         "the challenge relay must refuse a handshake that does not offer exactly acme-tls/1"
@@ -1918,6 +1928,10 @@ fn php_open_id(reply: &str) -> u64 {
 /// The script reads the event from `WEBSOCKET_*` server variables and calls `Rpc::connect` with
 /// the `VOLUCER_RPC` / `VOLUCER_RPC_TOKEN` parameters, because the embedded ABI carries no
 /// structured WebSocket event yet.
+///
+/// Ignored because CI has no NTS PHP module: run it with `--ignored` after building one from
+/// `volucer-php-plugin` and setting `VOLUCER_PHP_NTS_MODULE` and `VOLUCER_PHP_SDK`.
+#[ignore = "needs an NTS PHP module (set VOLUCER_PHP_NTS_MODULE and VOLUCER_PHP_SDK)"]
 #[test]
 fn a_prefork_php_worker_publishes_to_websocket_connections_over_rpc() {
     require_binary!(binary);

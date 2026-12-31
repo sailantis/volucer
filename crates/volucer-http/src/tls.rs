@@ -202,6 +202,9 @@ pub struct CertificateSet {
     /// `[sites.x.acme]` and leaves the certificate out, and the placeholder covers that site's own
     /// hosts so the issued certificate replaces it for exactly those.
     pub generated_sites: Vec<GeneratedSite>,
+    /// The names `[server.acme]` issues for, so a carried issued certificate for them survives a
+    /// reload even when `[server.tls]` names a fallback pair.
+    pub acme_domains: Vec<String>,
 }
 
 /// A certificate pair for the whole listener, named as `[server.tls]` names it.
@@ -314,6 +317,13 @@ impl CertificateSet {
                     hosts: site.hosts.clone(),
                 })
                 .collect(),
+            acme_domains: config
+                .server
+                .acme
+                .as_ref()
+                .filter(|acme| acme.enabled)
+                .map(|acme| acme.domains.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -685,10 +695,18 @@ fn load_keeping(
             named.push((host, cert));
         }
     }
-    // A configured server pair must displace carried issued entries for the names it serves.
+    // A configured server pair must displace carried issued entries for the names it serves —
+    // except a name `[server.acme]` still issues for, whose carried entry is the issued
+    // certificate rather than a stale leftover.
     if named_server && keep.is_some() {
         for host in &server.names {
-            named.push((host.clone(), Arc::clone(&default)));
+            let acme_managed = certificates
+                .acme_domains
+                .iter()
+                .any(|domain| normalize_host_pattern(domain) == normalize_host_pattern(host));
+            if !acme_managed {
+                named.push((host.clone(), Arc::clone(&default)));
+            }
         }
     }
     // A site that names its own pair overrides the server's certificate for its hosts, which is

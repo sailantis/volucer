@@ -54,7 +54,12 @@ pub fn percent_decode(input: &str) -> Cow<'_, str> {
         out.push(bytes[index]);
         index += 1;
     }
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+    // `String::from_utf8` takes the buffer by value, so the common valid-UTF-8 case keeps the
+    // allocation it already made instead of copying out of it.
+    match String::from_utf8(out) {
+        Ok(text) => Cow::Owned(text),
+        Err(err) => Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
 }
 
 /// Whether a path has exactly one spelling, so that an exception can safely match it.

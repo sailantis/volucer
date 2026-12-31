@@ -1166,14 +1166,15 @@ fn acme_relay_path(config: &Config, existing: Option<&Path>) -> Result<Option<Pa
 
 /// A new private directory under the temp directory, mode `0o700`, owned by this process.
 ///
-/// The name carries random bytes rather than only the pid, and the directory is created (failing
-/// if it exists) with its mode set at creation. A predictable name could be pre-created by a local
-/// user as a symlink, and a follow-up `chmod` or socket bind would then act on what the link names.
+/// The name carries the pid and random bytes rather than only one of them, and the directory is
+/// created (failing if it exists) with its mode set at creation. A predictable name could be
+/// pre-created by a local user as a symlink, and a follow-up `chmod` or socket bind would then act
+/// on what the link names. The pid keeps the name attributable to the process that owns it.
 fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
     let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let dir = std::env::temp_dir().join(format!("{prefix}-{suffix}"));
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{suffix}", std::process::id()));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
