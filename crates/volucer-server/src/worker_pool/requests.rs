@@ -642,7 +642,13 @@ impl WorkerPool {
         // replay could run the application twice.
         let opening = tokio::time::timeout(
             self.spec.request_timeout,
-            connection.post_streamed_async(head, &request.body, relay, callback),
+            connection.post_streamed_async(
+                head,
+                &request.body,
+                relay,
+                self.spec.request_timeout,
+                callback,
+            ),
         )
         .await;
         let opening = match opening {
@@ -1226,6 +1232,7 @@ impl WorkerPool {
                             head,
                             &request.body,
                             relay,
+                            self.spec.request_timeout,
                             Box::new(move |done| {
                                 if let Some(ending) =
                                     finished.lock().ok().and_then(|mut held| held.take())

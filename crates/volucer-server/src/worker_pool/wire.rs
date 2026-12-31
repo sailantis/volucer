@@ -1696,6 +1696,7 @@ impl AsyncExchange {
         head: Vec<u8>,
         body: &[u8],
         relay: volucer_fcgi::Relay,
+        timeout: std::time::Duration,
         on_end: Box<dyn FnOnce(super::exchange::StreamDone) + Send>,
     ) -> std::result::Result<crate::pool::Opened, (RequestStage, WorkerError)> {
         if self.is_ended() {
@@ -1764,7 +1765,7 @@ impl AsyncExchange {
         if !relay.admits(streamed.head.status, &parsed) {
             // Refused, so it is collected whole and returned as an ordinary response. Draining is
             // not optional: the rest of the body is on the connection and nothing else may read it.
-            let drained = drain_async(&mut wire).await;
+            let drained = drain_async(&mut wire, timeout).await;
             let mut response = volucer_worker::codec::WorkerResponse {
                 head: streamed.head,
                 ..Default::default()
@@ -1821,7 +1822,7 @@ impl AsyncExchange {
         // not captured, so the task outlives nothing but the connection it holds.
         tokio::spawn(async move {
             let mut wire = wire;
-            let outcome = pump_body_async(&mut wire, &sender, &verdict).await;
+            let outcome = pump_body_async(&mut wire, &sender, &verdict, timeout).await;
             // Read the end frame *before* the callback, so the pool can decide whether the worker
             // is reusable from evidence rather than from an absence.
             let end = match &outcome {
@@ -1859,12 +1860,24 @@ async fn pump_body_async<W: AsyncRead + AsyncWrite + Unpin>(
     wire: &mut WireChannel<W, W>,
     sender: &crate::relay::Sender,
     verdict: &crate::relay::Verdict,
+    timeout: std::time::Duration,
 ) -> Result<()> {
     loop {
-        match wire.next_chunk().await {
+        let chunk = match tokio::time::timeout(timeout, wire.next_chunk()).await {
+            Ok(chunk) => chunk,
+            Err(_) => {
+                verdict.publish(&[], false);
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "a streamed worker response timed out waiting for the next chunk"
+                );
+                return Err(WorkerError::Timeout(timeout));
+            }
+        };
+        match chunk {
             Ok(Some(chunk)) => {
                 if sender.send(bytes::Bytes::from(chunk)).await.is_err() {
-                    return drain_async(wire).await.map(|_| ());
+                    return drain_async(wire, timeout).await.map(|_| ());
                 }
             }
             Ok(None) => {
@@ -1890,13 +1903,15 @@ async fn pump_body_async<W: AsyncRead + AsyncWrite + Unpin>(
 /// way — a worker mid-body keeps writing, and a reader that walks off leaves it blocked.
 async fn drain_async<W: AsyncRead + AsyncWrite + Unpin>(
     wire: &mut WireChannel<W, W>,
+    timeout: std::time::Duration,
 ) -> Result<Vec<u8>> {
     let mut collected = Vec::new();
     loop {
-        match wire.next_chunk().await {
-            Ok(Some(chunk)) => collected.extend_from_slice(&chunk),
-            Ok(None) => return Ok(collected),
-            Err(err) => return Err(err),
+        match tokio::time::timeout(timeout, wire.next_chunk()).await {
+            Err(_) => return Err(WorkerError::Timeout(timeout)),
+            Ok(Ok(Some(chunk))) => collected.extend_from_slice(&chunk),
+            Ok(Ok(None)) => return Ok(collected),
+            Ok(Err(err)) => return Err(err),
         }
     }
 }
@@ -2250,6 +2265,7 @@ mod tests {
                 REQUEST_HEAD.as_bytes().to_vec(),
                 b"",
                 volucer_fcgi::Relay::unknown_length(),
+                std::time::Duration::from_secs(1),
                 Box::new(move |_done| flag.store(true, AtomicOrdering::Release)),
             )
             .await;
