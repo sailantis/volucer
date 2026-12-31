@@ -207,7 +207,7 @@ impl Locks for MemoryLocks {
             return self.try_acquire(resource, id, mode, lease);
         }
 
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now() + wait.min(crate::MAX_LEASE);
         loop {
             // The deadline is checked *before* an attempt, not after, so a wait that has already expired
             // does not make one more attempt than it promised. The first pass is always an attempt,

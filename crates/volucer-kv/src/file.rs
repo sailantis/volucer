@@ -768,16 +768,35 @@ fn write_file(path: &Path, body: &[u8]) -> Result<()> {
 /// `umask` still applies, and that is fine: it can only *remove* bits, and `0600` has none to remove
 /// beyond what is intended.
 fn create_new(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.new",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(FILE_MODE);
     }
-    let mut file = options.open(path)?;
-    file.write_all(body)?;
-    Ok(())
+    let mut file = options.open(&temporary)?;
+    if let Err(err) = file.write_all(body) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    drop(file);
+    // A hard link is atomic and fails with `AlreadyExists` if the key is present, so a reader sees
+    // either no file or the complete body, never a half-written one.
+    let linked = fs::hard_link(&temporary, path);
+    let _ = fs::remove_file(&temporary);
+    linked
 }
 
 /// Remove a file whose deadline has passed, answering whether the name is now free.

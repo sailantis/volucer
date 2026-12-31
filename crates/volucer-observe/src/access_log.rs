@@ -592,39 +592,50 @@ impl AccessLog {
     /// Never returns an error and never panics in a way a request can see. A failure marks the sink
     /// broken so the next call is cheap, and is reported once.
     pub fn record(&self, record: &Record<'_>) {
-        let mut sink = self.sink.lock().unwrap_or_else(|err| err.into_inner());
         let line = match &self.format {
             Format::Combined => combined(record),
             Format::Json => json(record),
             Format::Custom(template) => template.render(record),
         };
-        match &mut *sink {
-            // One `write_all` of one line, then a flush. The flush is what makes the record survive a
-            // crash rather than sitting in the buffer — and a log you cannot trust after a crash is a
-            // log that is missing exactly the request you wanted.
-            Sink::File(file) => {
-                if let Err(err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
-                    *sink = Sink::Broken(err.to_string());
-                    self.enabled.store(false, Ordering::SeqCst);
-                    self.report_once();
+        let mut failed = false;
+        {
+            let mut sink = self.sink.lock().unwrap_or_else(|err| err.into_inner());
+            let mut file_error = None;
+            match &mut *sink {
+                // One `write_all` of one line, then a flush. The flush is what makes the record survive a
+                // crash rather than sitting in the buffer — and a log you cannot trust after a crash is a
+                // log that is missing exactly the request you wanted.
+                Sink::File(file) => {
+                    if let Err(err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
+                        file_error = Some(err.to_string());
+                    }
                 }
-            }
-            // A stream that fails is a *closed* stream — a container runtime that went away, or a
-            // writer that exited. Reported like a broken file so the operator learns the log stopped,
-            // and it stays `Stream` rather than becoming `Broken` because there is nothing to reopen
-            // and a later write may well succeed.
-            Sink::Stream => {
-                use std::io::Write;
-                let mut out = std::io::stdout();
-                if out
-                    .write_all(line.as_bytes())
-                    .and_then(|()| out.flush())
-                    .is_err()
-                {
-                    self.report_once();
+                // A stream that fails is a *closed* stream — a container runtime that went away, or a
+                // writer that exited. Reported like a broken file so the operator learns the log stopped,
+                // and it stays `Stream` rather than becoming `Broken` because there is nothing to reopen
+                // and a later write may well succeed.
+                Sink::Stream => {
+                    use std::io::Write;
+                    let mut out = std::io::stdout();
+                    if out
+                        .write_all(line.as_bytes())
+                        .and_then(|()| out.flush())
+                        .is_err()
+                    {
+                        failed = true;
+                    }
                 }
+                Sink::Broken(_) | Sink::Nowhere => {}
             }
-            Sink::Broken(_) | Sink::Nowhere => {}
+            if let Some(err) = file_error {
+                *sink = Sink::Broken(err);
+                self.enabled.store(false, Ordering::SeqCst);
+                failed = true;
+            }
+        }
+        // Outside the lock: `report_once` locks the sink to read the reason.
+        if failed {
+            self.report_once();
         }
     }
 
@@ -649,9 +660,10 @@ impl AccessLog {
         }
         let reason = match &*self.sink.lock().unwrap_or_else(|e| e.into_inner()) {
             Sink::Broken(reason) => reason.clone(),
+            Sink::Stream => "the stdout access log stream is closed".to_string(),
             // A disabled log and a working one both have nothing to say. `Nowhere` reaching this
             // point would mean a caller reported a log nobody asked for.
-            Sink::File(_) | Sink::Stream | Sink::Nowhere => return,
+            Sink::File(_) | Sink::Nowhere => return,
         };
         tracing::error!(
             reason = %reason,

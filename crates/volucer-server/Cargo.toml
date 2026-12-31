@@ -51,6 +51,7 @@ volucer-module.workspace = true
 # `volucer-http`'s body pump takes it.
 futures.workspace = true
 getrandom.workspace = true
+sha2.workspace = true
 bytes.workspace = true
 # `TokioIo` adapts a `tokio` IO to `hyper`'s `Read`/`Write`, which is what a request body needs to
 # cross between the listener's runtime and this crate's client.

@@ -376,11 +376,18 @@ impl AsyncClient {
                 }
                 RecordType::Stderr => {
                     if !content.is_empty() {
-                        response.stderr.extend_from_slice(&content);
+                        crate::append_stderr(&mut response.stderr, &content);
                     }
                 }
                 RecordType::EndRequest => {
-                    response.end = Some(EndRequest::decode(&content)?);
+                    let end = EndRequest::decode(&content)?;
+                    if !end.protocol_status.is_complete() {
+                        self.closed_by_backend = true;
+                        return Err(FcgiError::BackendProtocolStatus {
+                            status: end.protocol_status,
+                        });
+                    }
+                    response.end = Some(end);
                     break;
                 }
                 // A management record or a type we did not ask for: ignored, exactly as on the
@@ -480,11 +487,18 @@ impl AsyncClient {
                 }
                 RecordType::Stderr => {
                     if !content.is_empty() {
-                        stderr.extend_from_slice(&content);
+                        crate::append_stderr(&mut stderr, &content);
                     }
                 }
                 RecordType::EndRequest => {
-                    break Some(EndRequest::decode(&content)?);
+                    let end = EndRequest::decode(&content)?;
+                    if !end.protocol_status.is_complete() {
+                        self.closed_by_backend = true;
+                        return Err(FcgiError::BackendProtocolStatus {
+                            status: end.protocol_status,
+                        });
+                    }
+                    break Some(end);
                 }
                 _ => continue,
             }
@@ -535,14 +549,15 @@ impl AsyncClient {
                 }
                 RecordType::Stderr => {
                     if !content.is_empty() {
-                        stream.stderr.extend_from_slice(&content);
+                        crate::append_stderr(&mut stream.stderr, &content);
                     }
                 }
                 RecordType::EndRequest => {
-                    stream.end = Some(EndRequest::decode(&content)?);
-                    stream.finished = true;
+                    let end = EndRequest::decode(&content)?;
+                    stream.finished = end.protocol_status.is_complete();
+                    stream.end = Some(end);
                     self.stream_open = false;
-                    if !(self.keep_conn_requested && !self.closed_by_backend) {
+                    if !stream.finished || !(self.keep_conn_requested && !self.closed_by_backend) {
                         self.closed_by_backend = true;
                     }
                     return Ok(None);

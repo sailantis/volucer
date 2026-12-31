@@ -210,10 +210,11 @@ pub struct RedisDriver {
     read_timeout: Duration,
     /// A counter, so an id is unique within a pipeline without a read.
     ///
-    /// Combined with the process id for the same reason the memory driver's is: an id is read in a log
-    /// and typed into a diagnostic, and a bare counter would repeat in every server. Not a UUID, because
-    /// thirty-two characters of hex is worse at being read than a short number that happens to be unique.
+    /// Combined with the process id and a random instance id: a process id repeats across containers
+    /// (both are PID 1) and across restarts, so pid + counter alone collides on a shared Redis.
     sequence: std::sync::atomic::AtomicU64,
+    /// Random per-driver value mixed into every id and reservation nonce.
+    instance: u64,
 }
 
 impl std::fmt::Debug for RedisDriver {
@@ -255,6 +256,12 @@ impl RedisDriver {
             pool.push(std::sync::Mutex::new(Self::dial(url, read_timeout)?));
         }
 
+        let instance = {
+            use std::hash::{BuildHasher, Hasher};
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u64(u64::from(std::process::id()));
+            hasher.finish()
+        };
         let driver = RedisDriver {
             url: url.to_string(),
             pipelines: pipelines
@@ -265,6 +272,7 @@ impl RedisDriver {
             next: AtomicUsize::new(0),
             read_timeout,
             sequence: std::sync::atomic::AtomicU64::new(0),
+            instance,
         };
         driver.ping()?;
         tracing::info!(
@@ -398,7 +406,12 @@ impl RedisDriver {
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("{:x}-{:x}", std::process::id(), sequence)
+        format!(
+            "{:x}-{:x}-{:x}",
+            self.instance,
+            std::process::id(),
+            sequence
+        )
     }
 
     /// Every header as `name\nvalue\nname\nvalue`, because a Redis hash field is one string.

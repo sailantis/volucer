@@ -358,7 +358,7 @@ impl Locks for RedisLocks {
             return self.try_acquire(resource, id, mode, lease);
         }
 
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now() + wait.min(crate::MAX_LEASE);
         loop {
             if let Some(holder) = self.try_acquire(resource, id, mode, lease)? {
                 return Ok(Some(holder));
@@ -540,7 +540,23 @@ local id = ARGV[1]
 if redis.call('HEXISTS', key, id) == 0 then
     return 0
 end
-redis.call('HSET', key, id .. ':deadline', ARGV[2])
+local dfield = id .. ':deadline'
+local old = redis.call('HGET', key, dfield)
+if old then
+    local at = tonumber(old)
+    if at and at >= 0 then
+        local t = redis.call('TIME')
+        local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+        if at <= now then
+            redis.call('HDEL', key, id, dfield)
+            if redis.call('HLEN', key) == 0 then
+                redis.call('DEL', key)
+            end
+            return 0
+        end
+    end
+end
+redis.call('HSET', key, dfield, ARGV[2])
 return 1
 "#;
 

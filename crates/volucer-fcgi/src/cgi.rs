@@ -257,6 +257,11 @@ pub fn has_php_extension(path: &str) -> bool {
 /// layer, which reaches the same conclusion through `Path::components()` on the
 /// segments it can see; the two must not be able to disagree, so both call this.
 pub fn climbs_out(path: &str) -> bool {
+    // On Windows a leading backslash (after the URL's `/` is trimmed) becomes a rooted or UNC path
+    // when joined onto the document root, replacing the root entirely (e.g. `\\attacker\share`).
+    if path.trim_start_matches('/').starts_with('\\') {
+        return true;
+    }
     for segment in path.split(['/', '\\']) {
         if segment == ".." {
             return true;
@@ -1456,6 +1461,8 @@ mod tests {
         assert!(climbs_out(".."));
         assert!(climbs_out("C:/Windows"));
         assert!(climbs_out("/a\\..\\b"));
+        assert!(climbs_out("/\\\\attacker\\share\\shell.php"));
+        assert!(climbs_out("\\\\attacker\\share"));
 
         assert!(!climbs_out("/a/b"));
         assert!(!climbs_out("/a..b/c"));

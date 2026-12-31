@@ -27,6 +27,9 @@ use volucer_fcgi::{
 use crate::error::{Result, ServerError};
 use volucer_core::ResponseHeaders;
 
+/// Cap on the decoded `PARAMS` of one FastCGI request, independent of `max_body_bytes`.
+const MAX_PARAMS_BYTES: usize = 1024 * 1024;
+
 /// What the front-end learned about a request.
 #[derive(Debug, Clone)]
 pub struct IncomingRequest {
@@ -147,6 +150,7 @@ pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<Next
         })?;
 
     let mut params = Vec::new();
+    let mut params_bytes = 0usize;
     let mut body = Vec::new();
 
     loop {
@@ -161,6 +165,15 @@ pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<Next
                 if record.content.is_empty() {
                     continue;
                 }
+                let total = params_bytes.saturating_add(record.content.len());
+                if total > MAX_PARAMS_BYTES {
+                    return Err(ServerError::BadProtocol {
+                        reason: format!(
+                            "PARAMS exceeded the {MAX_PARAMS_BYTES} byte limit for one request"
+                        ),
+                    });
+                }
+                params_bytes = total;
                 params.extend(nvpair::decode_pairs(&record.content).map_err(|source| {
                     ServerError::BadProtocol {
                         reason: format!("malformed PARAMS: {source}"),

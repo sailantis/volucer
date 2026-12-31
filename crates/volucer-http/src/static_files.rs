@@ -358,6 +358,11 @@ fn plan(
     if path.contains('\0') {
         return Plan::BadRequest("the path contains a NUL byte".to_string());
     }
+    // On Windows a short name (`SHELL~1.PHT`) resolves to `shell.phtml` without matching the
+    // script extension or deny list, which sees only the URL text.
+    if cfg!(windows) && volucer_core::path::has_short_name(owned.path) {
+        return Plan::NotAFile;
+    }
 
     // A route root is a mount: `{ path_prefix = "/downloads", root = "/srv/files" }` means the URL
     // `/downloads/x` names `/srv/files/x`. Without the strip the prefix would be looked for *inside* the
@@ -380,6 +385,20 @@ fn plan(
         // `../../etc/passwd` should not be told the path simply does not exist.
         Resolution::Outside => return Plan::Forbidden,
     };
+    // The lexical check above does not see symlinks: the OS follows a link inside the root to a
+    // target outside it. Resolve the target and refuse anything that leaves the root or hides a
+    // dotfile/denied/script name behind another URL.
+    let canonical_root = std::fs::canonicalize(root).ok();
+    if let Some(canonical_root) = &canonical_root {
+        if let Ok(target) = std::fs::canonicalize(&resolved) {
+            if !target.starts_with(canonical_root) {
+                return Plan::Forbidden;
+            }
+            if let Some(refusal) = canonical_refusal(&target, canonical_root, files, well_known) {
+                return refusal;
+            }
+        }
+    }
 
     // **The checks below read the canonical spelling of the request path**, the one routing and
     // access control already judge. Windows resolves `index.php::$DATA` and `index.php.` to the
@@ -457,6 +476,18 @@ fn plan(
                     continue;
                 }
                 let index = resolved.join(name);
+                if let Some(canonical_root) = &canonical_root {
+                    if let Ok(target) = std::fs::canonicalize(&index) {
+                        if !target.starts_with(canonical_root) {
+                            return Plan::Forbidden;
+                        }
+                        if let Some(refusal) =
+                            canonical_refusal(&target, canonical_root, files, well_known)
+                        {
+                            return refusal;
+                        }
+                    }
+                }
                 if verdict == ExtensionVerdict::Deny {
                     if std::fs::metadata(&index).is_ok_and(|metadata| metadata.is_file()) {
                         return Plan::Forbidden;
@@ -859,6 +890,38 @@ fn resolve_under_root(root: &Path, path: &str, well_known: bool) -> Resolution {
         return Resolution::Dotfile;
     }
     Resolution::Path(out)
+}
+
+/// Refuse a symlink-resolved target whose canonical name is hidden, denied or a script extension.
+fn canonical_refusal(
+    target: &Path,
+    canonical_root: &Path,
+    files: &StaticFiles,
+    well_known: bool,
+) -> Option<Plan> {
+    let relative = target.strip_prefix(canonical_root).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for (index, component) in relative.components().enumerate() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with('.') && !(well_known && index == 0 && name == ".well-known") {
+            return Some(Plan::NotFound);
+        }
+        parts.push(name);
+    }
+    let relative = parts.join("/");
+    if relative.is_empty() {
+        return None;
+    }
+    if files.extensions.decide(&relative) == ExtensionVerdict::Deny {
+        return Some(Plan::Forbidden);
+    }
+    if files.script_extensions.matches(&relative) {
+        return Some(Plan::NotAFile);
+    }
+    None
 }
 
 /// The `Location` for a directory requested without its trailing slash.

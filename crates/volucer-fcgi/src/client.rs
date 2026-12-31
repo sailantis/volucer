@@ -819,11 +819,18 @@ impl<T: Read + Write> Client<T> {
                 }
                 RecordType::Stderr => {
                     if !record.content.is_empty() {
-                        response.stderr.extend_from_slice(&record.content);
+                        crate::append_stderr(&mut response.stderr, &record.content);
                     }
                 }
                 RecordType::EndRequest => {
-                    response.end = Some(EndRequest::decode(&record.content)?);
+                    let end = EndRequest::decode(&record.content)?;
+                    if !end.protocol_status.is_complete() {
+                        self.closed_by_backend = true;
+                        return Err(FcgiError::BackendProtocolStatus {
+                            status: end.protocol_status,
+                        });
+                    }
+                    response.end = Some(end);
                     break;
                 }
                 // A backend may send a management record or a type we did not
@@ -942,11 +949,18 @@ impl<T: Read + Write> Client<T> {
                 }
                 RecordType::Stderr => {
                     if !record.content.is_empty() {
-                        stderr.extend_from_slice(&record.content);
+                        crate::append_stderr(&mut stderr, &record.content);
                     }
                 }
                 RecordType::EndRequest => {
-                    break Some(EndRequest::decode(&record.content)?);
+                    let end = EndRequest::decode(&record.content)?;
+                    if !end.protocol_status.is_complete() {
+                        self.closed_by_backend = true;
+                        return Err(FcgiError::BackendProtocolStatus {
+                            status: end.protocol_status,
+                        });
+                    }
+                    break Some(end);
                 }
                 _ => continue,
             }
@@ -1005,7 +1019,7 @@ impl<T: Read + Write> Client<T> {
                 }
                 RecordType::Stderr => {
                     if !record.content.is_empty() {
-                        stream.stderr.extend_from_slice(&record.content);
+                        crate::append_stderr(&mut stream.stderr, &record.content);
                     }
                 }
                 RecordType::EndRequest => {
@@ -1531,9 +1545,16 @@ mod tests {
             .encode(),
         ));
 
-        let response = client_for(reply).receive().unwrap();
-        let err = response.check_protocol().unwrap_err();
-        assert!(err.to_string().contains("Overloaded"), "{err}");
+        let err = client_for(reply).receive().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FcgiError::BackendProtocolStatus {
+                    status: ProtocolStatus::Overloaded
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[test]

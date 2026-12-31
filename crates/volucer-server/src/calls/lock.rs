@@ -128,7 +128,8 @@ impl LockNamespace {
     fn wait_of(params: &Params, method: &str) -> std::result::Result<Duration, Return> {
         match params.microseconds("wait") {
             Ok(None) => Ok(Duration::ZERO),
-            Ok(Some(wait)) => Ok(wait),
+            // A huge value overflows `Instant + Duration` on Windows; cap at the longest lease.
+            Ok(Some(wait)) => Ok(wait.min(volucer_lock::MAX_LEASE)),
             Err(err) => Err(Return::refused(format!("the wait for {method} {err}"))),
         }
     }

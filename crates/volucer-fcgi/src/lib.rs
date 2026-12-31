@@ -39,3 +39,14 @@ pub use protocol::{
 };
 pub use record::{padding_for, read_record, write_records, Header, Record};
 pub use transport::{Endpoint, Stream};
+
+/// Cap on `STDERR` retained from one backend response.
+pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Append a `STDERR` chunk, truncating past [`MAX_STDERR_BYTES`].
+pub(crate) fn append_stderr(stderr: &mut Vec<u8>, chunk: &[u8]) {
+    let room = MAX_STDERR_BYTES.saturating_sub(stderr.len());
+    if room > 0 {
+        stderr.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+}

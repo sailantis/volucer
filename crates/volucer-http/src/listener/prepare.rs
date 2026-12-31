@@ -254,6 +254,18 @@ pub(super) async fn prepare(
                     cleartext,
                 )
                 .await?;
+                // Never let a client-supplied value survive under a name the auth service owns:
+                // a service that admits without setting `X-Auth-User` must not forward the client's.
+                for name in forward
+                    .copy_headers()
+                    .iter()
+                    .map(String::as_str)
+                    .chain(forward.user_header())
+                {
+                    if let Ok(name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
+                        parts.headers.remove(&name);
+                    }
+                }
                 // The headers the service named travel with the request to every backend: CGI sees
                 // them as `HTTP_*`, an upstream as headers, and a worker in its request head.
                 for (name, value) in copied {

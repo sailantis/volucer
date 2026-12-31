@@ -91,6 +91,15 @@ pub struct Stats {
     pub failed: AtomicUsize,
 }
 
+/// Decrements the active-connection count when the handler thread ends.
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Stats {
     fn snapshot(&self) -> (usize, usize, usize, usize) {
         (
@@ -139,6 +148,8 @@ pub struct FastCgiListener {
     state: Arc<Swappable<Reloaded>>,
     shutdown: Arc<AtomicBool>,
     stats: Arc<Stats>,
+    /// Connections currently being served, decremented when each handler thread ends.
+    active: Arc<AtomicUsize>,
     limits: Limits,
     /// Request identity and the access log, shared with the HTTP front-end.
     ///
@@ -254,6 +265,7 @@ impl FastCgiListener {
             state,
             shutdown: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(Stats::default()),
+            active: Arc::new(AtomicUsize::new(0)),
             limits,
             observe: Arc::new(volucer_observe::Observability::disabled()),
             rate_limit: None,
@@ -409,13 +421,16 @@ impl FastCgiListener {
         while !self.shutdown.load(Ordering::Relaxed) {
             match self.listener.accept() {
                 Ok((stream, peer)) => {
-                    let active = self.stats.connections.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.stats.connections.fetch_add(1, Ordering::Relaxed);
+                    let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
                     if active > self.limits.max_connections {
+                        self.active.fetch_sub(1, Ordering::Relaxed);
                         self.stats.rejected.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(%peer, active, "refusing a connection: at the limit");
                         drop(stream);
                         continue;
                     }
+                    let connection = ActiveConnection(Arc::clone(&self.active));
                     let dispatcher = Arc::clone(&self.dispatcher);
                     let state = Arc::clone(&self.state);
                     let stats = Arc::clone(&self.stats);
@@ -437,6 +452,7 @@ impl FastCgiListener {
                     };
                     handlers.retain(|handle: &std::thread::JoinHandle<()>| !handle.is_finished());
                     handlers.push(std::thread::spawn(move || {
+                        let _connection = connection;
                         let peer_text = peer.to_string();
                         if let Err(err) = serve_connection(
                             stream,

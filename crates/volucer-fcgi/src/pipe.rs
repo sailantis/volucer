@@ -171,8 +171,9 @@ impl PipeStream {
     /// Finish constructing from an open handle.
     fn adopt(handle: HANDLE, timeout: Option<Duration>) -> io::Result<Self> {
         // SAFETY: `CreateEventW` with a null name returns a fresh anonymous event,
-        // or null on failure.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // or null on failure. Auto-reset: each operation's completion clears the signal
+        // that `WaitForSingleObject` observes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
             let err = io::Error::last_os_error();
             // SAFETY: `handle` came from `CreateFileW` and has not been closed.
@@ -256,14 +257,16 @@ impl PipeStream {
                 Ok(transferred)
             }
             WAIT_TIMEOUT => {
-                // Ask the kernel to cancel. It may still complete, so the
-                // `OVERLAPPED` stays owned by `self` and its completion is drained
-                // before the next operation. `CancelIoEx` is advisory by design:
-                // waiting for the completion here would reintroduce the hang.
+                // Ask the kernel to cancel and wait for the completion: the caller may drop or
+                // reuse its buffer the moment this returns, and `CancelIoEx` is advisory. The
+                // wait is for the cancelled operation itself, which completes promptly.
                 // SAFETY: cancelling I/O on our own handle, with the `OVERLAPPED` that
                 // belongs to the in-flight operation.
                 unsafe { CancelIoEx(handle, ol) };
-                *pending = true;
+                let mut transferred = 0u32;
+                // SAFETY: `ol` belongs to the in-flight operation and `transferred` is valid.
+                unsafe { GetOverlappedResult(handle, ol, &mut transferred, 1) };
+                *pending = false;
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("named pipe {direction:?} timed out after {wait_ms} ms"),
@@ -280,15 +283,13 @@ impl PipeStream {
 /// Drain the completion of an abandoned operation, so a later call cannot observe
 /// it. The result is deliberately discarded: the request it belonged to has
 /// already been reported as timed out.
-fn drain(handle: HANDLE, event: HANDLE, ol: &mut OVERLAPPED) {
+fn drain(handle: HANDLE, _event: HANDLE, ol: &mut OVERLAPPED) {
     let mut transferred = 0u32;
     // SAFETY: `ol` is the structure the abandoned operation was started with, and it
-    // still lives in its owner. `GetOverlappedResult` with `bWait = 0` reports
-    // whether it has finished; either way the queued completion is consumed, and
-    // resetting the event clears a signal that belonged to that operation.
+    // still lives in its owner. `bWait = 1` waits for the operation to finish before the
+    // buffer it referenced is reused by the next call.
     unsafe {
-        GetOverlappedResult(handle, ol, &mut transferred, 0);
-        WaitForSingleObject(event, 0);
+        GetOverlappedResult(handle, ol, &mut transferred, 1);
     }
 }
 

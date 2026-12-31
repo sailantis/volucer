@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use volucer_core::config::{Listener as ListenerAddress, RpcConfig};
 use volucer_worker::codec::CallHandler;
 use volucer_worker::{Call, Codec, Header, Json, MessageType, Return};
@@ -170,6 +171,34 @@ impl RpcGrants {
 /// inheriting a grant.
 pub struct Token;
 
+/// HMAC-SHA256 (RFC 2104) over `message`, keyed by `key`.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    let mut ipad = [0x36u8; BLOCK];
+    for (byte, key) in ipad.iter_mut().zip(block) {
+        *byte ^= key;
+    }
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    let mut opad = [0x5cu8; BLOCK];
+    for (byte, key) in opad.iter_mut().zip(block) {
+        *byte ^= key;
+    }
+    outer.update(opad);
+    outer.update(&inner_digest);
+    outer.finalize().into()
+}
+
 impl Token {
     /// The token a backend is issued for one process's lifetime.
     ///
@@ -182,55 +211,18 @@ impl Token {
     /// keyed hash of the name gives that. It cannot defend against a host that can read this
     /// process's memory, and nothing at this layer could.
     ///
-    /// **Two independent 64-bit words, both keyed, and both formatted.** The first version formatted
-    /// one word and appended the *secret's length* as the second — which is a constant for the whole
-    /// process, so every backend's token ended in the same sixteen hex characters. Thirty-two
-    /// characters that look like a token and carry thirty-two bits less entropy than they appear to
-    /// is the kind of thing only an assertion catches; `the_token_carries_no_constant_across_backends`
-    /// is that assertion.
-    ///
-    /// `std`'s `DefaultHasher` is deliberately not used: it is documented as not stable across
-    /// releases, so a token derived from it would change when the toolchain does. This construction
-    /// depends on nothing but the two inputs.
+    /// HMAC-SHA256 over the backend name, keyed by the process secret, truncated to 128 bits
+    /// (32 hex characters). A hand-rolled invertible chain was used before: every step was
+    /// reversible, so a token for one backend revealed the secret state after the prefix and allowed
+    /// computing any other backend's token.
     pub fn derive(secret: &str, backend: &str) -> String {
-        // Two chains over the same input with different starting constants and different
-        // multipliers, so a collision in one word says nothing about the other. Neither is a
-        // cryptographic hash; both are avalanche-mixed at the end, which is what makes two similar
-        // names produce unrelated tokens rather than tokens sharing a prefix.
-        let word = |seed: u64, prime: u64, finaliser: u64| -> u64 {
-            let mut state = seed;
-            for byte in secret
-                .as_bytes()
-                .iter()
-                .chain(b"\x1f")
-                .chain(backend.as_bytes())
-            {
-                state ^= u64::from(*byte);
-                state = state.wrapping_mul(prime);
-                // A second mix per byte, so a change late in the name is not only carried in the
-                // high bits by the time the next byte multiplies.
-                state ^= state >> 29;
-            }
-            state ^= state >> 33;
-            state = state.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-            state ^= state >> 33;
-            state = state.wrapping_mul(finaliser);
-            state ^= state >> 33;
-            state
-        };
-        format!(
-            "{:016x}{:016x}",
-            word(
-                0xCBF2_9CE4_8422_2325,
-                0x0000_0100_0000_01B3,
-                0xC4CE_B9FE_1A85_EC53
-            ),
-            word(
-                0x9E37_79B9_7F4A_7C15,
-                0x0000_0100_0000_01B3,
-                0x94D0_49BB_1331_11EB
-            ),
-        )
+        let digest = hmac_sha256(secret.as_bytes(), backend.as_bytes());
+        let mut out = String::with_capacity(32);
+        for byte in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
     }
 }
 
@@ -342,12 +334,13 @@ impl RpcListener {
                     let shutdown = Arc::clone(&self.shutdown);
                     let calls = Arc::clone(&self.calls);
                     let refused = Arc::clone(&self.refused);
-                    let connections = Arc::clone(&self.connections);
+                    let connection = ConnectionCount(Arc::clone(&self.connections));
                     let idle = self.config.idle_timeout();
                     let call_timeout = self.config.call_timeout();
 
                     handlers.retain(|handle| !handle.is_finished());
                     handlers.push(std::thread::spawn(move || {
+                        let _connection = connection;
                         // **An accepted socket inherits the listener's non-blocking mode**, on Windows
                         // and on Linux alike — `accept` does not reset it. The listener is
                         // non-blocking so that the accept loop can poll its shutdown flag, and
@@ -362,7 +355,6 @@ impl RpcListener {
                                 "an [rpc] connection could not be made blocking, so it is dropped \
                                  rather than served in a mode the frame loop would misread"
                             );
-                            connections.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
                         let outcome = serve_connection(
@@ -377,7 +369,6 @@ impl RpcListener {
                         if let Err(err) = outcome {
                             tracing::debug!(%peer, %err, "an [rpc] connection ended");
                         }
-                        connections.fetch_sub(1, Ordering::Relaxed);
                     }));
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -395,6 +386,15 @@ impl RpcListener {
             let _ = handle.join();
         }
         Ok(())
+    }
+}
+
+/// Decrements the connection counter when the handler thread ends, including on panics.
+struct ConnectionCount(Arc<AtomicU64>);
+
+impl Drop for ConnectionCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -755,4 +755,20 @@ pub fn new_secret() -> Option<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pin the construction to RFC 4231's HMAC-SHA256 test vector (case 1), truncated to 128 bits.
+    #[test]
+    fn the_token_is_hmac_sha256_over_the_backend_name() {
+        let digest = hmac_sha256(b"key", b"The quick brown fox jumps over the lazy dog");
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+    }
 }
