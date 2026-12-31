@@ -85,6 +85,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of being unlimited.
 - **The WebSocket call namespace is scoped to the sites whose endpoint names the backend**, so a
   worker cannot reach another site's connections or channels.
+- **The static layer's script guard and extension lists check the canonical request path**, closing
+  Windows source disclosure through names like `index.php::$DATA` or `index.php.`.
+- **Cache bypass paths and rule selectors match the canonical request path**, as routing and access
+  control already did, so `/%61dmin/...` cannot evade an `/admin/*` bypass.
+- **Cache pool names must be one safe directory name**, so a name containing `/`, `\`, `:` or `..`
+  cannot write cache files outside `server.cache.path`.
+- **Prefork private temp directories use a random suffix and are created `0700`**, instead of a
+  pid-named path chmod-ed afterwards.
 
 ### Fixed
 
@@ -102,6 +110,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replaces a worker once; streamed response chunks are bounded by `request_timeout` (async
   exchange) and a stalled blocking stream terminates its worker; `workers.restart` no longer
   blocks on a slot mutex on attach backends.
+- **FastCGI retries apply only to idempotent methods**, so a `POST` that already ran is not sent
+  again after a dropped connection; the same rule applies to reused-connection retries.
+- **WebSocket events are never replayed** when a worker fails, at any stage.
+- **Large measured FastCGI responses are relayed above `stream_threshold` with their
+  `Content-Length` kept**, and a non-relayable response past the budget is refused rather than
+  buffered without limit.
+- **Precompressed variants keep the original file's `Content-Type`** and use the variant's own
+  length and mtime for validators.
+- **WebSocket over HTTP/3 completes:** extended `CONNECT` is recognised on HTTP/3 and the granted
+  `200` carries the handshake headers.
+- **Unix-socket `spawn_cgi` slots parse their index correctly**, so successor socket paths do not
+  collide and a drain checks the right permit counter.
+- **The language module ABI version is checked before any other entry point is called.**
+- **An upstream blue/green roll stops the old supervised origin before starting its replacement.**
+- **A failed prefork reload restarts the previous manager** instead of leaving nothing serving, and
+  the spawn_cgi child is stopped when a slot fails to start.
+- **The embedded pool honours `request_timeout`** while waiting for queue space and for a lane.
+- **Reloads are serialised**, so overlapping watchers and `SIGHUP` cannot install half of one
+  configuration.
+- **A WebSocket message dispatch no longer blocks registry publishes, pings or close frames.**
+- **Redis job headers with control characters are refused** instead of being silently split.
 
 ## [0.10.0] - 2026-12-30
 
