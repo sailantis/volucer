@@ -187,6 +187,15 @@ pub fn verify_sums(dir: &Path) -> Result<usize, InstallError> {
     }
 
     for (expected, name) in &listed {
+        if !is_safe_relative(name) {
+            return Err(InstallError::BadChecksum {
+                path: sums_path.display().to_string(),
+                state: "invalid",
+                detail: format!(
+                    "{SUMS_NAME} names {name:?}, which is not a relative path inside the package"
+                ),
+            });
+        }
         let path = dir.join(name);
         if !path.is_file() {
             return Err(InstallError::BadChecksum {
@@ -297,7 +306,20 @@ pub fn install(source: &Path, root: &Path) -> Result<Installed, InstallError> {
     outcome
 }
 
-/// Every regular file under `dir`, as relative `/`-separated names, following directories.
+/// Whether a `SUMS` name is a plain relative path with no way out of the package directory.
+fn is_safe_relative(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.starts_with('\\')
+        && !name.contains(['\\', '\0'])
+        && !Path::new(name).is_absolute()
+        && !name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+/// Every regular file under `dir`, as relative `/`-separated names. Symbolic links are refused:
+/// they would let verification and installation read or copy files outside the package.
 fn files_in(dir: &Path) -> Result<Vec<String>, InstallError> {
     let mut found = Vec::new();
     collect(dir, "", &mut found)?;
@@ -315,9 +337,21 @@ fn collect(dir: &Path, prefix: &str, found: &mut Vec<String>) -> Result<(), Inst
         } else {
             format!("{prefix}/{name}")
         };
-        if path.is_dir() {
+        let file_type = entry
+            .file_type()
+            .map_err(|err| InstallError::io(&path, err))?;
+        if file_type.is_symlink() {
+            return Err(InstallError::Io(
+                path.display().to_string(),
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a package may not contain a symbolic link",
+                ),
+            ));
+        }
+        if file_type.is_dir() {
             collect(&path, &relative, found)?;
-        } else {
+        } else if file_type.is_file() {
             found.push(relative);
         }
     }

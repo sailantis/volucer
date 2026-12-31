@@ -208,3 +208,38 @@ fn sums_are_sorted_and_reproducible() {
     assert_eq!(std::fs::read_to_string(&first).expect("read"), text);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_sums_entry_that_leaves_the_package_is_refused() {
+    let root = scratch("sums-traversal");
+    let package = package(&root, "8.5.13");
+    install::write_sums(&package).expect("write SUMS");
+    std::fs::write(root.join("secret"), b"outside the package").expect("outside file");
+    let mut sums = std::fs::read_to_string(package.join("SUMS")).expect("read SUMS");
+    sums.push_str(&format!("{}  ../secret\n", "0".repeat(64)));
+    std::fs::write(package.join("SUMS"), sums).expect("write SUMS");
+
+    let err = install::install(&package, &root.join("root")).expect_err("a bad SUMS name");
+    match err {
+        InstallError::BadChecksum { state, .. } => assert_eq!(state, "invalid"),
+        other => panic!("expected a checksum refusal, got {other}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_a_package_is_refused() {
+    let root = scratch("symlink");
+    let package = package(&root, "8.5.13");
+    install::write_sums(&package).expect("write SUMS");
+    std::fs::write(root.join("external.so"), b"not in the package").expect("outside file");
+    std::os::unix::fs::symlink(root.join("external.so"), package.join("link.so")).expect("symlink");
+
+    let err = install::install(&package, &root.join("root")).expect_err("a symlink");
+    assert!(
+        err.to_string().contains("symbolic link"),
+        "the refusal must name the symlink: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -303,6 +303,16 @@ impl Manifest {
         if self.kind != "language" {
             return Err(ManifestError::BadKind(self.kind.clone()));
         }
+        // These four become directory or file names in `install`. A value carrying a separator
+        // would place the package outside its root.
+        for (field, value) in [
+            ("language", self.language.as_str()),
+            ("plugin", self.plugin.as_str()),
+            ("runtime", self.runtime.as_str()),
+            ("target", self.target.as_str()),
+        ] {
+            check_component(field, value)?;
+        }
         if let Some(threading) = &self.threading {
             if !matches!(threading.as_str(), "zts" | "nts") {
                 return Err(ManifestError::BadThreading(threading.clone()));
@@ -415,6 +425,23 @@ impl Manifest {
 /// A manifest is untrusted input: a package that named `../../etc/passwd` as its host would make
 /// Volucer execute a file of the installer's choosing. This is a string check rather than a
 /// `canonicalize` because the file need not exist yet when the shape is validated.
+/// A value used as one path component: no separators, no parent directory, no control characters.
+fn check_component(field: &'static str, value: &str) -> Result<(), ManifestError> {
+    let bad = value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains(['/', '\\', '\0'])
+        || value.chars().any(char::is_control);
+    if bad {
+        Err(ManifestError::BadPath {
+            field,
+            value: value.to_owned(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn check_relative(field: &'static str, value: &str) -> Result<(), ManifestError> {
     let bad = value.is_empty()
         || value.starts_with('/')
@@ -666,5 +693,36 @@ capabilities = ["embedded"]
         let manifest: Manifest = toml::from_str(&text).unwrap();
         assert!(manifest.validate().is_ok());
         assert_eq!(manifest.claimed(), vec![Capability::Embedded]);
+    }
+}
+
+#[cfg(test)]
+mod path_component_tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_field_used_as_a_path_cannot_escape_the_install_root() {
+        for field in ["language", "plugin", "runtime", "target"] {
+            for bad in ["../evil", "a/b", "a\\b", ".", "..", ""] {
+                let mut fields = std::collections::BTreeMap::from([
+                    ("abi", "1.0".to_string()),
+                    ("kind", "language".to_string()),
+                    ("language", "php".to_string()),
+                    ("plugin", "volucer-php".to_string()),
+                    ("runtime", "8.5.13".to_string()),
+                    ("target", "x86_64-unknown-linux-gnu".to_string()),
+                ]);
+                fields.insert(field, bad.to_string());
+                let text: String = fields
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {value:?}\n"))
+                    .collect();
+                let manifest: Manifest = toml::from_str(&text).expect("parses as TOML");
+                assert!(
+                    matches!(manifest.validate(), Err(ManifestError::BadPath { field: f, .. }) if f == field),
+                    "{field} = {bad:?} must be refused"
+                );
+            }
+        }
     }
 }
