@@ -165,6 +165,8 @@ impl BasicAuthConfig {
         if users.is_empty() {
             return Err(format!("{where_} names no users"));
         }
+        crate::basic_auth::check_uniform_costs(&users)
+            .map_err(|reason| format!("{where_}: {reason}"))?;
         Ok(BasicAuth::new(
             self.realm.clone(),
             users,

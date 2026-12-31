@@ -94,7 +94,7 @@ impl CgiPool {
         // and is released before any I/O. Holding it across the request is what used to make
         // a slot strictly one request at a time; with `children > 0` that would throw away
         // the whole point, because the far side can answer several at once.
-        let (endpoint, taken) = {
+        let (endpoint, taken, generation) = {
             let mut slot = self.slots[index]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -102,7 +102,7 @@ impl CgiPool {
                 Some(WarmClient::Blocking(client)) => Some(client),
                 _ => None,
             };
-            (slot.endpoint.clone(), taken)
+            (slot.endpoint.clone(), taken, Arc::clone(&slot.served))
         };
 
         let (response, client) =
@@ -112,6 +112,11 @@ impl CgiPool {
             let mut slot = self.slots[index]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A graceful replacement may have swapped the slot while this request was in flight;
+            // never hand the retired generation's connection to the successor or count it there.
+            if !Arc::ptr_eq(&slot.served, &generation) {
+                return Ok(response);
+            }
             // The connection goes back so the next request to this slot is warm. Retention is
             // per slot and bounded by concurrency, which *is* the number of processes behind the
             // address — so a warm connection is one warm child and cannot starve a sibling.
@@ -172,7 +177,7 @@ impl CgiPool {
 
         // Bookkeeping only, and released before any I/O — the same critical section the blocking
         // path takes.
-        let (endpoint, taken) = {
+        let (endpoint, taken, generation) = {
             let mut slot = self.slots[index]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -180,7 +185,7 @@ impl CgiPool {
                 Some(WarmClient::Awaited(client)) => Some(client),
                 _ => None,
             };
-            (slot.endpoint.clone(), taken)
+            (slot.endpoint.clone(), taken, Arc::clone(&slot.served))
         };
 
         // **Every socket on this path is opened by `exchange_async`, inside the pool's runtime, and
@@ -201,6 +206,9 @@ impl CgiPool {
             let mut slot = self.slots[index]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !Arc::ptr_eq(&slot.served, &generation) {
+                return Ok(response);
+            }
             slot.clients.push(WarmClient::Awaited(client));
             slot.served.fetch_add(1, Ordering::Relaxed) + 1
         };
@@ -360,7 +368,7 @@ impl CgiPool {
         // Either way it is released exactly once, which is why it is a guard rather than a call.
         let permit = PermitGuard(permits);
 
-        let (endpoint, taken) = {
+        let (endpoint, taken, generation) = {
             let mut slot = self.slots[index]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -368,7 +376,7 @@ impl CgiPool {
                 Some(WarmClient::Blocking(client)) => Some(client),
                 _ => None,
             };
-            (slot.endpoint.clone(), taken)
+            (slot.endpoint.clone(), taken, Arc::clone(&slot.served))
         };
 
         let mut client = match taken {
@@ -397,6 +405,9 @@ impl CgiPool {
                     let mut slot = self.slots[index]
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !Arc::ptr_eq(&slot.served, &generation) {
+                        return Ok(Delivery::Buffered(response));
+                    }
                     slot.clients.push(WarmClient::Blocking(client));
                     slot.served.fetch_add(1, Ordering::Relaxed) + 1
                 };
@@ -404,12 +415,7 @@ impl CgiPool {
                 Ok(Delivery::Buffered(response))
             }
             volucer_fcgi::Delivery::Streamed(stream) => {
-                let served = Arc::clone(
-                    &self.slots[index]
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .served,
-                );
+                let served = generation;
                 let slots = self.shared();
                 let max_requests = self.max_requests;
                 // **Both the permit and the count are released on the reader thread**, and the
@@ -479,7 +485,7 @@ impl CgiPool {
         // Either way it is released exactly once, which is why it is a guard rather than a call.
         let permit = PermitGuard(permits);
 
-        let (endpoint, taken) = {
+        let (endpoint, taken, generation) = {
             let mut slot = self.slots[index]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -487,7 +493,7 @@ impl CgiPool {
                 Some(WarmClient::Awaited(client)) => Some(client),
                 _ => None,
             };
-            (slot.endpoint.clone(), taken)
+            (slot.endpoint.clone(), taken, Arc::clone(&slot.served))
         };
 
         // One retry on a transport error, on the same terms as the blocking path: a slot may have
@@ -548,6 +554,9 @@ impl CgiPool {
                     let mut slot = self.slots[index]
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !Arc::ptr_eq(&slot.served, &generation) {
+                        return Ok(Delivery::Buffered(response));
+                    }
                     slot.clients.push(WarmClient::Awaited(client));
                     slot.served.fetch_add(1, Ordering::Relaxed) + 1
                 };
@@ -555,12 +564,7 @@ impl CgiPool {
                 Ok(Delivery::Buffered(response))
             }
             volucer_fcgi::Delivery::Streamed(stream) => {
-                let served = Arc::clone(
-                    &self.slots[index]
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .served,
-                );
+                let served = generation;
                 let slots = self.shared();
                 let max_requests = self.max_requests;
                 let timeout = self.request_timeout;

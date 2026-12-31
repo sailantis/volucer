@@ -55,7 +55,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use volucer_core::config::{GrpcGrants, StaticConfig};
@@ -86,6 +86,8 @@ pub type GrpcGrantsMap = BTreeMap<String, GrpcGrants>;
 #[derive(Debug)]
 pub struct Swappable<T> {
     value: ArcSwap<T>,
+    /// Serialises read-modify-write updates so two writers cannot lose each other's changes.
+    write: Mutex<()>,
 }
 
 impl<T> Swappable<T> {
@@ -93,7 +95,25 @@ impl<T> Swappable<T> {
     pub fn new(value: T) -> Self {
         Self {
             value: ArcSwap::from_pointee(value),
+            write: Mutex::new(()),
         }
+    }
+
+    /// Run `f` against the current value under a write lock and install what it returns.
+    ///
+    /// Returns the replaced value and `f`'s output. If `f` returns `Err`, the table is unchanged.
+    pub fn update<R, E>(
+        &self,
+        f: impl FnOnce(&T) -> std::result::Result<(T, R), E>,
+    ) -> std::result::Result<(Arc<T>, R), E> {
+        let _guard = self
+            .write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.value.load_full();
+        let (next, output) = f(&current)?;
+        let replaced = self.value.swap(Arc::new(next));
+        Ok((replaced, output))
     }
 
     /// A snapshot, for the length of one request or one connection.
@@ -594,6 +614,12 @@ impl Reloaded {
         self
     }
 
+    /// The whole cache policy table for this generation.
+    #[must_use]
+    pub fn cache(&self) -> &volucer_core::cache::SiteCache {
+        &self.cache
+    }
+
     /// One site's cache policy, or `None` when this generation has no cache for it.
     ///
     /// `None` is a real answer and not an error: it means "do not cache", which is what a generation built without a
@@ -1000,10 +1026,11 @@ impl Registry {
             }
             // **The cache policy moves; the stores do not.** The policy is configuration and this is a new
             // configuration; the stores own bytes, and emptying them on every `SIGHUP` would be a stampede. The
-            // generation number is what makes the old entries unreachable rather than wrong.
-            if let Some(cache) = &cache {
-                next = next.with_cache(cache.clone(), Arc::clone(current.pools()), generation);
-            }
+            // generation number is what makes the old entries unreachable rather than wrong. When the new
+            // policy could not be resolved, keep the previous generation's policy and pools rather than
+            // installing an empty, caching-off generation.
+            let cache = cache.as_ref().unwrap_or_else(|| current.cache());
+            next = next.with_cache(cache.clone(), Arc::clone(current.pools()), generation);
             let replaced = front_end.state.replace(next);
             previous = previous.or(Some(replaced));
         }

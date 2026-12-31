@@ -263,18 +263,17 @@ where
     // `translate::prepare_request`): the origin is addressed separately from the name the client
     // asked for, and only the latter is semantic to the origin.
     //
-    // **Measured, and defensive rather than load-bearing.** Turning this to `true` does not change
-    // the HTTP/1.1 wire while the request carries a `Host` header — `prepare_request` always copies
-    // the client's, and hyper writes the URI's authority only when the header is absent.
-    // `tests/host_on_the_wire.rs` asserts the header either way. It is `false` because the URI's
-    // authority is the *origin*, so deriving from it would be right only by accident.
+    // `set_host(true)` only fills `Host` when the request carries none; a forwarded client `Host`
+    // (or `preserve_host`'s URI authority) is untouched. Leaving it off produced HTTP/1.1 requests
+    // with no `Host` for callers that do not supply one (the OTLP exporter, forward-auth without a
+    // `Host`), which RFC 9112 §3.2 and real Go collectors reject.
     //
     // On an h2 hop this line cannot reach `:authority`, which is hyper's own derivation from that
     // URI — which is why `preserve_host` changes the URI instead. See `destination`.
     let build = |connector: connect::Connector| -> Client<connect::Connector, B> {
         let mut builder = Client::builder(TokioExecutor::new());
         builder.pool_timer(crate::fast_timer::timer());
-        builder.set_host(false);
+        builder.set_host(true);
         match config.idle_timeout {
             Some(idle_timeout) => {
                 builder.pool_idle_timeout(idle_timeout);

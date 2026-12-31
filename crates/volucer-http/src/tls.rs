@@ -130,7 +130,7 @@ impl Certs {
     pub fn entries(&self) -> Vec<(String, LoadedCert)> {
         self.hosts
             .iter()
-            .map(|(host, cert)| (host.clone(), Arc::clone(cert)))
+            .map(|(host, cert)| (host, Arc::clone(cert)))
             .collect()
     }
 }
@@ -453,19 +453,12 @@ impl SniResolver {
     /// `rustls-acme` holds is returned only for the exact name it is validating.
     fn challenge_source_for(&self, hello: &ClientHello<'_>) -> Option<&dyn ChallengeSource> {
         if let Some(acme) = &self.acme {
-            // Inlined rather than through a helper closure: the closure's argument lifetime cannot
-            // be named, so the borrow `site_for` returns would not be tied to the source it came
-            // from and the compiler refuses it — correctly, since that borrow is what proves the
-            // comparison is against *this* source's answer.
-            if acme.is_challenge(hello) && acme.site_for(hello).is_none() {
+            if acme.is_challenge(hello) && acme.covers(hello) {
                 return Some(acme.as_ref());
             }
         }
-        for (name, source) in &self.site_acme {
-            if !source.is_challenge(hello) {
-                continue;
-            }
-            if source.site_for(hello) == Some(name.as_str()) {
+        for (_name, source) in &self.site_acme {
+            if source.is_challenge(hello) && source.covers(hello) {
                 return Some(source.as_ref());
             }
         }
@@ -497,9 +490,11 @@ impl SniResolver {
         // failure arriving by
         // a different route. See [`load_keeping`] for why the merge is the right answer rather than
         // skipping the rebuild, which would strand a renewed `[sites.x.tls]` PEM.
-        let previous = self.state.load();
-        let next = load_keeping(certificates, &self.config_dir, Some(&previous))?;
-        Ok(self.state.replace(next))
+        self.state
+            .update(|previous| {
+                load_keeping(certificates, &self.config_dir, Some(previous)).map(|next| (next, ()))
+            })
+            .map(|(replaced, ())| replaced)
     }
 
     /// Install a certificate table that is already in memory.
@@ -533,11 +528,10 @@ impl SniResolver {
         takes_default: bool,
     ) -> Result<Arc<Certs>, TlsError> {
         let certified = load_from_pem(cert_pem, key_pem, "acme")?;
-        let previous = self.state.load();
 
         // Rebuilt rather than mutated: rustls may be resolving against the current table on
-        // another thread, so an edit in place would be visible mid-lookup. Same rule as `Certs`
-        // itself follows.
+        // another thread, so an edit in place would be visible mid-lookup. The read-modify-replace
+        // runs under `Swappable::update` so concurrent installs/reloads cannot drop an entry.
         //
         // `takes_default` is what keeps a **site's** certificate off other sites' names. The default
         // entry answers every name that has no entry of its own, so an engine installing its result as
@@ -545,18 +539,40 @@ impl SniResolver {
         // certificate on a name nobody asked about, and the failure that would appear is another
         // site's browser warning. A site's engine therefore contributes **named** entries only, and
         // the deployment's placeholder stays the default.
-        let default = match takes_default {
-            true => Arc::clone(&certified),
-            false => Arc::clone(previous.default_cert()),
-        };
-        let mut next = Certs::new(default, std::iter::empty());
-        for (host, cert) in previous.entries() {
-            next = next.with_host(&host, Arc::clone(&cert));
-        }
-        for domain in domains {
-            next = next.with_host(domain, Arc::clone(&certified));
-        }
-        Ok(self.state.replace(next))
+        self.state
+            .update(|previous| {
+                let default = match takes_default {
+                    true => Arc::clone(&certified),
+                    false => Arc::clone(previous.default_cert()),
+                };
+                let mut next = Certs::new(default, std::iter::empty());
+                let previous_entries = previous.entries();
+                for (host, cert) in &previous_entries {
+                    next = next.with_host(host, Arc::clone(cert));
+                }
+                for domain in domains {
+                    next = next.with_host(domain, Arc::clone(&certified));
+                }
+                // An issued wildcard covers existing exact placeholder entries too: exact entries
+                // win over wildcards in `HostMap`, so without this a site host keeps its placeholder.
+                for domain in domains {
+                    let Some(suffix) = domain.strip_prefix("*.") else {
+                        continue;
+                    };
+                    let suffix = suffix.to_ascii_lowercase();
+                    for (host, _) in &previous_entries {
+                        if host.starts_with("*.") {
+                            continue;
+                        }
+                        let name = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                        if name.len() > suffix.len() + 1 && name.ends_with(&format!(".{suffix}")) {
+                            next = next.with_host(host, Arc::clone(&certified));
+                        }
+                    }
+                }
+                Ok::<_, TlsError>((next, ()))
+            })
+            .map(|(replaced, ())| replaced)
     }
 
     /// The certificate table being served right now.
@@ -669,6 +685,12 @@ fn load_keeping(
             named.push((host, cert));
         }
     }
+    // A configured server pair must displace carried issued entries for the names it serves.
+    if named_server && keep.is_some() {
+        for host in &server.names {
+            named.push((host.clone(), Arc::clone(&default)));
+        }
+    }
     // A site that names its own pair overrides the server's certificate for its hosts, which is
     // what `[sites.x.tls]` has always meant.
     for site in &certificates.sites {
@@ -694,7 +716,12 @@ fn load_keeping(
         let missing: Vec<&String> = site
             .hosts
             .iter()
-            .filter(|host| !named.iter().any(|(claimed, _)| claimed == *host))
+            .filter(|host| {
+                let host = normalize_host_pattern(host);
+                !named
+                    .iter()
+                    .any(|(claimed, _)| normalize_host_pattern(claimed) == host)
+            })
             .collect();
         if missing.is_empty() {
             continue;
@@ -751,6 +778,11 @@ fn generate(names: &[String], where_: &str) -> Result<LoadedCert, TlsError> {
         certified.key_pair.serialize_pem().as_bytes(),
         where_,
     )
+}
+
+/// Normalise a host pattern the way [`HostMap::insert`] does, keeping the `*.` marker.
+fn normalize_host_pattern(host: &str) -> String {
+    host.trim().to_ascii_lowercase()
 }
 
 /// The names a **generated** server certificate should carry.

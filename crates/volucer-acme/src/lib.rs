@@ -81,6 +81,25 @@ pub trait ChallengeSource: std::fmt::Debug + Send + Sync {
     fn site_for(&self, _hello: &ClientHello<'_>) -> Option<&str> {
         None
     }
+
+    /// Whether this source is responsible for the name the client asked for.
+    ///
+    /// A source that names its domains answers only for those names; an empty list means "any"
+    /// for custom sources that do not track domains. Without this, a deployment-wide source was
+    /// selected for every challenge hello and a site's source was never tried.
+    fn covers(&self, _hello: &ClientHello<'_>) -> bool {
+        true
+    }
+}
+
+/// Whether a configured ACME domain pattern covers `name`.
+fn domain_covers(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => name.len() > suffix.len() + 1 && name.ends_with(&format!(".{suffix}")),
+        None => pattern == name,
+    }
 }
 
 /// The ACME resolver, wrapped so it can only ever answer a challenge handshake.
@@ -92,6 +111,7 @@ pub trait ChallengeSource: std::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct ChallengeResolver {
     inner: Arc<rustls_acme::ResolvesServerCertAcme>,
+    domains: Vec<String>,
 }
 
 impl ChallengeResolver {
@@ -101,13 +121,34 @@ impl ChallengeResolver {
     /// nothing from `rustls-acme` that a caller could not reach — which is what makes it possible
     /// to compose rather than to fork.
     pub fn new(inner: Arc<rustls_acme::ResolvesServerCertAcme>) -> Self {
-        ChallengeResolver { inner }
+        ChallengeResolver {
+            inner,
+            domains: Vec::new(),
+        }
+    }
+
+    /// The names this resolver's ACME state is ordering certificates for.
+    #[must_use]
+    pub fn with_domains(mut self, domains: impl IntoIterator<Item = String>) -> Self {
+        self.domains = domains.into_iter().collect();
+        self
     }
 }
 
 impl ChallengeSource for ChallengeResolver {
     fn is_challenge(&self, hello: &ClientHello<'_>) -> bool {
         rustls_acme::is_tls_alpn_challenge(hello)
+    }
+
+    fn covers(&self, hello: &ClientHello<'_>) -> bool {
+        if self.domains.is_empty() {
+            return true;
+        }
+        hello.server_name().is_some_and(|name| {
+            self.domains
+                .iter()
+                .any(|pattern| domain_covers(pattern, name))
+        })
     }
 
     fn challenge_cert(&self, hello: ClientHello<'_>) -> Option<ChallengeCert> {
@@ -152,6 +193,10 @@ impl ChallengeSource for ScopedChallengeResolver {
 
     fn site_for(&self, _hello: &ClientHello<'_>) -> Option<&str> {
         Some(&self.site)
+    }
+
+    fn covers(&self, hello: &ClientHello<'_>) -> bool {
+        self.inner.covers(hello)
     }
 }
 
@@ -201,17 +246,13 @@ impl CompositeChallengeSource {
 
     fn source_for(&self, hello: &ClientHello<'_>) -> Option<&dyn ChallengeSource> {
         if let Some(unscoped) = &self.unscoped {
-            if unscoped.is_challenge(hello) && unscoped.site_for(hello).is_none() {
+            if unscoped.is_challenge(hello) && unscoped.covers(hello) {
                 return Some(unscoped.as_ref());
             }
         }
-        for (name, source) in &self.sites {
-            if !source.is_challenge(hello) {
-                continue;
-            }
-            match source.site_for(hello) {
-                Some(site) if site == name => return Some(source.as_ref()),
-                _ => continue,
+        for (_name, source) in &self.sites {
+            if source.is_challenge(hello) && source.covers(hello) {
+                return Some(source.as_ref());
             }
         }
         None
@@ -638,7 +679,7 @@ impl Engine {
     /// The engine keeps the state, so this is the only way out of it — and what comes back is a
     /// [`ChallengeResolver`], which cannot answer a normal handshake.
     pub fn challenge_source(&self) -> ChallengeResolver {
-        ChallengeResolver::new(self.state.resolver())
+        ChallengeResolver::new(self.state.resolver()).with_domains(self.domains.clone())
     }
 
     /// The challenge source for **one site's** orders.
@@ -650,7 +691,7 @@ impl Engine {
     pub fn site_challenge_source(&self, site: impl Into<String>) -> ScopedChallengeResolver {
         ScopedChallengeResolver {
             site: site.into(),
-            inner: ChallengeResolver::new(self.state.resolver()),
+            inner: ChallengeResolver::new(self.state.resolver()).with_domains(self.domains.clone()),
         }
     }
 

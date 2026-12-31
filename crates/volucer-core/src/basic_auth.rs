@@ -113,6 +113,28 @@ pub fn check_hash(hash: &str) -> Result<(), String> {
     )
 }
 
+/// The cost parameters that determine how long verifying one hash takes.
+fn timing_shape(hash: &str) -> Option<String> {
+    if ["$2a$", "$2b$", "$2y$"]
+        .iter()
+        .any(|prefix| hash.starts_with(prefix))
+    {
+        let parts: bcrypt::HashParts = hash.parse().ok()?;
+        return Some(format!("bcrypt:{}", parts.get_cost()));
+    }
+    if hash.starts_with("$argon2id$") {
+        let parsed = PasswordHash::new(hash).ok()?;
+        let params = argon2::Params::try_from(&parsed).ok()?;
+        return Some(format!(
+            "argon2id:{}:{}:{}",
+            params.m_cost(),
+            params.t_cost(),
+            params.p_cost()
+        ));
+    }
+    None
+}
+
 /// Whether `name` can be sent in a Basic credential.
 pub fn check_user_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
@@ -147,7 +169,32 @@ pub fn parse_users_file(text: &str) -> Result<BTreeMap<String, String>, String> 
             return Err(format!("line {number}: user {name:?} is listed twice"));
         }
     }
+    check_uniform_costs(&users)?;
     Ok(users)
+}
+
+/// Verify every hash in one table has the same algorithm and cost.
+///
+/// An unknown user is checked against one of these hashes to keep timing flat; that only works when
+/// every hash takes the same time. Mixed costs let response time reveal which user names exist.
+pub(crate) fn check_uniform_costs(users: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut shape: Option<String> = None;
+    for (name, hash) in users {
+        let this = timing_shape(hash)
+            .ok_or_else(|| format!("user {name:?}: the hash parameters are unreadable"))?;
+        match &shape {
+            None => shape = Some(this),
+            Some(expected) if *expected != this => {
+                return Err(format!(
+                    "user {name:?}: all users in one basic_auth table must use the same algorithm \
+                     and cost ({expected} vs {this}); mixed costs let response time reveal which \
+                     user names exist"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 type CredentialDigest = [u8; 32];
@@ -615,6 +662,18 @@ pub(crate) mod tests {
         assert!(
             plain.contains("line 1") && !plain.contains("hunter2"),
             "{plain}"
+        );
+    }
+
+    #[test]
+    fn mixed_hash_costs_are_refused() {
+        let cheap = bcrypt::hash("x", 4).expect("a cheap hash");
+        let expensive = bcrypt::hash("y", 6).expect("an expensive hash");
+        let err = parse_users_file(&format!("alice:{cheap}\nbob:{expensive}\n"))
+            .expect_err("mixed costs leak user names by timing");
+        assert!(
+            err.contains("bob") && err.contains("same algorithm"),
+            "{err}"
         );
     }
 }

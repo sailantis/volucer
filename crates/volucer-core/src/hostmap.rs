@@ -180,9 +180,18 @@ impl<V> HostMap<V> {
     /// where the iteration happened to start.
     ///
     /// Exact names before wildcards, matching the rule in the module doc: a reader of a rebuilt
-    /// table sees the precedence in the order it is listed.
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.exact.iter().chain(self.wildcard.iter())
+    /// table sees the precedence in the order it is listed. Wildcard keys carry their `*.` prefix
+    /// so that feeding this back into [`HostMap::insert`] rebuilds the same table, not an exact
+    /// entry for the bare suffix.
+    pub fn iter(&self) -> impl Iterator<Item = (String, &V)> {
+        self.exact
+            .iter()
+            .map(|(host, value)| (host.clone(), value))
+            .chain(
+                self.wildcard
+                    .iter()
+                    .map(|(host, value)| (format!("*.{host}"), value)),
+            )
     }
 }
 

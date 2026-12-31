@@ -341,7 +341,19 @@ pub(super) async fn prepare(
     }
     let mut cache_fill = decision.fill;
 
-    if serves_files {
+    // On a case-insensitive filesystem the static layer opens the raw path, while routes match
+    // case-sensitively: `/API/config.json` would serve `api/config.json` even though a `/api` route
+    // owns it. Refuse the static answer when another route selects a spelling the OS resolves.
+    let route_case_conflict = cfg!(any(windows, target_os = "macos"))
+        && !site.routes.is_empty()
+        && volucer_core::path::os_spellings(parts.uri.path(), true)
+            .iter()
+            .any(|spelling| {
+                volucer_core::config::select_route_indexed(&site.routes, host, spelling)
+                    .map(|(_, index)| index)
+                    != route_index
+            });
+    if serves_files && !route_case_conflict {
         if let Some(response) = static_answer(
             &parts,
             host,
