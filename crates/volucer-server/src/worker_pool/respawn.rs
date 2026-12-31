@@ -313,10 +313,13 @@ impl WorkerPool {
                 // The pool's current boot, taken before anything is started: a successor that
                 // published the relay before this read would otherwise be measured against its own
                 // value and judged "not newer".
+                // `try_lock`, never `lock`: this runs inside a worker CALL, while a synchronous
+                // request may hold its own slot's mutex while waiting for that call to answer.
+                // Blocking on that slot would deadlock against the call that is asking.
                 let before = self
                     .slots
                     .iter()
-                    .map(|slot| slot.lock().map(|slot| slot.hello.boot_id).unwrap_or(0))
+                    .filter_map(|slot| slot.try_lock().ok().map(|slot| slot.hello.boot_id))
                     .max()
                     .unwrap_or(0);
                 match handle.current.start_successor(before) {
