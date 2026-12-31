@@ -35,6 +35,7 @@ mod cli;
 mod embedded_crash;
 mod listeners;
 mod logging;
+mod modules;
 mod origins;
 #[cfg(unix)]
 mod prefork;

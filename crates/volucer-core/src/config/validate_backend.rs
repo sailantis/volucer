@@ -415,10 +415,19 @@ impl Config {
                 }
             }
             BackendConfig::EmbeddedLanguage(e) => {
-                // The table's own rules, kept on the type so this file does not become the second
-                // place they live: an empty module path, a zero lane count, a zero deadline, and a
-                // config line that is not `key=value`.
-                e.validate(name).map_err(Error::Config)?;
+                let settings = self
+                    .engine_settings_for_language(name, e)
+                    .map_err(|reason| Error::Config(format!("backends.{name}: {reason}")))?;
+                // A named module's engine settings are validated on `[modules.<name>]` by
+                // `validate_modules`; inline settings live on the backend and are checked here.
+                if settings.reference.is_none() {
+                    settings
+                        .validate_engine(&format!("backends.{name}"))
+                        .map_err(Error::Config)?;
+                }
+                // The table's own per-backend rules: a zero lane count, a zero deadline, a mode
+                // and entrypoint that agree, and the environment.
+                e.validate_fields(name).map_err(Error::Config)?;
                 // The application reaches the call plane over `[rpc]`, like `embedded_prefork`, so
                 // its grant names are judged against the whole configuration here.
                 validate_services(self, name, "embedded_language", &e.services)?;
@@ -431,7 +440,15 @@ impl Config {
                             .to_string(),
                     );
                 }
-                e.validate(name).map_err(Error::Config)?;
+                let settings = self
+                    .engine_settings_for_prefork(name, e)
+                    .map_err(|reason| Error::Config(format!("backends.{name}: {reason}")))?;
+                if settings.reference.is_none() {
+                    settings
+                        .validate_engine(&format!("backends.{name}"))
+                        .map_err(Error::Config)?;
+                }
+                e.validate_fields(name).map_err(Error::Config)?;
                 // A prefork backend reaches the call plane over `[rpc]` from a worker, so a grant
                 // it names has to be a real one — the same check every other kind gets. It is
                 // asked here rather than in the type's own `validate` because naming a storage or

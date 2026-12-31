@@ -16,6 +16,7 @@ mod headers;
 mod http3;
 mod includes;
 mod metrics;
+mod modules;
 mod parse;
 mod path_access;
 mod proxy;

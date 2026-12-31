@@ -72,14 +72,28 @@ impl Dispatcher {
         routes: &'a [RouteConfig],
         request: &Request,
     ) -> &'a str {
+        self.backend_for_routes_or(routes, request, self.default.as_str())
+    }
+
+    /// [`Dispatcher::backend_for_routes`], with a caller-supplied fallback for a request that
+    /// matches no route.
+    ///
+    /// A named site carries its own `default_backend`; passing it keeps the HTTP and FastCGI
+    /// front-ends on the site's choice rather than on the server-wide default.
+    pub fn backend_for_routes_or<'a>(
+        &'a self,
+        routes: &'a [RouteConfig],
+        request: &Request,
+        default: &'a str,
+    ) -> &'a str {
         let host = param(request, "HTTP_HOST").or_else(|| param(request, "SERVER_NAME"));
         let path = param(request, "REQUEST_URI");
         let path = path.as_deref().map(strip_query).unwrap_or("/");
 
         volucer_core::config::select_backend(routes, host.as_deref(), path)
-            // A route that matches nothing leaves the decision to `default_backend`, which is
-            // the name this deployment's configuration gave — not necessarily the first route.
-            .unwrap_or(self.default.as_str())
+            // A route that matches nothing leaves the decision to `default`, the site's
+            // `default_backend` (or the server-wide one when it states none).
+            .unwrap_or(default)
     }
 
     /// The backend that should serve an HTTP request, asked without a CGI environment.

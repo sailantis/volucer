@@ -706,39 +706,7 @@ impl Config {
             self.validate_backend(name, backend)?;
         }
 
-        // **One embedded interpreter per process**, refused here because this is the only place that
-        // can see every backend at once. The module refuses a second `start` itself, but by then the
-        // listener is starting and the message would be about a lock inside a language runtime rather
-        // than about the file the operator wrote. Two of these in one process is not a configuration
-        // choice this server can honour: an interpreter owns process-global state — its module and
-        // allocator registries, SAPI callbacks, timeout and signal handlers, extension lookup — and
-        // two engines sharing it fail by resolving one's symbols against the other's.
-        let embedded: Vec<&String> = self
-            .backends
-            .iter()
-            .filter(|(_, backend)| {
-                matches!(
-                    backend,
-                    BackendConfig::EmbeddedLanguage(_) | BackendConfig::EmbeddedPrefork(_)
-                )
-            })
-            .map(|(name, _)| name)
-            .collect();
-        if embedded.len() > 1 {
-            return Err(Error::Config(format!(
-                "{} are all embedded interpreter backends, and one process can load only one \
-                 interpreter: an embedded runtime owns process-global state, so a second one would \
-                 have to share it. Merge them onto one backend — a single interpreter already serves \
-                 any number of routes, sites and entry points — or move the ones that need their own \
-                 version to a `worker`, `attach` or `external` backend, or to a second volucer \
-                 instance",
-                embedded
-                    .iter()
-                    .map(|name| format!("backends.{name}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
+        self.validate_modules()?;
 
         // `[rpc]` is checked after the backends, because the two rules that matter are about the
         // *pair*: a listener with nothing granted would be a socket that refuses every call, and a
@@ -1213,6 +1181,99 @@ impl Config {
         // Last, because two of its rules read the answers above: a `[server.http3]` refused for
         // having no `[server.tls]` must not be reported before a TLS table that is itself broken.
         self.validate_http3()?;
+
+        Ok(())
+    }
+
+    /// Named embedded modules and the one-engine-per-process rule.
+    ///
+    /// `[modules.<name>]` is one engine: several `embedded_language` backends may reference it and
+    /// each keeps its own lane pool and mode. Distinct engines are still refused, because an
+    /// interpreter owns process-global state (module/allocator registries, SAPI callbacks, signal
+    /// handlers, extension lookup) and two engines in one process fail by resolving one's symbols
+    /// against the other's. `embedded_prefork` may reference a named module too, but still runs a
+    /// single prefork backend and combines with nothing.
+    pub(super) fn validate_modules(&self) -> Result<()> {
+        for (name, module) in &self.modules {
+            module.validate(name).map_err(Error::Config)?;
+        }
+
+        let mut referenced: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut module_kind: std::collections::BTreeMap<&str, (&'static str, &str)> =
+            std::collections::BTreeMap::new();
+        let mut engines: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        let mut prefork: Vec<&str> = Vec::new();
+        for (name, backend) in &self.backends {
+            let (module, kind) = match backend {
+                BackendConfig::EmbeddedLanguage(e) => (&e.module, "embedded_language"),
+                BackendConfig::EmbeddedPrefork(e) => (&e.module, "embedded_prefork"),
+                _ => continue,
+            };
+            if kind == "embedded_prefork" {
+                prefork.push(name);
+            }
+            if self.modules.contains_key(module.as_str()) {
+                referenced.insert(module.as_str());
+                if let Some((previous_kind, previous_backend)) = module_kind.get(module.as_str()) {
+                    if *previous_kind != kind {
+                        return Err(Error::Config(format!(
+                            "modules.{module} is referenced by backends.{previous_backend} \
+                             ({previous_kind}) and backends.{name} ({kind}); one module is one build \
+                             (ZTS for embedded_language, NTS for embedded_prefork) and cannot load as \
+                             both — declare a module per build and keep the backends apart"
+                        )));
+                    }
+                } else {
+                    module_kind.insert(module.as_str(), (kind, name));
+                }
+                engines.insert(format!("modules.{module}"), format!("modules.{module}"));
+            } else {
+                engines.insert(format!("backends.{name}"), format!("backends.{name}"));
+            }
+        }
+
+        for module in self.modules.keys() {
+            if !referenced.contains(module.as_str()) {
+                return Err(Error::Config(format!(
+                    "modules.{module} is declared but no backend references it; write \
+                     `module = \"{module}\"` on an embedded backend, or remove the table"
+                )));
+            }
+        }
+
+        if prefork.len() > 1 {
+            return Err(Error::Config(format!(
+                "{} are all embedded_prefork backends; one prefork deployment forks one worker \
+                 group, so keep one embedded_prefork backend or run a second volucer instance",
+                prefork
+                    .iter()
+                    .map(|name| format!("backends.{name}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if let Some(name) = prefork.first() {
+            if let Some(other) = self.backends.keys().find(|other| other.as_str() != *name) {
+                return Err(Error::Config(format!(
+                    "backends.{name} is an embedded_prefork backend and cannot combine with \
+                     backends.{other} in the same configuration yet"
+                )));
+            }
+        }
+
+        if engines.len() > 1 {
+            return Err(Error::Config(format!(
+                "{} use more than one embedded interpreter engine, and one process can load only \
+                 one interpreter: an embedded runtime owns process-global state, so a second engine would have \
+                 to share it. Declare the module once in [modules.<name>] and write \
+                 `module = \"<name>\"` on each backend to share it — each backend keeps its own \
+                 lanes/processes, mode and entrypoint — or move a backend that needs a different \
+                 module or version to `worker`, `attach` or `external`, or to a second volucer \
+                 instance",
+                engines.values().cloned().collect::<Vec<_>>().join(", ")
+            )));
+        }
 
         Ok(())
     }

@@ -2359,18 +2359,35 @@ pub(crate) fn check(
 #[allow(dead_code)]
 fn inspect_packages(config: &volucer_core::Config, config_dir: Option<&Path>) -> Vec<String> {
     let mut problems = Vec::new();
+    let base = config_dir.unwrap_or(Path::new("."));
+    let mut checked: std::collections::BTreeSet<std::path::PathBuf> =
+        std::collections::BTreeSet::new();
     for (name, backend) in &config.backends {
         let module = match backend {
-            volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) => match config_dir {
-                Some(dir) => embedded.module_path(dir),
-                None => embedded.module_path(Path::new(".")),
-            },
-            volucer_core::config::BackendConfig::EmbeddedPrefork(embedded) => match config_dir {
-                Some(dir) => embedded.module_path(dir),
-                None => embedded.module_path(Path::new(".")),
-            },
+            volucer_core::config::BackendConfig::EmbeddedLanguage(embedded) => {
+                match config.engine_settings_for_language(name, embedded) {
+                    Ok(settings) => settings.module_path(base),
+                    Err(reason) => {
+                        problems.push(format!("backends.{name}: {reason}"));
+                        continue;
+                    }
+                }
+            }
+            volucer_core::config::BackendConfig::EmbeddedPrefork(embedded) => {
+                match config.engine_settings_for_prefork(name, embedded) {
+                    Ok(settings) => settings.module_path(base),
+                    Err(reason) => {
+                        problems.push(format!("backends.{name}: {reason}"));
+                        continue;
+                    }
+                }
+            }
             _ => continue,
         };
+        // A shared `[modules.<name>]` is one package; verify it once rather than once per backend.
+        if !checked.insert(module.clone()) {
+            continue;
+        }
         let Some(dir) = module.parent() else {
             continue;
         };

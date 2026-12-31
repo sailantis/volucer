@@ -780,6 +780,21 @@ impl Backend {
         registry: Option<Arc<MethodRegistry>>,
         config_dir: &std::path::Path,
     ) -> Result<Self> {
+        Self::from_config_with_engine(name, config, registry, config_dir, None)
+    }
+
+    /// [`Self::from_config_full`], optionally over an already-started shared engine.
+    ///
+    /// The dispatcher starts one [`crate::embedded::Engine`] per `[modules.<name>]` and hands the
+    /// same handle to every `embedded_language` backend referencing it; each backend still gets its
+    /// own lane pool here.
+    pub(crate) fn from_config_with_engine(
+        name: &str,
+        config: &BackendConfig,
+        registry: Option<Arc<MethodRegistry>>,
+        config_dir: &std::path::Path,
+        embedded_engine: Option<Arc<crate::embedded::Engine>>,
+    ) -> Result<Self> {
         match config {
             BackendConfig::External(external) => Ok(Backend::External {
                 name: name.to_string(),
@@ -832,10 +847,18 @@ impl Backend {
                     stream_idle_timeout: upstream.stream_idle_timeout(),
                 })
             }
-            BackendConfig::EmbeddedLanguage(embedded) => Ok(Backend::Embedded {
-                name: name.to_string(),
-                pool: Arc::new(EmbeddedPool::start(name, embedded, config_dir)?),
-            }),
+            BackendConfig::EmbeddedLanguage(embedded) => {
+                let pool = match embedded_engine {
+                    Some(engine) => {
+                        EmbeddedPool::start_with_engine(name, embedded, config_dir, engine)?
+                    }
+                    None => EmbeddedPool::start(name, embedded, config_dir)?,
+                };
+                Ok(Backend::Embedded {
+                    name: name.to_string(),
+                    pool: Arc::new(pool),
+                })
+            }
             BackendConfig::EmbeddedPrefork(_) => Err(ServerError::Misconfigured {
                 backend: name.to_string(),
                 reason:
@@ -851,11 +874,14 @@ impl Backend {
     pub fn from_prefork_in(
         name: &str,
         config: &volucer_core::config::EmbeddedPreforkConfig,
+        settings: volucer_core::config::EngineSettings<'_>,
         config_dir: &std::path::Path,
     ) -> Result<Self> {
         Ok(Backend::EmbeddedPrefork {
             name: name.to_string(),
-            pool: Arc::new(EmbeddedPool::start_prefork(name, config, config_dir)?),
+            pool: Arc::new(EmbeddedPool::start_prefork(
+                name, config, settings, config_dir,
+            )?),
         })
     }
 

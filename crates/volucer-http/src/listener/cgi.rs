@@ -23,6 +23,7 @@ pub(super) fn prepare_request(
     front_end: &FrontEnd,
     skips_stat: bool,
     strip_prefix: Option<&str>,
+    default_backend: &str,
 ) -> std::result::Result<(String, volucer_fcgi::Request), BackendFailure> {
     let mut cgi_request = if skips_stat {
         to_cgi_with_routes(
@@ -50,7 +51,7 @@ pub(super) fn prepare_request(
     }
     let selected = front_end
         .dispatcher
-        .backend_for_routes(routes, &cgi_request)
+        .backend_for_routes_or(routes, &cgi_request, default_backend)
         .to_string();
     // **The path a `worker` or `attach` backend reads, rewritten once the route has decided.** The
     // CGI environment carries the target twice — `REQUEST_URI` is what the client asked for and

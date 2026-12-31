@@ -1890,8 +1890,13 @@ fn serve_connection(
         // cannot inherit its token. `None` for a deployment without `[rpc]`, and for a backend that
         // granted nothing — which is the whole of the rule: an application that is not granted
         // anything is not told where the socket is.
+        let default_backend = site
+            .site
+            .default_backend
+            .as_deref()
+            .unwrap_or_else(|| dispatcher.default_backend());
         let selected = dispatcher
-            .backend_for_routes(&site.site.routes, &request)
+            .backend_for_routes_or(&site.site.routes, &request, default_backend)
             .to_string();
 
         // **The path a backend reads, rewritten once the route has decided.** The same rule as the

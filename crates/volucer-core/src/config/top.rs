@@ -13,6 +13,12 @@ pub struct Config {
     #[serde(default)]
     pub backends: BTreeMap<String, BackendConfig>,
 
+    /// Named embedded interpreter modules. A backend references one by writing
+    /// `module = "<name>"`; several backends may share the same module and run their own lane
+    /// pool/mode over the one started engine.
+    #[serde(default)]
+    pub modules: BTreeMap<String, ModuleConfig>,
+
     /// The pre-0.3 spelling of [`ServerConfig::default_backend`].
     ///
     /// Accepted by the parser and refused by [`Config::validate`] with a sentence naming the new

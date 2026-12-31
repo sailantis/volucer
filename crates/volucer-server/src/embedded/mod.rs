@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use volucer_core::config::EmbeddedLanguageConfig;
+use volucer_core::config::{EmbeddedLanguageConfig, EngineSettings};
 use volucer_fcgi::Response;
 use volucer_module::abi::{self, RequestView};
 use volucer_module::LoadedModule;
@@ -373,19 +373,141 @@ impl Shared {
     }
 }
 
-/// A pool of interpreter lanes over one loaded module.
-pub struct EmbeddedPool {
-    /// The module. Held here as well as by the lanes so the library outlives every one of them: the lanes
-    /// hold clones, so it is unloaded when the last lane and this handle are both gone.
+/// One started interpreter engine, shared by every lane pool over the same module.
+///
+/// An engine owns process-global interpreter state and is started once. Backends referencing the
+/// same `[modules.<name>]` entry each get their own [`EmbeddedPool`] (lanes, queue, mode,
+/// entrypoint) over this one engine; the engine is stopped when the last handle drops.
+pub struct Engine {
+    name: String,
     module: Arc<LoadedModule>,
+    /// The stop channel for the owner thread, taken by the first stop/drop.
+    stop: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    /// Set once, so stop is idempotent.
+    stopped: AtomicBool,
+}
+
+impl Engine {
+    /// Load the module, start the engine once, and spawn its owner thread.
+    pub fn start(
+        name: &str,
+        settings: EngineSettings<'_>,
+        base_dir: &std::path::Path,
+    ) -> Result<Self> {
+        let bad = |reason: String| ServerError::Misconfigured {
+            backend: name.to_string(),
+            reason,
+        };
+        let path = settings.module_path(base_dir);
+        let expected = volucer_module::Expected {
+            language: None,
+            version: settings.expect_version.map(str::to_string),
+            module_api: settings.expect_module_api.map(|api| api as i32),
+        };
+        let module =
+            volucer_module::load_expecting(&path, &expected).map_err(|err| bad(err.to_string()))?;
+        let owner_module = Arc::new(module);
+        let ini = settings.resolved_config(base_dir).map_err(bad)?;
+        let (started_tx, started_rx) = mpsc::channel::<std::result::Result<(), String>>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (stopped_tx, stopped_rx) = mpsc::channel::<()>();
+        let owner = Arc::clone(&owner_module);
+        let owner_name = name.to_string();
+        std::thread::Builder::new()
+            .name(format!("{name}-engine"))
+            .spawn(move || {
+                let outcome = owner
+                    .start(ini.as_str(), Some(log_sink))
+                    .map_err(|err| err.to_string());
+                let failed = outcome.is_err();
+                let _ = started_tx.send(outcome);
+                if failed {
+                    return;
+                }
+                let _ = stop_rx.recv();
+                if let Err(err) = owner.stop() {
+                    tracing::warn!(
+                        backend = %owner_name,
+                        "the interpreter engine did not shut down cleanly: {err}"
+                    );
+                }
+                let _ = stopped_tx.send(());
+            })
+            .map_err(|err| bad(format!("could not start the engine owner thread: {err}")))?;
+        match started_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => return Err(bad(reason)),
+            Err(_) => {
+                return Err(bad(
+                    "the engine thread died before the interpreter reported whether it started"
+                        .to_string(),
+                ))
+            }
+        }
+        tracing::info!(
+            module = %name,
+            language = %owner_module.identity().language,
+            version = %owner_module.identity().version,
+            "embedded interpreter engine started"
+        );
+        Ok(Self {
+            name: name.to_string(),
+            module: owner_module,
+            stop: Mutex::new(Some((stop_tx, stopped_rx))),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    /// An engine inherited through `fork()`, adopted by a prefork worker.
+    ///
+    /// There is no owner thread to stop here; the process ending is the engine's stop.
+    pub fn from_inherited(name: &str, module: Arc<LoadedModule>) -> Self {
+        Self {
+            name: name.to_string(),
+            module,
+            stop: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub fn module(&self) -> &Arc<LoadedModule> {
+        &self.module
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let handle = lock(&self.stop).take();
+        if let Some((stop_tx, stopped_rx)) = handle {
+            if stop_tx.send(()).is_ok() {
+                let _ = stopped_rx.recv();
+            }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A pool of interpreter lanes over one shared engine.
+pub struct EmbeddedPool {
+    /// The engine every lane of this pool is attached to. Cloned across pools that share one
+    /// `[modules.<name>]` entry; stopped when the last clone drops.
+    engine: Arc<Engine>,
     shared: Arc<Shared>,
     /// How many lanes were started, so a diagnostic can state the ceiling.
     lanes: usize,
     /// Which way this pool drives the interpreter. Fixed for the pool's life: a resident application
     /// cannot become a per-request one without tearing the engine down.
     mode: volucer_core::config::EmbeddedMode,
-    /// The stop channel for the owner thread, taken by the first `shutdown`.
-    stop: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// Set once, so `shutdown` is idempotent — the dispatcher may call it twice.
     stopped: AtomicBool,
     /// The interpreter's own budget, passed to the module per request.
@@ -406,8 +528,8 @@ impl std::fmt::Debug for EmbeddedPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmbeddedPool")
             .field("name", &self.shared.name)
-            .field("language", &self.module.identity().language)
-            .field("version", &self.module.identity().version)
+            .field("language", &self.engine.module().identity().language)
+            .field("version", &self.engine.module().identity().version)
             .field("lanes", &self.lanes)
             .field("queued", &self.shared.queue.len())
             .finish_non_exhaustive()
@@ -544,73 +666,29 @@ impl EmbeddedPool {
         config: &EmbeddedLanguageConfig,
         base_dir: &std::path::Path,
     ) -> Result<Self> {
+        let engine = Arc::new(Engine::start(
+            name,
+            EngineSettings::inline_language(config),
+            base_dir,
+        )?);
+        Self::start_with_engine(name, config, base_dir, engine)
+    }
+
+    /// Spawn this backend's lane pool over an engine that is already started.
+    ///
+    /// Several backends may share one engine (one `[modules.<name>]` entry). Each gets its own
+    /// queue, lanes, mode and entrypoint here; the engine is stopped when the last handle drops.
+    pub fn start_with_engine(
+        name: &str,
+        config: &EmbeddedLanguageConfig,
+        base_dir: &std::path::Path,
+        engine: Arc<Engine>,
+    ) -> Result<Self> {
         let bad = |reason: String| ServerError::Misconfigured {
             backend: name.to_string(),
             reason,
         };
-
-        let path = config.module_path(base_dir);
-        // The expectations are checked as part of loading, not after it, so a module that is the wrong
-        // version is refused before `start` initializes an engine. That ordering is what makes the
-        // check useful: one engine per process means a wrong one that started cannot be replaced
-        // without restarting the listener, so a check after `start` would be a check too late.
-        let expected = volucer_module::Expected {
-            // Not a configured key: this backend is `embedded_language`, and which language it embeds
-            // is whatever the module reports. A second name for it would be a key the operator has to
-            // keep in agreement with `module` for no benefit.
-            language: None,
-            version: config.expect_version.clone(),
-            // `u32` to `i32` is lossless here because `validate` already refused anything above
-            // `i32::MAX`; see `EmbeddedLanguageConfig::validate`.
-            module_api: config.expect_module_api.map(|api| api as i32),
-        };
-        let module =
-            volucer_module::load_expecting(&path, &expected).map_err(|err| bad(err.to_string()))?;
-
-        // The engine is started on a thread of its own, because that thread is the one that will stop it
-        // and it has to outlive every lane. An interpreter's shutdown runs against the starting thread's
-        // globals, so a `stop` from a lane would be the mistake the ABI exists to make visible.
-        let owner_module = Arc::new(module);
-        let (started_tx, started_rx) = mpsc::channel::<std::result::Result<(), String>>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let (stopped_tx, stopped_rx) = mpsc::channel::<()>();
-        let ini = config.resolved_config(base_dir).map_err(bad)?;
-        let owner = Arc::clone(&owner_module);
-        let owner_name = name.to_string();
-        std::thread::Builder::new()
-            .name(format!("{name}-engine"))
-            .spawn(move || {
-                let outcome = owner
-                    .start(ini.as_str(), Some(log_sink))
-                    .map_err(|err| err.to_string());
-                let failed = outcome.is_err();
-                let _ = started_tx.send(outcome);
-                if failed {
-                    return;
-                }
-                // Wait for the signal rather than parking for ever, so the thread exits when the pool is
-                // dropped instead of being leaked for the process's life.
-                let _ = stop_rx.recv();
-                if let Err(err) = owner.stop() {
-                    tracing::warn!(
-                        backend = %owner_name,
-                        "the interpreter engine did not shut down cleanly: {err}"
-                    );
-                }
-                let _ = stopped_tx.send(());
-            })
-            .map_err(|err| bad(format!("could not start the engine owner thread: {err}")))?;
-
-        match started_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => return Err(bad(reason)),
-            Err(_) => {
-                return Err(bad(
-                    "the engine thread died before the interpreter reported whether it started"
-                        .to_string(),
-                ))
-            }
-        }
+        let owner_module = Arc::clone(engine.module());
 
         let lanes = config.lane_count();
         let timeout = config.request_timeout();
@@ -671,12 +749,10 @@ impl EmbeddedPool {
                         // The lanes already up are told to close, so a half-started pool does not leave
                         // threads behind a listener that is about to exit anyway.
                         close(&shared);
-                        let _ = stop_tx.send(());
                         return Err(bad(reason));
                     }
                     Err(_) => {
                         close(&shared);
-                        let _ = stop_tx.send(());
                         return Err(bad(format!(
                             "interpreter lane {index} died before it reported its registration"
                         )));
@@ -684,7 +760,6 @@ impl EmbeddedPool {
                 },
                 Err(err) => {
                     close(&shared);
-                    let _ = stop_tx.send(());
                     return Err(bad(err));
                 }
             }
@@ -696,15 +771,14 @@ impl EmbeddedPool {
             language = %owner_module.identity().language,
             version = %owner_module.identity().version,
             lanes = spawned,
-            "embedded interpreter started"
+            "embedded interpreter lanes attached"
         );
 
         Ok(Self {
-            module: owner_module,
+            engine,
             shared,
             lanes: spawned,
             mode,
-            stop: Mutex::new(Some((stop_tx, stopped_rx))),
             stopped: AtomicBool::new(false),
             timeout,
             forked: false,
@@ -722,6 +796,7 @@ impl EmbeddedPool {
     pub fn start_prefork(
         name: &str,
         config: &volucer_core::config::EmbeddedPreforkConfig,
+        settings: EngineSettings<'_>,
         base_dir: &std::path::Path,
     ) -> Result<Self> {
         let bad = |reason: String| ServerError::Misconfigured {
@@ -729,15 +804,16 @@ impl EmbeddedPool {
             reason,
         };
         let language = config.as_language();
-        let path = language.module_path(base_dir);
+        let path = settings.module_path(base_dir);
         let expected = volucer_module::Expected {
             language: None,
-            version: config.expect_version.clone(),
-            module_api: config.expect_module_api.map(|api| api as i32),
+            version: settings.expect_version.map(str::to_string),
+            module_api: settings.expect_module_api.map(|api| api as i32),
         };
         let module =
             volucer_module::load_prefork(&path, &expected).map_err(|err| bad(err.to_string()))?;
-        let owner_module = Arc::new(module);
+        let engine = Arc::new(Engine::from_inherited(name, Arc::new(module)));
+        let owner_module = Arc::clone(engine.module());
         let timeout = config.request_timeout();
         let shared = Arc::new(Shared {
             name: name.to_string(),
@@ -822,11 +898,10 @@ impl EmbeddedPool {
         }
 
         Ok(Self {
-            module: owner_module,
+            engine,
             shared,
             lanes: 1,
             mode: config.mode,
-            stop: Mutex::new(None),
             stopped: AtomicBool::new(false),
             timeout,
             forked: true,
@@ -838,7 +913,7 @@ impl EmbeddedPool {
     /// Who the module is: language, version, module API.
     #[must_use]
     pub fn identity(&self) -> &abi::Identified {
-        self.module.identity()
+        self.engine.module().identity()
     }
 
     /// How many requests may run at once.
@@ -945,7 +1020,7 @@ impl EmbeddedPool {
         // response, so there is no client write for teardown to overlap.
         let executed = execute(
             &self.shared.name,
-            &self.module,
+            self.engine.module(),
             self.timeout,
             request,
             false,
@@ -1013,13 +1088,13 @@ impl EmbeddedPool {
                         .to_string(),
             });
         };
-        let Some(worker) = self.module.worker().copied() else {
+        let Some(worker) = self.engine.module().worker().copied() else {
             return Err(ServerError::Misconfigured {
                 backend: self.shared.name.clone(),
                 reason: format!(
                     "{} was asked for mode = \"worker\" but does not export vm_worker_run; build \
                      it with worker support, or set mode = \"per_request\"",
-                    self.module.path().display()
+                    self.engine.module().path().display()
                 ),
             });
         };
@@ -1068,7 +1143,7 @@ impl EmbeddedPool {
                 backend = %self.shared.name,
                 code = other,
                 "the prefork worker entrypoint could not run: {}",
-                self.module.last_error()
+                self.engine.module().last_error()
             ),
         }
 
@@ -1127,27 +1202,15 @@ impl EmbeddedPool {
             return;
         }
         close(&self.shared);
-        if self.forked {
-            // The engine belongs to the manager's process image; the worker simply exits and the
-            // supervisor replaces it. There is no owner thread to stop.
-            return;
-        }
-        let handle = lock(&self.stop).take();
-        if let Some((stop_tx, stopped_rx)) = handle {
-            // A closed receiver means the owner already left, which happens after a failed start; there
-            // is then nothing to wait for.
-            if stop_tx.send(()).is_ok() {
-                let _ = stopped_rx.recv();
-            }
-        }
+        // The engine is shared between pools and stopped when its last handle drops. A prefork
+        // worker's engine is inherited from the manager and has no owner thread to stop.
     }
 }
 
 impl Drop for EmbeddedPool {
     fn drop(&mut self) {
-        // A pool dropped without `shutdown` still has to stop the engine: an interpreter left running
-        // while its library is unloaded is a crash on the next call, and the lanes parked on the queue
-        // would keep the library alive but never serve.
+        // A pool dropped without `shutdown` still has to release its lanes: a lane parked on the
+        // queue would keep the library alive but never serve.
         self.shutdown();
     }
 }

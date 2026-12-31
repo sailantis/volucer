@@ -1866,7 +1866,7 @@ fn manager_loop(
         let _ = signal_hook::flag::register(SIGINT, Arc::clone(&stop));
     }
 
-    let (_name, embedded) = match prefork_backend(config) {
+    let (name, embedded) = match prefork_backend(config) {
         Ok(found) => found,
         Err(err) => {
             eprintln!("volucer prefork manager: {err}");
@@ -1874,13 +1874,26 @@ fn manager_loop(
             return;
         }
     };
-    let language = embedded.as_language();
+    let settings = match config.engine_settings_for_prefork(name, embedded) {
+        Ok(settings) => settings,
+        Err(reason) => {
+            eprintln!(
+                "volucer prefork manager: {}",
+                ServerError::Misconfigured {
+                    backend: name.to_string(),
+                    reason,
+                }
+            );
+            announce_failure(&mut ready);
+            return;
+        }
+    };
     let expected = volucer_module::Expected {
         language: None,
-        version: embedded.expect_version.clone(),
-        module_api: embedded.expect_module_api.map(|api| api as i32),
+        version: settings.expect_version.map(str::to_string),
+        module_api: settings.expect_module_api.map(|api| api as i32),
     };
-    let module_path = language.module_path(config_dir);
+    let module_path = settings.module_path(config_dir);
     let module = match volucer_module::load_prefork(&module_path, &expected) {
         Ok(module) => Arc::new(module),
         Err(err) => {
@@ -1889,7 +1902,7 @@ fn manager_loop(
             return;
         }
     };
-    let module_config = match language.resolved_config(config_dir) {
+    let module_config = match settings.resolved_config(config_dir) {
         Ok(config) => config,
         Err(err) => {
             eprintln!("volucer prefork manager: {err}");

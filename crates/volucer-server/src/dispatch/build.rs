@@ -216,6 +216,43 @@ impl Dispatcher {
             build_queues(config)?
         };
 
+        // One engine per `[modules.<name>]` (or per inline embedded_language backend): several
+        // backends referencing the same module share the started engine while each keeps its own
+        // lane pool, mode and entrypoint. Started before any backend so a module/version error is
+        // reported before a listener binds.
+        let mut engines: BTreeMap<String, Arc<crate::embedded::Engine>> = BTreeMap::new();
+        let mut backend_engines: BTreeMap<String, Arc<crate::embedded::Engine>> = BTreeMap::new();
+        if role == PreforkRole::Single {
+            for (name, backend_config) in &config.backends {
+                let BackendConfig::EmbeddedLanguage(embedded) = backend_config else {
+                    continue;
+                };
+                let settings = config
+                    .engine_settings_for_language(name, embedded)
+                    .map_err(|reason| ServerError::Misconfigured {
+                        backend: name.clone(),
+                        reason,
+                    })?;
+                let key = settings
+                    .reference
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("backends.{name}"));
+                let engine = match engines.get(&key) {
+                    Some(engine) => Arc::clone(engine),
+                    None => {
+                        let engine = Arc::new(crate::embedded::Engine::start(
+                            settings.reference.unwrap_or(name),
+                            settings,
+                            config_dir,
+                        )?);
+                        engines.insert(key.clone(), Arc::clone(&engine));
+                        engine
+                    }
+                };
+                backend_engines.insert(name.clone(), engine);
+            }
+        }
+
         let directory = Arc::new(PoolDirectory::default());
         let mut backends = BTreeMap::new();
         let mut registries: BTreeMap<String, Arc<MethodRegistry>> = BTreeMap::new();
@@ -274,7 +311,13 @@ impl Dispatcher {
             let backend = match role {
                 PreforkRole::Worker => match backend_config {
                     BackendConfig::EmbeddedPrefork(embedded) => {
-                        Backend::from_prefork_in(name, embedded, config_dir)?
+                        let settings = config.engine_settings_for_prefork(name, embedded).map_err(
+                            |reason| ServerError::Misconfigured {
+                                backend: name.clone(),
+                                reason,
+                            },
+                        )?;
+                        Backend::from_prefork_in(name, embedded, settings, config_dir)?
                     }
                     other => {
                         return Err(ServerError::Misconfigured {
@@ -310,7 +353,13 @@ impl Dispatcher {
                                 .to_string(),
                         });
                     }
-                    Backend::from_config_full(name, backend_config, registry, config_dir)?
+                    Backend::from_config_with_engine(
+                        name,
+                        backend_config,
+                        registry,
+                        config_dir,
+                        backend_engines.get(name).cloned(),
+                    )?
                 }
             };
             backends.insert(name.clone(), backend);

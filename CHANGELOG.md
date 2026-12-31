@@ -9,6 +9,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Named shared interpreter modules (`[modules.<name>]`).** An embedded module's engine-level
+  settings — `path`, `config`/`config_file`, `expect_version`, `expect_module_api` — can be declared
+  once and referenced by several backends with `module = "<name>"` (or written inline on one backend
+  as before). One process still loads one engine, but multiple `embedded_language` backends can now
+  share it, each with its own lanes, `mode`, `entrypoint`, timeout, services and `strip_headers`;
+  this makes per-site `per_request`/`worker` mixing possible over one interpreter with no transport
+  hop. `embedded_prefork` may use a named module too but remains a single backend. Inline engine keys
+  beside a reference, unused modules, and two distinct engines are refused by name.
 - **Structured WebSocket events in the embedded worker ABI.** The worker request now carries the
   event's connection id, kind and binary flag as trailing fields, advertised by a new
   `VM_CAP_WEBSOCKET_EVENT` capability so an older module keeps loading (the host writes only the

@@ -187,6 +187,211 @@ pub struct EmbeddedLanguageConfig {
     pub expect_module_api: Option<u32>,
 }
 
+/// A named embedded interpreter module, declared once and shared by one or more backends.
+///
+/// The module holds the engine-level settings: which shared library to load, the module
+/// configuration applied before the engine starts, and the identity expectations checked against
+/// it. A backend references it with `module = "<name>"` and keeps only its own pool settings
+/// (`mode`, `entrypoint`, `lanes`, `request_timeout`, `services`, ...).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleConfig {
+    /// The module shared library, absolute or relative to the configuration directory.
+    pub path: String,
+
+    /// Module-specific configuration text, passed to the module unchanged at start.
+    #[serde(default, alias = "ini")]
+    pub config: Option<String>,
+
+    /// A file holding module-specific configuration text, resolved against the configuration directory.
+    #[serde(default)]
+    pub config_file: Option<String>,
+
+    /// The exact interpreter version this module must report.
+    #[serde(default)]
+    pub expect_version: Option<String>,
+
+    /// The Zend module API the extensions in this package were built against.
+    #[serde(default)]
+    pub expect_module_api: Option<u32>,
+}
+
+impl ModuleConfig {
+    /// Check everything about a module table entry that does not need the module loaded.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the key and the reason.
+    pub fn validate(&self, name: &str) -> std::result::Result<(), String> {
+        EngineSettings {
+            reference: Some(name),
+            path: &self.path,
+            config: self.config.as_deref(),
+            config_file: self.config_file.as_deref(),
+            expect_version: self.expect_version.as_deref(),
+            expect_module_api: self.expect_module_api,
+        }
+        .validate_engine(&format!("modules.{name}"))
+    }
+}
+
+/// The engine-level settings a backend resolves to, either from `[modules.<name>]` or inline.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineSettings<'a> {
+    /// The `[modules.<name>]` key when the backend references one; `None` for inline settings.
+    pub reference: Option<&'a str>,
+    pub path: &'a str,
+    pub config: Option<&'a str>,
+    pub config_file: Option<&'a str>,
+    pub expect_version: Option<&'a str>,
+    pub expect_module_api: Option<u32>,
+}
+
+impl<'a> EngineSettings<'a> {
+    /// The inline engine settings of an `embedded_language` backend.
+    #[must_use]
+    pub fn inline_language(config: &'a EmbeddedLanguageConfig) -> Self {
+        Self {
+            reference: None,
+            path: &config.module,
+            config: config.config.as_deref(),
+            config_file: config.config_file.as_deref(),
+            expect_version: config.expect_version.as_deref(),
+            expect_module_api: config.expect_module_api,
+        }
+    }
+
+    /// The inline engine settings of an `embedded_prefork` backend.
+    #[must_use]
+    pub fn inline_prefork(config: &'a EmbeddedPreforkConfig) -> Self {
+        Self {
+            reference: None,
+            path: &config.module,
+            config: config.config.as_deref(),
+            config_file: config.config_file.as_deref(),
+            expect_version: config.expect_version.as_deref(),
+            expect_module_api: config.expect_module_api,
+        }
+    }
+
+    /// Check the engine-level fields: module path, config text/file, and identity expectations.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the key and the reason.
+    pub fn validate_engine(&self, what: &str) -> std::result::Result<(), String> {
+        if self.path.trim().is_empty() {
+            let key = if self.reference.is_some() {
+                "path"
+            } else {
+                "module"
+            };
+            return Err(format!(
+                "{what}.{key} is empty; name the language module to load, for example \
+                 \"plugins/php-8.5/volucer_php.so\""
+            ));
+        }
+        if self.config.is_some() && self.config_file.is_some() {
+            return Err(format!(
+                "{what} sets both `config` and `config_file`; state the module configuration once, \
+                 either inline or in a file"
+            ));
+        }
+        if let Some(config) = self.config {
+            if config.contains('\0') {
+                return Err(format!(
+                    "{what}.config contains a NUL byte, which cannot be passed to the interpreter"
+                ));
+            }
+        }
+        if let Some(path) = self.config_file {
+            if path.trim().is_empty() {
+                return Err(format!(
+                    "{what}.config_file is empty; remove the key or name the file holding the \
+                     module configuration"
+                ));
+            }
+            if path.contains('\0') {
+                return Err(format!("{what}.config_file contains a NUL byte"));
+            }
+        }
+        // The expectations are compared against an `int` the module reports...
+        if let Some(api) = self.expect_module_api {
+            if i32::try_from(api).is_err() {
+                return Err(format!(
+                    "{what}.expect_module_api is {api}, which is larger than the module API number \
+                     an interpreter reports; a Zend module API is a date such as 20250925"
+                ));
+            }
+        }
+        if let Some(version) = self.expect_version {
+            let version = version.trim();
+            if version.is_empty() {
+                return Err(format!(
+                    "{what}.expect_version is empty; name the exact interpreter version this module \
+                     must be, for example \"8.5.13\", or remove the key to accept whatever is \
+                     installed"
+                ));
+            }
+            if version.len() < 5 || version.matches('.').count() != 2 {
+                return Err(format!(
+                    "{what}.expect_version is {version:?}, which is not a full version; this is \
+                     compared exactly, so name all three parts, for example \"8.5.13\""
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The module path, resolved against the configuration directory.
+    #[must_use]
+    pub fn module_path(&self, base_dir: &std::path::Path) -> std::path::PathBuf {
+        resolve_module_path(self.path, base_dir)
+    }
+
+    /// The module configuration file, resolved against the configuration directory.
+    #[must_use]
+    pub fn config_file_path(&self, base_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.config_file
+            .map(|path| resolve_config_file(path, base_dir))
+    }
+
+    /// The module configuration text: inline `config`, or the contents of `config_file`.
+    pub fn resolved_config(
+        &self,
+        base_dir: &std::path::Path,
+    ) -> std::result::Result<String, String> {
+        if let Some(path) = self.config_file_path(base_dir) {
+            return std::fs::read_to_string(&path)
+                .map_err(|err| format!("{} could not be read: {err}", path.display()));
+        }
+        Ok(self.config.unwrap_or_default().to_string())
+    }
+}
+
+/// Resolve a module path the way an embedded backend has always resolved it.
+fn resolve_module_path(path: &str, base_dir: &std::path::Path) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let beside_the_config = base_dir.join(path);
+    if beside_the_config.is_file() {
+        return beside_the_config;
+    }
+    std::path::absolute(path).unwrap_or(beside_the_config)
+}
+
+/// Resolve a module configuration file against the configuration directory.
+fn resolve_config_file(path: &str, base_dir: &std::path::Path) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    }
+}
+
 /// The `embedded_prefork` backend: an NTS interpreter in each forked worker process.
 ///
 /// The configuration is the same as [`EmbeddedLanguageConfig`] with one process-level difference:
@@ -260,6 +465,15 @@ pub struct EmbeddedPreforkConfig {
 impl EmbeddedPreforkConfig {
     /// Check everything that can be checked without loading the module or forking.
     pub fn validate(&self, backend: &str) -> std::result::Result<(), String> {
+        self.validate_fields(backend)?;
+        // Inline configuration carries its engine settings on the backend; the named-module form
+        // is validated on `[modules.<name>]` by `ModuleConfig::validate`.
+        self.as_language().validate_engine(backend)?;
+        Ok(())
+    }
+
+    /// Check the per-backend fields, leaving the engine settings to the caller.
+    pub fn validate_fields(&self, backend: &str) -> std::result::Result<(), String> {
         let what = format!("backends.{backend}");
         if self.processes == 0 {
             return Err(format!(
@@ -268,7 +482,7 @@ impl EmbeddedPreforkConfig {
         }
         // `services` is judged against the whole configuration by `validate_services` in
         // `validate_backend`, the single place a grant is checked.
-        self.as_language().validate(backend)?;
+        self.as_language().validate_fields(backend)?;
         Ok(())
     }
 
@@ -411,6 +625,95 @@ impl EmbeddedMode {
     }
 }
 
+impl Config {
+    /// Resolve an `embedded_language` backend's engine settings, named module or inline.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the backend and the conflicting keys when a backend references
+    /// `[modules.<name>]` and also carries engine-level keys of its own.
+    pub fn engine_settings_for_language<'a>(
+        &'a self,
+        backend: &str,
+        config: &'a EmbeddedLanguageConfig,
+    ) -> std::result::Result<EngineSettings<'a>, String> {
+        self.engine_settings(
+            backend,
+            &config.module,
+            config.config.as_deref(),
+            config.config_file.as_deref(),
+            config.expect_version.as_deref(),
+            config.expect_module_api,
+        )
+    }
+
+    /// Resolve an `embedded_prefork` backend's engine settings, named module or inline.
+    pub fn engine_settings_for_prefork<'a>(
+        &'a self,
+        backend: &str,
+        config: &'a EmbeddedPreforkConfig,
+    ) -> std::result::Result<EngineSettings<'a>, String> {
+        self.engine_settings(
+            backend,
+            &config.module,
+            config.config.as_deref(),
+            config.config_file.as_deref(),
+            config.expect_version.as_deref(),
+            config.expect_module_api,
+        )
+    }
+
+    fn engine_settings<'a>(
+        &'a self,
+        backend: &str,
+        module: &'a str,
+        config: Option<&'a str>,
+        config_file: Option<&'a str>,
+        expect_version: Option<&'a str>,
+        expect_module_api: Option<u32>,
+    ) -> std::result::Result<EngineSettings<'a>, String> {
+        if let Some(named) = self.modules.get(module) {
+            let mut inline = Vec::new();
+            if config.is_some() {
+                inline.push("config");
+            }
+            if config_file.is_some() {
+                inline.push("config_file");
+            }
+            if expect_version.is_some() {
+                inline.push("expect_version");
+            }
+            if expect_module_api.is_some() {
+                inline.push("expect_module_api");
+            }
+            if !inline.is_empty() {
+                return Err(format!(
+                    "backends.{backend} references [modules.{module}] and also sets {}; move the \
+                     module settings into [modules.{module}], or remove the reference and keep \
+                     them inline",
+                    inline.join(", ")
+                ));
+            }
+            return Ok(EngineSettings {
+                reference: Some(module),
+                path: &named.path,
+                config: named.config.as_deref(),
+                config_file: named.config_file.as_deref(),
+                expect_version: named.expect_version.as_deref(),
+                expect_module_api: named.expect_module_api,
+            });
+        }
+        Ok(EngineSettings {
+            reference: None,
+            path: module,
+            config,
+            config_file,
+            expect_version,
+            expect_module_api,
+        })
+    }
+}
+
 impl EmbeddedLanguageConfig {
     /// Check everything that can be checked without loading the module.
     ///
@@ -418,13 +721,23 @@ impl EmbeddedLanguageConfig {
     ///
     /// A sentence naming the key and the reason.
     pub fn validate(&self, backend: &str) -> std::result::Result<(), String> {
+        self.validate_fields(backend)?;
+        self.validate_engine(backend)?;
+        Ok(())
+    }
+
+    /// Check the inline engine-level fields (module path, config, expectations).
+    ///
+    /// Used for an inline backend; a backend referencing `[modules.<name>]` leaves these to
+    /// [`ModuleConfig::validate`].
+    pub fn validate_engine(&self, backend: &str) -> std::result::Result<(), String> {
+        let settings = EngineSettings::inline_language(self);
+        settings.validate_engine(&format!("backends.{backend}"))
+    }
+
+    /// Check the per-backend fields: deadline, lanes, environment, and mode/entrypoint.
+    pub fn validate_fields(&self, backend: &str) -> std::result::Result<(), String> {
         let what = format!("backends.{backend}");
-        if self.module.trim().is_empty() {
-            return Err(format!(
-                "{what}.module is empty; name the language module to load, for example \
-                 \"plugins/php-8.5/volucer_php.so\""
-            ));
-        }
         if self.request_timeout.is_zero() {
             return Err(format!(
                 "{what}.request_timeout is {}, which would leave a request with no deadline \
@@ -441,65 +754,7 @@ impl EmbeddedLanguageConfig {
                  per logical CPU, which is the default"
             ));
         }
-        if self.config.is_some() && self.config_file.is_some() {
-            return Err(format!(
-                "{what} sets both `config` and `config_file`; state the module configuration once, \
-                 either inline or in a file"
-            ));
-        }
-        if let Some(config) = &self.config {
-            // A `\0` cannot cross a C string, so it is refused here rather than truncated by the
-            // module's own conversion and discovered as a directive that mysteriously did nothing.
-            // The syntax is the module's business; only the ABI boundary is checked here.
-            if config.contains('\0') {
-                return Err(format!(
-                    "{what}.config contains a NUL byte, which cannot be passed to the interpreter"
-                ));
-            }
-        }
-        if let Some(path) = &self.config_file {
-            if path.trim().is_empty() {
-                return Err(format!(
-                    "{what}.config_file is empty; remove the key or name the file holding the \
-                     module configuration"
-                ));
-            }
-            if path.contains('\0') {
-                return Err(format!("{what}.config_file contains a NUL byte"));
-            }
-        }
         crate::env::check_env_table(&format!("{what}.env"), &self.env)?;
-
-        // The expectations are compared against an `int` the module reports, so a value that cannot
-        // fit in one would be truncated before it was compared and would then never match an honest
-        // module. A real Zend module API is a date (`20250925`), so this only ever catches a typo.
-        if let Some(api) = self.expect_module_api {
-            if i32::try_from(api).is_err() {
-                return Err(format!(
-                    "{what}.expect_module_api is {api}, which is larger than the module API number \
-                     an interpreter reports; a Zend module API is a date such as 20250925"
-                ));
-            }
-        }
-        if let Some(version) = self.expect_version.as_deref() {
-            let version = version.trim();
-            if version.is_empty() {
-                return Err(format!(
-                    "{what}.expect_version is empty; name the exact interpreter version this module \
-                     must be, for example \"8.5.13\", or remove the key to accept whatever is \
-                     installed"
-                ));
-            }
-            // An exact match is what makes this check worth having: a prefix would accept `8.5.1` for
-            // `8.5.13`, which is the pair an extension cannot distinguish. Saying so here is easier
-            // than debugging a module that loaded and then rejected its own extensions.
-            if version.len() < 5 || version.matches('.').count() != 2 {
-                return Err(format!(
-                    "{what}.expect_version is {version:?}, which is not a full version; this is \
-                     compared exactly, so name all three parts, for example \"8.5.13\""
-                ));
-            }
-        }
 
         // The mode decides which script runs and where it comes from, so the two keys have to agree
         // before anything is loaded. Both mismatches are refusals rather than warnings: an operator
@@ -572,18 +827,7 @@ impl EmbeddedLanguageConfig {
     /// is more useful than a second refusal here would be.
     #[must_use]
     pub fn module_path(&self, base_dir: &std::path::Path) -> std::path::PathBuf {
-        let path = std::path::Path::new(&self.module);
-        if path.is_absolute() {
-            return path.to_path_buf();
-        }
-        let beside_the_config = base_dir.join(path);
-        if beside_the_config.is_file() {
-            return beside_the_config;
-        }
-        // The last case is not an error: the loader's own message names the path it could not open, and
-        // it is more useful than a second refusal here would be. `unwrap_or` rather than `unwrap_or_else`
-        // because `beside_the_config` is already built and cheap to move.
-        std::path::absolute(path).unwrap_or(beside_the_config)
+        resolve_module_path(&self.module, base_dir)
     }
 
     /// A worker entrypoint, resolved against a directory — the same rule
@@ -615,13 +859,9 @@ impl EmbeddedLanguageConfig {
     /// configuration file.
     #[must_use]
     pub fn config_file_path(&self, base_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        let path = self.config_file.as_deref()?;
-        let path = std::path::Path::new(path);
-        if path.is_absolute() {
-            Some(path.to_path_buf())
-        } else {
-            Some(base_dir.join(path))
-        }
+        self.config_file
+            .as_deref()
+            .map(|path| resolve_config_file(path, base_dir))
     }
 
     /// The module configuration text: inline `config`, or the contents of `config_file`.
@@ -631,11 +871,7 @@ impl EmbeddedLanguageConfig {
         &self,
         base_dir: &std::path::Path,
     ) -> std::result::Result<String, String> {
-        if let Some(path) = self.config_file_path(base_dir) {
-            return std::fs::read_to_string(&path)
-                .map_err(|err| format!("{} could not be read: {err}", path.display()));
-        }
-        Ok(self.config.clone().unwrap_or_default())
+        EngineSettings::inline_language(self).resolved_config(base_dir)
     }
 }
 

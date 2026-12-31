@@ -118,6 +118,75 @@ fn wait_for_tree(config: &std::path::Path, workers: usize) -> Option<Vec<Process
 }
 
 #[test]
+fn a_prefork_deployment_resolves_its_module_through_the_modules_table() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch("named-module");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [modules.fixture]\n\
+         path = {module}\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = \"fixture\"\n\
+         processes = 1\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!(
+            "the prefork server did not start from {} with a named module",
+            config_path.display()
+        );
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+
+    let response = http_get(&address, "/named.fixture");
+    assert_eq!(
+        response.status,
+        200,
+        "the prefork worker must serve through the named module: {}",
+        response.text()
+    );
+    assert!(
+        response.text().contains("GET /named.fixture"),
+        "the per-request worker should have answered, got {:?}",
+        response.text()
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(
+        status.success(),
+        "a drained stop must exit 0, got {status:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_prefork_deployment_serves_through_forked_workers_and_replaces_a_killed_one() {
     require_binary!(binary);
     let Some(fixture) = fixture_module() else {

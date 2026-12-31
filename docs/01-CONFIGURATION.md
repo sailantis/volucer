@@ -1541,6 +1541,51 @@ compared with 0.09 ms for sockets. Volucer logs the selected transport at startu
 `<prefix>.<slot>.sock`. Bare paths are relative. Volucer rejects `socket` with
 `transport = "pipe"`.
 
+### `[modules.<name>]` (shared embedded interpreter)
+
+An embedded interpreter's engine-level settings, declared once and referenced by one or more
+embedded backends with `module = "<name>"`. This is how several backends — for example a
+`per_request` one and a `worker` one — share the one interpreter a process can load.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `path` | path | **required** | The module: `volucer_php.so`, `.dll` or `.dylib`. Absolute, or relative to this configuration file. **Not a search** — nothing else is looked in. |
+| `config` | string | empty | Module-specific configuration text applied before the engine starts. As for `embedded_language`. |
+| `config_file` | path | absent | A file holding the same text; mutually exclusive with `config`. |
+| `expect_version` | string | absent | Exact interpreter version checked against the module before the engine starts. |
+| `expect_module_api` | integer | absent | Zend module API checked against the module before the engine starts. |
+
+```toml
+[modules.php85]
+path = "plugins/php-8.5.13/volucer_php.so"
+expect_version = "8.5.13"
+expect_module_api = 20250925
+config = '''
+opcache.enable=1
+'''
+
+[backends.app]
+kind = "embedded_language"
+module = "php85"          # references [modules.php85]
+mode = "worker"
+entrypoint = "public/worker.php"
+lanes = 4
+request_timeout = "30s"
+
+[backends.api]
+kind = "embedded_language"
+module = "php85"          # same engine, own lane pool and per_request mode
+lanes = 8
+request_timeout = "30s"
+```
+
+On a referencing backend, `config`, `config_file`, `expect_version` and `expect_module_api` are
+refused: they belong to the module table. A backend may reference a module by name or keep its own
+inline `module` path; a module declared but referenced by no backend is refused.
+
+`embedded_prefork` may reference a `[modules.<name>]` entry too, but remains one prefork backend per
+deployment. A module cannot be shared between `embedded_language` (ZTS) and `embedded_prefork` (NTS).
+
 ### `kind = "embedded_language"`
 
 An interpreter loaded into this process as a native module — the `mod_php` shape, with no socket or
@@ -1549,7 +1594,7 @@ and when not to use it.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `module` | path | **required** | The module: `volucer_php.so`, `.dll` or `.dylib`. Absolute, or relative to this configuration file. **Not a search** — nothing else is looked in. |
+| `module` | path or module name | **required** | The module: `volucer_php.so`, `.dll` or `.dylib` (absolute, or relative to this configuration file — **not a search**), or a `[modules.<name>]` key. |
 | `config` | string | empty | Module-specific configuration text, passed to the module unchanged before the engine starts (for PHP, newline-separated `key=value` lines; `PHP_INI_SYSTEM` directives can only be set there). A NUL byte is refused; syntax is validated by the module. `ini` is accepted as a deprecated alias. |
 | `config_file` | path | absent | A file holding the same text, resolved against this configuration file (absolute paths are used as written). Mutually exclusive with `config`. |
 | `lanes` | integer | one per logical CPU | How many requests this interpreter runs at once. Each lane is a thread registered with the engine, so this is the concurrency ceiling: a request beyond it waits rather than opening another interpreter, which cannot be opened. `0` is refused. |
@@ -1578,10 +1623,12 @@ opcache.jit_buffer_size=64M
 """
 ```
 
-**One interpreter version per process.** A second `embedded_language` backend is refused by name:
-the engine owns process-global state, so two of them would resolve each other's extension symbols
-rather than share the process politely. A deployment that needs two versions runs two listeners, or
-uses `worker`/`attach`/`upstream`.
+**One interpreter version per process.** The engine owns process-global state, so a process loads
+only one engine: several `embedded_language` backends may share one `[modules.<name>]` entry, but
+two distinct engines (two modules, or two inline module paths) are refused by name. A deployment
+that needs two versions runs two listeners, or uses `worker`/`attach`/`upstream`. Backends sharing
+one module keep separate lane pools, so one can run `per_request` and another `worker` over the
+same engine.
 
 ### `kind = "embedded_prefork"`
 
@@ -1592,7 +1639,7 @@ not do yet.
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `module` | path | **required** | The **non-thread-safe** module. Absolute, or relative to this configuration file. A thread-safe module is refused at load, with that reason. |
+| `module` | path or module name | **required** | The **non-thread-safe** module: a path as above, or a `[modules.<name>]` key. A thread-safe module is refused at load, with that reason. |
 | `processes` | integer | **required** | How many worker processes to fork. There is no default: concurrency is a deployment decision here. `0` is refused. |
 | `config`, `config_file` | string / path | empty | As for `embedded_language`; `ini` is a deprecated alias |
 | `request_timeout` | integer | **required** | As for `embedded_language`; `0` is refused |

@@ -365,12 +365,18 @@ pub(super) async fn prepare(
     }
 
     // Borrowed rather than cloned: the route's name lives in the routing snapshot for the whole
-    // request, and the default backend's lives in the dispatcher. `to_string()` here was a heap
-    // allocation on every request that named no route of its own — which is most of them.
+    // request, the site's default backend and the dispatcher's live in the same place. `to_string()`
+    // here was a heap allocation on every request that named no route of its own — which is most of
+    // them. A named site's `default_backend` wins over the server-wide default; a site that states
+    // none inherited the server's when it was resolved.
+    let default_backend: &str = site
+        .default_backend
+        .as_deref()
+        .unwrap_or_else(|| front_end.dispatcher.default_backend());
     let backend: std::borrow::Cow<'_, str> = match route.and_then(|route| route.backend.as_deref())
     {
         Some(name) => std::borrow::Cow::Borrowed(name),
-        None => std::borrow::Cow::Borrowed(front_end.dispatcher.default_backend()),
+        None => std::borrow::Cow::Borrowed(default_backend),
     };
 
     // **The one place a route may change the path a backend receives.** Validated at startup to be
@@ -585,6 +591,7 @@ pub(super) async fn prepare(
             stream_threshold,
             &answer,
             cache_fill,
+            default_backend,
         )
         .await
     } else {
@@ -619,6 +626,7 @@ pub(super) async fn prepare(
             stream_threshold,
             &answer,
             cache_fill,
+            default_backend,
         )
         .await
     }
@@ -983,6 +991,7 @@ async fn dispatch_awaited(
     stream_threshold: usize,
     answer: &Answer<'_>,
     cache_fill: Option<cache_path::CacheFill<'_>>,
+    default_backend: &str,
 ) -> Result<Response<ResponseBody>> {
     // **A request whose path cannot name a script is prepared and dispatched without leaving
     // the runtime thread.**
@@ -1025,6 +1034,7 @@ async fn dispatch_awaited(
             front_end,
             true,
             strip_prefix.as_deref(),
+            default_backend,
         )
     } else {
         // Taken before `front_end` is cloned into the closure: `Arc::clone` needs a reference,
@@ -1041,6 +1051,7 @@ async fn dispatch_awaited(
         let prepare_remote = resolved_peer.map(|address| address.to_string());
         let prepare_traceparent = outbound_traceparent.clone();
         let prepare_strip = strip_prefix.clone();
+        let prepare_default = default_backend.to_string();
         tokio::task::spawn_blocking(move || {
             prepare_request(
                 &prepare_parts,
@@ -1053,6 +1064,7 @@ async fn dispatch_awaited(
                 &prepare_front_end,
                 skips_stat,
                 prepare_strip.as_deref(),
+                &prepare_default,
             )
         })
         .await
@@ -1121,9 +1133,11 @@ async fn dispatch_blocking(
     stream_threshold: usize,
     answer: &Answer<'_>,
     cache_fill: Option<cache_path::CacheFill<'_>>,
+    default_backend: &str,
 ) -> Result<Response<ResponseBody>> {
     let routing = routing.clone();
     let routes = routes.to_vec();
+    let default_backend = default_backend.to_string();
     let front_end = Arc::clone(front_end);
     let streaming_dispatch = pump.is_some();
     let blocking =
@@ -1187,7 +1201,7 @@ async fn dispatch_blocking(
             // cannot disagree about which backends have a grant.
             let selected = front_end
                 .dispatcher
-                .backend_for_routes(&routes, &cgi_request)
+                .backend_for_routes_or(&routes, &cgi_request, &default_backend)
                 .to_string();
             front_end
                 .dispatcher

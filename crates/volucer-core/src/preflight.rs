@@ -1099,7 +1099,12 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 //    This is a warning and not an error for the reason every path in this function
                 //    is: an image that installs the plugin in a later layer is a normal thing to
                 //    check.
-                let module = resolve_program(&embedded.module);
+                let base = config_path.and_then(Path::parent).unwrap_or(Path::new("."));
+                let settings = config.engine_settings_for_language(name, embedded).ok();
+                let module = match &settings {
+                    Some(settings) => settings.module_path(base),
+                    None => resolve_program(&embedded.module),
+                };
                 if !module.is_file() {
                     warnings.push(Warning::with_hint(
                         format!(
@@ -1134,14 +1139,19 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 //    deployment that pins nothing will load whatever package happens to be at
                 //    `module`, including one left behind by a failed rollback. The check itself runs
                 //    at startup — this only reports whether it is armed.
+                let expect_version = settings
+                    .as_ref()
+                    .map_or(embedded.expect_version.as_deref(), |settings| {
+                        settings.expect_version
+                    });
+                let expect_module_api = settings
+                    .as_ref()
+                    .map_or(embedded.expect_module_api, |settings| {
+                        settings.expect_module_api
+                    });
                 let expectations = [
-                    embedded
-                        .expect_version
-                        .as_deref()
-                        .map(|version| format!("version {version}")),
-                    embedded
-                        .expect_module_api
-                        .map(|api| format!("module API {api}")),
+                    expect_version.map(|version| format!("version {version}")),
+                    expect_module_api.map(|api| format!("module API {api}")),
                 ];
                 let stated: Vec<String> = expectations.into_iter().flatten().collect();
                 if stated.is_empty() {
@@ -1184,13 +1194,12 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 //    33.8k — monotonic, and the same shape at c=32 and c=128. So a lane count above
                 //    the physical core count is worth saying out loud; it is never a correctness
                 //    problem, which is why it is a warning.
-                let module_config = embedded_config_text(
-                    name,
-                    embedded.config.as_deref(),
-                    embedded.config_file.as_deref(),
-                    config_path,
-                    warnings,
-                );
+                let (config_text, config_file) = match &settings {
+                    Some(settings) => (settings.config, settings.config_file),
+                    None => (embedded.config.as_deref(), embedded.config_file.as_deref()),
+                };
+                let module_config =
+                    embedded_config_text(name, config_text, config_file, config_path, warnings);
                 let opcache = module_config.as_deref().is_some_and(has_opcache);
                 if !opcache {
                     warnings.push(Warning::with_hint(
@@ -1225,7 +1234,12 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 }
             }
             BackendConfig::EmbeddedPrefork(embedded) => {
-                let module = resolve_program(&embedded.module);
+                let base = config_path.and_then(Path::parent).unwrap_or(Path::new("."));
+                let settings = config.engine_settings_for_prefork(name, embedded).ok();
+                let module = match &settings {
+                    Some(settings) => settings.module_path(base),
+                    None => resolve_program(&embedded.module),
+                };
                 if !module.is_file() {
                     warnings.push(Warning::with_hint(
                         format!(
@@ -1245,13 +1259,12 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                     embedded.request_timeout,
                     embedded.mode.describe()
                 )));
-                let module_config = embedded_config_text(
-                    name,
-                    embedded.config.as_deref(),
-                    embedded.config_file.as_deref(),
-                    config_path,
-                    warnings,
-                );
+                let (config_text, config_file) = match &settings {
+                    Some(settings) => (settings.config, settings.config_file),
+                    None => (embedded.config.as_deref(), embedded.config_file.as_deref()),
+                };
+                let module_config =
+                    embedded_config_text(name, config_text, config_file, config_path, warnings);
                 let opcache = module_config.as_deref().is_some_and(has_opcache);
                 if !opcache {
                     warnings.push(Warning::with_hint(
@@ -1264,14 +1277,19 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                          (or to the file named by `config_file`)",
                     ));
                 }
+                let expect_version = settings
+                    .as_ref()
+                    .map_or(embedded.expect_version.as_deref(), |settings| {
+                        settings.expect_version
+                    });
+                let expect_module_api = settings
+                    .as_ref()
+                    .map_or(embedded.expect_module_api, |settings| {
+                        settings.expect_module_api
+                    });
                 let expectations = [
-                    embedded
-                        .expect_version
-                        .as_deref()
-                        .map(|version| format!("version {version}")),
-                    embedded
-                        .expect_module_api
-                        .map(|api| format!("module API {api}")),
+                    expect_version.map(|version| format!("version {version}")),
+                    expect_module_api.map(|api| format!("module API {api}")),
                 ];
                 let stated: Vec<String> = expectations.into_iter().flatten().collect();
                 if stated.is_empty() {
@@ -2454,6 +2472,59 @@ lanes = 1
     /// clearing its own per-request state. Printing "reset per request" for a worker backend would tell
     /// them the opposite of what the mode does, and the mistake it invites — leaving request state on a
     /// resident object — is the kind that shows up as one tenant's data in another tenant's response.
+    #[test]
+    fn a_named_module_resolves_its_path_config_and_expectations() {
+        let root = Fixture::new("embedded-named-module");
+        root.write("index.php");
+        root.write("module.so");
+
+        let text = r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "app"
+
+[modules.php]
+path = "module.so"
+expect_version = "8.5.13"
+expect_module_api = 20250925
+config = """
+opcache.enable=1
+opcache.validate_timestamps=0
+opcache.jit=function
+opcache.jit_buffer_size=64M
+"""
+
+[backends.app]
+kind = "embedded_language"
+module = "php"
+request_timeout = "30s"
+lanes = 1
+"#;
+        let config = Config::from_toml(text).expect("parses");
+        let config_path = root.path().join("volucer.toml");
+        let warnings = inspect_with(&config, root.path(), Some(&config_path));
+
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.message.contains("does not exist")),
+            "the module path in [modules.php] must resolve: {warnings:#?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.message.contains("OPcache is not enabled")),
+            "the config in [modules.php] must be read: {warnings:#?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("version 8.5.13")
+                    && warning.message.contains("module API 20250925")),
+            "the expectations in [modules.php] must be reported: {warnings:#?}"
+        );
+    }
+
     #[test]
     fn the_embedded_warning_states_the_scope_the_mode_implies() {
         let root = Fixture::new("embedded-mode-scope");

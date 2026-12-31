@@ -1500,16 +1500,48 @@ thread to own it. So the budget travels *into* the interpreter, where it becomes
 execution limit and unwinds the request through machinery that already exists ? producing a real
 error page rather than a vanished lane.
 
-### One interpreter per process, and it is a hard rule
+### One interpreter engine per process, shared by named module
 
 An embedded runtime owns process-global state: its module and allocator registries, SAPI
 callbacks, signal and timeout handlers, compile caches, thread-local resources and extension
-lookup. Two in one address space would have to share all of it, and the failure mode is not a
-clean error ? it is one engine's extension resolving symbols against the other.
+lookup. Two **engines** in one address space would have to share all of it, and the failure mode is
+not a clean error ? it is one engine's extension resolving symbols against the other.
 
-So `Config::validate` refuses a second `embedded_language` backend, by name, before anything
-starts. That is a process-level constraint rather than a packaging one: a deployment that needs
-two versions runs two listeners, or uses `attach`/`worker` for the second.
+So `Config::validate` still refuses two distinct engines, by name, before anything starts. What it
+does allow is several `embedded_language` backends over **one** engine: declare the module once in
+`[modules.<name>]` and reference it from each backend:
+
+```toml
+[modules.php85]
+path = "plugins/php-8.5.13/volucer_php.so"
+expect_version = "8.5.13"
+
+[backends.app]
+kind = "embedded_language"
+module = "php85"
+mode = "worker"
+entrypoint = "public/worker.php"
+lanes = 4
+request_timeout = "30s"
+
+[backends.api]
+kind = "embedded_language"
+module = "php85"
+lanes = 8
+request_timeout = "30s"
+```
+
+Each backend keeps its own lane pool, queue, mode, entrypoint, deadline, services and
+`strip_headers`; the engine is started once, and all lanes attach to it. That makes per-site mode
+mixing possible: a site routed to `app` gets the resident worker entrypoint while a site routed to
+`api` gets a `per_request` lifecycle, with no transport hop between them. `lane_count`, timeout,
+`services` and `strip_headers` live on the backend; the module path, ini `config`, `expect_version`
+and `expect_module_api` live on `[modules.<name>]` (inline engine keys beside a reference are
+refused).
+
+That is a process-level constraint rather than a packaging one: a deployment that needs two
+**versions** runs two listeners, or uses `attach`/`worker` for the second. `embedded_prefork` may
+also reference a named module, but still runs one prefork backend per deployment.
 
 `dlmopen` on glibc can give two engines separate link maps and it is not the answer ? Linux only,
 and it does not make extension loading, signal handlers or native dependencies per-engine.
@@ -2732,7 +2764,10 @@ stops the old one.
 ### What it does not do yet
 
 `embedded_prefork` refuses, at startup and by name, what the forked worker cannot carry yet: a
-FastCGI listener, and combining with another backend or a second prefork backend. (`[reload]` watchers, `[server.http3]`, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]`
+FastCGI listener, combining with another backend (including `embedded_language` and mixed
+per_request/worker prefork modes), and a second prefork backend. It may resolve its module
+path/config/expect settings through `[modules.<name>]`, but stays one backend per deployment — a
+shared prefork engine across several worker groups/modes still needs a cross-worker relay. (`[reload]` watchers, `[server.http3]`, `[status]`, `[kv]`/`[lock]`/`[rpc]`, `[jobs]`
 consumers and ACME are supported: the supervisor drives the watchers inline so it stays thread-free
 for the next fork, each worker binds its own `SO_REUSEPORT` UDP socket for HTTP/3, a **sidecar**
 process forked by the supervisor owns `[status]`, the `[rpc]` call plane and `[jobs]` consumers —
