@@ -2236,6 +2236,10 @@ struct Reloader {
     /// from here — a reload cannot move a dial target, only the door to the route that moves it, and
     /// `active` is not reloadable for the reason that key's own note gives.
     pair_gates: Arc<crate::runtime::PairGates>,
+    /// Serialises reloads. The signal thread, each `[reload]` watcher and an SCM control can call
+    /// `reload` at once, and each installs several cells one after another — two overlapping
+    /// reloads could leave the new site table beside the old rate limit or access list.
+    reload_lock: Mutex<()>,
 }
 
 /// The three things a running server can be asked to do, as **one** implementation each.
@@ -2491,6 +2495,10 @@ impl Reloader {
     /// half-installing one.
     #[cfg_attr(windows, allow(dead_code))]
     fn reload(&self) {
+        let _reload = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // **The access log is reopened first, and unconditionally — before the file is even read.**
         //
         // Before, because the two are independent: a rotation is a change to the *filesystem*, and a

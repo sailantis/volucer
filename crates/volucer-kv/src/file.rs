@@ -215,7 +215,7 @@ impl FileStore {
         // deployment that never fills up is never — and on one that does is a refusal a restart too
         // late. This also *removes* the expired files the last run left, which is the only time
         // anything here can afford a full pass.
-        store.used_bytes = Mutex::new(store.measure(true)?);
+        store.used_bytes = Mutex::new(store.measure()?);
         Ok(store)
     }
 
@@ -245,7 +245,7 @@ impl FileStore {
     /// file must not refuse to start, or a cache becomes a single point of failure for the process.
     /// It is skipped, which under-counts the bound by its size — the safe direction, since the
     /// alternative is refusing an insert because of a file nobody can read.
-    fn measure(&self, remove_expired: bool) -> Result<usize> {
+    fn measure(&self) -> Result<usize> {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(err) => {
@@ -265,10 +265,6 @@ impl FileStore {
                 continue;
             }
             let bytes = metadata.len() as usize;
-            if !remove_expired {
-                total = total.saturating_add(bytes);
-                continue;
-            }
             // The startup pass, which is also the pass that can afford to open every file. A file
             // that has expired is *removed*, so the disk a process left behind does not decide what
             // the next one may store.
@@ -313,7 +309,7 @@ impl FileStore {
         // is nothing to do but refuse.
         drop(used);
         if self.sweep_is_due() {
-            let measured = self.measure(true)?;
+            let measured = self.measure()?;
             let mut used = self
                 .used_bytes
                 .lock()

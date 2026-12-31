@@ -286,6 +286,8 @@ impl CgiPool {
     }
 
     pub(super) fn spawn_slot(&self, address: &SlotAddress) -> Result<Slot> {
+        // Resolved before anything is spawned, so a bad address cannot strand a child.
+        let endpoint = address.endpoint(&self.bind_host, &self.name)?;
         let bind = address.bind_argument(&self.bind_host, self.driver);
         let mut command = self.launch.command(&bind);
         // Written after the configured `env`, so a table cannot point the program at an address
@@ -334,17 +336,20 @@ impl CgiPool {
         }
 
         // Adopt before waiting, so a failure here cannot leave an orphan.
-        self._guard
-            .adopt(&child)
-            .map_err(|source| ServerError::Spawn {
+        if let Err(source) = self._guard.adopt(&child) {
+            let mut child = child;
+            let _ = crate::lifecycle::kill(&mut child);
+            let _ = child.wait();
+            return Err(ServerError::Spawn {
                 binary: self.launch.binary().to_path_buf(),
                 source,
-            })?;
+            });
+        }
 
         let mut slot = Slot {
             child,
             index: slot_index_of(address),
-            endpoint: address.endpoint(&self.bind_host, &self.name)?,
+            endpoint,
             served: Arc::new(AtomicU64::new(0)),
             clients: Vec::new(),
             recycle_due: false,
@@ -352,7 +357,13 @@ impl CgiPool {
             generation: 0,
             retiring: Vec::new(),
         };
-        wait_until_listening(&mut slot, self.launch.binary(), STARTUP_TIMEOUT)?;
+        if let Err(err) = wait_until_listening(&mut slot, self.launch.binary(), STARTUP_TIMEOUT) {
+            // `Slot` has no `Drop` (a replacement moves its fields out), so the child is stopped
+            // here: on Unix the lifecycle guard adopts nothing and a dropped `Child` keeps running.
+            let _ = crate::lifecycle::kill(&mut slot.child);
+            let _ = slot.child.wait();
+            return Err(err);
+        }
         Ok(slot)
     }
 

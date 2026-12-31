@@ -1741,10 +1741,7 @@ pub(crate) fn check(
         }
 
         let bypass = &policy.bypass;
-        let mut bypassed = Vec::new();
-        if bypass.any_cookie() {
-            bypassed.push("any cookie".to_string());
-        }
+        let mut bypassed = vec!["any cookie".to_string()];
         let mut headers: Vec<String> = vec!["Authorization".to_string(), "Range".to_string()];
         headers.extend(bypass.header_names().iter().cloned());
         bypassed.push(headers.join(", "));

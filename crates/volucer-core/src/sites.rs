@@ -61,26 +61,6 @@ impl SiteBinding {
     pub fn is_bound(&self) -> bool {
         matches!(self, SiteBinding::Ranges(_))
     }
-
-    /// The narrowest range that admits `local`, for choosing between two bound sites.
-    ///
-    /// `None` when nothing admits the address, which is the caller's signal to fall back to the
-    /// default site. The narrowest wins because a site bound to `192.168.9.0/24` and one bound to
-    /// `192.168.9.123` both admit the same connection, and the more specific one is the one that
-    /// says what the operator meant — the same "most specific wins" rule the host table follows
-    /// for wildcards, so the two halves of site selection read the same way.
-    pub fn specificity(&self, local: IpAddr) -> Option<u8> {
-        match self {
-            // Any is the least specific possible answer: it matches everything, so it must lose to
-            // any explicit range. `0` rather than `None`, because it *does* admit the address.
-            SiteBinding::Any => Some(0),
-            SiteBinding::Ranges(ranges) => ranges
-                .iter()
-                .filter(|range| range.contains(local))
-                .map(Cidr::bits)
-                .max(),
-        }
-    }
 }
 
 /// The protocols a site answers on, resolved once at startup.

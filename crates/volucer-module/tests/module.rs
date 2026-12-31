@@ -214,13 +214,6 @@ fn a_loaded_module_reports_its_language_and_version() {
     assert_eq!(identity.abi_version, abi::ABI_VERSION);
 }
 
-#[test]
-fn the_loader_does_not_report_a_started_module_as_a_stub() {
-    // The pair is a real distinction: `load` refuses a module with no engine, so anything this type
-    // holds has one, and `is_stub` must not claim otherwise.
-    assert!(!started_module().is_stub());
-}
-
 // ---------------------------------------------------------------------------
 // Requests: what crosses the ABI and what comes back
 // ---------------------------------------------------------------------------

@@ -429,16 +429,6 @@ impl LoadedModule {
         }
     }
 
-    /// Whether the module was built without an engine.
-    ///
-    /// Always false for a module this type can hold — [`load`] refuses an unlinked module — but kept
-    /// because a *stub* module is a real, loadable artifact and a caller diagnosing one needs to say
-    /// so without guessing.
-    #[must_use]
-    pub fn is_stub(&self) -> bool {
-        !self.identity.linked && self.identity.module_api == 0
-    }
-
     /// The worker entry point, when this module has one.
     ///
     /// `None` is not an error: a module built before worker mode existed serves per-request work

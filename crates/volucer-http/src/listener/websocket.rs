@@ -473,6 +473,13 @@ where
         None => None,
     };
 
+    // A message is dispatched on its own task so the loop keeps writing registry frames and
+    // liveness pings while a worker answers. At most one is in flight, which keeps replies in the
+    // order the client sent the messages; more client frames wait in the socket until it returns.
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Option<volucer_websocket::Frame>>();
+    let mut in_flight = 0usize;
+
     loop {
         tokio::select! {
             biased;
@@ -481,6 +488,13 @@ where
             () = stop.cancelled() => {
                 let _ = writer.close(volucer_websocket::CloseCode::GoingAway).await;
                 return Ok(volucer_websocket::conn::Closed::server(volucer_websocket::CloseCode::GoingAway.as_u16()));
+            }
+            // The answer to the client message being dispatched.
+            reply = reply_rx.recv() => {
+                in_flight = in_flight.saturating_sub(1);
+                if let Some(Some(frame)) = reply {
+                    writer.write(&frame).await.map_err(to_io)?;
+                }
             }
             // A frame from the registry: a publish, a directed send, or a close.
             item = async {
@@ -511,8 +525,9 @@ where
             } => {
                 writer.ping(b"volucer").await.map_err(to_io)?;
             }
-            // A frame from the client.
-            frame = reader.read() => {
+            // A frame from the client. Not read while a message is still being dispatched: the
+            // socket buffers it, and reading a second one would let two replies reorder.
+            frame = reader.read(), if in_flight == 0 => {
                 match frame.map_err(to_io)? {
                     // The transport ended without a close frame: a browser tab closed, a network
                     // dropped. Not an error.
@@ -533,28 +548,34 @@ where
                     // by having arrived at all.
                     Some(volucer_websocket::Frame::Pong(_)) => {}
                     Some(volucer_websocket::Frame::Text(payload)) => {
-                        let reply = dispatch_websocket_event(
-                            route,
-                            volucer_worker::message::WsKind::Message,
-                            false,
-                            Some(payload),
-                        )
-                        .await;
-                        if let Some(frame) = reply {
-                            writer.write(&frame).await.map_err(to_io)?;
-                        }
+                        in_flight += 1;
+                        let route = Arc::clone(route);
+                        let tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            let reply = dispatch_websocket_event(
+                                &route,
+                                volucer_worker::message::WsKind::Message,
+                                false,
+                                Some(payload),
+                            )
+                            .await;
+                            let _ = tx.send(reply);
+                        });
                     }
                     Some(volucer_websocket::Frame::Binary(payload)) => {
-                        let reply = dispatch_websocket_event(
-                            route,
-                            volucer_worker::message::WsKind::Message,
-                            true,
-                            Some(payload),
-                        )
-                        .await;
-                        if let Some(frame) = reply {
-                            writer.write(&frame).await.map_err(to_io)?;
-                        }
+                        in_flight += 1;
+                        let route = Arc::clone(route);
+                        let tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            let reply = dispatch_websocket_event(
+                                &route,
+                                volucer_worker::message::WsKind::Message,
+                                true,
+                                Some(payload),
+                            )
+                            .await;
+                            let _ = tx.send(reply);
+                        });
                     }
                 }
             }

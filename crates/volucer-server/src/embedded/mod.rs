@@ -227,6 +227,7 @@ impl Waiter {
     ///
     /// `None` means the completion was abandoned. This is the *only* place a thread is parked for an
     /// answer, and the callers that use it are already on a blocking thread by construction.
+    #[cfg(test)]
     fn wait(self) -> Option<Result<Response>> {
         let mut state = lock(&self.inner.state);
         loop {
@@ -249,6 +250,43 @@ impl Waiter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
+
+    /// Wait by parking this thread for at most `deadline`.
+    fn wait_until(self, deadline: std::time::Instant) -> WaitOutcome {
+        let mut state = lock(&self.inner.state);
+        loop {
+            if let Some(value) = Self::take(&mut state) {
+                self.inner.parked.store(false, Ordering::Relaxed);
+                return WaitOutcome::Answered(value);
+            }
+            if state.abandoned {
+                self.inner.parked.store(false, Ordering::Relaxed);
+                return WaitOutcome::Abandoned;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                self.inner.parked.store(false, Ordering::Relaxed);
+                return WaitOutcome::TimedOut;
+            }
+            // Published while holding the lock `send` takes: a `send` that acquires the lock after
+            // this point observes the flag and notifies; one that got there before already set the
+            // value this loop reads under the same lock, so the wakeup cannot be lost.
+            self.inner.parked.store(true, Ordering::Relaxed);
+            let (next, _) = self
+                .inner
+                .arrived
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+        }
+    }
+}
+
+/// How a blocking wait ended.
+enum WaitOutcome {
+    Answered(Result<Response>),
+    Abandoned,
+    TimedOut,
 }
 
 impl std::future::Future for Waiter {
@@ -988,9 +1026,27 @@ impl EmbeddedPool {
         if self.is_inline_per_request() {
             return self.execute_inline(&request);
         }
-        submit(&self.shared, self.timeout, request)?
-            .wait()
-            .unwrap_or_else(|| Err(self.stopped_error()))
+        let deadline = std::time::Instant::now() + self.timeout;
+        let waiter = submit(&self.shared, self.timeout, request)?;
+        match waiter.wait_until(deadline) {
+            WaitOutcome::Answered(value) => value,
+            WaitOutcome::Abandoned => Err(self.stopped_error()),
+            WaitOutcome::TimedOut => Err(self.timeout_error()),
+        }
+    }
+
+    /// The request-timeout failure a slow or wedged interpreter produces.
+    fn timeout_error(&self) -> ServerError {
+        ServerError::Worker {
+            backend: self.shared.name.clone(),
+            source: volucer_fcgi::FcgiError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "the interpreter did not answer within {} ms (request_timeout)",
+                    self.timeout.as_millis()
+                ),
+            )),
+        }
     }
 
     /// Whether this pool runs `per_request` on the calling thread with no lane.
@@ -1180,8 +1236,13 @@ impl EmbeddedPool {
         if self.is_inline_per_request() {
             return self.execute_inline(&request);
         }
+        let deadline = tokio::time::Instant::now() + self.timeout;
         let waiter = submit(&self.shared, self.timeout, request)?;
-        waiter.await.unwrap_or_else(|| Err(self.stopped_error()))
+        match tokio::time::timeout_at(deadline, waiter).await {
+            Ok(Some(value)) => value,
+            Ok(None) => Err(self.stopped_error()),
+            Err(_) => Err(self.timeout_error()),
+        }
     }
 
     /// Stop the lanes and the engine.
@@ -1407,7 +1468,8 @@ pub(crate) unsafe fn bytes<'a>(ptr: *const std::ffi::c_char, len: usize) -> &'a 
 /// task whose whole job is to wait for this backend. So this yields — `yield_now` on a runtime thread,
 /// a bounded park on a blocking one — and retries. A shutdown is still reported immediately, because
 /// that is a caller error rather than load.
-fn submit(shared: &Shared, _timeout: Duration, request: volucer_fcgi::Request) -> Result<Waiter> {
+fn submit(shared: &Shared, timeout: Duration, request: volucer_fcgi::Request) -> Result<Waiter> {
+    let deadline = std::time::Instant::now() + timeout;
     let (completion, waiter) = Completion::new();
     let mut pending = Job {
         request,
@@ -1427,13 +1489,28 @@ fn submit(shared: &Shared, _timeout: Duration, request: volucer_fcgi::Request) -
                 pending = job;
                 // The queue is full, so no lane is waiting for work: a lane that found the ring empty
                 // would have taken this push. Nothing to wake, so retry cheaply and yield
-                // periodically rather than spinning away a whole slice.
+                // periodically rather than spinning away a whole slice. A pool whose lanes are all
+                // stuck fills the ring and would spin here for ever, so the request deadline is
+                // checked rather than letting wait back-pressure ignore it.
                 spins = spins.saturating_add(1);
                 if spins < 64 {
                     std::hint::spin_loop();
                 } else {
                     yield_once();
                     spins = 0;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ServerError::Worker {
+                            backend: shared.name.clone(),
+                            source: volucer_fcgi::FcgiError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!(
+                                    "the interpreter queue stayed full for {} ms (request_timeout), \
+                                     so the request was not queued",
+                                    timeout.as_millis()
+                                ),
+                            )),
+                        });
+                    }
                 }
             }
         }

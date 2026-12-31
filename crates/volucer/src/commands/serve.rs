@@ -948,6 +948,7 @@ pub(crate) fn serve(
             cache_gate,
             pair_gates: Arc::new(pair_gates),
             pools: Arc::clone(&cache_pools),
+            reload_lock: Mutex::new(()),
         },
         Roller {
             dispatcher: Arc::clone(&dispatcher),

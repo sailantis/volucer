@@ -597,8 +597,6 @@ pub struct ResolvedBypass {
     statuses: BTreeSet<u16>,
     /// Header names whose presence bypasses, lowercase.
     headers: Vec<String>,
-    /// Whether any `Cookie` header bypasses. True unless a future release names an allow-list.
-    any_cookie: bool,
     /// Path patterns, in the order the two tables stated them.
     paths: Vec<PathSelector>,
 }
@@ -618,7 +616,6 @@ impl ResolvedBypass {
         let mut statuses = BTreeSet::new();
         let mut headers = Vec::new();
         let mut paths = Vec::new();
-        let mut any_cookie = true;
 
         for table in [Some(server), site].into_iter().flatten() {
             // The key as it would be written, so the refusal reaches the table that was written:
@@ -648,7 +645,7 @@ impl ResolvedBypass {
             }
             // A cookie list can only ever make the bypass wider, and widening it is what a name list
             // does by accident. `["*"]` is the honest spelling of "any cookie", and an empty list is
-            // indistinguishable from the key being absent, so both leave this true.
+            // indistinguishable from the key being absent — both keep the default below.
             if !table.cookies_present.is_empty() && !table.cookies_present.iter().any(|c| c == "*")
             {
                 return Err(format!(
@@ -658,13 +655,11 @@ impl ResolvedBypass {
                      the key"
                 ));
             }
-            any_cookie = true;
         }
 
         Ok(ResolvedBypass {
             statuses,
             headers,
-            any_cookie,
             paths,
         })
     }
@@ -679,7 +674,7 @@ impl ResolvedBypass {
         if request.headers.header("authorization").is_some() {
             return Some(BypassReason::Authorization);
         }
-        if self.any_cookie && request.headers.header("cookie").is_some() {
+        if request.headers.header("cookie").is_some() {
             return Some(BypassReason::Cookie);
         }
         if request.headers.header("range").is_some() {
@@ -720,11 +715,6 @@ impl ResolvedBypass {
     /// The header names, lowercase, for `volucer check`.
     pub fn header_names(&self) -> &[String] {
         &self.headers
-    }
-
-    /// Whether any cookie bypasses, which in this release is always true.
-    pub fn any_cookie(&self) -> bool {
-        self.any_cookie
     }
 
     /// The additional refused statuses, for `volucer check`.
