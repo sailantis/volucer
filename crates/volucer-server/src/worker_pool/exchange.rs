@@ -491,8 +491,8 @@ fn pump_streamed(
                         if let Some(end) = channel.stream_end() {
                             response.end = end.clone();
                         }
-                        response.logs = channel.logs().to_vec();
-                        response.metrics = channel.metrics().to_vec();
+                        response.logs = channel.streamed_logs().to_vec();
+                        response.metrics = channel.streamed_metrics().to_vec();
                         buffered_metrics.clone_from(&response.metrics);
                         let _ = emit(StreamEvent::Buffered(response));
                         Ok(())
@@ -573,7 +573,7 @@ fn pump_body(
                 }
             }
             Ok(None) => {
-                let stderr = super::response::render_logs(channel.logs());
+                let stderr = super::response::render_logs(channel.streamed_logs());
                 verdict.publish(&stderr, true);
                 return Ok(());
             }

@@ -219,6 +219,16 @@ impl BoundedChannel {
         self.channel.logs()
     }
 
+    /// Log lines the response being streamed has produced so far.
+    pub fn streamed_logs(&self) -> &[LogRecord] {
+        self.channel.streamed_logs()
+    }
+
+    /// Metric samples the response being streamed has produced so far.
+    pub fn streamed_metrics(&self) -> &[MetricRecord] {
+        self.channel.streamed_metrics()
+    }
+
     /// Metric samples this worker has emitted and not yet taken.
     pub fn metrics(&self) -> &[MetricRecord] {
         self.channel.metrics()
@@ -434,6 +444,9 @@ pub struct WorkerChannel<W: Write, R: Read> {
     next_request_id: u32,
     logs: Vec<LogRecord>,
     metrics: Vec<MetricRecord>,
+    /// Number of oldest records dropped from `logs`/`metrics` to keep the buffers bounded.
+    log_base: u64,
+    metric_base: u64,
     /// Where the request frame's JSON is built.
     ///
     /// Belongs to the channel because the channel outlives a request, so a sequence of requests
@@ -502,6 +515,8 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
             next_request_id: crate::FIRST_REQUEST_ID,
             logs: Vec::new(),
             metrics: Vec::new(),
+            log_base: 0,
+            metric_base: 0,
             payload: Vec::new(),
             scratch: Vec::new(),
             streaming: None,
@@ -562,6 +577,28 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
     /// Log lines this worker has emitted and not yet taken.
     pub fn logs(&self) -> &[LogRecord] {
         &self.logs
+    }
+
+    /// Log lines the response being streamed has produced so far.
+    pub fn streamed_logs(&self) -> &[LogRecord] {
+        match &self.streaming {
+            Some(streaming) => {
+                let start = streaming.log_mark.saturating_sub(self.log_base) as usize;
+                &self.logs[start.min(self.logs.len())..]
+            }
+            None => &self.logs,
+        }
+    }
+
+    /// Metric samples the response being streamed has produced so far.
+    pub fn streamed_metrics(&self) -> &[MetricRecord] {
+        match &self.streaming {
+            Some(streaming) => {
+                let start = streaming.metric_mark.saturating_sub(self.metric_base) as usize;
+                &self.metrics[start.min(self.metrics.len())..]
+            }
+            None => &self.metrics,
+        }
     }
 
     /// Metric samples this worker has emitted and not yet taken.
@@ -928,8 +965,8 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
         // Unsolicited telemetry accumulates in the channel's lifetime buffers as
         // it arrives; remembering where this request started separates "the logs
         // this request produced" from "the logs this worker has ever produced".
-        let log_mark = self.logs.len();
-        let metric_mark = self.metrics.len();
+        let log_mark = self.log_base + self.logs.len() as u64;
+        let metric_mark = self.metric_base + self.metrics.len() as u64;
 
         loop {
             // Reuses one buffer for every frame, so a response costs no per-frame allocation
@@ -1131,8 +1168,10 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
         // lifetime view (`take_logs`), so a caller that wants everything the
         // worker ever said keeps getting it, while a caller that wants this
         // request's telemetry finds it on the response.
-        response.logs = self.logs[log_mark..].to_vec();
-        response.metrics = self.metrics[metric_mark..].to_vec();
+        let log_start = log_mark.saturating_sub(self.log_base) as usize;
+        let metric_start = metric_mark.saturating_sub(self.metric_base) as usize;
+        response.logs = self.logs[log_start.min(self.logs.len())..].to_vec();
+        response.metrics = self.metrics[metric_start.min(self.metrics.len())..].to_vec();
         Ok(response)
     }
 
@@ -1325,7 +1364,7 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
         match Json::decode::<LogRecord>(payload) {
             Ok(record) => {
                 tracing::debug!(level = %record.level, "worker: {}", record.message);
-                self.logs.push(record);
+                push_bounded(&mut self.logs, &mut self.log_base, record);
             }
             // A log line is not worth failing a request over.
             Err(err) => tracing::warn!(%err, "ignoring an unreadable worker log record"),
@@ -1334,7 +1373,7 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
 
     fn absorb_metric(&mut self, payload: &[u8]) {
         match Json::decode::<MetricRecord>(payload) {
-            Ok(record) => self.metrics.push(record),
+            Ok(record) => push_bounded(&mut self.metrics, &mut self.metric_base, record),
             Err(err) => tracing::warn!(%err, "ignoring an unreadable worker metric"),
         }
     }
@@ -1519,6 +1558,8 @@ impl<W: Write, R: Read> WorkerChannel<W, R> {
                         request_id,
                         seen_last: false,
                         ended: None,
+                        log_mark: self.log_base + self.logs.len() as u64,
+                        metric_mark: self.metric_base + self.metrics.len() as u64,
                     });
                     return Ok(Delivery::Streamed(StreamedHead { head, request_id }));
                 }
@@ -1759,6 +1800,21 @@ struct Streaming {
     seen_last: bool,
     /// The terminal frame, once it has been read.
     ended: Option<crate::RequestEnd>,
+    log_mark: u64,
+    metric_mark: u64,
+}
+
+/// Bound on telemetry records kept on one connection, so a long-lived worker that logs per request
+/// does not grow the buffers for its whole life. The oldest records are dropped first.
+const MAX_TELEMETRY_RECORDS: usize = 1024;
+
+fn push_bounded<T>(buffer: &mut Vec<T>, base: &mut u64, record: T) {
+    if buffer.len() >= MAX_TELEMETRY_RECORDS {
+        let drop = buffer.len() - MAX_TELEMETRY_RECORDS + 1;
+        buffer.drain(..drop);
+        *base += drop as u64;
+    }
+    buffer.push(record);
 }
 
 impl Streaming {
@@ -2547,6 +2603,63 @@ mod tests {
         assert_eq!(channel.take_logs().len(), 1);
         assert_eq!(channel.take_metrics().len(), 1);
         assert!(channel.take_logs().is_empty(), "take empties the buffer");
+    }
+
+    #[test]
+    fn telemetry_buffers_are_bounded_and_keep_each_requests_own_records() {
+        let mut script = WorkerScript::default();
+        for i in 0..(MAX_TELEMETRY_RECORDS + 100) {
+            script.json(
+                MessageType::Log,
+                crate::UNSOLICITED,
+                &LogRecord {
+                    level: "info".to_string(),
+                    message: format!("line {i}"),
+                    request_id: 1,
+                },
+            );
+        }
+        script.head(1, 200, 2).body(1, b"ok", true).json(
+            MessageType::End,
+            1,
+            &RequestEnd::default(),
+        );
+        script.json(
+            MessageType::Log,
+            crate::UNSOLICITED,
+            &LogRecord {
+                level: "info".to_string(),
+                message: "second".to_string(),
+                request_id: 2,
+            },
+        );
+        script.head(2, 200, 2).body(2, b"ok", true).json(
+            MessageType::End,
+            2,
+            &RequestEnd::default(),
+        );
+        let mut channel = script.channel();
+
+        let first = channel
+            .request(&RequestHeader::default(), b"")
+            .expect("first");
+        assert_eq!(first.logs.len(), MAX_TELEMETRY_RECORDS);
+        assert_eq!(
+            first.logs.last().unwrap().message,
+            format!("line {}", MAX_TELEMETRY_RECORDS + 99)
+        );
+        assert_eq!(channel.logs().len(), MAX_TELEMETRY_RECORDS);
+
+        let second = channel
+            .request(&RequestHeader::default(), b"")
+            .expect("second");
+        assert_eq!(second.logs.len(), 1, "only this request's record");
+        assert_eq!(second.logs[0].message, "second");
+        assert_eq!(
+            channel.logs().len(),
+            MAX_TELEMETRY_RECORDS,
+            "the lifetime buffer stays bounded"
+        );
     }
 
     #[test]

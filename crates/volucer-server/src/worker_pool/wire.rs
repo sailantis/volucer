@@ -107,6 +107,9 @@ pub(super) struct WireChannel<R, W> {
     logs: Vec<LogRecord>,
     /// Every metric sample this connection has produced, for the lifetime view.
     metrics: Vec<MetricRecord>,
+    /// Number of oldest records dropped from `logs`/`metrics` to keep the buffers bounded.
+    log_base: u64,
+    metric_base: u64,
     /// Where this connection is in draining a streamed body, or `None` if it is not.
     ///
     /// Kept here rather than in the returned [`StreamedHead`] because the body is read through
@@ -157,6 +160,8 @@ where
             checksum,
             logs: Vec::new(),
             metrics: Vec::new(),
+            log_base: 0,
+            metric_base: 0,
             streaming: None,
             call_handler: None,
         }
@@ -525,9 +530,27 @@ where
         )
     }
 
-    /// The log lines this connection has produced, for `STDERR` in a streamed verdict.
+    /// The log lines the response being streamed has produced so far, for `STDERR` in a streamed
+    /// verdict.
     pub(super) fn telemetry_logs(&self) -> &[LogRecord] {
-        &self.logs
+        match &self.streaming {
+            Some(streaming) => {
+                let start = streaming.log_mark.saturating_sub(self.log_base) as usize;
+                &self.logs[start.min(self.logs.len())..]
+            }
+            None => &self.logs,
+        }
+    }
+
+    /// The metric samples the response being streamed has produced so far.
+    pub(super) fn streamed_metrics(&self) -> &[MetricRecord] {
+        match &self.streaming {
+            Some(streaming) => {
+                let start = streaming.metric_mark.saturating_sub(self.metric_base) as usize;
+                &self.metrics[start.min(self.metrics.len())..]
+            }
+            None => &self.metrics,
+        }
     }
 
     /// Read a response to its `END`.
@@ -547,8 +570,8 @@ where
         let mut seen_last_body = false;
         // Where this request's telemetry starts, so "what this request produced" is separated
         // from "what this connection has ever produced" — the same split the blocking loop makes.
-        let log_mark = self.logs.len();
-        let metric_mark = self.metrics.len();
+        let log_mark = self.log_base + self.logs.len() as u64;
+        let metric_mark = self.metric_base + self.metrics.len() as u64;
 
         loop {
             let Some((header, len)) = self.read_header().await? else {
@@ -665,8 +688,10 @@ where
         // Cloned, not moved: the connection's buffers are the lifetime view, so a caller that
         // wants everything the worker ever said keeps getting it while a caller that wants this
         // request's records finds them here. The same rule the blocking loop follows.
-        response.logs = self.logs[log_mark..].to_vec();
-        response.metrics = self.metrics[metric_mark..].to_vec();
+        let log_start = log_mark.saturating_sub(self.log_base) as usize;
+        let metric_start = metric_mark.saturating_sub(self.metric_base) as usize;
+        response.logs = self.logs[log_start.min(self.logs.len())..].to_vec();
+        response.metrics = self.metrics[metric_start.min(self.metrics.len())..].to_vec();
         Ok(response)
     }
 
@@ -732,6 +757,8 @@ where
                             request_id,
                             seen_last: false,
                             ended: None,
+                            log_mark: self.log_base + self.logs.len() as u64,
+                            metric_mark: self.metric_base + self.metrics.len() as u64,
                         });
                         return Ok(Delivery::Streamed(StreamedHead { head, request_id }));
                     }
@@ -1161,7 +1188,7 @@ where
         match Json::decode::<LogRecord>(payload) {
             Ok(record) => {
                 tracing::debug!(level = %record.level, "worker: {}", record.message);
-                self.logs.push(record);
+                push_bounded(&mut self.logs, &mut self.log_base, record);
             }
             // A log line is not worth failing a request over.
             Err(err) => tracing::warn!(%err, "ignoring an unreadable worker log record"),
@@ -1170,7 +1197,7 @@ where
 
     fn absorb_metric(&mut self, payload: &[u8]) {
         match Json::decode::<MetricRecord>(payload) {
-            Ok(record) => self.metrics.push(record),
+            Ok(record) => push_bounded(&mut self.metrics, &mut self.metric_base, record),
             Err(err) => tracing::warn!(%err, "ignoring an unreadable worker metric"),
         }
     }
@@ -1211,6 +1238,20 @@ struct Streaming {
     seen_last: bool,
     /// The terminal frame, once it has been read.
     ended: Option<RequestEnd>,
+    log_mark: u64,
+    metric_mark: u64,
+}
+
+/// Bound on telemetry records kept on one connection. The oldest records are dropped first.
+const MAX_TELEMETRY_RECORDS: usize = 1024;
+
+fn push_bounded<T>(buffer: &mut Vec<T>, base: &mut u64, record: T) {
+    if buffer.len() >= MAX_TELEMETRY_RECORDS {
+        let drop = buffer.len() - MAX_TELEMETRY_RECORDS + 1;
+        buffer.drain(..drop);
+        *base += drop as u64;
+    }
+    buffer.push(record);
 }
 
 impl Streaming {
@@ -1734,9 +1775,8 @@ impl AsyncExchange {
                     if let Some(end) = wire.stream_end() {
                         response.end = end.clone();
                     }
-                    let (logs, metrics) = wire.take_telemetry();
-                    response.logs = logs;
-                    response.metrics = metrics;
+                    response.logs = wire.telemetry_logs().to_vec();
+                    response.metrics = wire.streamed_metrics().to_vec();
                     Ok(())
                 }
                 Err(source) => {
