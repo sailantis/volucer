@@ -181,36 +181,51 @@ impl ConcurrentServer {
 
 /// Read one FastCGI request and answer it, sleeping first to widen the window in
 /// which the pool's concurrency is observable.
-fn serve_once(stream: Stream, sleep: Duration, live: &AtomicUsize, peak: &AtomicUsize) {
-    let mut stream = stream;
+fn serve_once(mut stream: Stream, sleep: Duration, live: &AtomicUsize, peak: &AtomicUsize) {
+    // One connection serves requests until the client closes it, honouring the `keep_conn` the
+    // requests ask for. A fixture that hung up after one response made the pool's warm connection
+    // dead on arrival and only passed because a reused-connection retry hid it.
+    loop {
+        // BEGIN_REQUEST, PARAMS records until the empty terminator, STDIN until its terminator.
+        let mut saw_begin = false;
+        let mut params_done = false;
+        let mut stdin_done = false;
+        while !(saw_begin && params_done && stdin_done) {
+            match read_record(&mut stream) {
+                Ok(Some(record)) => match record.record_type() {
+                    RecordType::BeginRequest => saw_begin = true,
+                    RecordType::Params if record.content.is_empty() => params_done = true,
+                    RecordType::Stdin if record.content.is_empty() => stdin_done = true,
+                    _ => {}
+                },
+                _ => return,
+            }
+        }
 
-    // BEGIN_REQUEST, PARAMS, PARAMS-terminator, STDIN, STDIN-terminator.
-    for _ in 0..5 {
-        match read_record(&mut stream) {
-            Ok(Some(_)) => {}
-            _ => return,
+        // Counted around the sleep rather than around the whole function, because the sleep is what
+        // stands in for the application thinking — the part a connection cap is meant to serialise.
+        let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(sleep);
+        live.fetch_sub(1, Ordering::SeqCst);
+
+        let body = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nCONCURRENT";
+        if write_records(&mut stream, RecordType::Stdout, REQUEST_ID, body, true).is_err() {
+            return;
+        }
+        let end = EndRequest::complete();
+        if write_records(
+            &mut stream,
+            RecordType::EndRequest,
+            REQUEST_ID,
+            &end.encode(),
+            false,
+        )
+        .is_err()
+        {
+            return;
         }
     }
-
-    // Counted around the sleep rather than around the whole function, because the sleep is what
-    // stands in for the application thinking — the part a connection cap is meant to serialise.
-    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-    peak.fetch_max(now, Ordering::SeqCst);
-    thread::sleep(sleep);
-    live.fetch_sub(1, Ordering::SeqCst);
-
-    let body = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nCONCURRENT";
-    if write_records(&mut stream, RecordType::Stdout, REQUEST_ID, body, true).is_err() {
-        return;
-    }
-    let end = EndRequest::complete();
-    let _ = write_records(
-        &mut stream,
-        RecordType::EndRequest,
-        REQUEST_ID,
-        &end.encode(),
-        false,
-    );
 }
 
 fn dispatcher_for(socket: &str, root: &Path) -> Dispatcher {
