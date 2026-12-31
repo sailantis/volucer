@@ -268,38 +268,36 @@ impl CachingMetadata {
     /// Directives are matched case-insensitively and an unrecognised one is ignored, which is what
     /// RFC 9111 §5.2.3 says a cache must do with an extension it does not implement.
     fn apply_cache_control(&mut self, text: &str) {
+        /// The largest delta-seconds accepted from an origin. The value is untrusted: adding
+        /// `Duration::from_secs(u64::MAX)` to an `Instant` panics, so one year is the cap.
+        const MAX_DIRECTIVE_SECONDS: u64 = 365 * 24 * 60 * 60;
         for directive in text.split(',') {
             let directive = directive.trim();
             let (name, argument) = match directive.split_once('=') {
                 Some((name, argument)) => (name.trim(), Some(argument.trim().trim_matches('"'))),
                 None => (directive, None),
             };
-            let seconds = || argument.and_then(|value| value.parse::<u64>().ok());
+            let seconds = || {
+                Duration::from_secs(
+                    argument
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0)
+                        .min(MAX_DIRECTIVE_SECONDS),
+                )
+            };
             match name.to_ascii_lowercase().as_str() {
                 // `s-maxage` is written by an application that knows it is behind a cache, and it
                 // outranks `max-age` for exactly that reason. A second one in one value is malformed
                 // and the last wins, matching how every browser reads it.
-                "s-maxage" => {
-                    self.s_maxage =
-                        Some(seconds().map(Duration::from_secs).unwrap_or(Duration::ZERO));
-                }
-                "max-age" => {
-                    self.max_age =
-                        Some(seconds().map(Duration::from_secs).unwrap_or(Duration::ZERO))
-                }
+                "s-maxage" => self.s_maxage = Some(seconds()),
+                "max-age" => self.max_age = Some(seconds()),
                 "no-store" => self.no_store = true,
                 "no-cache" => self.no_cache = true,
                 "private" => self.private = true,
                 "must-revalidate" => self.must_revalidate = true,
                 "immutable" => self.immutable = true,
-                "stale-while-revalidate" => {
-                    self.stale_while_revalidate =
-                        Some(seconds().map(Duration::from_secs).unwrap_or(Duration::ZERO));
-                }
-                "stale-if-error" => {
-                    self.stale_if_error =
-                        Some(seconds().map(Duration::from_secs).unwrap_or(Duration::ZERO));
-                }
+                "stale-while-revalidate" => self.stale_while_revalidate = Some(seconds()),
+                "stale-if-error" => self.stale_if_error = Some(seconds()),
                 _ => {}
             }
         }
@@ -399,4 +397,22 @@ fn stored_date(headers: &[(HeaderName, HeaderValue)]) -> Option<SystemTime> {
 /// one — the worst possible pair of answers for the same input.
 fn saturating_lifetime(expires: SystemTime, date: SystemTime) -> Duration {
     expires.duration_since(date).unwrap_or(Duration::ZERO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_stale_directives_are_clamped() {
+        let mut metadata = CachingMetadata::default();
+        metadata.apply_cache_control(
+            "max-age=60, stale-while-revalidate=18446744073709551615, \
+             stale-if-error=99999999999999999999",
+        );
+        let year = Duration::from_secs(365 * 24 * 60 * 60);
+        assert!(metadata.stale_while_revalidate.unwrap() <= year);
+        assert!(metadata.stale_if_error.unwrap() <= year);
+        assert_eq!(metadata.max_age, Some(Duration::from_secs(60)));
+    }
 }

@@ -1329,7 +1329,7 @@ impl Store {
             .unwrap_or_default()
             .max(entry.metadata.stale_if_error.unwrap_or_default());
         let expires_at = now + entry.lifetime;
-        let dead_at = expires_at + stale;
+        let dead_at = expires_at.checked_add(stale).unwrap_or(expires_at);
 
         let index = self.shard_of(key.as_bytes());
         let share = self.share_of(index);
@@ -1543,8 +1543,9 @@ impl Store {
         // offset; the slot deadlines must too, or an eviction sweep would see an already-aged entry as new.
         let already_aged = entry.timing.age_offset;
         let expires_at = now + entry.lifetime.saturating_sub(already_aged);
-        let dead_at = stale_deadline
-            .unwrap_or_else(|| now + (entry.lifetime + stale).saturating_sub(already_aged));
+        let dead_at = stale_deadline.unwrap_or_else(|| {
+            now + (entry.lifetime.saturating_add(stale)).saturating_sub(already_aged)
+        });
         if dead_at <= now {
             mapping.remove_on_drop.store(true, Ordering::Release);
             return Ok(false);
@@ -1993,7 +1994,7 @@ impl Store {
                     .stale_while_revalidate
                     .unwrap_or_default()
                     .max(slot.entry.metadata.stale_if_error.unwrap_or_default());
-                slot.dead_at = now + stale;
+                slot.dead_at = now.checked_add(stale).unwrap_or(now);
                 marked += 1;
             }
         }
@@ -2127,7 +2128,7 @@ impl Store {
             .stale_while_revalidate
             .unwrap_or_default()
             .max(slot.entry.metadata.stale_if_error.unwrap_or_default());
-        slot.dead_at = now + stale;
+        slot.dead_at = now.checked_add(stale).unwrap_or(now);
         false
     }
 

@@ -565,7 +565,7 @@ impl DiskBacking {
                     loaded.mapping,
                     loaded.file_len,
                     start_generation,
-                    Some(now + stale),
+                    Some(now.checked_add(stale).unwrap_or(now)),
                 )
             }
             JournalDecision::Keep => store.admit_loaded(
@@ -678,7 +678,7 @@ fn read_entry(path: &Path, expected_fingerprint: u64) -> Result<LoadedEntry, Loa
         .unwrap_or_default()
         .max(header.metadata.stale_if_error.unwrap_or_default());
     let lifetime = header.lifetime;
-    if age_offset > lifetime + stale {
+    if age_offset > lifetime.saturating_add(stale) {
         return Err(LoadError::Expired);
     }
     let entry = Entry {
@@ -1054,7 +1054,7 @@ pub(crate) fn scan_file(
         .stale_while_revalidate
         .unwrap_or_default()
         .max(header.metadata.stale_if_error.unwrap_or_default());
-    if age_offset > header.lifetime + stale {
+    if age_offset > header.lifetime.saturating_add(stale) {
         return Err(LoadError::Expired);
     }
     Ok(ScannedEntry { header, file_len })
@@ -1099,7 +1099,7 @@ pub(crate) fn map_hit(
         .stale_while_revalidate
         .unwrap_or_default()
         .max(header.metadata.stale_if_error.unwrap_or_default());
-    if age_offset > header.lifetime + stale {
+    if age_offset > header.lifetime.saturating_add(stale) {
         return Err(ReadMiss::Expired);
     }
     Ok((header, body, mapping))
