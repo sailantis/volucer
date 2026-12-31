@@ -889,11 +889,11 @@ fastcgi = "127.0.0.1:9080"
 # trusted_headers = ["X-Real-Ip", "X-Forwarded-For"]
 #   The headers to consult, IN ORDER -- the first that yields a parsable address
 #   wins, so the order is the security-relevant part rather than a preference.
-#   Defaults to `Forwarded`, then the X-Forwarded-For family, which is RoadRunner's
-#   order. Note what that default does NOT fix: X-Forwarded-For is appended to by
-#   every hop, so behind a CDN the left-most element is the client's own CLAIM
-#   rather than its address. A deployment that knows its topology should name this
-#   list explicitly.
+#   Defaults to `X-Forwarded-For` only. A list value is walked right to left,
+#   skipping addresses in trusted_subnets, so a client-supplied prefix is not
+#   believed. Other headers (`Forwarded`, `X-Real-Ip`, a CDN's own) are read only
+#   when named here, because a proxy that does not overwrite them lets a client
+#   set them.
 #
 #   "Forwarded" is read as RFC 7239 and its `for=` target is taken; every other
 #   name is read as a single address, which is what makes a CDN's own header

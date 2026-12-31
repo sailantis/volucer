@@ -207,9 +207,10 @@ Volucer trusts a forwarded address only when the TCP peer belongs to a configure
 subnet values cause startup to fail rather than silently reducing the configured trust list.
 
 Headers are checked in the order listed in `trusted_headers`; the first one containing a
-parsable address is used. Because proxies append values to `X-Forwarded-For`, its
-left-most address may be a client-supplied claim. Configure the header order to match the
-proxy topology you control.
+parsable address is used. The default is `X-Forwarded-For` only. A list value is walked
+right to left, skipping addresses in `trusted_subnets`, so a client-supplied prefix is not
+believed. Other headers such as `Forwarded` or `X-Real-Ip` are read only when named in
+`trusted_headers`.
 
 The FastCGI listener does not use this table. In a typical nginx setup, nginx applies its
 own `real_ip` configuration and sets `REMOTE_ADDR` to the resolved client address before

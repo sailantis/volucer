@@ -571,6 +571,14 @@ impl volucer_core::HeaderLookup for HttpHeaders<'_> {
         // for deduplication and for the FastCGI side rather than for correctness here.
         header_str(self.0, name)
     }
+
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.0
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect()
+    }
 }
 
 /// The authority a redirect should name.

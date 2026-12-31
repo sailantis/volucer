@@ -1116,6 +1116,28 @@ fn record_fastcgi(
 struct FastcgiHeaders<'a>(&'a [(Vec<u8>, Vec<u8>)]);
 
 impl volucer_core::HeaderLookup for FastcgiHeaders<'_> {
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        // A proxy may pass the same header as several params; keep them in wire order.
+        let mut key = [0u8; 96];
+        let prefix = b"HTTP_";
+        if name.len() + prefix.len() > key.len() {
+            return Vec::new();
+        }
+        key[..prefix.len()].copy_from_slice(prefix);
+        for (index, byte) in name.bytes().enumerate() {
+            key[prefix.len() + index] = match byte {
+                b'-' => b'_',
+                other => other.to_ascii_uppercase(),
+            };
+        }
+        let key = &key[..prefix.len() + name.len()];
+        self.0
+            .iter()
+            .filter(|(candidate, _)| candidate.as_slice() == key)
+            .filter_map(|(_, value)| std::str::from_utf8(value).ok())
+            .collect()
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         // The CGI spelling nginx produces: `HTTP_` + the name upper-cased with `-` replaced by `_`.
         // Built into a stack buffer rather than a `String`: this runs once per configured header on

@@ -770,10 +770,10 @@ pub struct ProxyConfig {
     /// The headers to consult, in order, when the peer is trusted.
     ///
     /// **The order is the security-relevant part**, not a preference: the first header that yields
-    /// a parsable address wins. Defaults to `Forwarded`, then the `X-Forwarded-For` family, which is
-    /// RoadRunner's order. `X-Forwarded-For` is appended to by every hop, so behind a CDN its first
-    /// element is the *client's own claim* rather than the client's address — a deployment that
-    /// knows its topology should name this list rather than rely on the default.
+    /// a parsable address wins. Defaults to `X-Forwarded-For` only; other headers such as
+    /// `Forwarded` or `X-Real-Ip` are read only when named here, because a proxy that does not
+    /// overwrite them lets the client set them. `X-Forwarded-For` is walked right to left, skipping
+    /// `trusted_subnets`, so a client-supplied prefix is not believed.
     ///
     /// A name that is blank or repeated is dropped rather than refused, and any name other than the
     /// two structured headers is read as a single address, which is what makes a CDN's own header

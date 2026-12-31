@@ -32,22 +32,16 @@
 //! statement that a specific proxy is in front, and that statement is the *only* thing that makes a
 //! forwarded header mean anything.
 //!
-//! # Order matters, and the default order is the conservative one
+//! # Order matters, and the chain is walked right to left
 //!
-//! `X-Forwarded-For` is *appended to* by every hop, so its first element is the original client
-//! **only when exactly one proxy is in the chain**. Behind a CDN in front of nginx, the first
-//! element is whatever the client sent and the CDN appended to. The default chain tries `Forwarded`
-//! (RFC 7239, the standardized spelling) and then the `X-Forwarded-For` / `X-Real-Ip` family in the
-//! order RoadRunner uses, and a deployment that knows its own topology should say so explicitly
-//! with `trusted_headers`.
+//! `X-Forwarded-For` is *appended to* by every hop, so the right-most element is the address the
+//! nearest proxy saw and the left-most is the client's own claim. Each configured header is read
+//! as a list and walked **right to left**, skipping addresses inside `trusted_subnets`; the first
+//! address outside them is the client, and if every hop is trusted the left-most is returned.
 //!
-//! # What this does not do
-//!
-//! It does not walk the list *backwards* from the peer, which is what a fully correct
-//! rightmost-untrusted algorithm does. That algorithm is the one you need when the chain mixes
-//! trusted and untrusted hops, and it needs every hop's address rather than one. This resolves the
-//! single case a deployment actually configures — one layer of proxies whose addresses are known —
-//! and stops rather than guessing when the chain is longer.
+//! The default chain is `X-Forwarded-For` only. Other headers (`Forwarded`, `X-Real-Ip`, a CDN's
+//! own header) are read only when the deployment names them in `trusted_headers`, because a proxy
+//! that does not overwrite a header lets the client set it.
 
 use std::net::IpAddr;
 
@@ -94,20 +88,12 @@ struct HeaderSource {
     source: Source,
 }
 
-/// The header chain used when a deployment names none.
+/// The header chain used when a deployment names none: `X-Forwarded-For` only.
 ///
-/// RoadRunner's order, and it is a *default* rather than a recommendation: it puts `Forwarded`
-/// first because it is the standardized spelling and the least ambiguous, then the
-/// `X-Forwarded-For` family. `X-Forwarded-For` is second rather than first deliberately — it is the
-/// one header a CDN will append the client's own claim to, so a deployment behind one should set
-/// `trusted_headers` explicitly rather than rely on this.
-pub const DEFAULT_TRUSTED_HEADERS: &[&str] = &[
-    "Forwarded",
-    "X-Forwarded-For",
-    "X-Real-Ip",
-    "True-Client-Ip",
-    "Cf-Connecting-Ip",
-];
+/// The chain is walked right to left (`resolve`), skipping `trusted_subnets`. Other headers such as
+/// `Forwarded` or `X-Real-Ip` are client-settable behind a proxy that does not overwrite them, so
+/// they are read only when explicitly named in `trusted_headers`.
+pub const DEFAULT_TRUSTED_HEADERS: &[&str] = &["X-Forwarded-For"];
 
 /// An address range, the unit a trust decision is made in.
 ///
@@ -238,6 +224,11 @@ pub trait HeaderLookup {
     /// A header with an invalid byte is treated as absent, which is the same rule request ids
     /// follow: it cannot be an address, so "absent" is the honest answer rather than a refusal.
     fn header(&self, name: &str) -> Option<&str>;
+
+    /// Every value of `name`, in wire order. A proxy may send several header lines.
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.header(name).into_iter().collect()
+    }
 }
 
 /// How this deployment decides which address is the client's.
@@ -366,12 +357,23 @@ impl ClientIpPolicy {
         }
 
         for source in &self.headers {
-            let Some(value) = headers.header(&source.name) else {
+            let values = headers.header_values(&source.name);
+            if values.is_empty() {
                 continue;
-            };
-            if let Some(address) = source.source.extract(value) {
-                return address;
             }
+            let candidates = source.source.extract_all(&values);
+            if candidates.is_empty() {
+                continue;
+            }
+            // Walk right to left: the right-most address is the hop the nearest trusted proxy saw.
+            // Skip entries inside the trusted ranges; if every hop is trusted (a client inside the
+            // trusted range), return the left-most, the original claim.
+            return candidates
+                .iter()
+                .rev()
+                .find(|address| !self.trusts(**address))
+                .copied()
+                .unwrap_or(candidates[0]);
         }
 
         fallback
@@ -379,12 +381,23 @@ impl ClientIpPolicy {
 }
 
 impl Source {
-    /// The address this header's value names, if it names one.
-    fn extract(&self, value: &str) -> Option<IpAddr> {
+    /// Every address this header's values name, in the order written (client first).
+    fn extract_all(&self, values: &[&str]) -> Vec<IpAddr> {
         match self {
-            Source::Forwarded => forwarded_address(value),
-            Source::XForwardedFor => value.split(',').next().and_then(parse_address),
-            Source::Verbatim => parse_address(value),
+            Source::Forwarded => values
+                .iter()
+                .flat_map(|value| forwarded_addresses(value))
+                .collect(),
+            Source::XForwardedFor => values
+                .iter()
+                .flat_map(|value| value.split(','))
+                .filter_map(parse_address)
+                .collect(),
+            Source::Verbatim => values
+                .first()
+                .and_then(|value| parse_address(value))
+                .into_iter()
+                .collect(),
         }
     }
 }
@@ -392,19 +405,24 @@ impl Source {
 /// The `for=` target of an RFC 7239 `Forwarded` value.
 ///
 /// The grammar allows several comma-separated elements and several `;`-separated parameters each.
-/// Only the first element is read, for the same reason `X-Forwarded-For` takes its left-most
-/// address: with one proxy in front, that is the client. The `for=` token is matched
-/// case-insensitively, and an IPv6 address arrives quoted because the grammar requires it.
-fn forwarded_address(value: &str) -> Option<IpAddr> {
-    let first = value.split(',').next()?;
-    for parameter in first.split(';') {
-        let (name, target) = parameter.split_once('=')?;
-        if name.trim().eq_ignore_ascii_case("for") {
-            return parse_address(target);
+/// Every element's `for=` target is collected in written order (client first); `resolve` walks the
+/// list right to left. The `for=` token is matched case-insensitively, and an IPv6 address arrives
+/// quoted because the grammar requires it.
+fn forwarded_addresses(value: &str) -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    for element in value.split(',') {
+        for parameter in element.split(';') {
+            if let Some((name, target)) = parameter.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("for") {
+                    if let Some(address) = parse_address(target) {
+                        addresses.push(address);
+                    }
+                    break;
+                }
+            }
         }
     }
-
-    None
+    addresses
 }
 
 /// Parse an address as a forwarded header writes one.
@@ -660,11 +678,35 @@ mod tests {
         let policy = policy(&["10.0.0.0/8"], &[]);
         assert_eq!(policy.resolve(ip("10.0.0.5"), None, &empty), ip("10.0.0.5"));
 
-        let junk = Headers::new(&[("X-Forwarded-For", "unknown, 10.0.0.9")]);
+        let junk = Headers::new(&[("X-Forwarded-For", "unknown, also-not-an-address")]);
         assert_eq!(
             policy.resolve(ip("10.0.0.5"), None, &junk),
             ip("10.0.0.5"),
             "a value that is not an address is absent, not a claim"
+        );
+    }
+
+    #[test]
+    fn the_rightmost_untrusted_address_wins_over_a_client_supplied_prefix() {
+        // A client sends `10.0.0.1`; the trusted proxy appends the real address on the right.
+        let headers = Headers::new(&[("X-Forwarded-For", "10.0.0.1, 203.0.113.7")]);
+        let resolved = policy(&["10.0.0.0/8"], &[]).resolve(ip("10.0.0.5"), None, &headers);
+        assert_eq!(resolved, ip("203.0.113.7"));
+    }
+
+    #[test]
+    fn forwarded_is_not_read_unless_the_deployment_names_it() {
+        let headers = Headers::new(&[("Forwarded", "for=10.0.0.1")]);
+        let peer = ip("10.0.0.5");
+        assert_eq!(
+            policy(&["10.0.0.0/8"], &[]).resolve(peer, None, &headers),
+            peer,
+            "the default chain reads only X-Forwarded-For"
+        );
+        assert_eq!(
+            policy(&["10.0.0.0/8"], &["Forwarded"]).resolve(peer, None, &headers),
+            ip("10.0.0.1"),
+            "an explicitly configured header is still read"
         );
     }
 
