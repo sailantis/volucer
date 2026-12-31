@@ -553,28 +553,29 @@ pub fn vary_value(existing: &[(hyper::header::HeaderName, HeaderValue)]) -> Opti
 
 /// Add `accept-encoding` to `Vary`, preserving whatever the application already sent.
 pub fn append_vary(headers: &mut HeaderMap) {
-    let existing = headers
-        .get(VARY)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-
-    // A `Vary: *` already means "varies by everything"; adding a token would be noise.
-    if existing.split(',').any(|part| part.trim() == "*") {
-        return;
+    let mut parts: Vec<String> = Vec::new();
+    for value in headers.get_all(VARY) {
+        let Ok(text) = value.to_str() else { continue };
+        // A `Vary: *` already means "varies by everything"; adding a token would be noise.
+        if text.split(',').any(|part| part.trim() == "*") {
+            return;
+        }
+        if text
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+        {
+            return;
+        }
+        parts.push(text.to_string());
     }
-    if existing
-        .split(',')
-        .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
-    {
-        return;
-    }
 
-    let combined = if existing.is_empty() {
+    let combined = if parts.is_empty() {
         "accept-encoding".to_string()
     } else {
-        format!("{existing}, accept-encoding")
+        format!("{}, accept-encoding", parts.join(", "))
     };
     if let Ok(value) = HeaderValue::from_str(&combined) {
+        headers.remove(VARY);
         headers.insert(VARY, value);
     }
 }
@@ -901,6 +902,23 @@ mod tests {
         // what a cache parses, so a test that only looks for words would pass on a malformed
         // value. The `replace` this used to wrap it in was a no-op that clippy caught.
         assert_eq!("cookie, accept-encoding", vary);
+    }
+
+    #[test]
+    fn repeated_vary_lines_are_combined_rather_than_dropped() {
+        let mut response = HeaderMap::new();
+        response.append(VARY, HeaderValue::from_static("cookie"));
+        response.append(VARY, HeaderValue::from_static("accept-language"));
+        apply(
+            &mut response,
+            &Outcome::Compressed(Bytes::new(), Encoding::Gzip),
+        );
+        let vary: Vec<&str> = response
+            .get_all(VARY)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(vary, vec!["cookie, accept-language, accept-encoding"]);
     }
 
     #[test]

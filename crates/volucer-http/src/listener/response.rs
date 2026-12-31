@@ -283,12 +283,16 @@ pub fn from_cgi(
 
     let body = match decision {
         crate::compress::Outcome::Compressed(compressed, encoding) => {
-            outgoing.retain(|(name, _)| *name != CONTENT_ENCODING && *name != VARY);
+            // Read the application's `Vary` before touching the list: the combined value has to
+            // include what it sent, or a cache keys on the encoding alone.
+            let vary = crate::compress::vary_value(&outgoing);
+            outgoing.retain(|(name, _)| *name != CONTENT_ENCODING);
             outgoing.push((
                 CONTENT_ENCODING,
                 HeaderValue::from_static(encoding.as_str()),
             ));
-            if let Some(vary) = crate::compress::vary_value(&outgoing) {
+            if let Some(vary) = vary {
+                outgoing.retain(|(name, _)| *name != VARY);
                 outgoing.push((VARY, vary));
             }
             compressed

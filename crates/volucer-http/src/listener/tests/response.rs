@@ -65,3 +65,34 @@ fn a_repeated_header_is_not_collapsed() {
         .collect();
     assert_eq!(cookies, vec!["a=1", "b=2"]);
 }
+
+#[test]
+fn compression_keeps_the_applications_vary_headers() {
+    let body = "a".repeat(4096);
+    let mut stdout =
+        b"Vary: Accept-Language\r\nVary: X-Tenant\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+    stdout.extend_from_slice(body.as_bytes());
+    let response = volucer_fcgi::Response {
+        stdout,
+        ..volucer_fcgi::Response::default()
+    };
+    let compression = volucer_core::config::CompressionSetting {
+        enabled: true,
+        ..volucer_core::config::CompressionSetting::default()
+    };
+    let mut request_headers = hyper::header::HeaderMap::new();
+    request_headers.insert(
+        hyper::header::ACCEPT_ENCODING,
+        hyper::header::HeaderValue::from_static("gzip"),
+    );
+
+    let built = from_cgi(response, &compression, &request_headers).expect("a usable response");
+
+    let vary: Vec<&str> = built
+        .headers()
+        .get_all(VARY)
+        .iter()
+        .map(|value| value.to_str().expect("valid UTF-8"))
+        .collect();
+    assert_eq!(vary, vec!["Accept-Language, X-Tenant, accept-encoding"]);
+}
