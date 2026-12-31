@@ -490,6 +490,7 @@ impl Exchange {
 /// `on_end` is that caller's only channel for the ending, and it runs on this thread after the last
 /// frame — which is the only moment at which both "the body channel is closed" and "the slot may be
 /// reused" are true at once.
+#[allow(clippy::too_many_arguments)]
 fn pump_streamed(
     channel: &mut Channel,
     head: Vec<u8>,

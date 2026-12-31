@@ -600,7 +600,7 @@ connection before any request or TLS handshake is read (the `header_read_timeout
   claim any source address. Refused at `check` when neither `http` nor `https` is a TCP listener:
   there is no client peer to replace on a unix socket, and the FastCGI listener is nginx's business.
 - **`[server.proxy]` still layers on top.** `trusted_subnets` is matched against the *socket* peer
-  (the proxy), and a trusted forwarded header (`X-Forwarded-For`, `Forwarded`, …) wins when present;
+  (the proxy), and a trusted forwarded header (`X-Forwarded-For` by default, or any header named in `trusted_headers`) wins when present;
   otherwise the PROXY source is the client. `volucer check` warns when `proxy_protocol` is on and no
   `[server.proxy]` table is configured, because the proxy's forwarded headers will not be read.
 - **HTTP/3/QUIC is unaffected**: QUIC keeps its own transport peer and has no PROXY header.
@@ -1053,11 +1053,17 @@ adopting one from a request header.
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `trusted_subnets` | array of strings | empty | The peers whose forwarded headers are believed. |
-| `trusted_headers` | array of strings | empty | The headers to read, in order. |
+| `trusted_headers` | array of strings | `["X-Forwarded-For"]` | The headers to read, in order. |
 | `forwarded_for` | string | `"append"` | `"append"` or `"replace"` — whether a client's address headers survive. |
 
 Configure trusted proxies when Volucer is behind a reverse proxy. Otherwise, requests appear
 to come from the proxy, so per-client rate limits cannot distinguish clients.
+
+Headers are consulted in the listed order. A list value such as `X-Forwarded-For` is walked
+right to left, skipping addresses inside `trusted_subnets`; the first address outside them is
+the client. The default is `X-Forwarded-For` only — other headers (`Forwarded`, `X-Real-Ip`, a
+CDN's own) are read only when named in `trusted_headers`, because a proxy that does not
+overwrite a header lets the client set it.
 
 ### One address, on both front-ends
 

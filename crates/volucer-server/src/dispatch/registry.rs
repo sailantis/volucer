@@ -27,6 +27,7 @@ use super::pools::PoolDirectory;
 /// the fall-through arm here is unreachable in a running server. It exists because this function is also
 /// reachable from a `Config` built in a test and never validated, and a silently ignored name would make
 /// that test lie.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn worker_registry(
     backend: &str,
     services: &[String],
