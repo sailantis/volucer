@@ -65,6 +65,7 @@ impl ExternalReload {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        crate::lifecycle::configure_command(&mut command);
         let mut child = crate::lifecycle::spawn(command).map_err(|err| {
             format!("could not run the reload command {program:?} ({err}); check the path")
         })?;

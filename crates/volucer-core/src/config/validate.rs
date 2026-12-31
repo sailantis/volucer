@@ -834,9 +834,12 @@ impl Config {
             let front = front.trim_start();
             front.starts_with('/')
                 || front.contains('\\')
-                || Path::new(front)
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                || Path::new(front).components().any(|part| {
+                    !matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
         }) {
             return Err(Error::Config(
                 "server.front_controller must be a relative path below the document root, e.g. \

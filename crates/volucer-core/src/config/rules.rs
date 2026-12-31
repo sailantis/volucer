@@ -649,9 +649,12 @@ pub(super) fn validate_front_controller(controller: &FrontController, where_: &s
     let front = front.trim_start();
     if front.starts_with('/')
         || front.contains('\\')
-        || Path::new(front)
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || Path::new(front).components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
     {
         return Err(Error::Config(format!(
             "{where_} must be a relative path below the document root, e.g. \"index.php\" or \

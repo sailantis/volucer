@@ -1128,22 +1128,23 @@ fn conditional(
     // An entity tag, when present, *is* the validator — `If-Modified-Since` is
     // then ignored, because a stale date must not override a tag the client
     // actually sent.
-    if let Some(value) = header(IF_NONE_MATCH) {
-        return if etag_matches(value, tag) {
-            Precondition::Answer(not_modified(headers))
-        } else {
-            Precondition::Proceed
-        };
+    let none_match = header(IF_NONE_MATCH);
+    if let Some(value) = none_match {
+        if etag_matches(value, tag) {
+            return Precondition::Answer(not_modified(headers));
+        }
     }
 
-    if let (Some(since), Some(modified)) = (header(IF_MODIFIED_SINCE), modified) {
-        if let Ok(since) = httpdate::parse_http_date(since) {
-            // Truncated to whole seconds, because the header carries no
-            // sub-second precision. Comparing the raw `SystemTime` would report
-            // the file as newer than the date the client was sent, and the client
-            // would re-download an unchanged file for ever.
-            if truncate_to_seconds(modified) <= since {
-                return Precondition::Answer(not_modified(headers));
+    if none_match.is_none() {
+        if let (Some(since), Some(modified)) = (header(IF_MODIFIED_SINCE), modified) {
+            if let Ok(since) = httpdate::parse_http_date(since) {
+                // Truncated to whole seconds, because the header carries no
+                // sub-second precision. Comparing the raw `SystemTime` would report
+                // the file as newer than the date the client was sent, and the client
+                // would re-download an unchanged file for ever.
+                if truncate_to_seconds(modified) <= since {
+                    return Precondition::Answer(not_modified(headers));
+                }
             }
         }
     }
@@ -1376,6 +1377,7 @@ fn parse_ranges(value: &str, length: u64) -> Ranges {
                 // `bytes=-0` names no byte, which is unsatisfiable rather than
                 // malformed: the client asked for a suffix of nothing.
                 Ok(0) => return Ranges::Unsatisfiable,
+                Ok(_) if length == 0 => return Ranges::Unsatisfiable,
                 Ok(suffix) => ByteRange {
                     start: length.saturating_sub(suffix.min(length)),
                     end: length.saturating_sub(1),

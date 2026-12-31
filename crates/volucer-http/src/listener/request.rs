@@ -398,11 +398,6 @@ async fn handle_over(
     // with `[telemetry]` and no `[server.access_log]` — the ordinary way to try tracing first — must
     // still export spans. The access log keeps its own guard below.
     if front_end.observe.is_active() {
-        // Taken here rather than on entry: the only reader is the access log below, so a deployment
-        // without one was paying a clock read per request for a duration nothing consumed. On this
-        // host that read is not free — the clocksource is `xen`, so `clock_gettime` lands in the
-        // kernel at ~245 ns instead of the vDSO.
-        let started = Instant::now();
         // The body's exact length when the body knows it, and `0` when it does not. A `Full<Bytes>`
         // answer from a backend knows it; a streamed static file or an origin's `Incoming` does not,
         // and the count only exists after the write. Wrapping every response body in a counter to
@@ -427,7 +422,7 @@ async fn handle_over(
                 user_agent: user_agent.as_ref().and_then(|u| u.as_deref()),
                 referer: referer.as_ref().and_then(|r| r.as_deref()),
                 status: response.status().as_u16(),
-                total_seconds: started.elapsed().as_secs_f64(),
+                total_seconds: context.elapsed_seconds(),
                 origin_seconds: None,
                 bytes_sent,
                 trace_id: Some(&trace_id),

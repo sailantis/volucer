@@ -1861,7 +1861,8 @@ impl Backend {
                     if reused
                         && attempt == 0
                         && is_transport_error(&source)
-                        && request_is_idempotent(request) =>
+                        && request_is_idempotent(request)
+                        && !is_deadline_expired(&source) =>
                 {
                     // The backend closed a connection it had agreed to keep; ask
                     // for a fresh one. The failed client is dropped here, so a
@@ -1938,7 +1939,8 @@ impl Backend {
                     if reused
                         && attempt == 0
                         && is_transport_error(&source)
-                        && request_is_idempotent(request) =>
+                        && request_is_idempotent(request)
+                        && !is_deadline_expired(&source) =>
                 {
                     attempt += 1;
                     tracing::debug!(

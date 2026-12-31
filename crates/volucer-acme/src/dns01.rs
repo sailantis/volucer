@@ -166,6 +166,7 @@ impl Dns01Engine {
         self.cache_dir.join(dns01_account_file_name(
             &self.contact,
             self.authority.directory(),
+            self.eab.as_ref().map(ExternalAccount::kid),
         ))
     }
 
@@ -302,61 +303,85 @@ impl Dns01Engine {
     async fn account(&self) -> Result<instant_acme::Account, AcmeError> {
         let credentials_path = self.account_path();
         match std::fs::read(&credentials_path) {
-            Ok(bytes) => {
-                let credentials: instant_acme::AccountCredentials = serde_json::from_slice(&bytes)
-                    .map_err(|err| {
-                        AcmeError::Order(format!(
-                            "the cached ACME account {} is not readable: {err}",
-                            credentials_path.display()
-                        ))
-                    })?;
-                instant_acme::Account::builder_with_http(http_client()?)
-                    .from_credentials(credentials)
-                    .await
-                    .map_err(|err| {
-                        AcmeError::Order(format!(
-                            "the cached ACME account could not be restored: {err}"
-                        ))
-                    })
+            Ok(bytes) => return self.restore_account(&credentials_path, bytes).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(AcmeError::Order(format!(
+                    "the ACME account cache {} could not be read: {err}",
+                    credentials_path.display()
+                )))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let contacts: Vec<&str> = self.contact.iter().map(String::as_str).collect();
-                let external = self.eab.as_ref().map(|eab| {
-                    instant_acme::ExternalAccountKey::new(eab.kid.clone(), &eab.hmac_key)
-                });
-                let new_account = instant_acme::NewAccount {
-                    contact: &contacts,
-                    terms_of_service_agreed: true,
-                    only_return_existing: false,
-                };
-                let (account, credentials) =
-                    instant_acme::Account::builder_with_http(http_client()?)
-                        .create(
-                            &new_account,
-                            self.authority.directory().to_string(),
-                            external.as_ref(),
-                        )
-                        .await
-                        .map_err(acme_error)?;
-                let json = serde_json::to_vec(&credentials).map_err(|err| {
-                    AcmeError::Order(format!(
-                        "the ACME account credentials could not be encoded: {err}"
-                    ))
-                })?;
-                std::fs::write(&credentials_path, json).map_err(|err| {
-                    AcmeError::Order(format!(
-                        "the ACME account could not be cached at {}: {err}",
-                        credentials_path.display()
-                    ))
-                })?;
-                secure_cache_dir(&self.cache_dir)?;
-                Ok(account)
-            }
-            Err(err) => Err(AcmeError::Order(format!(
-                "the ACME account cache {} could not be read: {err}",
-                credentials_path.display()
-            ))),
         }
+        // Two engines in one process sharing a cache directory must not both create an account.
+        static ACCOUNT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = ACCOUNT_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        match std::fs::read(&credentials_path) {
+            Ok(bytes) => return self.restore_account(&credentials_path, bytes).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(AcmeError::Order(format!(
+                    "the ACME account cache {} could not be read: {err}",
+                    credentials_path.display()
+                )))
+            }
+        }
+        let contacts: Vec<&str> = self.contact.iter().map(String::as_str).collect();
+        let external = self
+            .eab
+            .as_ref()
+            .map(|eab| instant_acme::ExternalAccountKey::new(eab.kid.clone(), &eab.hmac_key));
+        let new_account = instant_acme::NewAccount {
+            contact: &contacts,
+            terms_of_service_agreed: true,
+            only_return_existing: false,
+        };
+        let (account, credentials) = instant_acme::Account::builder_with_http(http_client()?)
+            .create(
+                &new_account,
+                self.authority.directory().to_string(),
+                external.as_ref(),
+            )
+            .await
+            .map_err(acme_error)?;
+        let json = serde_json::to_vec(&credentials).map_err(|err| {
+            AcmeError::Order(format!(
+                "the ACME account credentials could not be encoded: {err}"
+            ))
+        })?;
+        std::fs::write(&credentials_path, json).map_err(|err| {
+            AcmeError::Order(format!(
+                "the ACME account could not be cached at {}: {err}",
+                credentials_path.display()
+            ))
+        })?;
+        secure_cache_dir(&self.cache_dir)?;
+        Ok(account)
+    }
+
+    async fn restore_account(
+        &self,
+        credentials_path: &Path,
+        bytes: Vec<u8>,
+    ) -> Result<instant_acme::Account, AcmeError> {
+        let credentials: instant_acme::AccountCredentials = serde_json::from_slice(&bytes)
+            .map_err(|err| {
+                AcmeError::Order(format!(
+                    "the cached ACME account {} is not readable: {err}",
+                    credentials_path.display()
+                ))
+            })?;
+        instant_acme::Account::builder_with_http(http_client()?)
+            .from_credentials(credentials)
+            .await
+            .map_err(|err| {
+                AcmeError::Order(format!(
+                    "the cached ACME account could not be restored: {err}"
+                ))
+            })
     }
 
     async fn complete_order(
@@ -604,8 +629,16 @@ fn http_client() -> Result<Box<dyn instant_acme::HttpClient>, AcmeError> {
 }
 
 /// The file name of a cached DNS-01 account: `dns01-account-<hash>.json`.
-fn dns01_account_file_name(contact: &[String], directory_url: &str) -> String {
-    let parts: Vec<&[u8]> = contact.iter().map(String::as_bytes).collect();
+fn dns01_account_file_name(
+    contact: &[String],
+    directory_url: &str,
+    eab_kid: Option<&str>,
+) -> String {
+    let mut parts: Vec<&[u8]> = contact.iter().map(String::as_bytes).collect();
+    if let Some(kid) = eab_kid {
+        parts.push(b"\x1f");
+        parts.push(kid.as_bytes());
+    }
     format!("dns01-account-{}.json", keyed_hash(&parts, directory_url))
 }
 
@@ -757,6 +790,7 @@ mod tests {
         let account = dns01_account_file_name(
             &["mailto:ops@example.com".to_string()],
             "https://ca.example/dir",
+            None,
         );
         assert!(account.starts_with("dns01-account-") && account.ends_with(".json"));
         assert!(!account.starts_with("cached_account_"));
@@ -764,15 +798,26 @@ mod tests {
             account,
             dns01_account_file_name(
                 &["mailto:other@example.com".to_string()],
-                "https://ca.example/dir"
+                "https://ca.example/dir",
+                None
             )
         );
         assert_ne!(
             account,
             dns01_account_file_name(
                 &["mailto:ops@example.com".to_string()],
-                "https://other.example/dir"
+                "https://other.example/dir",
+                None
             )
+        );
+        assert_ne!(
+            account,
+            dns01_account_file_name(
+                &["mailto:ops@example.com".to_string()],
+                "https://ca.example/dir",
+                Some("kid-a")
+            ),
+            "a different EAB key id must use a different account file"
         );
 
         let cert = dns01_cert_file_name(

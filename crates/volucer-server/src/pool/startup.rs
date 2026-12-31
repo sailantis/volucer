@@ -199,14 +199,36 @@ impl CgiPool {
         });
 
         // Index order, so the error names the slot it came from rather than whichever thread
-        // happened to finish first.
+        // happened to finish first. Every slot that did start is stopped if any other failed, so a
+        // failed pool start leaves no child processes or sockets behind.
         let mut slots = Vec::with_capacity(addresses.len());
+        let mut failure: Option<ServerError> = None;
         for (index, result) in spawned.drain(..).enumerate() {
-            let slot = result?;
-            if let SlotAddress::Socket(path) = &addresses[index] {
-                self.socket_paths.push(path.clone());
+            match result {
+                Ok(slot) => {
+                    if let SlotAddress::Socket(path) = &addresses[index] {
+                        self.socket_paths.push(path.clone());
+                    }
+                    slots.push(Mutex::new(slot));
+                }
+                Err(err) => {
+                    if failure.is_none() {
+                        failure = Some(err);
+                    }
+                }
             }
-            slots.push(Mutex::new(slot));
+        }
+        if let Some(err) = failure {
+            for slot in slots {
+                let mut slot = slot.into_inner().unwrap_or_else(|p| p.into_inner());
+                let _ = crate::lifecycle::kill(&mut slot.child);
+                let _ = slot.child.wait();
+                if let Some(path) = slot.endpoint.unix_path() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            self.socket_paths.clear();
+            return Err(err);
         }
         // Published in one step, and shared from the start: a relayed response takes its own handle
         // to this list before the pool is ever returned to a caller (see `Self::shared`).

@@ -265,7 +265,9 @@ impl Supervisor {
     /// serving children five seconds to finish — the graceful half. `SIGKILL` is the fallback, never
     /// the first move.
     pub fn stop(&mut self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         signal_term(child.id());
 

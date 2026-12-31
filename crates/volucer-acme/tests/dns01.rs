@@ -916,7 +916,7 @@ async fn a_dns01_order_validates_with_eab_wildcards_hooks_and_a_reusable_cache()
         &cache,
         vec!["mailto:ops@example.com".to_string()],
         hook.clone(),
-        None,
+        Some(ExternalAccount::new("kid-1", vec![1, 2, 3, 4])),
         sink2,
     )
     .expect("second engine builds");

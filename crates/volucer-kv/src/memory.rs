@@ -358,11 +358,15 @@ impl Store for MemoryStore {
         let ttl = clamp_ttl(ttl);
         let expires_at = ttl.map(|ttl| Instant::now() + ttl);
         let needed = value.len();
+        // Replacing a key frees what it already held; count only the difference so a store more than
+        // half full can still refresh an existing entry at its current size.
+        let existing = self.with_shard(key, |shard| shard.map.get(key).map(|entry| entry.bytes()));
+        let required = needed.saturating_sub(existing.unwrap_or(0));
 
         // The bound is checked *before* the shard lock, so an insert that cannot fit does not hold a
         // shard while it decides. `make_room` may sweep, which takes the locks itself — taking the
         // target shard's first and then sweeping would be the deadlock this ordering avoids.
-        if !self.make_room(needed) {
+        if !self.make_room(required) {
             return Err(Error::Full {
                 max: self.max_bytes,
             });
@@ -692,6 +696,18 @@ mod tests {
         // And shrinking it gives the difference back rather than nothing.
         store.set(b"key", vec![0u8; 10], None).unwrap();
         assert_eq!(store.used_bytes(), 10);
+    }
+
+    #[test]
+    fn a_nearly_full_store_can_refresh_an_existing_key() {
+        let store = MemoryStore::with_max_bytes(1000);
+        store.set(b"a", vec![0u8; 600], None).unwrap();
+        store.set(b"b", vec![0u8; 300], None).unwrap();
+        store
+            .set(b"a", vec![1u8; 600], None)
+            .expect("replacing a key frees what it held, so the total stays at 900");
+        assert_eq!(store.get(b"a").unwrap(), Some(vec![1u8; 600]));
+        assert_eq!(store.used_bytes(), 900);
     }
 
     #[test]
