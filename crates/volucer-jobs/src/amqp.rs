@@ -355,6 +355,8 @@ struct Link {
     /// Reported by whoever notices the channel is dead, because the client otherwise discards it and
     /// every failure reads as the same generic `channel closed`.
     closed: Arc<Mutex<Option<String>>>,
+    /// Identifies this connection; a delivery tag is only meaningful on the link that issued it.
+    generation: u64,
 }
 
 impl Drop for Link {
@@ -385,6 +387,7 @@ impl Drop for Link {
 struct Held {
     pipeline: String,
     tag: u64,
+    generation: u64,
 }
 
 /// Queues in an AMQP broker, shared between processes.
@@ -406,6 +409,9 @@ pub struct AmqpDriver {
     command_timeout: Duration,
     /// A counter, so a reservation is unique within this process without a round trip.
     sequence: AtomicU64,
+    /// How many links this driver has opened, so a settle can tell which link a delivery tag
+    /// belongs to.
+    generation: AtomicU64,
 }
 
 impl std::fmt::Debug for AmqpDriver {
@@ -465,11 +471,12 @@ impl AmqpDriver {
             held: Mutex::new(HashMap::new()),
             command_timeout,
             sequence: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         };
 
         // Dialling once here is what makes an unusable URL a startup failure rather than a request that
         // finds out — the rule every driver in this tree follows.
-        driver.with_link("connect", |_channel| async move { Ok(()) })?;
+        let _ = driver.with_link("connect", |_channel| async move { Ok(()) })?;
         driver.declare_all()?;
 
         tracing::info!(
@@ -488,7 +495,7 @@ impl AmqpDriver {
             .map(|(name, queue)| (name.clone(), queue.clone()))
             .collect();
         for (name, queue) in queues {
-            self.with_link("queue_declare", |channel| {
+            let _ = self.with_link("queue_declare", |channel| {
                 let queue = queue.clone();
                 async move {
                     let mut declare = QueueDeclareArguments::new(&queue.queue);
@@ -610,6 +617,7 @@ impl AmqpDriver {
                 published: 0,
                 runtime: Arc::clone(&self.runtime),
                 closed,
+                generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
             })
         })?;
 
@@ -633,7 +641,7 @@ impl AmqpDriver {
     ///
     /// The operation that failed is **not** re-run. That matters for `push`, whose replay could put two
     /// copies in the queue; the caller sees the error and its retry is the application's decision.
-    fn with_link<T, F, Fut>(&self, operation: &'static str, run: F) -> Result<T>
+    fn with_link<T, F, Fut>(&self, operation: &'static str, run: F) -> Result<(T, u64)>
     where
         F: FnOnce(Channel) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, AmqpError>>,
@@ -656,9 +664,25 @@ impl AmqpDriver {
         if guard.is_none() {
             *guard = Some(self.dial()?);
         }
+        let generation = guard.as_ref().expect("a link was just dialled").generation;
+        let value = self.run_locked(&mut guard, operation, run)?;
+        Ok((value, generation))
+    }
+
+    /// Run one operation against the channel in `guard`, nulling the link on failure or timeout.
+    fn run_locked<T, F, Fut>(
+        &self,
+        guard: &mut Option<Link>,
+        operation: &'static str,
+        run: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Channel) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, AmqpError>>,
+    {
         let channel = guard
             .as_ref()
-            .expect("a link was just dialled")
+            .expect("caller holds a live link")
             .channel
             .as_ref()
             .expect("a live link always has its channel")
@@ -931,19 +955,46 @@ impl AmqpDriver {
                 .held
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            held.remove(reservation).ok_or_else(|| Error::Lost {
-                job: reservation.to_string(),
-                reservation: reservation.to_string(),
-                reason:
-                    "this process is not holding it: it was already settled, the connection it was \
-                         taken on has been replaced, or it was taken before a restart"
-                        .to_string(),
-            })?
+            match held.get(reservation) {
+                Some(known) if known.pipeline == pipeline => {
+                    held.remove(reservation).expect("just found")
+                }
+                _ => {
+                    return Err(Error::Lost {
+                        job: reservation.to_string(),
+                        reservation: reservation.to_string(),
+                        reason: "this process is not holding it for this pipeline: it was already \
+                             settled, the connection it was taken on has been replaced, or it was \
+                             taken before a restart"
+                            .to_string(),
+                    })
+                }
+            }
         };
 
         let tag = known.tag;
         let operation = if requeue { "basic_nack" } else { "basic_ack" };
-        self.with_link(operation, move |channel| async move {
+        // A delivery tag is a number on one channel. If the channel was replaced since the job was
+        // reserved, the same number names an unrelated message on the new channel, so refuse.
+        let _entered = self.runtime.enter();
+        let mut guard = self
+            .link
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let same_link = guard
+            .as_ref()
+            .is_some_and(|link| link.generation == known.generation);
+        if !same_link {
+            return Err(Error::Lost {
+                job: reservation.to_string(),
+                reservation: reservation.to_string(),
+                reason:
+                    "the connection this job was taken on has been replaced, so its delivery tag \
+                     is no longer valid"
+                        .to_string(),
+            });
+        }
+        self.run_locked(&mut guard, operation, move |channel| async move {
             if requeue {
                 channel
                     .basic_nack(BasicNackArguments::new(tag, false, true))
@@ -1018,7 +1069,7 @@ impl Driver for AmqpDriver {
             // pipeline and a buffer between it and the poller, and the poller already decides when it
             // wants work. One `get` per job asked for keeps the reservation synchronous, which is what
             // the trait is.
-            let message = self.with_link("basic_get", move |channel| async move {
+            let (message, generation) = self.with_link("basic_get", move |channel| async move {
                 channel.basic_get(BasicGetArguments::new(&name)).await
             })?;
 
@@ -1058,6 +1109,7 @@ impl Driver for AmqpDriver {
                     Held {
                         pipeline: pipeline.to_string(),
                         tag: get_ok.delivery_tag(),
+                        generation,
                     },
                 );
             }
@@ -1096,7 +1148,7 @@ impl Driver for AmqpDriver {
         // A passive declare is the only way AMQP 0-9-1 reports a queue's contents, and it reports the
         // **ready** count — measured: one message held unacked and one ready answers `message_count = 1`.
         // That is exactly what the trait means by "ignoring those held by a live lease".
-        let counts = self.with_link("queue_declare", move |channel| async move {
+        let (counts, _) = self.with_link("queue_declare", move |channel| async move {
             let mut declare = QueueDeclareArguments::new(&name);
             declare.passive(true);
             channel.queue_declare(declare.finish()).await
