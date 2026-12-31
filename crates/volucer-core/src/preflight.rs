@@ -727,6 +727,11 @@ fn has_opcache(text: &str) -> bool {
 }
 
 fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut Vec<Warning>) {
+    // A shared `[modules.<name>]` is one package and one set of module-level warnings: report its
+    // missing file, expectations and OPcache once, on the first backend that uses it. Backend-level
+    // facts (lane count, mode, process count) still appear for every backend below.
+    let mut inspected_modules: std::collections::BTreeSet<PathBuf> =
+        std::collections::BTreeSet::new();
     for (name, backend) in &config.backends {
         match backend {
             BackendConfig::Worker(worker) => {
@@ -1105,7 +1110,8 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                     Some(settings) => settings.module_path(base),
                     None => resolve_program(&embedded.module),
                 };
-                if !module.is_file() {
+                let first_for_module = inspected_modules.insert(module.clone());
+                if first_for_module && !module.is_file() {
                     warnings.push(Warning::with_hint(
                         format!(
                             "backends.{name}: the language module {} does not exist",
@@ -1139,36 +1145,39 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 //    deployment that pins nothing will load whatever package happens to be at
                 //    `module`, including one left behind by a failed rollback. The check itself runs
                 //    at startup — this only reports whether it is armed.
-                let expect_version = settings
-                    .as_ref()
-                    .map_or(embedded.expect_version.as_deref(), |settings| {
-                        settings.expect_version
-                    });
-                let expect_module_api = settings
-                    .as_ref()
-                    .map_or(embedded.expect_module_api, |settings| {
-                        settings.expect_module_api
-                    });
-                let expectations = [
-                    expect_version.map(|version| format!("version {version}")),
-                    expect_module_api.map(|api| format!("module API {api}")),
-                ];
-                let stated: Vec<String> = expectations.into_iter().flatten().collect();
-                if stated.is_empty() {
-                    warnings.push(Warning::with_hint(
-                        format!(
-                            "backends.{name}: nothing is declared about which interpreter this \
-                             module must be, so whichever build sits at `module` will serve traffic"
-                        ),
-                        "add `expect_version` and `expect_module_api` to match the package — they are \
-                         checked against the module's own report before the engine starts, and a \
-                         mismatch is a startup failure rather than a page that breaks later",
-                    ));
-                } else {
-                    warnings.push(Warning::plain(format!(
-                        "backends.{name}: the module must report {}, or startup is refused",
-                        stated.join(" and ")
-                    )));
+                if first_for_module {
+                    let expect_version = settings
+                        .as_ref()
+                        .map_or(embedded.expect_version.as_deref(), |settings| {
+                            settings.expect_version
+                        });
+                    let expect_module_api = settings
+                        .as_ref()
+                        .map_or(embedded.expect_module_api, |settings| {
+                            settings.expect_module_api
+                        });
+                    let expectations = [
+                        expect_version.map(|version| format!("version {version}")),
+                        expect_module_api.map(|api| format!("module API {api}")),
+                    ];
+                    let stated: Vec<String> = expectations.into_iter().flatten().collect();
+                    if stated.is_empty() {
+                        warnings.push(Warning::with_hint(
+                            format!(
+                                "backends.{name}: nothing is declared about which interpreter this \
+                                 module must be, so whichever build sits at `module` will serve \
+                                 traffic"
+                            ),
+                            "add `expect_version` and `expect_module_api` to match the package — they are \
+                             checked against the module's own report before the engine starts, and a \
+                             mismatch is a startup failure rather than a page that breaks later",
+                        ));
+                    } else {
+                        warnings.push(Warning::plain(format!(
+                            "backends.{name}: the module must report {}, or startup is refused",
+                            stated.join(" and ")
+                        )));
+                    }
                 }
 
                 // 3. The two settings that decide whether this backend is competitive, checked
@@ -1194,24 +1203,27 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                 //    33.8k — monotonic, and the same shape at c=32 and c=128. So a lane count above
                 //    the physical core count is worth saying out loud; it is never a correctness
                 //    problem, which is why it is a warning.
-                let (config_text, config_file) = match &settings {
-                    Some(settings) => (settings.config, settings.config_file),
-                    None => (embedded.config.as_deref(), embedded.config_file.as_deref()),
-                };
-                let module_config =
-                    embedded_config_text(name, config_text, config_file, config_path, warnings);
-                let opcache = module_config.as_deref().is_some_and(has_opcache);
-                if !opcache {
-                    warnings.push(Warning::with_hint(
-                        format!(
-                            "backends.{name}: OPcache is not enabled, so every request recompiles \
-                             and re-executes its script from source"
-                        ),
-                        "add `opcache.enable=1`, `opcache.validate_timestamps=0`, \
-                         `opcache.jit=function` and `opcache.jit_buffer_size=64M` to `config` \
-                         (or to the file named by `config_file`) — measured worth ~7% of throughput \
-                         and the difference between interpreting and running compiled code",
-                    ));
+                if first_for_module {
+                    let (config_text, config_file) = match &settings {
+                        Some(settings) => (settings.config, settings.config_file),
+                        None => (embedded.config.as_deref(), embedded.config_file.as_deref()),
+                    };
+                    let module_config =
+                        embedded_config_text(name, config_text, config_file, config_path, warnings);
+                    let opcache = module_config.as_deref().is_some_and(has_opcache);
+                    if !opcache {
+                        warnings.push(Warning::with_hint(
+                            format!(
+                                "backends.{name}: OPcache is not enabled, so every request \
+                                 recompiles and re-executes its script from source"
+                            ),
+                            "add `opcache.enable=1`, `opcache.validate_timestamps=0`, \
+                             `opcache.jit=function` and `opcache.jit_buffer_size=64M` to `config` \
+                             (or to the file named by `config_file`) — measured worth ~7% of \
+                             throughput and the difference between interpreting and running compiled \
+                             code",
+                        ));
+                    }
                 }
 
                 // The lane count against the machine, for the reason the OPcache warning gives.
@@ -1240,7 +1252,8 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                     Some(settings) => settings.module_path(base),
                     None => resolve_program(&embedded.module),
                 };
-                if !module.is_file() {
+                let first_for_module = inspected_modules.insert(module.clone());
+                if first_for_module && !module.is_file() {
                     warnings.push(Warning::with_hint(
                         format!(
                             "backends.{name}: the language module {} does not exist",
@@ -1259,54 +1272,57 @@ fn inspect_programs(config: &Config, config_path: Option<&Path>, warnings: &mut 
                     embedded.request_timeout,
                     embedded.mode.describe()
                 )));
-                let (config_text, config_file) = match &settings {
-                    Some(settings) => (settings.config, settings.config_file),
-                    None => (embedded.config.as_deref(), embedded.config_file.as_deref()),
-                };
-                let module_config =
-                    embedded_config_text(name, config_text, config_file, config_path, warnings);
-                let opcache = module_config.as_deref().is_some_and(has_opcache);
-                if !opcache {
-                    warnings.push(Warning::with_hint(
-                        format!(
-                            "backends.{name}: OPcache is not enabled, so every request recompiles \
-                             and re-executes its script from source"
-                        ),
-                        "add `opcache.enable=1`, `opcache.validate_timestamps=0`, \
-                         `opcache.jit=tracing` and `opcache.jit_buffer_size=64M` to `config` \
-                         (or to the file named by `config_file`)",
-                    ));
-                }
-                let expect_version = settings
-                    .as_ref()
-                    .map_or(embedded.expect_version.as_deref(), |settings| {
-                        settings.expect_version
-                    });
-                let expect_module_api = settings
-                    .as_ref()
-                    .map_or(embedded.expect_module_api, |settings| {
-                        settings.expect_module_api
-                    });
-                let expectations = [
-                    expect_version.map(|version| format!("version {version}")),
-                    expect_module_api.map(|api| format!("module API {api}")),
-                ];
-                let stated: Vec<String> = expectations.into_iter().flatten().collect();
-                if stated.is_empty() {
-                    warnings.push(Warning::with_hint(
-                        format!(
-                            "backends.{name}: nothing is declared about which interpreter this \
-                             module must be, so whichever build sits at `module` will serve traffic"
-                        ),
-                        "add `expect_version` and `expect_module_api` to match the package — they \
-                         are checked against the module's own report before the engine starts, and \
-                         a mismatch is a startup failure rather than a page that breaks later",
-                    ));
-                } else {
-                    warnings.push(Warning::plain(format!(
-                        "backends.{name}: the module must report {}, or startup is refused",
-                        stated.join(" and ")
-                    )));
+                if first_for_module {
+                    let (config_text, config_file) = match &settings {
+                        Some(settings) => (settings.config, settings.config_file),
+                        None => (embedded.config.as_deref(), embedded.config_file.as_deref()),
+                    };
+                    let module_config =
+                        embedded_config_text(name, config_text, config_file, config_path, warnings);
+                    let opcache = module_config.as_deref().is_some_and(has_opcache);
+                    if !opcache {
+                        warnings.push(Warning::with_hint(
+                            format!(
+                                "backends.{name}: OPcache is not enabled, so every request \
+                                 recompiles and re-executes its script from source"
+                            ),
+                            "add `opcache.enable=1`, `opcache.validate_timestamps=0`, \
+                             `opcache.jit=tracing` and `opcache.jit_buffer_size=64M` to `config` \
+                             (or to the file named by `config_file`)",
+                        ));
+                    }
+                    let expect_version = settings
+                        .as_ref()
+                        .map_or(embedded.expect_version.as_deref(), |settings| {
+                            settings.expect_version
+                        });
+                    let expect_module_api = settings
+                        .as_ref()
+                        .map_or(embedded.expect_module_api, |settings| {
+                            settings.expect_module_api
+                        });
+                    let expectations = [
+                        expect_version.map(|version| format!("version {version}")),
+                        expect_module_api.map(|api| format!("module API {api}")),
+                    ];
+                    let stated: Vec<String> = expectations.into_iter().flatten().collect();
+                    if stated.is_empty() {
+                        warnings.push(Warning::with_hint(
+                            format!(
+                                "backends.{name}: nothing is declared about which interpreter this \
+                                 module must be, so whichever build sits at `module` will serve \
+                                 traffic"
+                            ),
+                            "add `expect_version` and `expect_module_api` to match the package — they \
+                             are checked against the module's own report before the engine starts, and \
+                             a mismatch is a startup failure rather than a page that breaks later",
+                        ));
+                    } else {
+                        warnings.push(Warning::plain(format!(
+                            "backends.{name}: the module must report {}, or startup is refused",
+                            stated.join(" and ")
+                        )));
+                    }
                 }
             }
         }
@@ -2523,6 +2539,48 @@ lanes = 1
                     && warning.message.contains("module API 20250925")),
             "the expectations in [modules.php] must be reported: {warnings:#?}"
         );
+    }
+
+    #[test]
+    fn a_shared_module_warns_once_about_module_level_problems() {
+        let root = Fixture::new("embedded-shared-module-warnings");
+        root.write("index.php");
+
+        let text = r#"
+[server]
+http = "127.0.0.1:8080"
+default_backend = "api"
+
+[modules.php]
+path = "missing.so"
+
+[backends.api]
+kind = "embedded_language"
+module = "php"
+request_timeout = "30s"
+lanes = 1
+
+[backends.app]
+kind = "embedded_language"
+module = "php"
+request_timeout = "30s"
+lanes = 1
+"#;
+        let config = Config::from_toml(text).expect("parses");
+        let config_path = root.path().join("volucer.toml");
+        let warnings = inspect_with(&config, root.path(), Some(&config_path));
+        let count = |needle: &str| {
+            warnings
+                .iter()
+                .filter(|warning| warning.message.contains(needle))
+                .count()
+        };
+
+        assert_eq!(count("does not exist"), 1, "{warnings:#?}");
+        assert_eq!(count("nothing is declared"), 1, "{warnings:#?}");
+        assert_eq!(count("OPcache is not enabled"), 1, "{warnings:#?}");
+        // Backend-level facts still appear for both.
+        assert_eq!(count("will take the listener with it"), 2, "{warnings:#?}");
     }
 
     #[test]

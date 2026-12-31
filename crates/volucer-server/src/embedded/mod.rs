@@ -379,7 +379,6 @@ impl Shared {
 /// same `[modules.<name>]` entry each get their own [`EmbeddedPool`] (lanes, queue, mode,
 /// entrypoint) over this one engine; the engine is stopped when the last handle drops.
 pub struct Engine {
-    name: String,
     module: Arc<LoadedModule>,
     /// The stop channel for the owner thread, taken by the first stop/drop.
     stop: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -451,7 +450,6 @@ impl Engine {
             "embedded interpreter engine started"
         );
         Ok(Self {
-            name: name.to_string(),
             module: owner_module,
             stop: Mutex::new(Some((stop_tx, stopped_rx))),
             stopped: AtomicBool::new(false),
@@ -461,9 +459,8 @@ impl Engine {
     /// An engine inherited through `fork()`, adopted by a prefork worker.
     ///
     /// There is no owner thread to stop here; the process ending is the engine's stop.
-    pub fn from_inherited(name: &str, module: Arc<LoadedModule>) -> Self {
+    pub fn from_inherited(module: Arc<LoadedModule>) -> Self {
         Self {
-            name: name.to_string(),
             module,
             stop: Mutex::new(None),
             stopped: AtomicBool::new(false),
@@ -472,10 +469,6 @@ impl Engine {
 
     pub fn module(&self) -> &Arc<LoadedModule> {
         &self.module
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
     }
 
     fn stop(&self) {
@@ -812,7 +805,7 @@ impl EmbeddedPool {
         };
         let module =
             volucer_module::load_prefork(&path, &expected).map_err(|err| bad(err.to_string()))?;
-        let engine = Arc::new(Engine::from_inherited(name, Arc::new(module)));
+        let engine = Arc::new(Engine::from_inherited(Arc::new(module)));
         let owner_module = Arc::clone(engine.module());
         let timeout = config.request_timeout();
         let shared = Arc::new(Shared {

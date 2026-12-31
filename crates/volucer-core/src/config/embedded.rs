@@ -261,19 +261,6 @@ impl<'a> EngineSettings<'a> {
         }
     }
 
-    /// The inline engine settings of an `embedded_prefork` backend.
-    #[must_use]
-    pub fn inline_prefork(config: &'a EmbeddedPreforkConfig) -> Self {
-        Self {
-            reference: None,
-            path: &config.module,
-            config: config.config.as_deref(),
-            config_file: config.config_file.as_deref(),
-            expect_version: config.expect_version.as_deref(),
-            expect_module_api: config.expect_module_api,
-        }
-    }
-
     /// Check the engine-level fields: module path, config text/file, and identity expectations.
     ///
     /// # Errors
