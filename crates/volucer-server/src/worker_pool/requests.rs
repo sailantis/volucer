@@ -707,14 +707,13 @@ impl WorkerPool {
     /// be pre-empted by *another* request leasing that slot. The `Option` is set exactly once, by
     /// whoever reaches it first, so it cannot be misread.
     fn repair_streamed_slot(&self, index: usize, ending: &std::sync::Mutex<Option<PoolEnding>>) {
-        // `None` is the proof that an ending ran: the callback `take`s the ending before calling
-        // `PoolEnding::finish`, and `finish` is what replaces the worker when the body did not
-        // complete. Replacing again here would kill the replacement it just installed.
-        let ending_ran = match ending.lock() {
-            Ok(held) => held.is_none(),
-            // A poisoned lock means the callback panicked inside `finish`, so whether it replaced
-            // anything is unknown. Replacing is the safe repair.
-            Err(_) => false,
+        // `None` is the proof that an ending already took the ending and ran `finish`, which is
+        // what replaces the worker when the body did not complete. Replacing again here would kill
+        // the replacement it just installed. A poisoned lock means the callback panicked inside
+        // `finish`, so whether it replaced anything is unknown; repairing is the safe choice there.
+        let (ending_ran, ending) = match ending.lock() {
+            Ok(mut held) => (held.is_none(), held.take()),
+            Err(mut poisoned) => (false, poisoned.get_mut().take()),
         };
         if ending_ran {
             return;
@@ -733,6 +732,9 @@ impl WorkerPool {
             );
         }
         drop(slot);
+        // Taken out of the shared slot above, so a late callback finds `None` and does not replace
+        // the worker a second time. Dropping it here releases the lease after the replacement.
+        drop(ending);
         self.refresh_stream_capability(None);
     }
 
@@ -767,7 +769,9 @@ impl WorkerPool {
         let timeout = self.spec.request_timeout;
 
         // The ending, built while the slot is held: it needs the pool's own state, and it runs on the
-        // exchange thread once the last frame is read. Exactly the synchronous path's ending.
+        // exchange thread once the last frame is read. Exactly the synchronous path's ending. Shared
+        // with `repair_streamed_slot` so a fatal opening failure replaces the worker only once.
+        let ended = Arc::new(std::sync::Mutex::new(None));
         let waiting = {
             let mut slot = self.slots[index]
                 .lock()
@@ -804,6 +808,8 @@ impl WorkerPool {
                 lease,
                 started,
             };
+            *ended.lock().unwrap_or_else(|p| p.into_inner()) = Some(ending);
+            let finished = Arc::clone(&ended);
             // Posted under the lock and awaited outside it, and the exchange stays in the slot — see
             // `attempt_async` for what moving it out cost.
             match slot.exchange.as_ref() {
@@ -812,7 +818,13 @@ impl WorkerPool {
                         head,
                         &request.body,
                         relay,
-                        Box::new(move |done| ending.finish(done)),
+                        Box::new(move |done| {
+                            if let Some(ending) =
+                                finished.lock().ok().and_then(|mut held| held.take())
+                            {
+                                ending.finish(done);
+                            }
+                        }),
                     ) {
                         Ok(waiting) => waiting,
                         Err((stage, source)) => {
@@ -863,21 +875,12 @@ impl WorkerPool {
         };
 
         // A fatal failure leaves the slot unusable, so it is replaced exactly as the synchronous
-        // relayed path does. The lease is *not* released here on the success paths: the ending owns
-        // it, and releases the slot after the last body frame.
+        // relayed path does. `repair_streamed_slot` replaces only if the ending did not already —
+        // a second replace would kill the healthy worker it just installed. The lease is *not*
+        // released here on the success paths: the ending owns it, and releases the slot after the
+        // last body frame.
         if matches!(&outcome, Err((_, source)) if source.is_fatal()) {
-            let mut slot = self.slots[index]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slot.terminate();
-            replace(
-                &self.name,
-                &self.spec,
-                &self.guard,
-                self.call_handler.as_ref(),
-                &mut slot,
-            );
-            self.refresh_stream_capability(Some((index, &slot)));
+            self.repair_streamed_slot(index, &ended);
         }
 
         match outcome {
@@ -1185,13 +1188,21 @@ impl WorkerPool {
             started,
         };
 
+        // Shared so `repair_streamed_slot` can tell whether the ending already ran: `finish`
+        // replaces the worker, and replacing again here would kill the healthy replacement.
+        let ended = Arc::new(std::sync::Mutex::new(Some(ending)));
+        let finished = Arc::clone(&ended);
         let outcome = match slot.exchange.as_mut() {
             Some(SlotExchange::Threaded(exchange)) => exchange.request_streamed(
                 head,
                 &request.body,
                 self.spec.request_timeout,
                 relay,
-                Box::new(move |done| ending.finish(done)),
+                Box::new(move |done| {
+                    if let Some(ending) = finished.lock().ok().and_then(|mut held| held.take()) {
+                        ending.finish(done);
+                    }
+                }),
             ),
             // **An attached slot, reached from a synchronous caller.** The FastCGI front-end and the
             // control plane arrive here, and they have no runtime to lend the connection, so the
@@ -1203,7 +1214,6 @@ impl WorkerPool {
             // Observed as `too many connections` at 50 rps before this was fixed.
             Some(SlotExchange::Awaited(connection)) => {
                 let connection = Arc::clone(connection);
-                let ended = Arc::new(std::sync::Mutex::new(Some(ending)));
                 let finished = Arc::clone(&ended);
                 drop(slot);
                 let opened = connection.block_on(async {
@@ -1276,21 +1286,8 @@ impl WorkerPool {
                 // it on every path before returning — so the slot is back in the free list.
                 if source.is_fatal() {
                     // The stream desynchronised, so the worker must not serve again until it is
-                    // replaced. Done here rather than in the ending because only this side still
-                    // has the evidence: `fatal` is about the frame that failed, not about whether
-                    // the body ended.
-                    if let Ok(mut slot) = self.slots[index].lock() {
-                        if slot.exchange.is_some() {
-                            replace(
-                                &self.name,
-                                &self.spec,
-                                &self.guard,
-                                self.call_handler.as_ref(),
-                                &mut slot,
-                            );
-                        }
-                    }
-                    self.refresh_stream_capability(None);
+                    // replaced. `repair_streamed_slot` replaces only if the ending did not already.
+                    self.repair_streamed_slot(index, &ended);
                 }
                 Err(FailedAttempt {
                     retryable: may_retry(stage, request),
