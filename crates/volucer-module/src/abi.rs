@@ -42,6 +42,11 @@ pub mod capabilities {
     /// The module's `vm_worker_request` has the trailing WebSocket fields of [`super::AbiWorkerRequest`]
     /// and its envelope exposes them; the host may write the longer struct to `take_request`.
     pub const WEBSOCKET_EVENT: u32 = 4;
+    /// `vm_execute_streaming` is exported and `vm_worker_request` has the trailing `body_streamed`
+    /// field; request bodies can be pulled in chunks instead of buffered.
+    pub const STREAM_REQUEST_BODY: u32 = 8;
+    /// The module supports streamed responses over [`AbiWorkerOps`].
+    pub const STREAM_RESPONSE: u32 = 16;
 }
 
 /// Values for the WebSocket fields of [`AbiWorkerRequest`]. `NONE` is zero so a zeroed request is
@@ -87,6 +92,8 @@ pub const OUTCOME_EXIT: c_int = -2;
 pub const OUTCOME_BAILOUT: c_int = -3;
 /// A deadline fired. The status is 500, but the body is a complete error page.
 pub const OUTCOME_TIMEOUT: c_int = -4;
+/// The streamed request body failed before the script could use it (status 413/408/502).
+pub const OUTCOME_BODY_ERROR: c_int = -5;
 
 /// A borrowed name/value pair, as the header defines it.
 #[repr(C)]
@@ -144,6 +151,22 @@ pub struct AbiRequest {
     pub server_count: usize,
     /// Wall-clock budget. `<= 0` means no limit.
     pub timeout_seconds: c_long,
+    /// Trailing fields, written only to a module advertising `STREAM_REQUEST_BODY`. When
+    /// `body_streamed` is non-zero the body is pulled through the `vm_body_source` passed to
+    /// `vm_execute_streaming`; `body` is NULL and `body_len` is 0.
+    pub body_streamed: c_int,
+    /// The client-declared body length, or `-1` when it declared none (chunked).
+    pub content_length: std::os::raw::c_longlong,
+}
+
+/// Pulls a per-request body in chunks, mirroring `vm_body_source`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AbiBodySource {
+    /// Fills up to `count` bytes: > 0 bytes read, 0 end, -2 too large, -3 timed out, -1 error.
+    pub read_body: unsafe extern "C" fn(*mut c_char, usize, *mut std::ffi::c_void) -> c_long,
+    /// Passed back to `read_body` unchanged.
+    pub context: *mut std::ffi::c_void,
 }
 
 /// One response header, as the header defines it.
@@ -312,6 +335,10 @@ pub struct AbiWorkerRequest {
     pub ws_kind: c_int,
     /// Whether a `message` arrived as a binary frame.
     pub ws_binary: c_int,
+    /// Trailing field, written only to a module advertising `STREAM_REQUEST_BODY`. Non-zero
+    /// means the body is pulled through [`AbiWorkerOps::read_body`]; `body` is NULL and
+    /// `body_len` is 0.
+    pub body_streamed: c_int,
 }
 
 /// The shape of [`AbiWorkerRequest`] before the WebSocket fields.
@@ -386,6 +413,62 @@ impl From<&AbiWorkerRequest> for AbiWorkerRequestV1 {
     }
 }
 
+/// The shape of [`AbiWorkerRequest`] with the WebSocket fields but before
+/// `body_streamed`: written to a module advertising only [`capabilities::WEBSOCKET_EVENT`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbiWorkerRequestWs {
+    pub method: *const c_char,
+    pub method_len: usize,
+    pub uri: *const c_char,
+    pub uri_len: usize,
+    pub path: *const c_char,
+    pub path_len: usize,
+    pub query: *const c_char,
+    pub query_len: usize,
+    pub content_type: *const c_char,
+    pub content_type_len: usize,
+    pub cookie: *const c_char,
+    pub cookie_len: usize,
+    pub body: *const c_char,
+    pub body_len: usize,
+    pub server: *const AbiWorkerPair,
+    pub server_count: usize,
+    pub headers: *const AbiWorkerPair,
+    pub header_count: usize,
+    pub ws_connection: u64,
+    pub ws_kind: c_int,
+    pub ws_binary: c_int,
+}
+
+impl From<&AbiWorkerRequest> for AbiWorkerRequestWs {
+    fn from(request: &AbiWorkerRequest) -> Self {
+        Self {
+            method: request.method,
+            method_len: request.method_len,
+            uri: request.uri,
+            uri_len: request.uri_len,
+            path: request.path,
+            path_len: request.path_len,
+            query: request.query,
+            query_len: request.query_len,
+            content_type: request.content_type,
+            content_type_len: request.content_type_len,
+            cookie: request.cookie,
+            cookie_len: request.cookie_len,
+            body: request.body,
+            body_len: request.body_len,
+            server: request.server,
+            server_count: request.server_count,
+            headers: request.headers,
+            header_count: request.header_count,
+            ws_connection: request.ws_connection,
+            ws_kind: request.ws_kind,
+            ws_binary: request.ws_binary,
+        }
+    }
+}
+
 /// One response a resident worker lane produced, mirroring `vm_worker_response`.
 ///
 /// The host fills this and the module reads it during the callback, so every pointer only has to
@@ -416,8 +499,19 @@ pub struct AbiWorkerOps {
     pub take_request: unsafe extern "C" fn(*mut AbiWorkerRequest, *mut c_void) -> c_int,
     /// Deliver one response.
     pub send_response: unsafe extern "C" fn(*const AbiWorkerResponse, *mut c_void),
-    /// Passed back to both unchanged.
+    /// Passed back to all callbacks unchanged.
     pub context: *mut c_void,
+    /// Pull the next request body chunk: 1 chunk, 0 end, -2 too large, -3 timed out, -1 error.
+    pub read_body:
+        Option<unsafe extern "C" fn(*mut *const c_char, *mut usize, usize, *mut c_void) -> c_int>,
+    /// Open a streamed response: 1 accepted, 0 host buffers the body, negative on error.
+    pub open_response:
+        Option<unsafe extern "C" fn(c_int, *const AbiHeader, usize, *mut c_void) -> c_int>,
+    /// Write one response chunk: 1 written, 0 receiver gone, negative on error.
+    pub write_response_chunk:
+        Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int>,
+    /// Finish the streamed response; `complete = 0` truncates.
+    pub end_response: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
 }
 
 /// The function table a module exports.
@@ -451,6 +545,26 @@ pub struct LanguageModule {
     /// The optional fork-adoption entry point, for a module whose engine was started in a parent and
     /// inherited by a forked child. `None` on a module that predates prefork mode.
     pub adopt_after_fork: Option<unsafe extern "C" fn() -> c_int>,
+    /// The optional streamed per-request entry point. `None` on a module that predates it.
+    pub streaming: Option<LanguageStreaming>,
+}
+
+/// The optional entry point for streamed per-request bodies.
+///
+/// # Safety of the stored pointers
+///
+/// As [`LanguageModule`].
+#[derive(Clone, Copy)]
+pub struct LanguageStreaming {
+    /// Run one request with its body pulled through a [`AbiBodySource`].
+    pub execute:
+        unsafe extern "C" fn(*const AbiRequest, *const AbiBodySource, *mut AbiResponse) -> c_int,
+}
+
+impl std::fmt::Debug for LanguageStreaming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LanguageStreaming { execute }")
+    }
 }
 
 /// The optional entry points pair that lets a host deliver an answer before teardown.
@@ -501,6 +615,11 @@ pub struct LanguageWorker {
     /// The module advertises [`capabilities::WEBSOCKET_EVENT`]: its `vm_worker_request` can receive
     /// the WebSocket fields appended to [`AbiWorkerRequest`].
     pub websocket_event: bool,
+    /// The module advertises [`capabilities::STREAM_REQUEST_BODY`]: its `vm_worker_request`
+    /// accepts the trailing `body_streamed` field and `vm_worker_ops` the streaming callbacks.
+    pub stream_request_body: bool,
+    /// The module advertises [`capabilities::STREAM_RESPONSE`].
+    pub stream_response: bool,
 }
 
 impl std::fmt::Debug for LanguageWorker {
@@ -508,6 +627,8 @@ impl std::fmt::Debug for LanguageWorker {
         f.debug_struct("LanguageWorker")
             .field("run", &self.run)
             .field("websocket_event", &self.websocket_event)
+            .field("stream_request_body", &self.stream_request_body)
+            .field("stream_response", &self.stream_response)
             .finish()
     }
 }
@@ -679,6 +800,8 @@ pub struct RequestBuilder {
     /// that is a client defect rather than an ordinary outcome.
     bad_field: Option<&'static str>,
     timeout_seconds: u64,
+    body_streamed: bool,
+    content_length: i64,
 }
 
 impl RequestBuilder {
@@ -776,6 +899,17 @@ impl RequestBuilder {
         self
     }
 
+    /// Mark the body as streamed through `vm_execute_streaming`; `content_length` is the
+    /// client-declared length, `None` when it declared none.
+    #[must_use]
+    pub fn streamed_body(mut self, content_length: Option<u64>) -> Self {
+        self.body_streamed = true;
+        self.content_length = content_length
+            .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+            .unwrap_or(-1);
+        self
+    }
+
     /// Build the view, borrowing every buffer for as long as it lives.
     ///
     /// # Errors
@@ -835,6 +969,8 @@ impl RequestBuilder {
                 server: std::ptr::null(),
                 server_count: 0,
                 timeout_seconds: 0,
+                body_streamed: 0,
+                content_length: -1,
             },
         };
         // Now that the arena has a stable address, point the pairs into it. The arena is already
@@ -855,6 +991,10 @@ impl RequestBuilder {
         // Zero is the interpreter's own "no limit", so it is stored as zero rather than converted to
         // a deadline that would fire immediately.
         view.raw.timeout_seconds = c_long::try_from(self.timeout_seconds).unwrap_or(c_long::MAX);
+        if self.body_streamed {
+            view.raw.body_streamed = 1;
+            view.raw.content_length = self.content_length;
+        }
         Ok(view)
     }
 }

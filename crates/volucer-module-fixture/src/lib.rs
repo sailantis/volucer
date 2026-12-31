@@ -408,6 +408,10 @@ const VM_CAP_WORKER: std::ffi::c_uint = 1;
 const VM_CAP_DEFERRED_FINISH: std::ffi::c_uint = 2;
 /// `VM_CAP_WEBSOCKET_EVENT`. Mirrors the header.
 const VM_CAP_WEBSOCKET_EVENT: std::ffi::c_uint = 4;
+/// `VM_CAP_STREAM_REQUEST_BODY`. Mirrors the header.
+const VM_CAP_STREAM_REQUEST_BODY: std::ffi::c_uint = 8;
+/// `VM_CAP_STREAM_RESPONSE`. Mirrors the header.
+const VM_CAP_STREAM_RESPONSE: std::ffi::c_uint = 16;
 
 /// The `VM_WS_*` values for `VmWorkerRequest::ws_kind`. Mirrors the header.
 const VM_WS_NONE: c_int = 0;
@@ -431,8 +435,14 @@ pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     if !env_flag("VOLUCER_FIXTURE_NO_WORKER") {
         bits |= VM_CAP_WORKER;
     }
-    if !env_flag("VOLUCER_FIXTURE_NO_WORKER_WEBSOCKET") {
+    let websocket = !env_flag("VOLUCER_FIXTURE_NO_WORKER_WEBSOCKET");
+    if websocket {
         bits |= VM_CAP_WEBSOCKET_EVENT;
+    }
+    // A module advertising STREAM_REQUEST_BODY was built from the header that also carries
+    // the WebSocket fields, so withholding the WebSocket capability withholds streaming too.
+    if websocket && !env_flag("VOLUCER_FIXTURE_NO_STREAM") {
+        bits |= VM_CAP_STREAM_REQUEST_BODY | VM_CAP_STREAM_RESPONSE;
     }
     bits
 }
@@ -500,6 +510,15 @@ pub struct VmWorkerRequest {
     ws_connection: u64,
     ws_kind: c_int,
     ws_binary: c_int,
+    body_streamed: c_int,
+}
+
+/// A request body pulled in chunks, identical to `vm_body_source`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VmBodySource {
+    read_body: Option<unsafe extern "C" fn(*mut c_char, usize, *mut c_void) -> std::ffi::c_long>,
+    context: *mut c_void,
 }
 
 /// A response the fixture asks the host to deliver.
@@ -518,6 +537,12 @@ pub struct VmWorkerOps {
     take_request: Option<unsafe extern "C" fn(*mut VmWorkerRequest, *mut c_void) -> c_int>,
     send_response: Option<unsafe extern "C" fn(*const VmWorkerResponse, *mut c_void)>,
     context: *mut c_void,
+    read_body:
+        Option<unsafe extern "C" fn(*mut *const c_char, *mut usize, usize, *mut c_void) -> c_int>,
+    open_response:
+        Option<unsafe extern "C" fn(c_int, *const VmHeader, usize, *mut c_void) -> c_int>,
+    write_response_chunk: Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int>,
+    end_response: Option<unsafe extern "C" fn(c_int, *mut c_void)>,
 }
 
 /// Run the worker loop the host asked for, exactly as a real module would.
@@ -604,14 +629,105 @@ pub unsafe extern "C" fn vm_worker_run(
         let request = unsafe { raw.assume_init() };
         served += 1;
 
+        // SAFETY: the host promised the pointers are valid until this iteration's `send`.
+        let path = unsafe { text(request.path, request.path_len) };
+
+        // A streamed request body is pulled through the host's `read_body` callback.
+        let mut streamed_body = String::new();
+        let mut body_error: c_int = 0;
+        if request.body_streamed != 0 {
+            match ops.read_body {
+                Some(read) => loop {
+                    let mut data: *const c_char = std::ptr::null();
+                    let mut len: usize = 0;
+                    // SAFETY: the host's callback contract; `data` is valid until the next call.
+                    let rc = unsafe { read(&mut data, &mut len, 7, ops.context) };
+                    if rc == 1 {
+                        if !data.is_null() && len > 0 {
+                            // SAFETY: `data` is valid for `len` bytes for this call.
+                            let bytes =
+                                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+                            streamed_body.push_str(&String::from_utf8_lossy(bytes));
+                        }
+                        continue;
+                    }
+                    if rc < 0 {
+                        body_error = rc;
+                    }
+                    break;
+                },
+                None => body_error = -1,
+            }
+        }
+        let payload: &str = if request.body_streamed != 0 {
+            &streamed_body
+        } else {
+            // SAFETY: the host promised the pointers are valid until this iteration's `send`.
+            unsafe { text(request.body, request.body_len) }
+        };
+
+        if body_error != 0 {
+            let (status, text) = match body_error {
+                -2 => (413, "body too large"),
+                -3 => (408, "body timed out"),
+                _ => (502, "body read failed"),
+            };
+            let headers = [VmWorkerPair {
+                name: b"Content-Type".as_ptr().cast(),
+                name_len: 12,
+                value: b"text/plain".as_ptr().cast(),
+                value_len: 10,
+            }];
+            let response = VmWorkerResponse {
+                status,
+                headers: headers.as_ptr(),
+                header_count: 1,
+                body: text.as_ptr().cast(),
+                body_len: text.len(),
+            };
+            // SAFETY: `response` lives for the call.
+            unsafe { send(&response, ops.context) };
+            continue;
+        }
+
+        if (path.ends_with("stream.fixture") || path.ends_with("truncate.fixture"))
+            && ops.open_response.is_some()
+        {
+            let headers = [VmWorkerPair {
+                name: b"Content-Type".as_ptr().cast(),
+                name_len: 12,
+                value: b"text/plain".as_ptr().cast(),
+                value_len: 10,
+            }];
+            if let Some(open) = ops.open_response {
+                // SAFETY: the callback contract; header pairs live for the call.
+                unsafe { open(200, headers.as_ptr().cast::<VmHeader>(), 1, ops.context) };
+            }
+            if let Some(write) = ops.write_response_chunk {
+                for chunk in ["alpha-", "beta-", "gamma"] {
+                    // SAFETY: the chunk lives for the call.
+                    let rc = unsafe { write(chunk.as_ptr().cast(), chunk.len(), ops.context) };
+                    if rc == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = ops.end_response {
+                let complete = i32::from(!path.ends_with("truncate.fixture"));
+                // SAFETY: the callback contract.
+                unsafe { end(complete, ops.context) };
+            }
+            continue;
+        }
+
         // The body echoes the path, which is what makes the host-facing test able to assert that
         // one request's data reached one response and did not leak into the next. A WebSocket event
         // also names its event, connection and payload, so an end-to-end test can see that the
         // event's parameters and body reached the lane.
-        // SAFETY: the host promised the pointers are valid until this iteration's `send`.
-        let path = unsafe { text(request.path, request.path_len) };
-        let payload = unsafe { text(request.body, request.body_len) };
         let body = match request.ws_kind {
+            VM_WS_NONE if request.body_streamed != 0 => {
+                format!("worker {served}: {path} body={payload}")
+            }
             VM_WS_NONE => format!("worker {served}: {path}"),
             kind => {
                 let event = match kind {
@@ -844,6 +960,153 @@ pub unsafe extern "C" fn vm_execute(request: *const VmRequest, out: *mut VmRespo
         owner: Box::into_raw(held).cast(),
     };
     // SAFETY: the caller promised `out` is writable and not already filled.
+    unsafe { out.write(response) };
+    VM_OK
+}
+
+/// Pull a streamed request body through `source` to the end.
+///
+/// # Safety
+///
+/// `source.read_body` must obey the header's contract.
+unsafe fn read_streamed_body(source: &VmBodySource) -> std::result::Result<Vec<u8>, c_int> {
+    let Some(read) = source.read_body else {
+        return Err(-1);
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `buf` is writable for its length; the callback may block.
+        let n = unsafe { read(buf.as_mut_ptr().cast(), buf.len(), source.context) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        return Err(n as c_int);
+    }
+    Ok(out)
+}
+
+/// Run one script with the body pulled through `source`.
+///
+/// # Safety
+///
+/// `request`, `source` and `out` must be valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn vm_execute_streaming(
+    request: *const VmRequest,
+    source: *const VmBodySource,
+    out: *mut VmResponse,
+) -> c_int {
+    if request.is_null() || source.is_null() || out.is_null() {
+        set_last_error("vm_execute_streaming: request, source or response is null");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+    let started = match ENGINE.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .is_some_and(|engine| engine.attached.contains(&std::thread::current().id())),
+        Err(_) => {
+            set_last_error("vm_execute_streaming: the engine lock is poisoned");
+            return VM_ERR_START_FAILED;
+        }
+    };
+    if !started {
+        set_last_error("vm_execute_streaming: this thread never called vm_thread_attach");
+        return VM_ERR_NOT_ATTACHED;
+    }
+    // SAFETY: the caller promised valid pointers.
+    let request = unsafe { &*request };
+    // SAFETY: as above.
+    let source = unsafe { &*source };
+    // SAFETY: each field is valid for its length.
+    let (method, uri, script) = unsafe {
+        (
+            text(request.method, request.method_len),
+            text(request.uri, request.uri_len),
+            text(request.script, request.script_len),
+        )
+    };
+    if script.is_empty() {
+        set_last_error("vm_execute_streaming: the request has no script");
+        return VM_ERR_BAD_ARGUMENT;
+    }
+    let body = match unsafe { read_streamed_body(source) } {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(code) => {
+            let (status, text) = match code {
+                -2 => (413, "Request Entity Too Large"),
+                -3 => (408, "Request Timeout"),
+                _ => (502, "Bad Gateway"),
+            };
+            let held = Box::new(Held {
+                body: text.as_bytes().to_vec(),
+                headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+                log: Vec::new(),
+                raw_headers: Vec::new(),
+            });
+            let mut held = held;
+            held.raw_headers = held
+                .headers
+                .iter()
+                .map(|(name, value)| VmHeader {
+                    name: name.as_ptr().cast(),
+                    name_len: name.len(),
+                    value: value.as_ptr().cast(),
+                    value_len: value.len(),
+                })
+                .collect();
+            let response = VmResponse {
+                outcome: -5,
+                status,
+                body: held.body.as_ptr().cast(),
+                body_len: held.body.len(),
+                headers: held.raw_headers.as_mut_ptr(),
+                header_count: held.raw_headers.len(),
+                log: std::ptr::null(),
+                log_len: 0,
+                had_fatal: 0,
+                owner: Box::into_raw(held).cast(),
+            };
+            // SAFETY: `out` is writable.
+            unsafe { out.write(response) };
+            return VM_OK;
+        }
+    };
+    let body_out = format!("streamed {method} {uri}\n{body}");
+    let held = Box::new(Held {
+        body: body_out.into_bytes(),
+        headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+        log: Vec::new(),
+        raw_headers: Vec::new(),
+    });
+    let mut held = held;
+    held.raw_headers = held
+        .headers
+        .iter()
+        .map(|(name, value)| VmHeader {
+            name: name.as_ptr().cast(),
+            name_len: name.len(),
+            value: value.as_ptr().cast(),
+            value_len: value.len(),
+        })
+        .collect();
+    let response = VmResponse {
+        outcome: VM_OUTCOME_OK,
+        status: 200,
+        body: held.body.as_ptr().cast(),
+        body_len: held.body.len(),
+        headers: held.raw_headers.as_mut_ptr(),
+        header_count: held.raw_headers.len(),
+        log: std::ptr::null(),
+        log_len: 0,
+        had_fatal: 0,
+        owner: Box::into_raw(held).cast(),
+    };
+    // SAFETY: `out` is writable.
     unsafe { out.write(response) };
     VM_OK
 }

@@ -39,16 +39,18 @@
 use std::ffi::{c_int, c_void, CString};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use volucer_fcgi::Response;
 use volucer_module::abi::{
-    websocket, AbiWorkerOps, AbiWorkerPair, AbiWorkerRequest, AbiWorkerRequestV1, AbiWorkerResponse,
+    websocket, AbiHeader, AbiWorkerOps, AbiWorkerPair, AbiWorkerRequest, AbiWorkerRequestV1,
+    AbiWorkerRequestWs, AbiWorkerResponse,
 };
 use volucer_module::LoadedModule;
 
 use crate::error::ServerError;
 
-use super::{lock, params, response, Completion, Job, Shared};
+use super::{lock, params, response, Answer, BodySource, Completion, Job, Shared};
 
 /// What a lane lends the module between its two callbacks.
 ///
@@ -78,14 +80,38 @@ struct Handoff {
     content_type: Option<(usize, usize)>,
     cookie: Option<(usize, usize)>,
     body: Vec<u8>,
+    /// The streamed request body, when the job came with one.
+    body_source: Option<BodySource>,
+    /// The chunk most recently handed to `read_body`, and how much of it PHP has taken.
+    body_chunk: Vec<u8>,
+    body_chunk_offset: usize,
+    /// The relay policy for an answer this request may stream.
+    relay: volucer_fcgi::Relay,
+    /// When the request was published, for the streamed response's time-to-first-byte.
+    started: Instant,
     server: Vec<AbiWorkerPair>,
     headers: Vec<AbiWorkerPair>,
     /// The WebSocket event the request reports, if any. `None` on every ordinary request.
     websocket: Option<volucer_fcgi::WebSocketEvent>,
-    /// Where the answer goes. Taken by `send_response`, which is what makes a second answer impossible
-    /// rather than merely unlikely: a module that answered twice would otherwise send two answers for one
-    /// request, and the second would be delivered to whatever was waiting next.
+    /// Where the answer goes. Taken by `send_response` (or `open_response` for a streamed
+    /// response), which is what makes a second answer impossible rather than merely unlikely: a
+    /// module that answered twice would otherwise send two answers for one request, and the second
+    /// would be delivered to whatever was waiting next.
     reply: Mutex<Option<Completion>>,
+    /// The open streamed response, if `stream_begin()` was called for this request.
+    stream: Mutex<Option<StreamState>>,
+}
+
+/// One streamed response in progress.
+struct StreamState {
+    verdict: crate::relay::Verdict,
+    /// `Some` when the answer is relayed chunk by chunk; `None` when the host buffers it (the
+    /// relay policy refused).
+    sender: Option<crate::relay::Sender>,
+    /// The rendered head (`Status:` + headers), for the buffered fallback.
+    head: Vec<u8>,
+    /// The body collected in the buffered fallback.
+    body: Vec<u8>,
 }
 
 impl std::fmt::Debug for Handoff {
@@ -111,10 +137,19 @@ struct PairSpan {
 impl Handoff {
     /// Build the handoff for one request, taking ownership of its answer route.
     fn build(name: &str, job: Job) -> Result<Self, ServerError> {
-        let Job { mut request, reply } = job;
+        let Job {
+            mut request,
+            body: body_source,
+            relay,
+            reply,
+        } = job;
         // The body is taken out of the request rather than copied: the job is consumed here, and a
         // `clone` would be a second copy of an upload on every request that carries one.
-        let body = std::mem::take(&mut request.body);
+        let body = if body_source.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut request.body)
+        };
         let websocket = request.websocket;
         let request = &request;
         let (uri, query) = params::uri_and_query(request);
@@ -249,10 +284,16 @@ impl Handoff {
             content_type,
             cookie,
             body,
+            body_source,
+            body_chunk: Vec::new(),
+            body_chunk_offset: 0,
+            relay,
+            started: Instant::now(),
             server,
             headers,
             websocket,
             reply: Mutex::new(Some(reply)),
+            stream: Mutex::new(None),
         })
     }
 
@@ -291,12 +332,16 @@ impl Handoff {
                 .cookie
                 .map_or(std::ptr::null(), |span| at(span).cast::<std::ffi::c_char>()),
             cookie_len: self.cookie.map_or(0, |span| span.1),
-            body: if self.body.is_empty() {
+            body: if self.body_source.is_some() || self.body.is_empty() {
                 std::ptr::null()
             } else {
                 self.body.as_ptr().cast()
             },
-            body_len: self.body.len(),
+            body_len: if self.body_source.is_some() {
+                0
+            } else {
+                self.body.len()
+            },
             server: self.server.as_ptr(),
             server_count: self.server.len(),
             headers: self.headers.as_ptr(),
@@ -304,6 +349,7 @@ impl Handoff {
             ws_connection,
             ws_kind,
             ws_binary,
+            body_streamed: i32::from(self.body_source.is_some()),
         }
     }
 
@@ -325,14 +371,21 @@ pub(super) struct Lane {
     /// The module advertises the extended `vm_worker_request` with the WebSocket fields; writing it
     /// to an older module's shorter request would overrun the module's storage.
     websocket_event: bool,
+    /// The module advertises the trailing `body_streamed` field of `vm_worker_request`.
+    stream_request_body: bool,
 }
 
 impl Lane {
-    pub(super) fn new(shared: Arc<Shared>, websocket_event: bool) -> Self {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        websocket_event: bool,
+        stream_request_body: bool,
+    ) -> Self {
         Self {
             shared,
             current: Mutex::new(None),
             websocket_event,
+            stream_request_body,
         }
     }
 
@@ -346,6 +399,14 @@ impl Lane {
     pub(super) fn release_previous(&self) {
         let previous = lock(&self.current).take();
         if let Some(previous) = previous {
+            // A streamed response the lane stopped producing mid-way (a bailout, an exit, or a
+            // script that looped): close its channel as truncated rather than leaving the client
+            // waiting on a body that will never end.
+            if let Some(state) = lock(&previous.stream).take() {
+                if state.sender.is_some() {
+                    state.verdict.publish(&[], false);
+                }
+            }
             // A request that was published but never answered. The lane is about to ask for the next one,
             // so the caller waiting on this one must be told it will not get an answer rather than wait
             // for the deadline.
@@ -407,9 +468,12 @@ pub(super) unsafe extern "C" fn take_request(
     match lane.publish(job) {
         Ok(view) => {
             // SAFETY: `out` is writable, per the check above. A module without the capability has
-            // the shorter `AbiWorkerRequestV1` storage, so only that prefix is written to it.
-            if lane.websocket_event {
+            // the shorter storage, so only the prefix it knows is written.
+            if lane.stream_request_body {
                 unsafe { out.write(view) };
+            } else if lane.websocket_event {
+                let legacy = AbiWorkerRequestWs::from(&view);
+                unsafe { out.cast::<AbiWorkerRequestWs>().write(legacy) };
             } else {
                 let legacy = AbiWorkerRequestV1::from(&view);
                 unsafe { out.cast::<AbiWorkerRequestV1>().write(legacy) };
@@ -479,7 +543,9 @@ pub(super) unsafe extern "C" fn send_response(
         200
     };
 
-    reply.send(Ok(response::render_abi(status, headers, body)));
+    reply.send(Ok(Answer::Buffered(response::render_abi(
+        status, headers, body,
+    ))));
     // In an inline prefork worker the waiter's task was scheduled on the thread that is about to
     // return to PHP. The next `take_request` gives the runtime one scheduling pass so the response is
     // written before PHP begins the next request; without this a burst of queued jobs would delay
@@ -487,6 +553,227 @@ pub(super) unsafe extern "C" fn send_response(
     // flush here.
     if lane.shared.inline().is_some() {
         lane.shared.needs_flush.store(true, Ordering::Release);
+    }
+}
+
+/// Map a body pull failure to the ABI's negative codes.
+fn body_error_code(error: &volucer_worker::WorkerError) -> c_int {
+    match error {
+        volucer_worker::WorkerError::BodyTooLarge { .. } => -2,
+        volucer_worker::WorkerError::Closed(reason) if reason.contains("no data for") => -3,
+        _ => -1,
+    }
+}
+
+/// The host's `read_body` callback for a streamed request body.
+///
+/// # Safety
+///
+/// `data`/`len` must be writable and `context` the [`Lane`] this thread published.
+pub(super) unsafe extern "C" fn read_body(
+    data: *mut *const std::ffi::c_char,
+    len: *mut usize,
+    max: usize,
+    context: *mut c_void,
+) -> c_int {
+    if data.is_null() || len.is_null() || context.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `take_request`.
+    let lane = unsafe { &*context.cast::<Lane>() };
+    let mut guard = lock(&lane.current);
+    let Some(handoff) = guard.as_mut() else {
+        return -1;
+    };
+    if handoff.body_chunk_offset >= handoff.body_chunk.len() {
+        loop {
+            handoff.body_chunk.clear();
+            handoff.body_chunk_offset = 0;
+            let Some(source) = handoff.body_source.as_mut() else {
+                return 0;
+            };
+            match source() {
+                Ok(Some(chunk)) if chunk.is_empty() => continue,
+                Ok(Some(chunk)) => {
+                    handoff.body_chunk = chunk;
+                    break;
+                }
+                Ok(None) => return 0,
+                Err(error) => return body_error_code(&error),
+            }
+        }
+    }
+    let remaining = &handoff.body_chunk[handoff.body_chunk_offset..];
+    let take = remaining.len().min(max);
+    if take == 0 {
+        return 0;
+    }
+    // SAFETY: the pointers are writable and the chunk lives in the handoff until the next read.
+    unsafe {
+        *data = remaining.as_ptr().cast();
+        *len = take;
+    }
+    handoff.body_chunk_offset += take;
+    1
+}
+
+/// The host's `open_response` callback: start a streamed response, or decide to buffer it.
+///
+/// # Safety
+///
+/// `headers` must hold `header_count` valid pairs and `context` the [`Lane`].
+pub(super) unsafe extern "C" fn open_response(
+    status: c_int,
+    headers: *const AbiHeader,
+    header_count: usize,
+    context: *mut c_void,
+) -> c_int {
+    if context.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `take_request`.
+    let lane = unsafe { &*context.cast::<Lane>() };
+    let mut guard = lock(&lane.current);
+    let Some(handoff) = guard.as_mut() else {
+        return -1;
+    };
+    if lock(&handoff.stream).is_some() {
+        return -1;
+    }
+    // SAFETY: the module promises `header_count` valid pairs for the call. `AbiHeader` and
+    // `AbiWorkerPair` have the same `#[repr(C)]` layout.
+    let pairs: &[AbiWorkerPair] = unsafe {
+        if headers.is_null() || header_count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(headers.cast::<AbiWorkerPair>(), header_count)
+        }
+    };
+    let status = if status > 0 {
+        u16::try_from(status).unwrap_or(200)
+    } else {
+        200
+    };
+    let rendered = response::render_abi(status, pairs, &[]);
+    let (parsed_status, parsed) = volucer_fcgi::parse_response_headers(&rendered.stdout);
+    let head_duration = handoff.started.elapsed();
+    let verdict = crate::relay::Verdict::new();
+    let accepted = handoff.relay.admits(parsed_status, &parsed);
+
+    let mut state = StreamState {
+        verdict: verdict.clone(),
+        sender: None,
+        head: rendered.stdout.clone(),
+        body: Vec::new(),
+    };
+    if accepted {
+        let (sender, chunks) = crate::relay::channel();
+        let Some(reply) = handoff.take_reply() else {
+            return -1;
+        };
+        reply.send(Ok(Answer::Streamed {
+            head: rendered,
+            head_duration,
+            chunks,
+            verdict,
+        }));
+        state.sender = Some(sender);
+    }
+    *lock(&handoff.stream) = Some(state);
+    if accepted {
+        1
+    } else {
+        0
+    }
+}
+
+/// The host's `write_response_chunk` callback.
+///
+/// # Safety
+///
+/// `data` must hold `len` valid bytes and `context` the [`Lane`].
+pub(super) unsafe extern "C" fn write_response_chunk(
+    data: *const std::ffi::c_char,
+    len: usize,
+    context: *mut c_void,
+) -> c_int {
+    if context.is_null() {
+        return -1;
+    }
+    // SAFETY: as in `take_request`.
+    let lane = unsafe { &*context.cast::<Lane>() };
+    let guard = lock(&lane.current);
+    let Some(handoff) = guard.as_ref() else {
+        return -1;
+    };
+    // SAFETY: the module promises `len` valid bytes for the call.
+    let chunk: &[u8] = if data.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }
+    };
+    let mut stream_guard = lock(&handoff.stream);
+    let Some(state) = stream_guard.as_mut() else {
+        return -1;
+    };
+    if let Some(sender) = state.sender.as_ref() {
+        // Bounded channel: parking the lane is the backpressure. `futures::executor::block_on`
+        // works inside a tokio runtime too, where `Sender::blocking_send` would panic.
+        match futures::executor::block_on(sender.reserve()) {
+            Ok(permit) => {
+                permit.send(bytes::Bytes::copy_from_slice(chunk));
+                1
+            }
+            // Receiver gone: the client disconnected. Zero lets the script stop producing.
+            Err(_) => 0,
+        }
+    } else {
+        state.body.extend_from_slice(chunk);
+        1
+    }
+}
+
+/// The host's `end_response` callback.
+///
+/// # Safety
+///
+/// `context` must be the [`Lane`].
+pub(super) unsafe extern "C" fn end_response(complete: c_int, context: *mut c_void) {
+    if context.is_null() {
+        return;
+    }
+    // SAFETY: as in `take_request`.
+    let lane = unsafe { &*context.cast::<Lane>() };
+    let guard = lock(&lane.current);
+    let Some(handoff) = guard.as_ref() else {
+        return;
+    };
+    let Some(state) = lock(&handoff.stream).take() else {
+        return;
+    };
+    if let Some(sender) = state.sender {
+        state.verdict.publish(&[], complete != 0);
+        drop(sender);
+        return;
+    }
+    if complete == 0 {
+        if let Some(reply) = handoff.take_reply() {
+            reply.send(Err(ServerError::Embedded {
+                backend: lane.shared.name.clone(),
+                reason: "the script truncated a streamed response".to_string(),
+            }));
+        }
+        return;
+    }
+    let mut stdout = state.head;
+    stdout.extend_from_slice(&state.body);
+    let response = Response {
+        stdout,
+        end: Some(volucer_fcgi::EndRequest::complete()),
+        ..Response::default()
+    };
+    if let Some(reply) = handoff.take_reply() {
+        reply.send(Ok(Answer::Buffered(response)));
     }
 }
 
@@ -563,12 +850,20 @@ pub(super) fn run_lane(
         }
     };
 
-    let lane = Box::new(Lane::new(Arc::clone(&shared), worker.websocket_event));
+    let lane = Box::new(Lane::new(
+        Arc::clone(&shared),
+        worker.websocket_event,
+        worker.stream_request_body,
+    ));
     let ops = AbiWorkerOps {
         take_request,
         send_response,
         // The address of the boxed lane, valid until `Box` is dropped at the end of this function.
         context: (&*lane as *const Lane).cast_mut().cast::<c_void>(),
+        read_body: Some(read_body),
+        open_response: Some(open_response),
+        write_response_chunk: Some(write_response_chunk),
+        end_response: Some(end_response),
     };
 
     // Everything that can fail at startup has been checked, so the pool may begin admitting requests.

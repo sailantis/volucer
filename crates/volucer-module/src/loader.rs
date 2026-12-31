@@ -242,6 +242,8 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
                 Some(LanguageWorker {
                     run,
                     websocket_event: bits & crate::abi::capabilities::WEBSOCKET_EVENT != 0,
+                    stream_request_body: bits & crate::abi::capabilities::STREAM_REQUEST_BODY != 0,
+                    stream_response: bits & crate::abi::capabilities::STREAM_RESPONSE != 0,
                 })
             }
             // A module that advertises the capability without exporting the symbol is lying about
@@ -300,6 +302,31 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             .ok()
             .map(|function| *function);
 
+        // The streamed per-request entry point, resolved like the deferred pair: a module that
+        // advertises the capability without exporting the symbol is refused rather than falling
+        // back to a buffered path it claimed it could replace.
+        let stream_execute = library
+            .get::<unsafe extern "C" fn(
+                *const crate::abi::AbiRequest,
+                *const crate::abi::AbiBodySource,
+                *mut crate::abi::AbiResponse,
+            ) -> i32>(b"vm_execute_streaming\0")
+            .ok()
+            .map(|function| *function);
+        let streaming = match (
+            capabilities.map(|bits| bits & crate::abi::capabilities::STREAM_REQUEST_BODY != 0),
+            stream_execute,
+        ) {
+            (Some(true), Some(execute)) => Some(crate::abi::LanguageStreaming { execute }),
+            (Some(true), None) => {
+                return Err(ModuleError::MissingSymbol {
+                    module: path.display().to_string(),
+                    symbol: "vm_execute_streaming",
+                })
+            }
+            _ => None,
+        };
+
         LanguageModule {
             abi_version,
             identity: resolve!(
@@ -331,6 +358,7 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             worker,
             deferred,
             adopt_after_fork,
+            streaming,
         }
     };
 

@@ -1227,10 +1227,9 @@ impl Backend {
             // This is the arm the HTTP front-end's hot path reaches, which is why the request is
             // *moved* into it: the clone it used to take here was the whole of the 40-allocation,
             // 1,225 ns hand-in cost.
-            Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => self
-                .request_async(request)
-                .await
-                .map(crate::pool::Delivery::Buffered),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.request_relayed_async(request, relay).await
+            }
             other => other.request_relayed(&request, buffer, relay),
         }
     }
@@ -1250,17 +1249,15 @@ impl Backend {
     ) -> Result<Response> {
         match self {
             Backend::Worker { pool, .. } => pool.request_streaming(request, chunks),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.request_streaming(request.clone(), chunks)
+            }
             Backend::External { name, .. } | Backend::SpawnCgi { name, .. } => {
                 Err(ServerError::WrongProtocol {
                     backend: name.clone(),
                 })
             }
-            // A module call takes the whole body: the ABI has one `body` field and no way to hand over
-            // bytes in pieces, and the CGI environment it reads declares `CONTENT_LENGTH` before the
-            // interpreter starts — which is the same reason an `external` backend refuses this.
-            Backend::Upstream { name, .. }
-            | Backend::Embedded { name, .. }
-            | Backend::EmbeddedPrefork { name, .. } => Err(ServerError::WrongProtocol {
+            Backend::Upstream { name, .. } => Err(ServerError::WrongProtocol {
                 backend: name.clone(),
             }),
         }
@@ -1276,8 +1273,11 @@ impl Backend {
             Backend::External { .. } | Backend::SpawnCgi { .. } => false,
             // An origin is streamed to on its own path, never through this question.
             Backend::Upstream { .. } => false,
-            // The module takes the whole body, for the reason `request_streaming` gives.
-            Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => false,
+            // A module that exports the streaming surface pulls request bodies in chunks; one that
+            // does not keeps the buffered path.
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.streams_request_bodies()
+            }
         }
     }
 
@@ -1313,9 +1313,9 @@ impl Backend {
             // where a copy is unavoidable: `request_relayed` borrows the request, so the caller keeps
             // it and the backend needs an owned one. The HTTP front-end does not come through here —
             // it uses `request_relayed_async`, which moves.
-            Backend::Embedded { .. } | Backend::EmbeddedPrefork { .. } => self
-                .request(request.clone())
-                .map(crate::pool::Delivery::Buffered),
+            Backend::Embedded { pool, .. } | Backend::EmbeddedPrefork { pool, .. } => {
+                pool.request_relayed(request.clone(), relay)
+            }
         }
     }
 

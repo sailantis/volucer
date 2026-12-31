@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use volucer_core::config::{EmbeddedLanguageConfig, EngineSettings};
 use volucer_fcgi::Response;
-use volucer_module::abi::{self, RequestView};
+use volucer_module::abi::{self, AbiBodySource, RequestView};
 use volucer_module::LoadedModule;
 
 use crate::error::{Result, ServerError};
@@ -73,9 +73,72 @@ extern "C" fn log_sink(message: *const std::ffi::c_char, len: usize) {
 /// One request and where its answer goes.
 pub(crate) struct Job {
     pub(crate) request: volucer_fcgi::Request,
+    /// The streamed request body, when the front-end pumped one instead of buffering it.
+    pub(crate) body: Option<BodySource>,
+    /// Whether the answer may be relayed as a stream. `Relay::never()` for every buffered path.
+    pub(crate) relay: volucer_fcgi::Relay,
     /// Filled exactly once by whichever lane ran the job. Dropped when the pool closes without running it,
     /// which is how a waiting caller learns it will never get an answer.
     pub(crate) reply: Completion,
+}
+
+/// Pulls a streamed request body: `Ok(Some(chunk))`, `Ok(None)` at the end, `Err` on failure.
+pub(crate) type BodySource =
+    Box<dyn FnMut() -> std::result::Result<Option<Vec<u8>>, volucer_worker::WorkerError> + Send>;
+
+/// What a lane answered: a complete response, or the head and chunks of a relayed one.
+pub(crate) enum Answer {
+    Buffered(Response),
+    Streamed {
+        head: Response,
+        head_duration: Duration,
+        chunks: crate::relay::Chunks,
+        verdict: crate::relay::Verdict,
+    },
+}
+
+impl Answer {
+    /// Collect a streamed answer into a complete response, for callers that cannot relay.
+    fn into_response(self) -> Result<Response> {
+        match self {
+            Answer::Buffered(response) => Ok(response),
+            Answer::Streamed {
+                mut head,
+                mut chunks,
+                verdict,
+                ..
+            } => {
+                while let Some(chunk) = futures::executor::block_on(chunks.recv()) {
+                    head.stdout.extend_from_slice(&chunk);
+                }
+                let _ = verdict.finished.load(Ordering::Acquire);
+                Ok(head)
+            }
+        }
+    }
+}
+
+/// Translate an inline answer into the pool's delivery shape.
+impl Answer {
+    fn into_delivery(self) -> crate::pool::Delivery {
+        match self {
+            Answer::Buffered(response) => crate::pool::Delivery::Buffered(response),
+            Answer::Streamed {
+                head,
+                head_duration,
+                chunks,
+                verdict,
+            } => crate::pool::Delivery::Relayed(
+                crate::relay::StreamHead {
+                    head: head.stdout,
+                    head_duration,
+                    body: chunks,
+                    verdict,
+                }
+                .into_relayed(),
+            ),
+        }
+    }
 }
 
 /// The lane's half of one request's answer.
@@ -137,7 +200,7 @@ struct CompletionInner {
 
 struct CompletionState {
     /// The answer, once a lane has produced it. Taken by whichever waiter reads it.
-    value: Option<Result<Response>>,
+    value: Option<Result<Answer>>,
     /// Set when the [`Completion`] was dropped without answering — the pool closed, or the job was
     /// discarded at shutdown. A waiter that observes it reports a stopped backend rather than waiting
     /// for ever.
@@ -170,7 +233,7 @@ impl Completion {
     /// Called from a lane thread, so it must not assume a runtime exists: the waker is woken, which a
     /// `tokio` task turns into a reschedule, and a parked synchronous caller is woken through the
     /// condvar — only if one is actually parked.
-    fn send(self, value: Result<Response>) {
+    fn send(self, value: Result<Answer>) {
         let (waker, parked) = {
             let mut state = lock(&self.inner.state);
             state.value = Some(value);
@@ -219,7 +282,7 @@ impl Waiter {
     ///
     /// `None` while pending. The value is a `&mut` because taking it is the only way to hand out the
     /// `Response`, which is not `Clone`.
-    fn take(state: &mut CompletionState) -> Option<Result<Response>> {
+    fn take(state: &mut CompletionState) -> Option<Result<Answer>> {
         state.value.take()
     }
 
@@ -228,7 +291,7 @@ impl Waiter {
     /// `None` means the completion was abandoned. This is the *only* place a thread is parked for an
     /// answer, and the callers that use it are already on a blocking thread by construction.
     #[cfg(test)]
-    fn wait(self) -> Option<Result<Response>> {
+    fn wait(self) -> Option<Result<Answer>> {
         let mut state = lock(&self.inner.state);
         loop {
             if let Some(value) = Self::take(&mut state) {
@@ -284,13 +347,13 @@ impl Waiter {
 
 /// How a blocking wait ended.
 enum WaitOutcome {
-    Answered(Result<Response>),
+    Answered(Result<Answer>),
     Abandoned,
     TimedOut,
 }
 
 impl std::future::Future for Waiter {
-    type Output = Option<Result<Response>>;
+    type Output = Option<Result<Answer>>;
 
     fn poll(
         self: std::pin::Pin<&mut Self>,
@@ -1024,14 +1087,82 @@ impl EmbeddedPool {
     /// [`ServerError::Embedded`] when the module refused the call.
     pub fn request(&self, request: volucer_fcgi::Request) -> Result<Response> {
         if self.is_inline_per_request() {
-            return self.execute_inline(&request);
+            return self.execute_inline(&request, None);
         }
         let deadline = std::time::Instant::now() + self.timeout;
-        let waiter = submit(&self.shared, self.timeout, request)?;
+        let waiter = submit(
+            &self.shared,
+            self.timeout,
+            request,
+            None,
+            volucer_fcgi::Relay::never(),
+        )?;
         match waiter.wait_until(deadline) {
-            WaitOutcome::Answered(value) => value,
+            WaitOutcome::Answered(value) => value.and_then(Answer::into_response),
             WaitOutcome::Abandoned => Err(self.stopped_error()),
             WaitOutcome::TimedOut => Err(self.timeout_error()),
+        }
+    }
+
+    /// Serve one request whose answer may be relayed as a stream.
+    pub fn request_relayed(
+        &self,
+        request: volucer_fcgi::Request,
+        relay: volucer_fcgi::Relay,
+    ) -> Result<crate::pool::Delivery> {
+        if self.is_inline_per_request() {
+            return self
+                .execute_inline(&request, None)
+                .map(crate::pool::Delivery::Buffered);
+        }
+        let deadline = std::time::Instant::now() + self.timeout;
+        let waiter = submit(&self.shared, self.timeout, request, None, relay)?;
+        match waiter.wait_until(deadline) {
+            WaitOutcome::Answered(value) => value.map(Answer::into_delivery),
+            WaitOutcome::Abandoned => Err(self.stopped_error()),
+            WaitOutcome::TimedOut => Err(self.timeout_error()),
+        }
+    }
+
+    /// Serve one request whose body is still arriving on `chunks`.
+    ///
+    /// The front-end's pump is pulled one chunk at a time from the lane; the response is buffered
+    /// (the streamed-response path is the separate [`Self::request_relayed`]).
+    pub fn request_streaming(
+        &self,
+        request: volucer_fcgi::Request,
+        chunks: BodySource,
+    ) -> Result<Response> {
+        if self.is_inline_per_request() {
+            return self.execute_inline(&request, Some(chunks));
+        }
+        let deadline = std::time::Instant::now() + self.timeout;
+        let waiter = submit(
+            &self.shared,
+            self.timeout,
+            request,
+            Some(chunks),
+            volucer_fcgi::Relay::never(),
+        )?;
+        match waiter.wait_until(deadline) {
+            WaitOutcome::Answered(value) => value.and_then(Answer::into_response),
+            WaitOutcome::Abandoned => Err(self.stopped_error()),
+            WaitOutcome::TimedOut => Err(self.timeout_error()),
+        }
+    }
+
+    /// Whether this pool can pull request bodies in chunks instead of buffering them.
+    #[must_use]
+    pub fn streams_request_bodies(&self) -> bool {
+        match self.mode {
+            volucer_core::config::EmbeddedMode::Worker => self
+                .engine
+                .module()
+                .worker()
+                .is_some_and(|worker| worker.stream_request_body),
+            volucer_core::config::EmbeddedMode::PerRequest => {
+                self.engine.module().functions().streaming.is_some()
+            }
         }
     }
 
@@ -1060,7 +1191,11 @@ impl EmbeddedPool {
     ///
     /// The adopted NTS engine belongs to this thread, so this is the only thread that may touch it:
     /// no queue, no wake, no handoff. The accounting mirrors what `run_lane` does around `execute`.
-    fn execute_inline(&self, request: &volucer_fcgi::Request) -> Result<Response> {
+    fn execute_inline(
+        &self,
+        request: &volucer_fcgi::Request,
+        body: Option<BodySource>,
+    ) -> Result<Response> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(self.stopped_error());
         }
@@ -1073,6 +1208,7 @@ impl EmbeddedPool {
             self.timeout,
             request,
             false,
+            body,
         );
         if executed.response.is_err() {
             self.shared.refused.fetch_add(1, Ordering::Relaxed);
@@ -1160,6 +1296,7 @@ impl EmbeddedPool {
         let lane = Box::new(worker::Lane::new(
             Arc::clone(&self.shared),
             worker.websocket_event,
+            worker.stream_request_body,
         ));
         let ops = volucer_module::abi::AbiWorkerOps {
             take_request: worker::take_request,
@@ -1167,6 +1304,10 @@ impl EmbeddedPool {
             context: (&*lane as *const worker::Lane)
                 .cast_mut()
                 .cast::<std::ffi::c_void>(),
+            read_body: Some(worker::read_body),
+            open_response: Some(worker::open_response),
+            write_response_chunk: Some(worker::write_response_chunk),
+            end_response: Some(worker::end_response),
         };
 
         // SAFETY: `path` and `ops` outlive the call, and `ops.context` points at `lane`, which does
@@ -1234,12 +1375,38 @@ impl EmbeddedPool {
     /// already finished with it.
     pub async fn request_async(&self, request: volucer_fcgi::Request) -> Result<Response> {
         if self.is_inline_per_request() {
-            return self.execute_inline(&request);
+            return self.execute_inline(&request, None);
         }
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let waiter = submit(&self.shared, self.timeout, request)?;
+        let waiter = submit(
+            &self.shared,
+            self.timeout,
+            request,
+            None,
+            volucer_fcgi::Relay::never(),
+        )?;
         match tokio::time::timeout_at(deadline, waiter).await {
-            Ok(Some(value)) => value,
+            Ok(Some(value)) => value.and_then(Answer::into_response),
+            Ok(None) => Err(self.stopped_error()),
+            Err(_) => Err(self.timeout_error()),
+        }
+    }
+
+    /// Serve one request without parking, relaying the answer when it is streamed.
+    pub async fn request_relayed_async(
+        &self,
+        request: volucer_fcgi::Request,
+        relay: volucer_fcgi::Relay,
+    ) -> Result<crate::pool::Delivery> {
+        if self.is_inline_per_request() {
+            return self
+                .execute_inline(&request, None)
+                .map(crate::pool::Delivery::Buffered);
+        }
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let waiter = submit(&self.shared, self.timeout, request, None, relay)?;
+        match tokio::time::timeout_at(deadline, waiter).await {
+            Ok(Some(value)) => value.map(Answer::into_delivery),
             Ok(None) => Err(self.stopped_error()),
             Err(_) => Err(self.timeout_error()),
         }
@@ -1468,11 +1635,19 @@ pub(crate) unsafe fn bytes<'a>(ptr: *const std::ffi::c_char, len: usize) -> &'a 
 /// task whose whole job is to wait for this backend. So this yields — `yield_now` on a runtime thread,
 /// a bounded park on a blocking one — and retries. A shutdown is still reported immediately, because
 /// that is a caller error rather than load.
-fn submit(shared: &Shared, timeout: Duration, request: volucer_fcgi::Request) -> Result<Waiter> {
+fn submit(
+    shared: &Shared,
+    timeout: Duration,
+    request: volucer_fcgi::Request,
+    body: Option<BodySource>,
+    relay: volucer_fcgi::Relay,
+) -> Result<Waiter> {
     let deadline = std::time::Instant::now() + timeout;
     let (completion, waiter) = Completion::new();
     let mut pending = Job {
         request,
+        body,
+        relay,
         reply: completion,
     };
     let mut spins = 0u32;
@@ -1574,13 +1749,19 @@ fn run_lane(
             break;
         };
 
-        let executed = execute(&shared.name, &module, timeout, &job.request, true);
+        let Job {
+            request,
+            body,
+            reply,
+            ..
+        } = job;
+        let executed = execute(&shared.name, &module, timeout, &request, true, body);
         if executed.response.is_err() {
             shared.refused.fetch_add(1, Ordering::Relaxed);
         }
         shared.in_flight.fetch_sub(1, Ordering::Relaxed);
         // A caller that gave up dropped its waiter, which is not worth logging once per request.
-        job.reply.send(executed.response);
+        reply.send(executed.response.map(Answer::Buffered));
         // **The reply is on its way before the request is torn down.** A module with the split
         // lifecycle leaves the PHP request open while the front-end writes the answer; the
         // destructors, shutdown functions, RSHUTDOWNs and INI restore run here, overlapping that
@@ -1648,6 +1829,75 @@ fn finish_request(functions: &volucer_module::abi::LanguageModule) {
     }
 }
 
+/// Bridges the module's `read_body` callback to the front-end's pull closure.
+struct StreamReader<'a> {
+    source: &'a mut BodySource,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl<'a> StreamReader<'a> {
+    fn new(source: &'a mut BodySource) -> Self {
+        Self {
+            source,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> std::result::Result<usize, i32> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.offset >= self.pending.len() {
+                self.pending.clear();
+                self.offset = 0;
+                match (self.source)() {
+                    Ok(Some(chunk)) if chunk.is_empty() => continue,
+                    Ok(Some(chunk)) => self.pending = chunk,
+                    Ok(None) => return Ok(0),
+                    Err(error) => {
+                        return Err(match error {
+                            volucer_worker::WorkerError::BodyTooLarge { .. } => -2,
+                            volucer_worker::WorkerError::Closed(ref reason)
+                                if reason.contains("no data for") =>
+                            {
+                                -3
+                            }
+                            _ => -1,
+                        });
+                    }
+                }
+            }
+            let take = (self.pending.len() - self.offset).min(out.len());
+            out[..take].copy_from_slice(&self.pending[self.offset..self.offset + take]);
+            self.offset += take;
+            return Ok(take);
+        }
+    }
+}
+
+unsafe extern "C" fn stream_read_body(
+    buffer: *mut std::ffi::c_char,
+    count: usize,
+    context: *mut std::ffi::c_void,
+) -> std::ffi::c_long {
+    if buffer.is_null() || context.is_null() {
+        return -1;
+    }
+    // SAFETY: `context` is the `StreamReader` the caller keeps alive for the call.
+    let reader = unsafe { &mut *context.cast::<StreamReader<'_>>() };
+    // SAFETY: the module promises `buffer` is writable for `count` bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.read(out)));
+    match result {
+        Ok(Ok(read)) => read as std::ffi::c_long,
+        Ok(Err(code)) => code as std::ffi::c_long,
+        Err(_) => -1,
+    }
+}
+
 /// Call the module for one request.
 ///
 /// `defer` asks for the answer to be returned *before* the interpreter tears the request down, for a
@@ -1660,6 +1910,7 @@ fn execute(
     timeout: Duration,
     request: &volucer_fcgi::Request,
     defer: bool,
+    body: Option<BodySource>,
 ) -> Executed {
     let refused = |response: Result<Response>| Executed {
         response,
@@ -1698,6 +1949,59 @@ fn execute(
     }
     if let Some(cookie) = params::cookie(request) {
         builder = builder.cookie(cookie);
+    }
+    if let Some(mut source) = body {
+        let declared =
+            params::value(request, "CONTENT_LENGTH").and_then(|value| value.parse::<u64>().ok());
+        builder = builder.streamed_body(declared);
+        let view = match builder.build() {
+            Ok(view) => view,
+            Err(field) => {
+                return refused(Err(ServerError::Misconfigured {
+                    backend: name.to_string(),
+                    reason: format!(
+                        "the request's {field} contains a NUL and cannot cross into the interpreter"
+                    ),
+                }))
+            }
+        };
+        let Some(streaming) = module.functions().streaming else {
+            return refused(Err(ServerError::Misconfigured {
+                backend: name.to_string(),
+                reason: format!(
+                    "{} was asked for a streamed request body but does not export \
+                     vm_execute_streaming",
+                    module.path().display()
+                ),
+            }));
+        };
+        let mut reader = StreamReader::new(&mut source);
+        let source = AbiBodySource {
+            read_body: stream_read_body,
+            context: (&mut reader as *mut StreamReader<'_>).cast(),
+        };
+        let mut raw = abi::AbiResponse::default();
+        // SAFETY: `view` and `source` are alive for the call; `raw` is a valid zeroed response.
+        let rc = unsafe { (streaming.execute)(view.as_raw(), &source, &mut raw) };
+        if rc != abi::OK {
+            return refused(Err(ServerError::Embedded {
+                backend: name.to_string(),
+                reason: module.last_error(),
+            }));
+        }
+        // SAFETY: the module filled `raw`; it is freed exactly once here.
+        let rendered = unsafe { response::take(module.functions(), &mut raw) };
+        if rendered.had_fatal {
+            tracing::warn!(
+                backend = %name,
+                outcome = rendered.outcome,
+                "the interpreter recorded a fatal error while serving a request"
+            );
+        }
+        return Executed {
+            response: Ok(rendered.response),
+            open: false,
+        };
     }
     if !request.body.is_empty() {
         builder = builder.body(&request.body);
@@ -1786,17 +2090,29 @@ mod tests {
         }
     }
 
+    fn ok(response: Response) -> Result<Answer> {
+        Ok(Answer::Buffered(response))
+    }
+
+    fn submit_buffered(
+        shared: &Shared,
+        timeout: Duration,
+        request: volucer_fcgi::Request,
+    ) -> Result<Waiter> {
+        submit(shared, timeout, request, None, volucer_fcgi::Relay::never())
+    }
+
     /// The hand-over itself: a submitted job is taken by a lane, and the caller that submitted it is the
     /// one that observes the answer. This is the contract every other test depends on, asserted without
     /// an engine in the way.
     #[test]
     fn a_submitted_job_is_taken_by_a_lane_and_answered_through_its_waiter() {
         let shared = shared(8);
-        let waiter = submit(&shared, Duration::from_secs(1), request("/one")).unwrap();
+        let waiter = submit_buffered(&shared, Duration::from_secs(1), request("/one")).unwrap();
         assert_eq!(shared.in_flight.load(Ordering::Relaxed), 1);
 
         let job = pop(&shared).expect("the submitted job is queued");
-        job.reply.send(Ok(Response {
+        job.reply.send(ok(Response {
             stdout: b"Status: 200 OK\r\n\r\nhello".to_vec(),
             stderr: Vec::new(),
             end: None,
@@ -1807,6 +2123,9 @@ mod tests {
             .wait()
             .expect("the pool did not close")
             .expect("the lane answered");
+        let Answer::Buffered(answer) = answer else {
+            panic!("a buffered answer expected");
+        };
         assert_eq!(answer.stdout, b"Status: 200 OK\r\n\r\nhello");
     }
 
@@ -1820,14 +2139,14 @@ mod tests {
     #[test]
     fn a_parked_waiter_is_woken_by_a_lane_that_answers_after_it_slept() {
         let shared = shared(8);
-        let waiter = submit(&shared, Duration::from_secs(5), request("/parked")).unwrap();
+        let waiter = submit_buffered(&shared, Duration::from_secs(5), request("/parked")).unwrap();
         let lane = {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 // Long enough that the submission's waiter has reached its park.
                 std::thread::sleep(Duration::from_millis(100));
                 let job = pop(&shared).expect("the pool stays open");
-                job.reply.send(Ok(Response {
+                job.reply.send(ok(Response {
                     stdout: b"Status: 200 OK\r\n\r\nlate".to_vec(),
                     stderr: Vec::new(),
                     end: None,
@@ -1839,6 +2158,9 @@ mod tests {
             .wait()
             .expect("the pool did not close")
             .expect("the lane answered");
+        let Answer::Buffered(answer) = answer else {
+            panic!("a buffered answer expected");
+        };
         assert_eq!(answer.stdout, b"Status: 200 OK\r\n\r\nlate");
         lane.join().unwrap();
     }
@@ -1851,7 +2173,7 @@ mod tests {
     #[test]
     fn a_parked_waiter_is_released_when_its_job_is_dropped_unanswered() {
         let shared = shared(8);
-        let waiter = submit(&shared, Duration::from_secs(5), request("/dropped")).unwrap();
+        let waiter = submit_buffered(&shared, Duration::from_secs(5), request("/dropped")).unwrap();
         let closer = {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
@@ -1877,7 +2199,7 @@ mod tests {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 let job = pop(&shared).expect("a job arrives before the close");
-                job.reply.send(Ok(Response {
+                job.reply.send(ok(Response {
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     end: None,
@@ -1887,7 +2209,7 @@ mod tests {
         };
         // Long enough that the lane has certainly reached its park rather than racing the submission.
         std::thread::sleep(Duration::from_millis(50));
-        let waiter = submit(&shared, Duration::from_secs(5), request("/late")).unwrap();
+        let waiter = submit_buffered(&shared, Duration::from_secs(5), request("/late")).unwrap();
         assert!(
             waiter.wait().is_some(),
             "the wakeup must reach the parked lane"
@@ -1917,7 +2239,7 @@ mod tests {
     fn a_closed_pool_refuses_a_submission() {
         let shared = shared(8);
         close(&shared);
-        let refused = submit(&shared, Duration::from_secs(1), request("/after"));
+        let refused = submit_buffered(&shared, Duration::from_secs(1), request("/after"));
         assert!(refused.is_err(), "a closed pool must not accept a job");
     }
 
@@ -1936,7 +2258,7 @@ mod tests {
                 // accepts after the ring has wrapped.
                 for _ in 0..4 {
                     let job = pop(&shared).expect("the pool stays open");
-                    job.reply.send(Ok(Response {
+                    job.reply.send(ok(Response {
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         end: None,
@@ -1952,7 +2274,7 @@ mod tests {
             let path = format!("/{index}");
             // The first two fit, the rest block inside `submit` until the drain makes room. If the full
             // case errored or dropped the job instead, this would fail or hang rather than return.
-            waiters.push(submit(&shared, Duration::from_secs(5), request(&path)).unwrap());
+            waiters.push(submit_buffered(&shared, Duration::from_secs(5), request(&path)).unwrap());
         }
         for waiter in waiters {
             assert!(
@@ -2038,10 +2360,11 @@ mod tests {
             let req = request_with_pairs(count);
             std::hint::black_box(&req);
             ALLOCATIONS.with(|n| n.set(0));
-            let waiter = submit(&shared, Duration::from_secs(5), req).expect("a submitted job");
+            let waiter =
+                submit_buffered(&shared, Duration::from_secs(5), req).expect("a submitted job");
             let allocated = ALLOCATIONS.with(Cell::get);
             if let Some(job) = shared.queue.pop() {
-                job.reply.send(Ok(Response::default()));
+                job.reply.send(ok(Response::default()));
             }
             let _ = waiter.wait();
             allocated

@@ -219,3 +219,79 @@ fn the_backend_reports_application_scope_for_worker_mode() {
         "worker mode must not claim it resets state per request"
     );
 }
+
+#[test]
+fn a_streamed_request_body_is_pulled_in_chunks() {
+    let backend = require!("a_streamed_request_body_is_pulled_in_chunks");
+    assert!(
+        backend.streams_request_bodies(),
+        "a module advertising the capability must be treated as streaming"
+    );
+    let mut chunks = vec![b"hello ".to_vec(), b"world".to_vec()].into_iter();
+    let source = Box::new(move || Ok(chunks.next()));
+    let response = backend
+        .request_streaming(&request("/body.fixture"), source)
+        .expect("the worker lane answers");
+    let body = body(&response);
+    assert!(
+        body.contains("hello world"),
+        "the body pulled through read_body must reach the module, got {body:?}"
+    );
+}
+
+#[test]
+fn a_streamed_response_is_relayed_chunk_by_chunk() {
+    let backend = require!("a_streamed_response_is_relayed_chunk_by_chunk");
+    let delivery = backend
+        .request_relayed(
+            &request("/stream.fixture"),
+            1024,
+            volucer_fcgi::Relay::above_budget(),
+        )
+        .expect("the worker lane answers");
+    let volucer_server::Delivery::Relayed(mut relayed) = delivery else {
+        panic!("an accepted stream must be relayed");
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = futures::executor::block_on(relayed.body.recv()) {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"alpha-beta-gamma");
+    assert!(relayed.finished(), "a complete stream must report finished");
+}
+
+#[test]
+fn a_truncated_stream_is_flagged_unfinished() {
+    let backend = require!("a_truncated_stream_is_flagged_unfinished");
+    let delivery = backend
+        .request_relayed(
+            &request("/truncate.fixture"),
+            1024,
+            volucer_fcgi::Relay::above_budget(),
+        )
+        .expect("the worker lane answers");
+    let volucer_server::Delivery::Relayed(mut relayed) = delivery else {
+        panic!("an accepted stream must be relayed");
+    };
+    while futures::executor::block_on(relayed.body.recv()).is_some() {}
+    assert!(
+        !relayed.finished(),
+        "a stream ended with complete = 0 must report unfinished"
+    );
+}
+
+#[test]
+fn relay_never_buffers_a_streamed_response() {
+    let backend = require!("relay_never_buffers_a_streamed_response");
+    let delivery = backend
+        .request_relayed(
+            &request("/stream.fixture"),
+            1024,
+            volucer_fcgi::Relay::never(),
+        )
+        .expect("the worker lane answers");
+    let volucer_server::Delivery::Buffered(response) = delivery else {
+        panic!("relay never must buffer the stream");
+    };
+    assert_eq!(body(&response), "alpha-beta-gamma");
+}
