@@ -434,6 +434,18 @@ pub(crate) struct Shared {
     /// runtime elsewhere and a lane thread that parks on `pop`, and a `per_request` prefork worker
     /// executes inline without a resident loop. Only a forked `mode = "worker"` pool installs one.
     inline: std::sync::OnceLock<InlineReactor>,
+    /// The lane threads this pool started, and whether it may start more.
+    ///
+    /// One mutex for both so a lane cannot be spawned between the close and the join: a lane releases
+    /// its `Arc<LoadedModule>` when its closure returns, before its thread-local destructors run, and
+    /// the last release must not unload the module while a sibling lane is still exiting through it.
+    lane_threads: Mutex<LaneThreads>,
+}
+
+/// The lane threads a pool owns: joined on shutdown, never spawned again once closed.
+struct LaneThreads {
+    closed: bool,
+    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// The HTTP runtime a forked prefork worker drives from inside PHP's `take_request`.
@@ -483,6 +495,8 @@ pub struct Engine {
     module: Arc<LoadedModule>,
     /// The stop channel for the owner thread, taken by the first stop/drop.
     stop: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    /// The owner thread, joined on stop so the module is not unloaded while it is still exiting.
+    owner: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Set once, so stop is idempotent.
     stopped: AtomicBool,
 }
@@ -513,7 +527,7 @@ impl Engine {
         let (stopped_tx, stopped_rx) = mpsc::channel::<()>();
         let owner = Arc::clone(&owner_module);
         let owner_name = name.to_string();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(format!("{name}-engine"))
             .spawn(move || {
                 let outcome = owner
@@ -536,12 +550,16 @@ impl Engine {
             .map_err(|err| bad(format!("could not start the engine owner thread: {err}")))?;
         match started_rx.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(reason)) => return Err(bad(reason)),
+            Ok(Err(reason)) => {
+                let _ = thread.join();
+                return Err(bad(reason));
+            }
             Err(_) => {
+                let _ = thread.join();
                 return Err(bad(
                     "the engine thread died before the interpreter reported whether it started"
                         .to_string(),
-                ))
+                ));
             }
         }
         tracing::info!(
@@ -553,6 +571,7 @@ impl Engine {
         Ok(Self {
             module: owner_module,
             stop: Mutex::new(Some((stop_tx, stopped_rx))),
+            owner: Mutex::new(Some(thread)),
             stopped: AtomicBool::new(false),
         })
     }
@@ -564,6 +583,7 @@ impl Engine {
         Self {
             module,
             stop: Mutex::new(None),
+            owner: Mutex::new(None),
             stopped: AtomicBool::new(false),
         }
     }
@@ -581,6 +601,11 @@ impl Engine {
             if stop_tx.send(()).is_ok() {
                 let _ = stopped_rx.recv();
             }
+        }
+        // Join the owner thread: it holds a module handle that it releases before its thread-local
+        // destructors run, so the module must stay loaded until the thread has fully exited.
+        if let Some(thread) = lock(&self.owner).take() {
+            let _ = thread.join();
         }
     }
 }
@@ -657,11 +682,17 @@ fn spawn_lane(
     entrypoint: Option<Arc<std::path::PathBuf>>,
     timeout: Duration,
     adopt: bool,
-) -> std::result::Result<mpsc::Receiver<std::result::Result<(), String>>, String> {
+) -> std::result::Result<Option<mpsc::Receiver<std::result::Result<(), String>>>, String> {
     let lane_module = Arc::clone(module);
     let lane_shared = Arc::clone(shared);
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(), String>>();
-    std::thread::Builder::new()
+    // Taken across the spawn so a shutdown that closes the pool cannot miss a lane that slipped past
+    // the callers' pre-check: once `close` has run under this lock, no handle can be added after it.
+    let mut threads = lock(&shared.lane_threads);
+    if threads.closed {
+        return Ok(None);
+    }
+    let handle = std::thread::Builder::new()
         .name(format!("{}-lane-{index}", shared.name))
         .spawn(move || match (mode, entrypoint) {
             (volucer_core::config::EmbeddedMode::Worker, Some(entrypoint)) => {
@@ -680,7 +711,8 @@ fn spawn_lane(
             _ => run_lane(index, lane_module, lane_shared, timeout, ready_tx, adopt),
         })
         .map_err(|err| format!("could not start interpreter lane {index}: {err}"))?;
-    Ok(ready_rx)
+    threads.handles.push(handle);
+    Ok(Some(ready_rx))
 }
 
 /// Replace a worker lane whose loop ended, so promised concurrency is not silently lost.
@@ -715,7 +747,8 @@ fn replace_lane(
     // The name is derived from the lane index rather than a fresh counter, so a replacement is
     // recognisable in a thread dump as the successor of the lane it stands in for.
     match spawn_lane(index, module, shared, mode, entrypoint, timeout, false) {
-        Ok(ready_rx) => match ready_rx.recv() {
+        Ok(None) => {}
+        Ok(Some(ready_rx)) => match ready_rx.recv() {
             Ok(Ok(())) => {
                 shared.live.fetch_add(1, Ordering::AcqRel);
                 tracing::warn!(
@@ -807,6 +840,10 @@ impl EmbeddedPool {
             ),
             needs_flush: AtomicBool::new(false),
             inline: std::sync::OnceLock::new(),
+            lane_threads: Mutex::new(LaneThreads {
+                closed: false,
+                handles: Vec::new(),
+            }),
         });
 
         // A worker lane runs a fixed entrypoint, resolved once against the configuration's directory
@@ -835,25 +872,29 @@ impl EmbeddedPool {
                 timeout,
                 false,
             ) {
-                Ok(ready_rx) => match ready_rx.recv() {
+                Ok(Some(ready_rx)) => match ready_rx.recv() {
                     Ok(Ok(())) => {
                         shared.live.fetch_add(1, Ordering::AcqRel);
                     }
                     Ok(Err(reason)) => {
                         // The lanes already up are told to close, so a half-started pool does not leave
                         // threads behind a listener that is about to exit anyway.
-                        close(&shared);
+                        close_and_join(&shared);
                         return Err(bad(reason));
                     }
                     Err(_) => {
-                        close(&shared);
+                        close_and_join(&shared);
                         return Err(bad(format!(
                             "interpreter lane {index} died before it reported its registration"
                         )));
                     }
                 },
+                Ok(None) => {
+                    close_and_join(&shared);
+                    return Err(bad("the interpreter pool closed while starting".to_string()));
+                }
                 Err(err) => {
-                    close(&shared);
+                    close_and_join(&shared);
                     return Err(bad(err));
                 }
             }
@@ -921,6 +962,10 @@ impl EmbeddedPool {
             replacements: AtomicBool::new(false),
             needs_flush: AtomicBool::new(false),
             inline: std::sync::OnceLock::new(),
+            lane_threads: Mutex::new(LaneThreads {
+                closed: false,
+                handles: Vec::new(),
+            }),
         });
         let entrypoint = match config.mode {
             volucer_core::config::EmbeddedMode::Worker => {
@@ -956,7 +1001,7 @@ impl EmbeddedPool {
                     }
                     _ => None,
                 };
-                let ready_rx = spawn_lane(
+                let Some(ready_rx) = spawn_lane(
                     0,
                     &owner_module,
                     &shared,
@@ -965,17 +1010,21 @@ impl EmbeddedPool {
                     timeout,
                     true,
                 )
-                .map_err(bad)?;
+                .map_err(bad)?
+                else {
+                    close_and_join(&shared);
+                    return Err(bad("the interpreter pool closed while starting".to_string()));
+                };
                 match ready_rx.recv() {
                     Ok(Ok(())) => {
                         shared.live.fetch_add(1, Ordering::AcqRel);
                     }
                     Ok(Err(reason)) => {
-                        close(&shared);
+                        close_and_join(&shared);
                         return Err(bad(reason));
                     }
                     Err(_) => {
-                        close(&shared);
+                        close_and_join(&shared);
                         return Err(bad(
                             "the interpreter lane died before it reported its registration"
                                 .to_string(),
@@ -1422,7 +1471,7 @@ impl EmbeddedPool {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        close(&self.shared);
+        close_and_join(&self.shared);
         // The engine is shared between pools and stopped when its last handle drops. A prefork
         // worker's engine is inherited from the manager and has no owner thread to stop.
     }
@@ -1436,8 +1485,27 @@ impl Drop for EmbeddedPool {
     }
 }
 
+/// Tell every lane to leave, and wait for each to exit.
+///
+/// Joining is what keeps the module mapped until every lane's thread exit has finished. A lane drops
+/// its `Arc<LoadedModule>` when its closure returns, before its thread-local destructors run; the last
+/// drop would otherwise unload the library while sibling lanes are still exiting through its code.
+fn close_and_join(shared: &Shared) {
+    close(shared);
+    let handles = {
+        let mut threads = lock(&shared.lane_threads);
+        std::mem::take(&mut threads.handles)
+    };
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
 /// Tell every lane to leave, and refuse anything still queued.
 fn close(shared: &Shared) {
+    // Closed under the lock `spawn_lane` takes, so no lane can be added after `close_and_join` has
+    // collected the handles to join.
+    lock(&shared.lane_threads).closed = true;
     shared.queue.close();
     // Cleared after the queue is closed, which is what stops a lane already inside `replace_lane`
     // from starting a successor for a pool that is being drained: it re-reads both, and the queue's
@@ -2078,6 +2146,10 @@ mod tests {
             replacements: AtomicBool::new(true),
             needs_flush: AtomicBool::new(false),
             inline: std::sync::OnceLock::new(),
+            lane_threads: Mutex::new(LaneThreads {
+                closed: false,
+                handles: Vec::new(),
+            }),
         })
     }
 
