@@ -14,7 +14,7 @@ Set `kind` in `[backends.<name>]` to choose one of seven backend types:
 | `worker` | A persistent process volucer starts and supervises, speaking volucer's protocol | The application keeps it, and clears its own request scope | all |
 | `attach` | The same, but the processes were started by somebody else | The same | all, over TCP on Windows — see [below](#the-relay) |
 | `external` | An already-running FastCGI server (`php-fpm`, or anything else) | Reset by the backend, per request | Linux, macOS |
-| `spawn_cgi` | FastCGI processes volucer starts — `php-cgi`, or any command | Reset by the backend, per request | all — **required on Windows** |
+| `spawn_cgi` | FastCGI processes volucer starts — `php-cgi`, or any command | Reset by the backend, per request | all |
 | `upstream` | An HTTP origin: Node, Go, Python, Ruby | The origin's own business | all |
 | `embedded_language` | An interpreter loaded into the Volucer process itself, through a native module | Reset by the interpreter, per request | all |
 | `embedded_prefork` | An NTS interpreter forked into worker processes that each run the front-end themselves | Reset by the interpreter, per request | Unix |
