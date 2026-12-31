@@ -318,7 +318,7 @@ impl WorkerPool {
                 },
             })
             .collect();
-        let all = fold_stream_capability(&self.stream_capable, &observed);
+        let all = fold_stream_capability(&self.websocket_capable, &observed);
         self.all_slots_serve_websockets
             .store(all, Ordering::Relaxed);
     }

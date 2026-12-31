@@ -187,6 +187,17 @@ impl WorkerPool {
                 )
             })
             .collect();
+        let websocket_capable: Box<[AtomicBool]> = slots
+            .iter()
+            .map(|slot| {
+                AtomicBool::new(
+                    slot.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .hello
+                        .websocket,
+                )
+            })
+            .collect();
 
         // **Every** slot, not any: a pool with one worker that cannot answer a `PING` must not ping
         // the others, because the failure mode of getting it wrong is a respawn loop rather than a
@@ -259,6 +270,7 @@ impl WorkerPool {
             // bookkeeping this one is read by a refresh that may have been triggered by any slot, so
             // it cannot be sized to "only when in use".
             stream_capable,
+            websocket_capable,
             // **Only on when a worker actually advertised the capability**, not merely when the key
             // was set. A deployment that writes `idle_ping_ms` and attaches an SDK that cannot answer
             // a `PING` never sends one, because discovery-by-destruction is what pinging an

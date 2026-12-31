@@ -427,6 +427,10 @@ pub struct WorkerPool {
     /// guessed `false` is not the safe answer — it is silently sticky.
     stream_capable: Box<[AtomicBool]>,
 
+    /// Each slot's last *observed* `websocket`, one flag per slot, for the same reason and with the
+    /// same fallback rule as [`Self::stream_capable`].
+    websocket_capable: Box<[AtomicBool]>,
+
     /// Whether the keepalive is still allowed to run, once it has been switched off.
     ///
     /// **Off is permanent, and that is the whole point.** The keepalive pings only a worker that
