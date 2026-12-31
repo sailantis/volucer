@@ -1626,18 +1626,21 @@ fn the_published_outcomes_sum_to_the_requests_that_reached_the_cache() {
     // requests and must produce three counters — before the outcomes were settled once per request, a refresh was
     // counted as a hit by the shard *and* restated as a revalidation, so the series summed to more than the traffic
     // and a hit ratio read high.
-    let origin = Planned::start(Duration::from_secs(1), Duration::ZERO);
+    // A lifetime comfortably above the origin's whole-second `Date` granularity: with a 1s TTL the
+    // upstream age can already read nearly a second, turning the immediate second request into a
+    // revalidation on a loaded runner.
+    let origin = Planned::start(Duration::from_secs(3), Duration::ZERO);
     let Some(server) = stampede_server(
         &origin,
         "lock_wait = \"0s\"\n\
-         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"1s\"\n\
+         [[server.cache.rules]]\nname = \"all\"\npaths = [\"/*\"]\nttl = \"3s\"\n\
          stale_while_revalidate = \"60s\"\n",
     ) else {
         return;
     };
     assert_eq!(get(&server.address, "/p").status, 200);
     assert_eq!(get(&server.address, "/p").status, 200);
-    std::thread::sleep(Duration::from_millis(1_150));
+    std::thread::sleep(Duration::from_millis(3_050));
     assert_eq!(get(&server.address, "/p").status, 200);
 
     let registry = volucer_metrics::Registry::new();
