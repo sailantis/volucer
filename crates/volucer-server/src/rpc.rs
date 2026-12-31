@@ -195,7 +195,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         *byte ^= key;
     }
     outer.update(opad);
-    outer.update(&inner_digest);
+    outer.update(inner_digest);
     outer.finalize().into()
 }
 
