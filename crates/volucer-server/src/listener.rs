@@ -1321,7 +1321,7 @@ fn serve_connection(
         }
 
         let keep_conn = incoming.keep_conn;
-        let request_id = volucer_fcgi::REQUEST_ID;
+        let request_id = incoming.request_id;
 
         // Routed, not `dispatch_to_default`. A request arriving from nginx still has a route
         // table, and a route naming a host or a path is the operator's way of saying which pool

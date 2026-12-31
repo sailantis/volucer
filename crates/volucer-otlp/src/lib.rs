@@ -695,10 +695,16 @@ async fn send(
     }
 
     let status = answered.status.as_u16();
-    let body = volucer_upstream::collect(answered.body)
-        .await
-        .map(|bytes| summarise(&bytes))
-        .unwrap_or_else(|err| format!("(the body could not be read: {err})"));
+    let body = match tokio::time::timeout(
+        settings.timeout,
+        http_body_util::BodyExt::collect(http_body_util::Limited::new(answered.body, 64 * 1024)),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => summarise(&collected.to_bytes()),
+        Ok(Err(err)) => format!("(the body could not be read: {err})"),
+        Err(_) => "(the body could not be read: timed out)".to_string(),
+    };
     Err(ExportError::Refused { status, body })
 }
 

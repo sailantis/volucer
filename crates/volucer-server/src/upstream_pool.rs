@@ -152,7 +152,19 @@ struct Shared {
     policy: Policy,
     /// Set before the child is killed, so the watcher does not resurrect a deliberate stop.
     stopping: AtomicBool,
+    /// Set while `Supervisor::restart` is swapping the child, so the watcher does not spawn a
+    /// second replacement in the gap between kill and install.
+    restarting: AtomicBool,
     name: String,
+}
+
+/// Clears `Shared::restarting` when a restart returns, including on errors.
+struct RestartGuard(Arc<Shared>);
+
+impl Drop for RestartGuard {
+    fn drop(&mut self) {
+        self.0.restarting.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -354,6 +366,7 @@ impl Supervisor {
                 ready_timeout: config.ready_timeout.as_duration(),
             },
             stopping: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
             name: name.to_string(),
         });
 
@@ -475,6 +488,13 @@ impl Supervisor {
                 reason: "the origin is being shut down, so it will not be restarted".to_string(),
             });
         }
+        if self.shared.restarting.swap(true, Ordering::SeqCst) {
+            return Err(ServerError::Misconfigured {
+                backend: self.shared.name.clone(),
+                reason: "the origin is already being restarted".to_string(),
+            });
+        }
+        let _restarting = RestartGuard(Arc::clone(&self.shared));
         self.shared.kill();
         let mut child = self.shared.spawn()?;
         // Adopted again, because the guard's protection is per process: on Windows the job object
@@ -655,6 +675,9 @@ fn watch(shared: Arc<Shared>) {
         if shared.stopping.load(Ordering::SeqCst) {
             return;
         }
+        if shared.restarting.load(Ordering::SeqCst) {
+            continue;
+        }
 
         let exited = {
             let mut process = shared.process.lock().unwrap_or_else(|p| p.into_inner());
@@ -722,6 +745,9 @@ fn watch(shared: Arc<Shared>) {
         }
         if shared.stopping.load(Ordering::SeqCst) {
             return;
+        }
+        if shared.restarting.load(Ordering::SeqCst) {
+            continue;
         }
 
         match shared.spawn() {

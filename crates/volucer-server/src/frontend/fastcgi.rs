@@ -33,6 +33,8 @@ const MAX_PARAMS_BYTES: usize = 1024 * 1024;
 /// What the front-end learned about a request.
 #[derive(Debug, Clone)]
 pub struct IncomingRequest {
+    /// The request id the client used; every reply must carry the same one.
+    pub request_id: u16,
     /// The CGI environment, verbatim from `PARAMS`.
     pub params: Vec<(Vec<u8>, Vec<u8>)>,
     /// The request body, verbatim from `STDIN`.
@@ -148,6 +150,7 @@ pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<Next
         BeginRequest::decode(&begin.content).map_err(|source| ServerError::BadProtocol {
             reason: format!("malformed BEGIN_REQUEST: {source}"),
         })?;
+    let request_id = begin.header.request_id;
 
     let mut params = Vec::new();
     let mut params_bytes = 0usize;
@@ -160,6 +163,15 @@ pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<Next
             });
         };
 
+        if record.header.request_id != request_id {
+            return Err(ServerError::BadProtocol {
+                reason: format!(
+                    "record for request {} arrived during request {request_id}; multiplexing is \
+                     not supported",
+                    record.header.request_id
+                ),
+            });
+        }
         match record.record_type() {
             RecordType::Params => {
                 if record.content.is_empty() {
@@ -202,6 +214,7 @@ pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<Next
                 // There is no partial response to abandon, so an abort is simply
                 // a request that will not be served.
                 return Ok(Some(NextRequest::Request(IncomingRequest {
+                    request_id,
                     params,
                     body,
                     keep_conn: false,
@@ -218,6 +231,7 @@ pub fn read_next<R: Read>(reader: &mut R, max_body: usize) -> Result<Option<Next
 
     let _ = begin_request.role;
     Ok(Some(NextRequest::Request(IncomingRequest {
+        request_id,
         params,
         body,
         keep_conn: begin_request.keep_conn,

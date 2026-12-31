@@ -173,6 +173,8 @@ struct PoolConfig {
     connector: connect::Connector,
     switch_connector: Option<connect::Connector>,
     idle_timeout: Option<Duration>,
+    /// Client-controlled `Host` becomes the pool key; keep no idle connections per key.
+    preserve_host: bool,
 }
 
 impl<B> Clone for UpstreamClient<B> {
@@ -240,6 +242,7 @@ where
             connector,
             switch_connector,
             idle_timeout,
+            preserve_host: origin.preserves_host(),
         });
         let shared = build_pools::<B>(&config);
         Ok(Self {
@@ -275,10 +278,12 @@ where
         builder.pool_timer(crate::fast_timer::timer());
         builder.set_host(true);
         match config.idle_timeout {
-            Some(idle_timeout) => {
+            Some(idle_timeout) if !config.preserve_host => {
                 builder.pool_idle_timeout(idle_timeout);
             }
-            None => {
+            _ => {
+                // Under `preserve_host` the pool key is the client's `Host`, so retaining idle
+                // connections lets any client grow the pool without bound.
                 builder.pool_max_idle_per_host(0);
             }
         }

@@ -173,6 +173,8 @@ fn service_main(_arguments: Vec<OsString>) {
 /// `Clone` because the handler closure and the boot both hold one; every field is already shared.
 #[derive(Clone)]
 struct Report {
+    /// The name this service was installed under, for handler registration.
+    name: String,
     status: Arc<Mutex<Option<service_control_handler::ServiceStatusHandle>>>,
     /// Strictly increasing; the SCM treats a repeated checkpoint as a stuck service.
     checkpoint: Arc<AtomicU32>,
@@ -181,8 +183,9 @@ struct Report {
 }
 
 impl Report {
-    fn new(_name: String) -> Self {
+    fn new(name: String) -> Self {
         Report {
+            name,
             status: Arc::new(Mutex::new(None)),
             checkpoint: Arc::new(AtomicU32::new(1)),
             draining: Arc::new(AtomicBool::new(false)),
@@ -298,7 +301,7 @@ fn serve_as_service(report: &Report, config: Option<&Path>) -> ServiceResult<()>
     // from this module's default: the SCM matches the registered handler to the service's entry, so a
     // service installed as `volucer-site` would have every control refused otherwise.
     let handle =
-        service_control_handler::register(name_for_registration(), make_handler(report.clone()))?;
+        service_control_handler::register(report.name.clone(), make_handler(report.clone()))?;
     *report.status.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
 
     // The `START_PENDING` that buys the boot its time, now that a handler exists to answer with.
@@ -347,20 +350,6 @@ fn make_handler(
     report: Report,
 ) -> impl Fn(ServiceControl) -> ServiceControlHandlerResult + Send + Sync + 'static {
     move |control| handle_control(&report, control)
-}
-
-/// The name the service was installed with, for the handler registration.
-///
-/// The SCM validates this against the service's own entry in its database: registering under a name
-/// the service was not installed as fails with `ERROR_SERVICE_NOT_IN_EXE`. `run` receives the name as
-/// a flag and stores it before dispatch, so this reads back what this process was told.
-fn name_for_registration() -> String {
-    PENDING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .map(|launch| launch.name.clone())
-        .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string())
 }
 
 /// Answer one control from the SCM.
@@ -602,7 +591,10 @@ pub fn control(name: &str, verb: Verb) -> Result<(), String> {
         }
         Verb::Reload => {
             let service = manager
-                .open_service(name, ServiceAccess::USER_DEFINED_CONTROL)
+                .open_service(
+                    name,
+                    ServiceAccess::USER_DEFINED_CONTROL | ServiceAccess::CHANGE_CONFIG,
+                )
                 .map_err(|err| open_hint(err, name))?;
             // `PARAMCHANGE` is a *standard* control, and `ControlService` delivers both standard and
             // user codes through the same call. `windows-service` has no dedicated method for it, so
