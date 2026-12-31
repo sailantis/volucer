@@ -48,6 +48,14 @@ pub enum HandshakeError {
         required: Vec<String>,
     },
 
+    /// The browser's `Origin` is not allowed to open this endpoint (cross-site WebSocket
+    /// hijacking protection).
+    #[error("the Origin {origin:?} may not open this WebSocket endpoint")]
+    ForbiddenOrigin {
+        /// The `Origin` header the request carried.
+        origin: String,
+    },
+
     /// The site's connection cap is already reached.
     ///
     /// A policy refusal rather than a failure: the server is healthy and this client may retry. It
@@ -68,6 +76,7 @@ impl HandshakeError {
             HandshakeError::UnsupportedVersion { .. } => StatusCode::UPGRADE_REQUIRED,
             HandshakeError::BadKey { .. } => StatusCode::BAD_REQUEST,
             HandshakeError::NoSubprotocol { .. } => StatusCode::BAD_REQUEST,
+            HandshakeError::ForbiddenOrigin { .. } => StatusCode::FORBIDDEN,
             HandshakeError::AtCapacity { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }

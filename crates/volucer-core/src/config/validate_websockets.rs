@@ -127,6 +127,24 @@ impl Config {
                 )));
             }
 
+            // An origin entry is compared against the browser's `Origin` header, so it must be a
+            // bare `scheme://host[:port]`. A path or wildcard could never match and would silently
+            // refuse handshakes.
+            for origin in &websocket.origins {
+                let bad = !(origin.starts_with("http://") || origin.starts_with("https://"))
+                    || origin.contains(['/', '?', '#', ' ', '\t'])
+                    || origin
+                        .split_once("://")
+                        .is_none_or(|(_, authority)| authority.is_empty());
+                if bad {
+                    return Err(Error::Config(format!(
+                        "{at}.origins contains {origin:?}, which is not a bare origin like \
+                         \"https://app.example.com\"; entries must be scheme://host[:port] with no \
+                         path or wildcard"
+                    )));
+                }
+            }
+
             // A subprotocol has to be a token: RFC 7230's `token` production, which is what a header
             // value may legally carry. A value with a space or a comma would produce a response header a
             // client rejects, and the handshake would fail with no server-side symptom.

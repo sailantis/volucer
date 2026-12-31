@@ -368,6 +368,7 @@ pub(super) async fn prepare(
                 upgrade,
                 extended_connect,
                 on_http3,
+                cleartext,
             },
         )
         .await;

@@ -165,6 +165,8 @@ pub struct SwitchTransport {
     /// Whether the transport was HTTP/3, where `h3` already holds the stream and there is nothing to
     /// await.
     pub on_http3: bool,
+    /// Whether the request arrived without TLS, for the same-origin `Origin` check.
+    pub cleartext: bool,
 }
 
 /// A WebSocket this server granted on **HTTP/3**, where there is no `OnUpgrade` to await.
@@ -650,6 +652,41 @@ pub(super) fn is_websocket_connect(parts: &hyper::http::request::Parts) -> bool 
             .is_some_and(|protocol| protocol.as_str().eq_ignore_ascii_case("websocket"))
 }
 
+/// Whether two origins are the same scheme, host and effective port. Schemes and hosts compare
+/// case-insensitively and a missing port takes the scheme's default.
+fn same_origin(allowed: &str, actual: &str) -> bool {
+    fn default_port(scheme: Option<&str>) -> Option<u16> {
+        match scheme {
+            Some("http") => Some(80),
+            Some("https") => Some(443),
+            _ => None,
+        }
+    }
+    let Ok(allowed) = allowed.parse::<hyper::Uri>() else {
+        return false;
+    };
+    let Ok(actual) = actual.parse::<hyper::Uri>() else {
+        return false;
+    };
+    let (Some(allowed_auth), Some(actual_auth)) = (allowed.authority(), actual.authority()) else {
+        return false;
+    };
+    if allowed.scheme_str().is_none() || actual.scheme_str().is_none() {
+        return false;
+    }
+    allowed
+        .scheme_str()
+        .unwrap()
+        .eq_ignore_ascii_case(actual.scheme_str().unwrap())
+        && allowed_auth.host().eq_ignore_ascii_case(actual_auth.host())
+        && allowed_auth
+            .port_u16()
+            .or_else(|| default_port(allowed.scheme_str()))
+            == actual_auth
+                .port_u16()
+                .or_else(|| default_port(actual.scheme_str()))
+}
+
 /// Answer the opening handshake for a configured endpoint, or say why not.
 ///
 /// # Order of decisions, and why each is where it is
@@ -692,6 +729,31 @@ pub(super) async fn websocket_upgrade(
         volucer_websocket::Request::validate(&parts.method, &parts.headers)
             .map_err(|err| HttpError::WebSocket(Box::new(err)))?
     };
+
+    // 1b. Cross-site WebSocket hijacking: a browser attaches the victim's cookies to the handshake,
+    // so a page on another origin must not be allowed to open this endpoint. Non-browser clients
+    // send no Origin and are not affected; when an Origin is present it must be allowed.
+    if let Some(origin) = parts.headers.get(hyper::header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        let allowed = if config.origins.is_empty() {
+            request_host(&parts.headers, &parts.uri).is_some_and(|host| {
+                let scheme = if transport.cleartext { "http" } else { "https" };
+                same_origin(&format!("{scheme}://{host}"), origin)
+            })
+        } else {
+            config
+                .origins
+                .iter()
+                .any(|allowed| same_origin(allowed, origin))
+        };
+        if !allowed {
+            return Err(HttpError::WebSocket(Box::new(
+                volucer_websocket::HandshakeError::ForbiddenOrigin {
+                    origin: origin.to_string(),
+                },
+            )));
+        }
+    }
 
     // 2. The backend has to be one whose workers advertised the capability.
     let backend = &config.backend;

@@ -92,6 +92,15 @@ pub struct WebSocketConfig {
     /// one it does not.
     #[serde(default)]
     pub subprotocols: Vec<String>,
+
+    /// Browser origins allowed to open this endpoint, e.g. `["https://app.example.com"]`.
+    ///
+    /// Empty means **same-origin only**: when a request carries an `Origin` header, its scheme,
+    /// host and port must match the request's own. A non-browser client sends no `Origin` and is
+    /// not refused by this rule. Cross-site WebSocket hijacking relies on the browser attaching
+    /// cookies to a cross-origin handshake, which this check prevents.
+    #[serde(default)]
+    pub origins: Vec<String>,
 }
 
 impl Default for WebSocketConfig {
@@ -105,6 +114,7 @@ impl Default for WebSocketConfig {
             max_message: default_max_message(),
             idle_ping: default_idle_ping(),
             subprotocols: Vec::new(),
+            origins: Vec::new(),
         }
     }
 }

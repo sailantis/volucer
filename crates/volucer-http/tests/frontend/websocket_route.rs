@@ -467,3 +467,39 @@ fn nothing_is_registered_for_a_refused_handshake() {
         "a refused negotiation must leave no connection behind"
     );
 }
+
+#[test]
+fn a_cross_origin_handshake_is_refused_but_a_same_origin_one_is_accepted() {
+    let Some((server, _registry)) = server("") else {
+        return;
+    };
+    let (_stream, status, _headers) = handshake(
+        &server.address,
+        &handshake_request("/ws", "Origin: https://evil.test\r\n"),
+    );
+    assert_eq!(status, 403, "a cross-origin handshake must be refused");
+
+    let (_stream, status, _headers) = handshake(
+        &server.address,
+        &handshake_request("/ws", "Origin: http://example.test\r\n"),
+    );
+    assert_eq!(status, 101, "a same-origin handshake is accepted");
+}
+
+#[test]
+fn an_origin_in_the_allowlist_is_accepted() {
+    let Some((server, _registry)) = server("origins = [\"https://app.example.com\"]\n") else {
+        return;
+    };
+    let (_stream, status, _headers) = handshake(
+        &server.address,
+        &handshake_request("/ws", "Origin: https://app.example.com\r\n"),
+    );
+    assert_eq!(status, 101);
+
+    let (_stream, status, _headers) = handshake(
+        &server.address,
+        &handshake_request("/ws", "Origin: https://evil.test\r\n"),
+    );
+    assert_eq!(status, 403);
+}
