@@ -311,6 +311,24 @@ impl Pushed {
                 reason: format!("has a task name longer than {MAX_TASK_BYTES} bytes"),
             });
         }
+        // The Redis driver stores headers as one `name\nvalue\n...` string, so a control character
+        // would split an entry in two. Refused here, for every driver, so none can corrupt or
+        // silently drop metadata.
+        for (name, value) in &self.headers {
+            if name.is_empty() {
+                return Err(Error::BadJob {
+                    reason: "has a header with an empty name".to_string(),
+                });
+            }
+            if name.chars().any(char::is_control) || value.chars().any(char::is_control) {
+                return Err(Error::BadJob {
+                    reason: format!(
+                        "has a header {name:?} containing a control character, which cannot be \
+                         stored or read back"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -479,5 +497,21 @@ mod tests {
         assert_eq!(job.header("traceparent"), Some("00-abc-def-01"));
         assert_eq!(job.header("absent"), None);
         job.validate("emails").expect("which is a valid job");
+    }
+
+    #[test]
+    fn a_header_with_a_control_character_is_refused() {
+        for (name, value) in [("x", "a\nb"), ("a\nb", "x"), ("x", "a\rb")] {
+            let job = Pushed::new("App\\Jobs\\Ping").with_header(name, value);
+            assert!(
+                matches!(job.validate("emails"), Err(Error::BadJob { .. })),
+                "{name:?}: {value:?} must not be accepted"
+            );
+        }
+        let empty = Pushed::new("App\\Jobs\\Ping").with_header("", "x");
+        assert!(matches!(
+            empty.validate("emails"),
+            Err(Error::BadJob { .. })
+        ));
     }
 }

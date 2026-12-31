@@ -67,6 +67,9 @@ x509-parser.workspace = true
 # For reading the report the `[status]` routes answer, which is how `volucer workers restart` tells a
 # finished roll from one that has slots left to sweep. Already in the graph through `volucer-server`.
 serde_json.workspace = true
+# Random suffix for the private temp directories the prefork supervisor creates. Already in the
+# graph through volucer-server and others; this adds no crate to the lockfile.
+getrandom.workspace = true
 
 [features]
 default = []

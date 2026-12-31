@@ -1255,19 +1255,19 @@ impl UpstreamSlots {
             // behind it. A roll boots unconditionally — that is the point of it.
             let needs_start = redeploy || !self.is_alive(next);
             if needs_start {
-                let started =
-                    Supervisor::start_side(&self.name, &self.config, next_side, origin)
-                        .map_err(|err| format!("the {next} side could not be started: {err}"))?;
                 let mut slot = self.supervisors[next_index]
                     .as_ref()
                     .expect("a supervised pair has a slot for every supervised side")
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Stopped before adopting the new one: the old box is either the process an earlier
-                // switch retired or the one this roll is replacing, and leaving it running would put
-                // two origins on one address.
+                // **Stopped before the successor starts**: the old box is either the process an
+                // earlier switch retired or the one this roll is replacing, and it still holds the
+                // address the successor is about to bind. Starting first put two origins on one
+                // address — the replacement failed to bind, or the readiness probe was answered by
+                // the old process. The active side is untouched, so traffic keeps being served.
                 slot.shutdown();
-                **slot = started;
+                **slot = Supervisor::start_side(&self.name, &self.config, next_side, origin)
+                    .map_err(|err| format!("the {next} side could not be started: {err}"))?;
             }
         } else if !probe(origin) {
             return Err(format!(

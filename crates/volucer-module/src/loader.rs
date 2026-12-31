@@ -203,6 +203,24 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             };
         }
 
+        // The version, before anything else is called. `identity` itself is safe to call on any ABI
+        // because its struct has not changed, but nothing else has been proven yet — calling an
+        // optional entry point first would run foreign code on an ABI this build may not understand.
+        let abi_version: unsafe extern "C" fn() -> i32 = *library
+            .get::<unsafe extern "C" fn() -> i32>(b"vm_abi_version\0")
+            .map_err(|_| ModuleError::MissingSymbol {
+                module: path.display().to_string(),
+                symbol: "vm_abi_version",
+            })?;
+        let found = abi_version();
+        if found != ABI_VERSION {
+            return Err(ModuleError::AbiMismatch {
+                module: path.display().to_string(),
+                found,
+                expected: ABI_VERSION,
+            });
+        }
+
         // The optional entry points. A module that predates them is not a broken module, so a
         // missing symbol here is `None` rather than a load error — and that is the whole reason
         // worker mode did not have to move the ABI version.
@@ -283,7 +301,7 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             .map(|function| *function);
 
         LanguageModule {
-            abi_version: resolve!("vm_abi_version", unsafe extern "C" fn() -> i32),
+            abi_version,
             identity: resolve!(
                 "vm_identity",
                 unsafe extern "C" fn(*mut ModuleIdentity) -> i32
@@ -315,18 +333,6 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             adopt_after_fork,
         }
     };
-
-    // The version, before anything else is called. `identity` itself is safe to call on any ABI
-    // because its struct has not changed, but `start` and `execute` have not been proven yet.
-    // SAFETY: `abi_version` was resolved above and the ABI says it takes no arguments.
-    let found = unsafe { (functions.abi_version)() };
-    if found != ABI_VERSION {
-        return Err(ModuleError::AbiMismatch {
-            module: path.display().to_string(),
-            found,
-            expected: ABI_VERSION,
-        });
-    }
 
     // SAFETY: the ABI version matched, so `identity`'s struct layout is the one this build knows.
     let identity = unsafe { identity(&functions) }.map_err(|reason| ModuleError::Identity {

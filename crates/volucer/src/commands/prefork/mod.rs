@@ -347,6 +347,12 @@ pub(crate) fn serve(
                                                 shared_cache.publish();
                                             }
                                             tracing::error!("prefork reload refused: {err}");
+                                            // A worker-scope disk pool stopped the old manager
+                                            // before this attempt, so nothing is serving until one
+                                            // starts. Schedule it with the previous configuration.
+                                            if manager == 0 {
+                                                restart_at = Some(Instant::now());
+                                            }
                                         }
                                     }
                                 }
@@ -357,6 +363,9 @@ pub(crate) fn serve(
                                         shared_cache.publish();
                                     }
                                     tracing::error!("prefork reload refused: {err}");
+                                    if manager == 0 {
+                                        restart_at = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
@@ -1149,22 +1158,30 @@ fn acme_relay_path(config: &Config, existing: Option<&Path>) -> Result<Option<Pa
     if let Some(path) = existing {
         return Ok(Some(path.to_path_buf()));
     }
-    // SAFETY: getpid(2) has no preconditions.
-    let pid = unsafe { getpid() };
-    let dir = std::env::temp_dir().join(format!("volucer-acme-{pid}"));
-    std::fs::create_dir_all(&dir).map_err(|err| ServerError::Listener {
+    let dir = private_temp_dir("volucer-acme").map_err(|err| ServerError::Listener {
         reason: format!("could not create the private ACME relay directory: {err}"),
     })?;
+    Ok(Some(dir.join("relay.sock")))
+}
+
+/// A new private directory under the temp directory, mode `0o700`, owned by this process.
+///
+/// The name carries random bytes rather than only the pid, and the directory is created (failing
+/// if it exists) with its mode set at creation. A predictable name could be pre-created by a local
+/// user as a symlink, and a follow-up `chmod` or socket bind would then act on what the link names.
+fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+    let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{suffix}"));
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
-            ServerError::Listener {
-                reason: format!("could not secure the private ACME relay directory: {err}"),
-            }
-        })?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    Ok(Some(dir.join("relay.sock")))
+    builder.create(&dir)?;
+    Ok(dir)
 }
 
 /// Remove the relay directory once no generation needs it.
