@@ -479,6 +479,11 @@ where
     let (reply_tx, mut reply_rx) =
         tokio::sync::mpsc::unbounded_channel::<Option<volucer_websocket::Frame>>();
     let mut in_flight = 0usize;
+    // When the client last sent any frame, and when the outstanding ping was written. A pong
+    // resets `last_received`; a ping that goes unanswered for one interval closes the connection,
+    // which is what detects a NAT that silently dropped the flow.
+    let mut last_received = tokio::time::Instant::now();
+    let mut ping_sent: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -523,12 +528,46 @@ where
                     None => std::future::pending().await,
                 }
             } => {
-                writer.ping(b"volucer").await.map_err(to_io)?;
+                let interval = ping.unwrap_or_default();
+                if in_flight > 0 {
+                    // The client's frames (including a pong) are not read while a message is
+                    // being dispatched, so a ping timeout here would blame the client for the
+                    // server's own handler. Treat the connection as active and skip the probe.
+                    last_received = tokio::time::Instant::now();
+                    ping_sent = None;
+                } else if ping_sent.is_some_and(|sent| sent.elapsed() >= interval) {
+                    // The previous ping went unanswered for a whole interval: the peer is gone.
+                    let _ = writer
+                        .close(volucer_websocket::CloseCode::GoingAway)
+                        .await;
+                    return Ok(volucer_websocket::conn::Closed::server(
+                        volucer_websocket::CloseCode::GoingAway.as_u16(),
+                    ));
+                } else if ping_sent.is_none() && last_received.elapsed() >= interval {
+                    writer.ping(b"volucer").await.map_err(to_io)?;
+                    ping_sent = Some(tokio::time::Instant::now());
+                }
             }
             // A frame from the client. Not read while a message is still being dispatched: the
             // socket buffers it, and reading a second one would let two replies reorder.
             frame = reader.read(), if in_flight == 0 => {
-                match frame.map_err(to_io)? {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        // RFC 6455 §7.1.7: the failing side sends a Close naming the reason
+                        // before dropping the socket, when the socket can still be written.
+                        if err.is_writable() {
+                            let _ = writer.close(err.close_code()).await;
+                            return Ok(volucer_websocket::conn::Closed::server(
+                                err.close_code().as_u16(),
+                            ));
+                        }
+                        return Err(to_io(err));
+                    }
+                };
+                last_received = tokio::time::Instant::now();
+                ping_sent = None;
+                match frame {
                     // The transport ended without a close frame: a browser tab closed, a network
                     // dropped. Not an error.
                     None => return Ok(volucer_websocket::conn::Closed::transport()),
@@ -543,9 +582,8 @@ where
                     Some(volucer_websocket::Frame::Ping(payload)) => {
                         writer.write(&volucer_websocket::Frame::Pong(payload)).await.map_err(to_io)?;
                     }
-                    // A pong is the answer to a probe this server wrote. Nothing to do: the loop's
-                    // liveness guarantee is that the *socket* is still moving, which a pong proves
-                    // by having arrived at all.
+                    // A pong is the answer to a probe this server wrote; `last_received` above
+                    // already records that it arrived and clears the outstanding ping.
                     Some(volucer_websocket::Frame::Pong(_)) => {}
                     Some(volucer_websocket::Frame::Text(payload)) => {
                         in_flight += 1;
@@ -644,7 +682,12 @@ fn close_code_from_wire(code: u16) -> Option<volucer_websocket::CloseCode> {
     match code {
         1000 => Some(CloseCode::Normal),
         1001 => Some(CloseCode::GoingAway),
-        1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 1011 => Some(CloseCode::Normal),
+        1002 => Some(CloseCode::Protocol),
+        1007 => Some(CloseCode::InvalidPayload),
+        1008 => Some(CloseCode::Policy),
+        1009 => Some(CloseCode::TooBig),
+        1011 => Some(CloseCode::Internal),
+        1003 | 1010 | 1012..=1014 => Some(CloseCode::Normal),
         // An application-defined code (`3000..=4999`) is echoed as `1000`: this server has no
         // vocabulary for it, and repeating a number it does not understand would tell the peer the
         // server agreed with an interpretation it never made.
@@ -844,6 +887,13 @@ pub(super) async fn websocket_upgrade(
             reason: err.to_string(),
         }))
     })?;
+    // **An RFC 8441 switch is a `200`, not a `101`.** `Connection:` and `Upgrade:` are required on
+    // an HTTP/1.1 `101` and forbidden on HTTP/2/3; `hyper` strips them for h2 itself, `h3` sends
+    // the map verbatim, so the extended-CONNECT answer removes them here.
+    if transport.extended_connect {
+        headers.remove(hyper::header::CONNECTION);
+        headers.remove(hyper::header::UPGRADE);
+    }
     // The headers the handshake's `101` must carry, plus nothing else: `Sec-WebSocket-Extensions` is
     // deliberately absent, because this server negotiates none.
 

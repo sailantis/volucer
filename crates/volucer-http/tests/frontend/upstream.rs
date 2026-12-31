@@ -87,6 +87,49 @@ fn a_route_strips_its_own_prefix_before_the_origin_sees_the_path() {
     );
 }
 
+/// **An HTTP/2 request names its site in `:authority`, and the origin must still see a `Host`.**
+///
+/// HTTP/1.1 sends `Host`; HTTP/2 and HTTP/3 do not. Without a synthetic `Host` the origin receives
+/// neither `Host` nor `X-Forwarded-Host`, so virtual-host routing and `preserve_host` both fail.
+#[test]
+fn an_http2_request_to_an_upstream_carries_the_authority_as_host() {
+    use http_body_util::Empty;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let origin = Origin::start(OriginBehaviour::EchoHost);
+    let Some(server) = upstream_server(&origin, HttpLimits::default()) else {
+        return;
+    };
+    let address = server.address.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let body = runtime.block_on(async move {
+        let stream = tokio::net::TcpStream::connect(&address)
+            .await
+            .expect("connect");
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .expect("an h2 handshake");
+        tokio::spawn(connection);
+        let request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri("https://app.example.test/hello")
+            .body(Empty::<bytes::Bytes>::new())
+            .expect("a request");
+        let response = sender.send_request(request).await.expect("a response");
+        assert_eq!(response.status(), 200);
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("a body")
+            .to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    assert_eq!(body, "app.example.test|app.example.test");
+}
+
 /// **The body cap does not apply to an upstream, and the same body to a CGI backend is still a
 /// 413.**
 ///

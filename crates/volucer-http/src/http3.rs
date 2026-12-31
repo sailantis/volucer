@@ -51,8 +51,8 @@ use volucer_server::Dispatcher;
 
 use crate::error::{HttpError, Result};
 use crate::listener::{
-    error_response, handle_http3, request_host, serve_websocket, FrontEnd, HttpLimits,
-    HttpShutdown, HttpStats, ListenerSettings, Payload, ReloadHandles, ResponseBody, Tunnel3,
+    handle_http3, pre_body_checks, serve_websocket, FrontEnd, HttpLimits, HttpShutdown, HttpStats,
+    ListenerSettings, Payload, PreChecked, ReloadHandles, ResponseBody, Tunnel3,
 };
 
 /// The ALPN identifier HTTP/3 is negotiated with.
@@ -758,6 +758,27 @@ async fn serve_request(
         .h3_requests
         .fetch_add(1, Ordering::Relaxed);
 
+    // **The gates that do not need the body run before it is read**, as on TCP: a denied client
+    // must not be able to make this server buffer `max_body_bytes` before the 403/429. HTTP/3 must
+    // read the body before calling `handle_http3`, so it runs the same two checks here and marks
+    // the request `PreChecked` (`prepare` skips its copy rather than counting the limit twice).
+    let mut request = request;
+    let resolved_peer = Some(front_end.resolve_client(peer.ip(), request.headers()));
+    if let Err(err) = pre_body_checks(&front_end, request.headers(), resolved_peer) {
+        let response = handle_http3(
+            request.map(|()| Payload::Buffered(Bytes::new())),
+            front_end,
+            peer,
+            local,
+            client_cert,
+            Some(err),
+        )
+        .await;
+        respond(&mut stream, response).await;
+        return;
+    }
+    request.extensions_mut().insert(PreChecked);
+
     // **A protocol switch has no body to read, and reading one would hang.** RFC 8441's extended
     // `CONNECT` *is* the tunnel: the client keeps its send half open for the connection's life and
     // never finishes it, so a `read_body` that waited for the stream to end would wait for ever ?
@@ -788,18 +809,19 @@ async fn serve_request(
         {
             Ok(body) => Payload::Buffered(body),
             Err(refusal @ (HttpError::BodyTooLarge { .. } | HttpError::RequestTimeout(_))) => {
-                // **Answered through the same renderer every other error uses**, so a deployment that
-                // wrote a `413` or `408` page gets it here too. The site is resolved from the
-                // headers alone — `handle` has not run — because which brand a client reached must
-                // not change what a refusal for its own request looks like.
-                let host = request_host(request.headers(), request.uri());
-                let state = front_end.state();
-                let resolved =
-                    state.resolve_request(host, local, volucer_core::config::SiteProtocol::Https);
-                let page = state
-                    .error_page(&resolved.site.name, refusal.status())
-                    .map(std::path::PathBuf::from);
-                respond(&mut stream, error_response(&refusal, page.as_deref())).await;
+                // **Answered through the ordinary path**, so HSTS, site headers, the id echo, the
+                // access log, the span and `HEAD` handling all apply to the 413/408 as they do on
+                // TCP. A configured error page for the status is rendered there too.
+                let response = handle_http3(
+                    request.map(|()| Payload::Buffered(Bytes::new())),
+                    front_end,
+                    peer,
+                    local,
+                    client_cert,
+                    Some(refusal),
+                )
+                .await;
+                respond(&mut stream, response).await;
                 return;
             }
             Err(err) => {
@@ -816,6 +838,7 @@ async fn serve_request(
         peer,
         local,
         client_cert,
+        None,
     )
     .await;
 
@@ -863,16 +886,101 @@ async fn serve_request(
 /// returns a buffer that may become ready in pieces, so a partial read has to be remembered rather than
 /// dropped ? a frame parser that lost a byte would desynchronise the stream permanently.
 pub(crate) struct H3Stream {
-    stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    /// The receive half of the QUIC stream.
+    recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
     /// Bytes received but not yet handed to the parser.
     pending: Option<Bytes>,
+    /// Commands to the task that owns the send half.
+    ///
+    /// **`h3`'s `send_data` is not cancellation-safe**: it stores the buffer in the QUIC send stream
+    /// and then awaits `poll_ready`, so a future created per `poll_write` and dropped on `Pending`
+    /// leaves the stream writing, and the retry fails with `InternalError`. The task owns the send
+    /// half and awaits one `send_data` to completion; `poll_write` only waits for its answer.
+    writer: tokio::sync::mpsc::UnboundedSender<WriteCommand>,
+    /// The acknowledgement of the send `poll_write` has started, if any.
+    in_flight: Option<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>>,
+    /// The length of the buffer `poll_write` handed to the writer.
+    in_flight_len: usize,
+    /// The acknowledgement of `finish`, once `poll_shutdown` was called.
+    finishing: Option<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>>,
+}
+
+enum WriteCommand {
+    Data(
+        Bytes,
+        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    ),
+    Finish(tokio::sync::oneshot::Sender<std::result::Result<(), String>>),
+}
+
+async fn writer_task(
+    mut send: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<WriteCommand>,
+) {
+    while let Some(command) = commands.recv().await {
+        match command {
+            WriteCommand::Data(bytes, ack) => {
+                let result = send.send_data(bytes).await.map_err(|err| err.to_string());
+                let failed = result.is_err();
+                let _ = ack.send(result);
+                if failed {
+                    break;
+                }
+            }
+            WriteCommand::Finish(ack) => {
+                let result = send.finish().await.map_err(|err| err.to_string());
+                let _ = ack.send(result);
+                break;
+            }
+        }
+    }
 }
 
 impl H3Stream {
     fn new(stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) -> Self {
+        let (send, recv) = stream.split();
+        let (writer, commands) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(writer_task(send, commands));
         Self {
-            stream,
+            recv,
             pending: None,
+            writer,
+            in_flight: None,
+            in_flight_len: 0,
+            finishing: None,
+        }
+    }
+}
+
+/// Turn a writer's acknowledgement into the `AsyncWrite` answer.
+fn poll_ack(
+    receiver: &mut Option<tokio::sync::oneshot::Receiver<std::result::Result<(), String>>>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<std::io::Result<()>> {
+    use std::future::Future;
+    use std::task::Poll;
+    let Some(rx) = receiver.as_mut() else {
+        return Poll::Ready(Ok(()));
+    };
+    match std::pin::Pin::new(rx).poll(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Ok(Ok(()))) => {
+            *receiver = None;
+            Poll::Ready(Ok(()))
+        }
+        Poll::Ready(Ok(Err(reason))) => {
+            *receiver = None;
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                reason,
+            )))
+        }
+        Poll::Ready(Err(_canceled)) => {
+            *receiver = None;
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the HTTP/3 writer stopped",
+            )))
         }
     }
 }
@@ -897,7 +1005,7 @@ impl tokio::io::AsyncRead for H3Stream {
         }
 
         let this = self.get_mut();
-        let mut recv = Box::pin(this.stream.recv_data());
+        let mut recv = Box::pin(this.recv.recv_data());
         match recv.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::new(
@@ -928,24 +1036,44 @@ impl tokio::io::AsyncWrite for H3Stream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         use std::task::Poll;
         let this = self.get_mut();
-        let mut send = Box::pin(this.stream.send_data(Bytes::copy_from_slice(data)));
-        match send.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::new(
+        if this.finishing.is_some() {
+            return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                err.to_string(),
-            ))),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(data.len())),
+                "the HTTP/3 stream is already finishing",
+            )));
+        }
+        if this.in_flight.is_none() {
+            let (ack, wait) = tokio::sync::oneshot::channel();
+            if this
+                .writer
+                .send(WriteCommand::Data(Bytes::copy_from_slice(data), ack))
+                .is_err()
+            {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the HTTP/3 writer stopped",
+                )));
+            }
+            this.in_flight = Some(wait);
+            this.in_flight_len = data.len();
+        }
+        // A `Pending` leaves the started send in `in_flight`, so the next poll waits for the same
+        // send instead of handing the same bytes to `send_data` a second time.
+        match poll_ack(&mut this.in_flight, cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(this.in_flight_len)),
         }
     }
 
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        // `send_data` resolves when the bytes are handed to QUIC, which is the flush point that
+        // A write resolves when the bytes are handed to QUIC, which is the flush point that
         // matters: there is no userspace buffer here to drain.
-        std::task::Poll::Ready(Ok(()))
+        let this = self.get_mut();
+        poll_ack(&mut this.in_flight, cx)
     }
 
     fn poll_shutdown(
@@ -954,15 +1082,14 @@ impl tokio::io::AsyncWrite for H3Stream {
     ) -> std::task::Poll<std::io::Result<()>> {
         use std::task::Poll;
         let this = self.get_mut();
-        let mut finish = Box::pin(this.stream.finish());
-        match finish.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                err.to_string(),
-            ))),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+        if this.finishing.is_none() {
+            let (ack, wait) = tokio::sync::oneshot::channel();
+            if this.writer.send(WriteCommand::Finish(ack)).is_err() {
+                return Poll::Ready(Ok(()));
+            }
+            this.finishing = Some(wait);
         }
+        poll_ack(&mut this.finishing, cx)
     }
 }
 

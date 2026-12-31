@@ -338,16 +338,7 @@ impl VariantKey {
         let variant_start = bytes.len();
         for field in fields {
             push_component(&mut bytes, field.as_bytes());
-            // **Absent and empty differ.** A client that sent no `Accept-Language` is not the same
-            // representation as one that sent an empty one, and a cache that merged them would answer
-            // one with the other's bytes. The `Option` is encoded rather than the empty string.
-            match headers.header(field) {
-                Some(value) => {
-                    bytes.push(1);
-                    push_component(&mut bytes, value.as_bytes());
-                }
-                None => bytes.push(0),
-            }
+            Self::push_vary_value(&mut bytes, field, headers);
         }
         let variant = bytes[variant_start..].to_vec();
         VariantKey {
@@ -372,15 +363,23 @@ impl VariantKey {
         bytes.push(0xff);
         for field in fields {
             push_component(&mut bytes, field.as_bytes());
-            match headers.header(field) {
-                Some(value) => {
-                    bytes.push(1);
-                    push_component(&mut bytes, value.as_bytes());
-                }
-                None => bytes.push(0),
-            }
+            Self::push_vary_value(&mut bytes, field, headers);
         }
         bytes
+    }
+
+    /// Encode one `Vary` field's value: every header line joined with `", "`, as RFC 9110 §5.3
+    /// defines a repeated field's combined value, or a `0` byte when the field is absent. **Absent
+    /// and empty differ** (a present empty header is `1` with an empty component), so a client that
+    /// sent none is not merged with one that sent an empty value.
+    fn push_vary_value(bytes: &mut Vec<u8>, field: &str, headers: &dyn volucer_core::HeaderLookup) {
+        let values = headers.header_values(field);
+        if values.is_empty() {
+            bytes.push(0);
+        } else {
+            bytes.push(1);
+            push_component(bytes, values.join(", ").as_bytes());
+        }
     }
 
     /// The URL this variant belongs to, for a purge and for the per-URL variant limit.

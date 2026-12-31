@@ -83,6 +83,17 @@ pub(super) async fn upstream(
     // than appending is the same rule the CGI path follows — two `traceparent` entries would make an
     // origin's parent depend on which one it reads first.
     let mut request_headers = parts.headers;
+    // **HTTP/2 and HTTP/3 carry the request's name in `:authority`, not as a `Host` header.**
+    // `prepare_request` reads `Host` to build the origin's `Host` and `X-Forwarded-Host` (and
+    // `preserve_host`), so without this an h2/h3 request reaches the origin with no name at all.
+    // The CGI path synthesizes the same header; this is the other half of that rule.
+    if !request_headers.contains_key(hyper::header::HOST) {
+        if let Some(authority) = parts.uri.authority() {
+            if let Ok(value) = hyper::header::HeaderValue::from_str(authority.as_str()) {
+                request_headers.insert(hyper::header::HOST, value);
+            }
+        }
+    }
     if let Some(traceparent) = &outbound_traceparent {
         if let Ok(value) = hyper::header::HeaderValue::from_str(traceparent) {
             request_headers.insert(volucer_observe::TRACEPARENT_HEADER, value);

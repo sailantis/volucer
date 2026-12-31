@@ -1018,15 +1018,6 @@ impl Driver for AmqpDriver {
         // The payload is opaque bytes and AMQP carries them as bytes, so unlike the Redis driver there is
         // no UTF-8 constraint to state here: a broker has no opinion about a body's encoding.
         let mut headers = FieldTable::new();
-        headers.insert(
-            FieldName::try_from(TASK_HEADER).expect("the task header is a valid short string"),
-            FieldValue::from(job.task.clone()),
-        );
-        headers.insert(
-            FieldName::try_from(ATTEMPTS_HEADER)
-                .expect("the attempts header is a valid short string"),
-            FieldValue::I(0),
-        );
         for (name, value) in &job.headers {
             // A header name the broker's short-string limit rejects is refused rather than dropped:
             // silently losing an application's trace context would make a distributed trace stop at the
@@ -1040,6 +1031,17 @@ impl Driver for AmqpDriver {
             };
             headers.insert(name, FieldValue::from(value.clone()));
         }
+        // **Written after the application headers**, so a job header named `volucer-task` or
+        // `volucer-attempts` cannot replace the server-owned value: `insert` overwrites.
+        headers.insert(
+            FieldName::try_from(TASK_HEADER).expect("the task header is a valid short string"),
+            FieldValue::from(job.task.clone()),
+        );
+        headers.insert(
+            FieldName::try_from(ATTEMPTS_HEADER)
+                .expect("the attempts header is a valid short string"),
+            FieldValue::I(0),
+        );
 
         let properties = BasicProperties::default()
             .with_delivery_mode(2)

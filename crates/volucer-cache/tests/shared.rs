@@ -113,6 +113,7 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
             stored_wall: SystemTime::now(),
             date: SystemTime::now(),
             age_offset: Duration::ZERO,
+            purged_at: None,
         },
         metadata: CachingMetadata::default(),
         lifetime,
@@ -694,6 +695,29 @@ fn a_startup_scan_rebuilds_the_index_and_replays_the_journal() {
         .insert_at_generation(&purged, entry(8, Duration::from_secs(60)), now, seen)
         .expect("a fill after the purge is stored");
     assert!(matches!(store.lookup(&purged, now), Lookup::Hit(_)));
+    drop(store);
+    drop(restarted);
+
+    // A second restart: the first scan compacted the journal, and the soft-purged file still has
+    // its original header on disk, so the retained journal record is what keeps it stale.
+    let again = SharedDisk::new(&fixture, 1 << 20);
+    let again_store = again.store();
+    match again_store.lookup(&soft, Instant::now()) {
+        Lookup::Hit(entry) => assert_eq!(
+            entry.lifetime,
+            Duration::ZERO,
+            "a soft purge is remembered across a second restart"
+        ),
+        other => panic!("the soft-purged entry is loaded as stale, got {other:?}"),
+    }
+    assert!(matches!(
+        again_store.lookup(&kept, Instant::now()),
+        Lookup::Hit(_)
+    ));
+    assert!(
+        matches!(again_store.lookup(&purged, Instant::now()), Lookup::Hit(_)),
+        "the fill after the purge is still served"
+    );
 }
 
 #[test]

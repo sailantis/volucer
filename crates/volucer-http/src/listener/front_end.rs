@@ -313,6 +313,19 @@ pub(crate) struct FrontEnd {
 }
 
 impl FrontEnd {
+    /// The client address a request on this listener resolves to: the socket peer, with the
+    /// trusted forwarded headers of `[server.proxy]` applied. One function so TCP, FastCGI and
+    /// HTTP/3 cannot resolve the same request to different clients.
+    #[cfg(feature = "http3")]
+    pub(crate) fn resolve_client(
+        &self,
+        peer: std::net::IpAddr,
+        headers: &hyper::HeaderMap,
+    ) -> std::net::IpAddr {
+        self.client_ip
+            .resolve(peer, None, &super::request::HttpHeaders(headers))
+    }
+
     /// Everything one listener needs, assembled in one place.
     ///
     /// A constructor rather than a struct literal because there are now two listeners — TCP and

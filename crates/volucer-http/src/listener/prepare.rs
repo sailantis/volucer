@@ -24,6 +24,19 @@ impl From<HttpError> for BackendFailure {
     }
 }
 
+/// The two gates that must run before the request body is read: `[server.access]` and the
+/// process-wide rate limit. HTTP/3 buffers its body before `prepare`, so it calls this first and
+/// marks the request [`PreChecked`](super::request::PreChecked); sharing the function keeps the
+/// order and identity identical to the TCP path.
+pub(crate) fn pre_body_checks(
+    front_end: &FrontEnd,
+    headers: &hyper::HeaderMap,
+    resolved_peer: Option<std::net::IpAddr>,
+) -> Result<()> {
+    check_access(front_end, headers, resolved_peer)?;
+    check_process_rate_limit(front_end, headers, resolved_peer)
+}
+
 /// Read the body, build the CGI environment, dispatch, and translate the answer.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare(
@@ -79,8 +92,6 @@ pub(super) async fn prepare(
     //
     // `None` (a unix socket) is decided by the policy's default rather than skipped, and
     // `validate` is what stops a `deny` default being written beside a socket listener.
-    check_access(front_end, &parts.headers, resolved_peer)?;
-
     // **The rate limit is the first thing consulted, and before anything that costs work.**
     // Before the redirect, before the site table, before the static layer's `stat`, and above all
     // before the body is read: a limited request must cost a map lookup and a clock read, not a
@@ -95,7 +106,15 @@ pub(super) async fn prepare(
     // With no peer — a unix socket — there is no address to key on, so an IP-keyed limit has no
     // identity and the request is not counted. The alternative would be one bucket shared by every
     // caller on the socket, which reads as a working per-caller limit and is a global one.
-    check_process_rate_limit(front_end, &parts.headers, resolved_peer)?;
+    // HTTP/3 reads its body before `prepare` and runs these two gates first, marking the request
+    // `PreChecked`; running them again here would spend a second rate-limit token.
+    if parts
+        .extensions
+        .get::<super::request::PreChecked>()
+        .is_none()
+    {
+        pre_body_checks(front_end, &parts.headers, resolved_peer)?;
+    }
 
     // The site is resolved before the redirect, because **the redirect is per site**: a site bound
     // to an internal address with `protocols = ["http"]` is deliberately cleartext, and bouncing it

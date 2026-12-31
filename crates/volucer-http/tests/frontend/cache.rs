@@ -50,6 +50,10 @@ enum Answer {
     NotFound,
     /// No `Date` at all, so the cache has to stamp one.
     NoDate,
+    /// A `Date` 120 seconds old beside `max-age=60`: already past its lifetime on arrival.
+    OldDate,
+    /// An `Age: 120` beside a fresh `Date` and `max-age=60`: also past its lifetime on arrival.
+    OriginAge,
 }
 
 /// A tiny origin that counts what was asked of it.
@@ -154,6 +158,18 @@ fn serve(mut stream: TcpStream, answer: Answer, counted: &AtomicUsize) {
         Answer::NoDate => format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60, public\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ),
+        Answer::OldDate => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60, public\r\n\
+             Date: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            httpdate::fmt_http_date(std::time::SystemTime::now() - Duration::from_secs(120)),
+            body.len()
+        ),
+        Answer::OriginAge => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60, public\r\n\
+             Date: {}\r\nAge: 120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            httpdate::fmt_http_date(std::time::SystemTime::now()),
             body.len()
         ),
         Answer::NoStore => format!(
@@ -382,6 +398,26 @@ fn a_cached_page_is_answered_without_reaching_the_origin_and_the_headers_match_t
     );
     // `Content-Length` is recomputed on the hit rather than stored and replayed.
     assert_eq!(hit.header("content-length"), Some("16"));
+}
+
+#[test]
+fn a_response_already_past_its_lifetime_on_arrival_is_not_served_as_fresh() {
+    for answer in [Answer::OldDate, Answer::OriginAge] {
+        let origin = Origin::start(answer);
+        let Some(server) = listener_for(&config_for(&origin, "")) else {
+            return;
+        };
+        let first = get(&server.address, "/page");
+        assert_eq!(first.status, 200, "{first:?}");
+        let after_first = origin.requests();
+        let second = get(&server.address, "/page");
+        assert_eq!(second.status, 200, "{second:?}");
+        assert!(
+            origin.requests() > after_first,
+            "a response whose date/age already exceeds max-age on arrival must be revalidated, \
+             not served as a fresh HIT"
+        );
+    }
 }
 
 #[test]

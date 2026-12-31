@@ -1236,6 +1236,7 @@ command = "php worker.php"
             stored_wall: std::time::SystemTime::now(),
             date: std::time::SystemTime::now(),
             age_offset: Duration::ZERO,
+            purged_at: None,
         },
         metadata: volucer_cache::CachingMetadata::default(),
         lifetime: Duration::from_secs(60),

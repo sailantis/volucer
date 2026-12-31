@@ -110,9 +110,11 @@ pub use cgi::{to_cgi, to_cgi_routed, to_cgi_routed_streaming, to_cgi_streaming};
 pub(in crate::listener) use connection::adopt_tcp_listener;
 pub(crate) use errors::error_response;
 pub(crate) use front_end::{ConnectionRegistry, FrontEnd};
+#[cfg(feature = "http3")]
+pub(crate) use prepare::pre_body_checks;
 pub use reload::{ReloadHandle, ReloadHandles};
 #[cfg(feature = "http3")]
-pub(crate) use request::handle_http3;
+pub(crate) use request::{handle_http3, PreChecked};
 pub(crate) use request::{request_host, HttpHeaders};
 pub use response::from_cgi;
 pub(crate) use server::LocalAddress;

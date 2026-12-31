@@ -262,8 +262,47 @@ pub fn read_journal(root: &Path) -> (Vec<JournalRecord>, u64, u64) {
     (records, epoch_floor, clear_floor)
 }
 
-/// Compact one cache directory's journal down to the floor epoch.
-pub fn compact_journal_at(root: &Path, floor: u64) -> io::Result<()> {
+/// The journal text after a scan: the floor epoch, plus every purge record that still names an
+/// entry which remains on disk.
+///
+/// A record is only needed for files older than itself (`entry.epoch < record.epoch`). Once the
+/// oldest remaining file is at or above a record's epoch, no file on disk can still be affected by
+/// it — every later write is stamped at or above the floor — so the record can be dropped. That
+/// keeps soft-purge records (whose files are left in place, with their original lifetime) across
+/// restarts, without the journal growing for ever.
+fn retained_journal_text(
+    floor: u64,
+    records: &[JournalRecord],
+    oldest_remaining: Option<u64>,
+) -> String {
+    let mut text = format!("epoch {floor}\n");
+    let Some(oldest) = oldest_remaining else {
+        return text;
+    };
+    for record in records {
+        let epoch = match record {
+            JournalRecord::Floor(_) => continue,
+            JournalRecord::Clear(epoch)
+            | JournalRecord::HardUrl(_, epoch)
+            | JournalRecord::HardPrefix(_, epoch)
+            | JournalRecord::HardTags(_, epoch)
+            | JournalRecord::SoftUrl(_, epoch)
+            | JournalRecord::StaleAll(epoch) => *epoch,
+        };
+        if epoch > oldest {
+            text.push_str(&journal_line(record));
+        }
+    }
+    text
+}
+
+/// Compact one cache directory's journal down to the floor epoch and the records that still
+/// affect a remaining file. See [`retained_journal_text`] for why.
+pub fn compact_journal_at(
+    root: &Path,
+    floor: u64,
+    oldest_remaining: Option<u64>,
+) -> io::Result<()> {
     let journal_path = root.join(".journal");
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -273,7 +312,25 @@ pub fn compact_journal_at(root: &Path, floor: u64) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut journal = options.open(&journal_path)?;
-    rewrite_journal(&mut journal, &format!("epoch {floor}\n"))
+    let records = load_records(&journal_path);
+    let text = retained_journal_text(floor, &records, oldest_remaining);
+    rewrite_journal(&mut journal, &text)
+}
+
+/// The records a journal file holds, for compaction by a caller that did not build a [`DiskBacking`].
+fn load_records(journal_path: &Path) -> Vec<JournalRecord> {
+    let Ok(text) = fs::read_to_string(journal_path) else {
+        return Vec::new();
+    };
+    let mut records: Vec<JournalRecord> = text.lines().filter_map(parse_journal_line).collect();
+    // A clear subsumes every earlier record, the same rule the in-memory journal applies.
+    if let Some(clear_index) = records
+        .iter()
+        .rposition(|record| matches!(record, JournalRecord::Clear(_)))
+    {
+        records.drain(0..clear_index);
+    }
+    records
 }
 
 /// Append one record to a cache directory's journal with a single whole-line write.
@@ -444,16 +501,23 @@ impl DiskBacking {
         }
     }
 
-    /// Rewrite the journal with just the floor epoch, after a scan has applied every record to loaded
-    /// entries. Entries written afterwards are stamped at or above that epoch.
-    pub fn compact_journal(&self) {
+    /// Rewrite the journal after a scan has applied every record to loaded entries: the floor
+    /// epoch, plus the records that still name a file remaining on disk (see
+    /// [`retained_journal_text`]).
+    pub fn compact_journal(&self, oldest_remaining: Option<u64>) {
         let floor = self.epoch_floor.load(Ordering::Acquire);
+        let text = {
+            let records = self
+                .records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            retained_journal_text(floor, &records, oldest_remaining)
+        };
         let mut journal = self
             .journal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let line = format!("epoch {floor}\n");
-        let _ = rewrite_journal(&mut journal, &line);
+        let _ = rewrite_journal(&mut journal, &text);
     }
 
     /// Start the background scan over this directory.
@@ -470,6 +534,7 @@ impl DiskBacking {
     }
 
     fn scan(self: &Arc<Self>, store: Weak<Store>) {
+        let oldest_remaining;
         loop {
             let Some(store) = store.upgrade() else {
                 self.loading.store(false, Ordering::Release);
@@ -479,6 +544,7 @@ impl DiskBacking {
             let records = self.records();
             let floor = self.clear_floor.load(Ordering::Acquire);
             let mut restart = false;
+            let mut oldest: Option<u64> = None;
             let mut files = Vec::new();
             collect_files(&self.root, &mut files);
             for path in files {
@@ -487,10 +553,14 @@ impl DiskBacking {
                     break;
                 }
                 match self.load_file(&path, &records, floor, &store, start_generation) {
-                    Ok(true) => {
-                        self.loaded.fetch_add(1, Ordering::Relaxed);
+                    Ok((admitted, epoch)) => {
+                        if admitted {
+                            self.loaded.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(epoch) = epoch {
+                            oldest = Some(oldest.map_or(epoch, |known| known.min(epoch)));
+                        }
                     }
-                    Ok(false) => {}
                     Err(_) => restart = true,
                 }
             }
@@ -501,13 +571,15 @@ impl DiskBacking {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
+            oldest_remaining = oldest;
             break;
         }
-        self.compact_journal();
+        self.compact_journal(oldest_remaining);
         self.loading.store(false, Ordering::Release);
     }
 
-    /// Load one file, returning `false` when it was skipped and `Err` when the scan must restart.
+    /// Load one file, returning whether it was newly admitted and, if it remains on disk (an
+    /// admitted entry, an already-loaded one, or a file that could not be removed), its epoch.
     fn load_file(
         &self,
         path: &Path,
@@ -515,41 +587,54 @@ impl DiskBacking {
         floor: u64,
         store: &Arc<Store>,
         start_generation: u64,
-    ) -> Result<bool, ()> {
+    ) -> Result<(bool, Option<u64>), ()> {
         let loaded = match read_entry(path, self.fingerprint) {
             Ok(entry) => entry,
             Err(LoadError::Invalid) => {
                 // A file may have been admitted by an earlier pass of this scan (a restart due to a
                 // concurrent purge), in which case it must not be deleted as corrupt.
                 if store.is_loaded_path(path) {
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 self.corrupt_files.fetch_add(1, Ordering::Relaxed);
                 let _ = fs::remove_file(path);
-                return Ok(false);
+                return Ok((false, None));
             }
             Err(LoadError::Expired) => {
                 if !store.is_loaded_path(path) {
                     let _ = fs::remove_file(path);
                 }
-                return Ok(false);
+                return Ok((false, None));
             }
-            Err(LoadError::Io) => return Ok(false),
+            Err(LoadError::Io) => return Ok((false, None)),
         };
+        let epoch = loaded.entry.epoch;
         if store.is_loaded_path(path) {
-            return Ok(false);
+            // Admitted by an earlier pass of this scan; it still counts as a remaining file so
+            // its epoch keeps the purge records that name it.
+            return Ok((false, Some(epoch)));
         }
         let url = loaded.key.primary().url();
         match journal_decision(records, floor, &loaded.entry, url) {
             JournalDecision::Drop => {
-                let _ = fs::remove_file(path);
-                Ok(false)
+                // Unmap before deleting (Windows refuses to delete a mapped file); the mapping
+                // removes the file when this local `loaded` is dropped.
+                loaded.mapping.remove_on_drop.store(true, Ordering::Release);
+                drop(loaded);
+                // If the delete still failed, the file is on disk and the purge record must be
+                // kept for the next restart rather than compacted away.
+                if path.exists() {
+                    Ok((false, Some(epoch)))
+                } else {
+                    Ok((false, None))
+                }
             }
             JournalDecision::Stale => {
                 let mut entry = loaded.entry;
-                entry.lifetime = Duration::ZERO;
-                entry.timing.stored_at = Instant::now();
                 let now = Instant::now();
+                entry.lifetime = Duration::ZERO;
+                entry.timing.stored_at = now;
+                entry.timing.purged_at = Some(now);
                 let stale = entry
                     .metadata
                     .stale_while_revalidate
@@ -557,25 +642,29 @@ impl DiskBacking {
                     .max(entry.metadata.stale_if_error.unwrap_or_default());
                 if stale.is_zero() {
                     let _ = fs::remove_file(path);
-                    return Ok(false);
+                    return Ok((false, None));
                 }
-                store.admit_loaded(
+                store
+                    .admit_loaded(
+                        loaded.key,
+                        entry,
+                        loaded.mapping,
+                        loaded.file_len,
+                        start_generation,
+                        Some(now.checked_add(stale).unwrap_or(now)),
+                    )
+                    .map(|admitted| (admitted, admitted.then_some(epoch)))
+            }
+            JournalDecision::Keep => store
+                .admit_loaded(
                     loaded.key,
-                    entry,
+                    loaded.entry,
                     loaded.mapping,
                     loaded.file_len,
                     start_generation,
-                    Some(now.checked_add(stale).unwrap_or(now)),
+                    None,
                 )
-            }
-            JournalDecision::Keep => store.admit_loaded(
-                loaded.key,
-                loaded.entry,
-                loaded.mapping,
-                loaded.file_len,
-                start_generation,
-                None,
-            ),
+                .map(|admitted| (admitted, admitted.then_some(epoch))),
         }
     }
 }
@@ -692,6 +781,7 @@ fn read_entry(path: &Path, expected_fingerprint: u64) -> Result<LoadedEntry, Loa
             stored_wall: header.stored_wall,
             date: header.date,
             age_offset,
+            purged_at: None,
         },
         metadata: header.metadata,
         lifetime,

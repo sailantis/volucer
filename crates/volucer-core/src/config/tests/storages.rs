@@ -688,3 +688,37 @@ fn a_relative_kv_path_resolves_against_the_config_directory() {
         "an absolute path is left alone"
     );
 }
+
+/// A KV storage's name is part of the Redis key prefix and of `clear()`'s `SCAN MATCH` pattern.
+/// A `:` lets two storages collide (`a` + key `b:x` vs `a:b` + key `x`), and a glob character lets
+/// clearing one delete another's keys.
+#[test]
+fn a_kv_storage_name_with_a_colon_or_glob_character_is_refused() {
+    for bad in ["a:b", "a*", "a?", "a[0]", "a/b", "a b", "a..b"] {
+        let text = format!(
+            r#"
+[server]
+default_backend = "app"
+http = "127.0.0.1:8080"
+[kv."{bad}"]
+driver = "memory"
+"#
+        );
+        let config = Config::from_toml(&text).expect("the file parses");
+        let err = config
+            .validate()
+            .expect_err("a colliding or glob storage name must be refused");
+        assert!(err.to_string().contains("Redis key prefix"), "{bad}: {err}");
+    }
+
+    let good = r#"
+[server]
+http = "127.0.0.1:8080"
+[kv.sessions_v1]
+driver = "memory"
+"#;
+    Config::from_toml(good)
+        .expect("parses")
+        .validate()
+        .expect("a plain name is accepted");
+}

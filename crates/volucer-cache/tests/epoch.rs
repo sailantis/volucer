@@ -131,6 +131,7 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
             stored_wall: SystemTime::now(),
             date: SystemTime::now(),
             age_offset: Duration::ZERO,
+            purged_at: None,
         },
         metadata: CachingMetadata::default(),
         lifetime,

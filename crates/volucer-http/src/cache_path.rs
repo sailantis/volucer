@@ -404,9 +404,13 @@ impl CacheFill<'_> {
         // an entry at the edge of `stale-if-error` must not be served past it — a fallback is a tolerance, not a
         // licence.
         let now = Instant::now();
-        let elapsed = now.saturating_duration_since(stale.entry.timing.stored_at);
-        if elapsed > stale.entry.lifetime + stale.entry.metadata.stale_if_error.unwrap_or_default()
-        {
+        // The same age `freshness()` uses: from the purge for a soft-purged entry, otherwise the
+        // full client age (which carries the upstream stay and a disk entry's `age_offset`).
+        let age = match stale.entry.timing.purged_at {
+            Some(purged) => now.saturating_duration_since(purged),
+            None => stale.entry.timing.client_age(now),
+        };
+        if age > stale.entry.lifetime + stale.entry.metadata.stale_if_error.unwrap_or_default() {
             return None;
         }
         // **The word this request actually ended on**, overwriting the `MISS` it owed on its way to the origin. The
@@ -980,6 +984,17 @@ impl CacheFill<'_> {
         } else {
             Vec::new()
         };
+        // **The origin's `Age` joins the freshness baseline.** It is a storage-metadata header and
+        // so is not in `pairs`; folding it into `timing.date` makes `stored_wall - date` the
+        // response's age at admission, which `freshness()` and the reported `Age` both use. The
+        // `Date` header replayed to clients stays what the origin sent.
+        let origin_age = parts
+            .headers
+            .get(hyper::header::AGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::ZERO);
         let mut pairs: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(parts.headers.len());
         for (name, value) in &parts.headers {
             // Four headers a cache handles by rule rather than replaying — see `volucer_cache::value`. The
@@ -1072,6 +1087,11 @@ impl CacheFill<'_> {
             .and_then(|(_, value)| value.to_str().ok())
             .and_then(|text| httpdate::parse_http_date(text).ok())
             .unwrap_or(wall_now);
+        // `Age` counts on top of the `Date` distance, so moving the baseline back by it makes the
+        // one subtraction `stored_wall - date` the whole of the response's age on arrival.
+        let date = date
+            .checked_sub(origin_age)
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
 
         // **One instant for both readings.** `stored_at` and `stored_wall` are taken back to back so the two
         // halves of `Age` — the upstream stay and the residence here — are measured from the same moment, and a
@@ -1087,6 +1107,7 @@ impl CacheFill<'_> {
                 stored_wall: wall_now,
                 date,
                 age_offset: Duration::ZERO,
+                purged_at: None,
             },
             // **The tags the metadata parsed**, taken here rather than re-read from the header list, because the pair
             // list has already had `surrogate-key`/`cache-tag` stripped as storage metadata — a tag recorded and still
@@ -1286,5 +1307,13 @@ struct Headers<'a>(&'a hyper::HeaderMap);
 impl volucer_core::HeaderLookup for Headers<'_> {
     fn header(&self, name: &str) -> Option<&str> {
         self.0.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.0
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect()
     }
 }

@@ -407,10 +407,16 @@ fn build_cgi(
     let (server_name, server_port) = split_host(host, server_port);
 
     let body_len_used = body_len;
+    // RFC 9110 §7.6.1's second half: names the request's own `Connection:` header says are
+    // hop-local. Read before the filter, so a header the front proxy marked private does not reach
+    // the backend (the upstream path applies the same rule).
+    let connection_named = volucer_upstream::client::connection_named(&parts.headers);
     let mut headers: Vec<(String, String)> = parts
         .headers
         .iter()
-        .filter(|(name, _)| !is_hop_by_hop(name.as_str()))
+        .filter(|(name, _)| {
+            !is_hop_by_hop(name.as_str()) && !connection_named.iter().any(|named| named == name)
+        })
         .map(|(name, value)| {
             (
                 name.as_str().to_string(),
@@ -588,18 +594,10 @@ pub(super) fn protocol_name(version: hyper::Version) -> &'static str {
 
 /// Headers that belong to one hop and must not be forwarded.
 ///
-/// `Host` is deliberately absent: it becomes `HTTP_HOST`, which is what PHP reads
-/// and what the route table matches on. `Content-Type` is absent too — it becomes
+/// One list for both backend kinds: `volucer-upstream`'s, which includes `Proxy-Authenticate` and
+/// `Proxy-Authorization`. `Host` is deliberately absent: it becomes `HTTP_HOST`, which is what PHP
+/// reads and what the route table matches on. `Content-Type` is absent too — it becomes
 /// `CONTENT_TYPE`, which `build_params` does.
 pub(super) fn is_hop_by_hop(name: &str) -> bool {
-    const HOP_BY_HOP: [&str; 7] = [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        "te",
-        "trailer",
-        "upgrade",
-    ];
-    HOP_BY_HOP.iter().any(|hop| name.eq_ignore_ascii_case(hop))
+    volucer_upstream::client::is_hop_by_hop(name)
 }

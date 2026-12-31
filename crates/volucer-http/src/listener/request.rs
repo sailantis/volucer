@@ -1,5 +1,11 @@
 use super::*;
 
+/// The pre-body gates (`[server.access]` and the process-wide rate limit) already ran for this
+/// request. HTTP/3 reads its body before `prepare`, so it runs them first and marks the request;
+/// `prepare` skips its own copy rather than spending a second rate-limit token.
+#[derive(Clone, Copy)]
+pub(crate) struct PreChecked;
+
 /// Serve one request that arrived over a transport whose body is already in memory.
 ///
 /// The HTTP/3 entry point, and the reason it exists rather than `http3.rs` calling [`handle`]:
@@ -27,6 +33,10 @@ pub(crate) async fn handle_http3(
     peer: SocketAddr,
     local: Option<std::net::IpAddr>,
     client_cert: Option<volucer_worker::message::ClientCert>,
+    // A refusal already known before the body could be read: the pre-body gates failed, or
+    // reading the body produced 413/408. Rendered through the ordinary path so HSTS, site headers,
+    // the id echo, the access log, the span and `HEAD` handling all apply.
+    pre_body_failure: Option<HttpError>,
 ) -> Response<ResponseBody> {
     // The certificate the QUIC handshake verified, carried the same way the TCP listener carries
     // it: a request extension the CGI environment and the worker head read.
@@ -34,10 +44,18 @@ pub(crate) async fn handle_http3(
         request.extensions_mut().insert(cert);
     }
     // QUIC has no PROXY protocol: the connection's transport peer is the socket peer.
-    let resolved = front_end
-        .client_ip
-        .resolve(peer.ip(), None, &HttpHeaders(request.headers()));
-    handle_over(request, front_end, Some(resolved), local, false, None, true).await
+    let resolved = front_end.resolve_client(peer.ip(), request.headers());
+    handle_over(
+        request,
+        front_end,
+        Some(resolved),
+        local,
+        false,
+        None,
+        true,
+        pre_body_failure,
+    )
+    .await
 }
 
 /// Serve one request, mapping any failure to an error page.
@@ -70,6 +88,7 @@ pub(super) async fn handle(
         cleartext,
         upgrade,
         false,
+        None,
     )
     .await
 }
@@ -84,6 +103,7 @@ async fn handle_over(
     cleartext: bool,
     upgrade: Option<OnUpgrade>,
     on_http3: bool,
+    pre_body_failure: Option<HttpError>,
 ) -> Response<ResponseBody> {
     // Identity first, before anything can fail. A request that is rejected, redirected or 404s
     // still needs an id — those are precisely the requests an operator correlates against a
@@ -161,30 +181,35 @@ async fn handle_over(
     // failure before resolution, which belongs to no site and takes the default's pages.
     let mut resolved_error_pages: Option<(Arc<Reloaded>, String)> = None;
     let mut admission = Admission::default();
-    let mut response = match prepare(
-        request,
-        &front_end,
-        resolved_peer,
-        local,
-        cleartext,
-        &mut hsts,
-        &cache_report,
-        &mut resolved_error_pages,
-        &mut admission,
-        // The request's identity, taken in `handle` before anything could fail. `None` when
-        // observability consumes none, so the path costs no clock read, no random and no header
-        // scan; every reader below is already behind a guard that implies `Some`.
-        context.as_ref(),
-        // **Cloned, because the tunnel test below needs the original.** `OnUpgrade` is a cheap
-        // handle over a shared oneshot rather than the connection itself, so this is a refcount
-        // bump: the first holder to await it consumes the resolution and any later poll sees the
-        // same result. That is what lets `handle` both hand it to `prepare` and keep it for the
-        // splice it decides to start.
-        upgrade.clone(),
-        on_http3,
-    )
-    .await
-    {
+    let prepared = match pre_body_failure {
+        Some(err) => Err(err),
+        None => {
+            prepare(
+                request,
+                &front_end,
+                resolved_peer,
+                local,
+                cleartext,
+                &mut hsts,
+                &cache_report,
+                &mut resolved_error_pages,
+                &mut admission,
+                // The request's identity, taken in `handle` before anything could fail. `None` when
+                // observability consumes none, so the path costs no clock read, no random and no header
+                // scan; every reader below is already behind a guard that implies `Some`.
+                context.as_ref(),
+                // **Cloned, because the tunnel test below needs the original.** `OnUpgrade` is a cheap
+                // handle over a shared oneshot rather than the connection itself, so this is a refcount
+                // bump: the first holder to await it consumes the resolution and any later poll sees the
+                // same result. That is what lets `handle` both hand it to `prepare` and keep it for the
+                // splice it decides to start.
+                upgrade.clone(),
+                on_http3,
+            )
+            .await
+        }
+    };
+    let mut response = match prepared {
         Ok(response) => {
             front_end.stats.requests.fetch_add(1, Ordering::Relaxed);
             response

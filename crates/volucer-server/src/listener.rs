@@ -1453,19 +1453,16 @@ fn serve_connection(
         // limit first would spend a token out of a bucket the caller can never use and answer a
         // retryable 429 to a client that has been permanently refused.
         //
-        // The address is `REMOTE_ADDR`, the same one the rate limit keys on and for the same
-        // asymmetry: nginx sets it from `$remote_addr`, the address it saw the client at, while the
-        // `HTTP_*` params beside it are the client's own claims. Under `default = "allow"` a request
-        // with no `REMOTE_ADDR` is served; under `"deny"` it is refused, and `validate` is what stops
-        // that combination being written beside a socket listener in the first place.
+        // The client is `resolved_peer`: `REMOTE_ADDR` when the front end sent it, otherwise the
+        // socket peer with trusted forwarded headers — the same value path access, passwords, the
+        // log and the backend use. Re-parsing `REMOTE_ADDR` here would silently ignore a request
+        // that carried no such param.
         if let Some(cell) = &access {
             let policy = cell.load();
             let policy = policy.as_ref().as_ref();
             if let Some(policy) = policy {
                 if !policy.is_empty() || policy.default_action() == volucer_core::Action::Deny {
-                    let address = param(request.params.as_slice(), b"REMOTE_ADDR")
-                        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok());
-                    if let Some(refusal) = policy.refusal(address) {
+                    if let Some(refusal) = policy.refusal(resolved_peer) {
                         stats.failed.fetch_add(1, Ordering::Relaxed);
                         let reason = refusal.to_string();
                         tracing::debug!(%reason, "refusing a request");
@@ -1506,26 +1503,18 @@ fn serve_connection(
         // exists at all, so this is the earliest point — but it is still before the dispatch, which
         // is the work the limit exists to protect.
         //
-        // The identity is `REMOTE_ADDR`, **not** the socket peer and not a forwarded header, and the
-        // reason is the asymmetry between the two: nginx sets `REMOTE_ADDR = $remote_addr`, the address
-        // *it* saw the client at and
-        // already resolved through its own `real_ip` handling, while the `HTTP_*` params beside it are
-        // the client's unvouched-for claims. So the param is the client, even though the socket
-        // belongs to nginx — the same asymmetry this leaves alone rather than "fixing" it.
-        //
-        // A request with no `REMOTE_ADDR` at all (a front-end that forwards raw FastCGI without
-        // setting it) resolves to `None`, and gets no bucket rather than a shared one: bucketing
-        // every such request together would make the limit a global one that reads as per-caller.
+        // The identity is `resolved_peer`, the one client address resolved for this request (see
+        // above); a request with no address at all resolves to `None` and gets no IP bucket rather
+        // than a shared one. A header-keyed limit has no such gap: a missing header is the empty
+        // value, the same identity the HTTP path counts.
         if let Some(cell) = &rate_limit {
             // Loaded once per request, from the shared cell, so a reload that replaces the policy is
             // visible to the next request and never to one in flight.
             let policy = cell.load();
             let policy = policy.as_ref().as_ref();
-            let address = param(request.params.as_slice(), b"REMOTE_ADDR")
-                .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok());
             let identity = policy.and_then(|limit| match limit.key() {
                 volucer_core::KeyMode::Global => Some(volucer_core::Identity::Global),
-                volucer_core::KeyMode::Ip => address.map(volucer_core::Identity::Address),
+                volucer_core::KeyMode::Ip => resolved_peer.map(volucer_core::Identity::Address),
                 volucer_core::KeyMode::Header => {
                     // The CGI environment carries a request header as `HTTP_` + the name with `-`
                     // replaced by `_` and upper-cased, which is the transformation nginx's own
@@ -1536,8 +1525,10 @@ fn serve_connection(
                         .unwrap_or_default()
                         .to_ascii_uppercase()
                         .replace('-', "_");
-                    param(request.params.as_slice(), format!("HTTP_{name}").as_bytes())
-                        .map(volucer_core::Identity::Header)
+                    Some(volucer_core::Identity::Header(
+                        param(request.params.as_slice(), format!("HTTP_{name}").as_bytes())
+                            .unwrap_or_default(),
+                    ))
                 }
             });
             if let (Some(limit), Some(identity)) = (policy, identity) {

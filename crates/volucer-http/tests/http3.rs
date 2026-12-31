@@ -844,6 +844,57 @@ fn a_body_over_the_limit_is_refused_with_413() {
     });
 }
 
+/// A 413 carries the site's `[headers]` just like every other response: the body refusal goes
+/// through the ordinary response path rather than being written raw.
+#[test]
+fn a_body_over_the_limit_carries_the_configured_response_headers() {
+    with_runtime(async {
+        let cert = Cert::new("toolarge-headers", "a.test");
+        write_file(&cert, "index.html", "x");
+        let text = format!(
+            r#"
+[server]
+http = "127.0.0.1:0"
+document_root = '{}'
+serve_only = "static"
+
+[server.tls]
+certificate = "certs/server.crt"
+key = "certs/server.key"
+
+[server.http3]
+listen = "127.0.0.1:0"
+
+[server.headers]
+set = {{ "X-Frame-Options" = "DENY" }}
+"#,
+            cert.dir().display()
+        );
+        std::fs::write(cert.dir().join("volucer.toml"), &text).expect("write config");
+        let config = Config::from_toml(&text).expect("config parses");
+        config.validate().expect("config validates");
+        let running = start(&config, &cert);
+
+        let mut client = Client::connect(&cert, running.local_addr()).await;
+        let oversized = vec![b'x'; 4096];
+        let answer = client
+            .request("POST", "/index.html", Some(&oversized))
+            .await;
+        assert_eq!(answer.status, 413, "{:?}", answer.text());
+        assert_eq!(
+            answer
+                .headers
+                .get("x-frame-options")
+                .and_then(|value| value.to_str().ok()),
+            Some("DENY"),
+            "a 413 must be finalised like every other response, with the site's headers"
+        );
+
+        client.close();
+        running.stop();
+    });
+}
+
 /// A path naming no file and no backend is the honest 404 — proof the request travelled the same
 /// static layer the TCP path uses rather than being refused by this listener.
 #[test]

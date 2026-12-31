@@ -472,6 +472,13 @@ fn parse_close(payload: Vec<u8>) -> FrameResult<Frame> {
         }),
         _ => {
             let code = u16::from_be_bytes([payload[0], payload[1]]);
+            // RFC 6455 §7.4.1: codes below 1000, 1004-1006, 1015, 1016-2999 and 5000+ are not
+            // permitted on the wire (1005 is reserved for "no code", which is the 0-byte form).
+            if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+                return Err(FrameError::BadControlFrame {
+                    reason: format!("close code {code} is not permitted by RFC 6455 §7.4.1"),
+                });
+            }
             let reason = match std::str::from_utf8(&payload[2..]) {
                 Ok(text) => text.to_string(),
                 Err(error) => {
@@ -954,6 +961,23 @@ mod tests {
                 reason: "bye".to_string()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_close_frame_with_a_reserved_code_is_a_protocol_error() {
+        for code in [999u16, 1004, 1005, 1006, 1015, 2999, 5000] {
+            let mut socket = vec![0x88u8, 0x82, 0, 0, 0, 0];
+            socket.extend_from_slice(&code.to_be_bytes());
+            let error = FrameReader::server(limits())
+                .read(&mut socket.as_slice())
+                .await
+                .expect_err("a reserved close code must be refused");
+            assert_eq!(
+                error.close_code(),
+                CloseCode::Protocol,
+                "close code {code} is a protocol error"
+            );
+        }
     }
 
     #[tokio::test]

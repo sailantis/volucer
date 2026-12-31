@@ -83,6 +83,13 @@ pub struct EntryTiming {
     /// representation on disk. This offset carries the wall-clock time it had already spent in the cache,
     /// so age and freshness survive a restart without pretending the entry is new.
     pub age_offset: Duration,
+    /// When a soft purge marked this entry stale, from the monotonic clock.
+    ///
+    /// The stale window is measured from the purge, not from the original fill: an entry that has
+    /// already sat in the cache longer than `stale_while_revalidate` would otherwise be `Expired`
+    /// the instant it is soft-purged instead of being served while one request refreshes it.
+    /// `None` for an ordinary entry.
+    pub purged_at: Option<std::time::Instant>,
 }
 
 impl EntryTiming {
@@ -107,6 +114,13 @@ impl EntryTiming {
     /// `lifetime` is the effective one already resolved by
     /// [`CachingMetadata::effective_lifetime`], so this function does not re-read the origin's
     /// headers and cannot disagree with admission about how long the entry lives.
+    ///
+    /// **The age is the current age, not only the residence here**: `client_age` adds the time the
+    /// response had already spent upstream before it arrived (`stored_wall - date`, where `date`
+    /// includes any origin `Age`). RFC 9111 §4.2.3 applies the current age to the freshness check;
+    /// measuring only residence would serve a response whose `Date` was already past its lifetime.
+    /// A soft-purged entry instead measures its age from `purged_at`, so the stale window starts
+    /// at the purge while the reported `Age` stays the true age.
     pub fn freshness(
         &self,
         now: std::time::Instant,
@@ -115,14 +129,17 @@ impl EntryTiming {
         stale_while_revalidate: Duration,
         stale_if_error: Duration,
     ) -> Freshness {
-        let age = self.age(now);
-        let client_age = self.client_age(now);
+        let report_age = self.client_age(now);
+        let age = match self.purged_at {
+            Some(purged) => now.saturating_duration_since(purged),
+            None => report_age,
+        };
 
         if metadata.no_cache {
             return Freshness::Expired;
         }
-        if age <= lifetime {
-            return Freshness::Fresh { age: client_age };
+        if age < lifetime {
+            return Freshness::Fresh { age: report_age };
         }
         if metadata.must_revalidate {
             return Freshness::Expired;
@@ -138,14 +155,14 @@ impl EntryTiming {
         if past <= while_revalidate {
             return Freshness::Stale {
                 permitted_by: StaleCause::WhileRevalidate,
-                age: client_age,
+                age: report_age,
             };
         }
         let if_error = metadata.stale_if_error.unwrap_or(stale_if_error);
         if past <= if_error {
             return Freshness::Stale {
                 permitted_by: StaleCause::IfError,
-                age: client_age,
+                age: report_age,
             };
         }
         Freshness::Expired

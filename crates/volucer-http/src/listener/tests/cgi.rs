@@ -444,8 +444,10 @@ fn hop_by_hop_headers_are_not_forwarded() {
         .method("POST")
         .uri("/submit")
         .header(HOST, "example.test")
-        .header("Connection", "keep-alive")
+        .header("Connection", "keep-alive, X-Internal-Sig")
+        .header("X-Internal-Sig", "secret")
         .header("Transfer-Encoding", "chunked")
+        .header("Proxy-Authorization", "Basic abc")
         .header(CONTENT_TYPE, "application/json")
         .header("X-Custom", "yes")
         .body(())
@@ -473,6 +475,14 @@ fn hop_by_hop_headers_are_not_forwarded() {
     assert!(
         !names.contains(&b"HTTP_TRANSFER_ENCODING".as_slice()),
         "Transfer-Encoding is hop-by-hop"
+    );
+    assert!(
+        !names.contains(&b"HTTP_PROXY_AUTHORIZATION".as_slice()),
+        "Proxy-Authorization is hop-by-hop"
+    );
+    assert!(
+        !names.contains(&b"HTTP_X_INTERNAL_SIG".as_slice()),
+        "a header named by Connection: is hop-by-hop for this message"
     );
 }
 

@@ -1101,6 +1101,7 @@ impl Store {
                     // The clone is one refcount bump for the body: `Bytes` is shared.
                     let mut stale = (*entry).clone();
                     stale.lifetime = std::time::Duration::ZERO;
+                    stale.timing.purged_at = Some(now);
                     self.stats.revalidations.fetch_add(1, Ordering::Relaxed);
                     return Lookup::Hit(Arc::new(stale));
                 }
@@ -2118,6 +2119,7 @@ impl Store {
         }
         let mut entry = (*slot.entry).clone();
         entry.lifetime = std::time::Duration::ZERO;
+        entry.timing.purged_at = Some(now);
         slot.entry = Arc::new(entry);
         slot.expires_at = now;
         // **The stale window is kept**, which is what leaves `stale-while-revalidate` and `stale-if-error`

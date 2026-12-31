@@ -432,7 +432,7 @@ fn plan(
         // which is what a log line needs and a response does not. A directory URL is the exception:
         // its own path has no extension, so `directory_index`/`directory_listing` still get a say.
         ExtensionVerdict::Skip | ExtensionVerdict::OutsideOnly => {
-            if !((files.config.directory_index || listing_enabled) && path.ends_with('/')) {
+            if !((files.config.directory_index || listing_enabled) && path.ends_with(['/', '\\'])) {
                 return Plan::NotAFile;
             }
         }
@@ -444,7 +444,9 @@ fn plan(
     // by that extension rather than by the directory's (absent) one: `only = [".css"]` therefore
     // does not serve `index.html`, and `deny = [".html"]` refuses an existing `index.html`. A
     // denied name that is not there does not shadow a later index.
-    if path.ends_with('/') {
+    // Both separators: Windows resolves `/shell.php\` to the same file as `/shell.php`, and the
+    // canonical path turns the trailing backslash into `/`, which would hide the script extension.
+    if path.ends_with(['/', '\\']) {
         if files.config.directory_index {
             for name in &files.config.index_files {
                 let verdict = files.extensions.decide(name);
@@ -832,8 +834,16 @@ fn resolve_under_root(root: &Path, path: &str, well_known: bool) -> Resolution {
     for component in Path::new(path).components() {
         match component {
             Component::Normal(segment) => {
+                // On Windows a segment like `C:` is a drive prefix once pushed: `PathBuf::push`
+                // replaces the root with it, giving a drive-relative path outside the document
+                // root. Refused here on every platform, the same rule `cgi::climbs_out` applies.
+                let name = segment.to_string_lossy();
+                let bytes = name.as_bytes();
+                if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+                    return Resolution::Outside;
+                }
                 let published = well_known && first && segment == ".well-known";
-                if segment.to_string_lossy().starts_with('.') && !published {
+                if name.starts_with('.') && !published {
                     saw_dotfile = true;
                 }
                 first = false;
@@ -855,8 +865,9 @@ fn resolve_under_root(root: &Path, path: &str, well_known: bool) -> Resolution {
 fn directory_location(owned: &Owned<'_>, server_port: Option<u16>) -> String {
     // `Host` is the client's own, and a client follows the redirect, so it is
     // used verbatim — it already carries a port when there is one to carry.
+    let path = owned.path.trim_end_matches(['/', '\\']);
     match owned.host {
-        Some(host) if !host.is_empty() => format!("//{host}{}/", owned.path),
+        Some(host) if !host.is_empty() => format!("//{host}{path}/"),
         _ => {
             // `None` on a listener with no port — a unix socket — and the redirect is then to
             // `//localhost/…` with no port at all, which is what a client of that socket would
@@ -865,7 +876,7 @@ fn directory_location(owned: &Owned<'_>, server_port: Option<u16>) -> String {
                 Some(80) | None => String::new(),
                 Some(port) => format!(":{port}"),
             };
-            format!("//localhost{port}{}/", owned.path)
+            format!("//localhost{port}{path}/")
         }
     }
 }
@@ -1905,7 +1916,13 @@ mod tests {
     #[test]
     fn a_parent_traversal_cannot_leave_the_root() {
         let root = Path::new("/srv/app");
-        for path in ["/../etc/passwd", "/assets/../../etc/passwd"] {
+        for path in [
+            "/../etc/passwd",
+            "/assets/../../etc/passwd",
+            // A drive-relative segment: on Windows pushing `C:` onto a path replaces the root.
+            "/C:/Windows/win.ini",
+            "/assets/C:/Windows/win.ini",
+        ] {
             assert!(
                 matches!(resolve_under_root(root, path, false), Resolution::Outside),
                 "{path} must be refused"
@@ -2491,9 +2508,10 @@ mod tests {
             "/legacy.phtml",
             "/old.php3",
             // The spellings the filesystem resolves to the same file: a Windows stream suffix,
-            // a trailing dot, and a percent-encoded name.
+            // a trailing dot, a trailing backslash, and a percent-encoded name.
             "/index.php::$DATA",
             "/index.php.",
+            "/index.php\\",
             "/%69ndex.php",
         ] {
             let outcome = plan(&owned(path, &headers), &files, None, None);

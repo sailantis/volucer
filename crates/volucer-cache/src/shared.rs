@@ -1298,6 +1298,19 @@ fn to_stored(value: i128) -> u64 {
     value.clamp(0, u64::MAX as i128) as u64
 }
 
+/// The `Instant` a soft-purged entry was marked stale, reconstructed from the stored monotonic
+/// deadline: a soft purge sets `EntryMeta::expires_at` to the purge time, so the stale window is
+/// measured from there rather than from the original fill.
+fn purge_instant(now: Instant, expires_at: u64) -> Instant {
+    let clock = Clock::now();
+    let elapsed = clock.mono - expires_at as i128;
+    if elapsed <= 0 {
+        return now;
+    }
+    now.checked_sub(Duration::from_nanos(elapsed.min(u64::MAX as i128) as u64))
+        .unwrap_or(now)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The shared store
 // ---------------------------------------------------------------------------------------------
@@ -2531,6 +2544,7 @@ impl SharedStore {
                 // holds the entry other hits read, so a purge must not zero its lifetime in place.
                 let mut stale = (*entry).clone();
                 stale.lifetime = Duration::ZERO;
+                stale.timing.purged_at = Some(now);
                 self.stats().revalidations.fetch_add(1, Ordering::Relaxed);
                 return crate::Lookup::Hit(Arc::new(stale));
             }
@@ -2605,6 +2619,7 @@ impl SharedStore {
         } else {
             header.lifetime
         };
+        let purged_at = (meta.stale != 0).then(|| purge_instant(now, meta.expires_at));
         Some(Entry {
             response: crate::value::StoredResponse {
                 status: header.status,
@@ -2616,6 +2631,7 @@ impl SharedStore {
                 stored_wall,
                 date: header.date,
                 age_offset,
+                purged_at,
             },
             metadata: header.metadata,
             lifetime,
@@ -2646,6 +2662,7 @@ impl SharedStore {
         } else {
             decoded.lifetime
         };
+        let purged_at = (meta.stale != 0).then(|| purge_instant(now, meta.expires_at));
         Some(Entry {
             response: crate::value::StoredResponse {
                 status: decoded.status,
@@ -2657,6 +2674,7 @@ impl SharedStore {
                 stored_wall,
                 date: decoded.date,
                 age_offset,
+                purged_at,
             },
             metadata: decoded.metadata,
             lifetime,
@@ -3620,6 +3638,13 @@ impl SharedStore {
         let mut paths = Vec::new();
         crate::disk::collect_files(&root, &mut paths);
         let mut admitted = 0usize;
+        // The lowest epoch of any file that will still be on disk after the scan. Purge records at
+        // or below it cannot match any remaining file and are dropped from the journal; records
+        // above it are kept so a soft purge or a failed delete survives the next restart.
+        let mut oldest_remaining: Option<u64> = None;
+        let mut note = |epoch: u64| {
+            oldest_remaining = Some(oldest_remaining.map_or(epoch, |known| known.min(epoch)));
+        };
         for path in paths {
             let Ok(relative) = path.strip_prefix(&root) else {
                 continue;
@@ -3641,6 +3666,7 @@ impl SharedStore {
                 Err(crate::disk::LoadError::Io) => continue,
             };
             let header = scanned.header;
+            let epoch = header.epoch;
             let now_wall = SystemTime::now();
             let age_offset = now_wall
                 .duration_since(header.stored_wall)
@@ -3663,6 +3689,7 @@ impl SharedStore {
                     stored_wall: header.stored_wall,
                     date: header.date,
                     age_offset,
+                    purged_at: None,
                 },
                 metadata: header.metadata.clone(),
                 lifetime: header.lifetime,
@@ -3679,12 +3706,18 @@ impl SharedStore {
                 crate::disk::JournalDecision::Stale => {
                     if stale_window.is_zero() {
                         let _ = std::fs::remove_file(&path);
+                        if path.exists() {
+                            note(epoch);
+                        }
                         continue;
                     }
                     true
                 }
                 crate::disk::JournalDecision::Drop => {
                     let _ = std::fs::remove_file(&path);
+                    if path.exists() {
+                        note(epoch);
+                    }
                     continue;
                 }
             };
@@ -3704,6 +3737,9 @@ impl SharedStore {
             };
             if dead_at as i128 <= clock.mono {
                 let _ = std::fs::remove_file(&path);
+                if path.exists() {
+                    note(epoch);
+                }
                 continue;
             }
             let key_bytes = header.key.as_bytes().to_vec();
@@ -3719,6 +3755,7 @@ impl SharedStore {
             let Some((guard, recovered)) =
                 (unsafe { lock_mutex(std::ptr::addr_of_mut!((*shard).lock)) })
             else {
+                note(epoch);
                 continue;
             };
             if recovered {
@@ -3740,6 +3777,9 @@ impl SharedStore {
                         drop(guard);
                         if wall > header.stored_wall {
                             let _ = std::fs::remove_file(&path);
+                        }
+                        if path.exists() {
+                            note(epoch);
                         }
                         continue;
                     }
@@ -3772,12 +3812,14 @@ impl SharedStore {
             let bytes = unsafe { (*shard).bytes.load(Ordering::Relaxed) };
             if bytes + accounted > share {
                 drop(guard);
+                note(epoch);
                 continue;
             }
             let Some(offset) =
                 (unsafe { arena.alloc(&(*shard).entry_bump, &(*shard).entry_free_head, payload) })
             else {
                 drop(guard);
+                note(epoch);
                 continue;
             };
             if !unsafe { self.bucket_insert_new(buckets, count, hash, offset) } {
@@ -3785,6 +3827,7 @@ impl SharedStore {
                     arena.free(offset, &(*shard).entry_free_head);
                 }
                 drop(guard);
+                note(epoch);
                 continue;
             }
             let tick = unsafe { (*shard).tick.fetch_add(1, Ordering::Relaxed) + 1 };
@@ -3825,8 +3868,9 @@ impl SharedStore {
             self.counters().entries.fetch_add(1, Ordering::Relaxed);
             self.adjust_vary(&[], Some((&primary, vary)));
             admitted += 1;
+            note(epoch);
         }
-        if crate::disk::compact_journal_at(&root, epoch_floor).is_err() {
+        if crate::disk::compact_journal_at(&root, epoch_floor, oldest_remaining).is_err() {
             self.counters()
                 .disk_write_failures
                 .fetch_add(1, Ordering::Relaxed);

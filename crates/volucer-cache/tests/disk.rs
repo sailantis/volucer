@@ -105,6 +105,7 @@ fn entry(body: &[u8], lifetime: Duration) -> Entry {
             stored_wall: now,
             date: now,
             age_offset: Duration::ZERO,
+            purged_at: None,
         },
         metadata: CachingMetadata::default(),
         lifetime,
@@ -237,7 +238,7 @@ fn a_hard_purge_survives_a_restart() {
         let selector = UrlSelector::parse("/drop").expect("selector");
         assert_eq!(store.purge_matching(&selector), 1);
     }
-    let reopened = Store::open_disk(&plan(7, 1 << 20), root).expect("reopens");
+    let reopened = Store::open_disk(&plan(7, 1 << 20), root.clone()).expect("reopens");
     wait_loaded(&reopened);
     assert!(
         matches!(
@@ -252,6 +253,25 @@ fn a_hard_purge_survives_a_restart() {
             volucer_cache::Lookup::Miss
         ),
         "the purged entry must not come back after a restart"
+    );
+    drop(reopened);
+    // A second restart exercises the compacted journal: the purge record must not have been
+    // dropped while its file was still on disk.
+    let again = Store::open_disk(&plan(7, 1 << 20), root).expect("reopens again");
+    wait_loaded(&again);
+    assert!(
+        matches!(
+            again.lookup(&purged, Instant::now()),
+            volucer_cache::Lookup::Miss
+        ),
+        "the purged entry must not come back after a second restart"
+    );
+    assert!(
+        matches!(
+            again.lookup(&kept, Instant::now()),
+            volucer_cache::Lookup::Hit(_)
+        ),
+        "the sibling survives a second restart"
     );
 }
 
@@ -269,7 +289,7 @@ fn a_soft_purge_survives_a_restart_and_marks_the_entry_stale() {
         let selector = UrlSelector::parse("/soft").expect("selector");
         assert_eq!(store.expire_matching(&selector), 1);
     }
-    let reopened = Store::open_disk(&plan(7, 1 << 20), root).expect("reopens");
+    let reopened = Store::open_disk(&plan(7, 1 << 20), root.clone()).expect("reopens");
     wait_loaded(&reopened);
     let hit = match reopened.lookup(&variant, Instant::now()) {
         volucer_cache::Lookup::Hit(entry) => entry,
@@ -280,6 +300,21 @@ fn a_soft_purge_survives_a_restart_and_marks_the_entry_stale() {
         "a soft purge must be remembered across a restart, or the entry becomes fresh again"
     );
     assert_eq!(&hit.response.body[..], b"soft");
+    drop(reopened);
+    // The file still carries its original header, so the journal record is what keeps it stale
+    // across the second restart after the first scan compacted the journal.
+    let again = Store::open_disk(&plan(7, 1 << 20), root).expect("reopens again");
+    wait_loaded(&again);
+    let hit = match again.lookup(&variant, Instant::now()) {
+        volucer_cache::Lookup::Hit(entry) => entry,
+        volucer_cache::Lookup::Miss => {
+            panic!("the soft-purged entry must survive a second restart")
+        }
+    };
+    assert!(
+        hit.lifetime.is_zero(),
+        "a soft purge must be remembered across a second restart"
+    );
 }
 
 #[test]

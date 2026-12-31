@@ -668,7 +668,27 @@ where
             }
         }
 
-        if !streamed {
+        if streamed {
+            // The same two checks the blocking codec applies to a streamed answer: a `STREAMED`
+            // head declares no length, and the body must end with `LAST`. Without them a crashed
+            // worker's partial body would be returned as a complete response.
+            if response.head.body_len != 0 {
+                return Err(WorkerError::Remote {
+                    message: format!(
+                        "request {request_id} set STREAMED and declared {} body bytes; a streamed \
+                         response declares no length",
+                        response.head.body_len
+                    ),
+                });
+            }
+            if !seen_last_body {
+                return Err(WorkerError::Remote {
+                    message: format!(
+                        "request {request_id} ended a streamed body without a LAST frame"
+                    ),
+                });
+            }
+        } else {
             if body.len() as u64 != expected_body {
                 return Err(WorkerError::Remote {
                     message: format!(
@@ -2125,6 +2145,83 @@ mod tests {
             channel.stream_end().is_some(),
             "the terminal frame must be recorded, or the pool cannot tell a finished stream from a \
              truncated one"
+        );
+        answered.await.unwrap();
+    }
+
+    /// A buffered request answered with `STREAMED` without `LAST` is truncated, not complete.
+    #[tokio::test]
+    async fn a_buffered_request_refuses_a_streamed_answer_without_last() {
+        let (mut worker_write, front_read, front_write) = halves();
+        let answered = tokio::spawn(async move {
+            let head = ResponseHead {
+                status: 200,
+                body_len: 0,
+                ..ResponseHead::default()
+            };
+            emit(
+                &mut worker_write,
+                MessageType::Response,
+                1,
+                flags::STREAMED,
+                &Json::encode(&head).unwrap(),
+            )
+            .await;
+            emit(&mut worker_write, MessageType::Body, 1, 0, b"partial").await;
+            emit(
+                &mut worker_write,
+                MessageType::End,
+                1,
+                0,
+                &Json::encode(&RequestEnd::default()).unwrap(),
+            )
+            .await;
+        });
+
+        let mut channel = WireChannel::new_with_policy(front_read, front_write, Checksum::Optional);
+        let err = channel
+            .request_encoded(REQUEST_HEAD.as_bytes().to_vec(), b"", &mut |_| {})
+            .await
+            .expect_err("a streamed answer with no LAST must be refused");
+        assert!(
+            err.to_string().contains("without a LAST"),
+            "unexpected error: {err}"
+        );
+        answered.await.unwrap();
+
+        // A `STREAMED` head that also declares a length is refused on the buffered path too.
+        let (mut worker_write, front_read, front_write) = halves();
+        let answered = tokio::spawn(async move {
+            let head = ResponseHead {
+                status: 200,
+                body_len: 7,
+                ..ResponseHead::default()
+            };
+            emit(
+                &mut worker_write,
+                MessageType::Response,
+                1,
+                flags::STREAMED,
+                &Json::encode(&head).unwrap(),
+            )
+            .await;
+            emit(
+                &mut worker_write,
+                MessageType::End,
+                1,
+                0,
+                &Json::encode(&RequestEnd::default()).unwrap(),
+            )
+            .await;
+        });
+        let mut channel = WireChannel::new_with_policy(front_read, front_write, Checksum::Optional);
+        let err = channel
+            .request_encoded(REQUEST_HEAD.as_bytes().to_vec(), b"", &mut |_| {})
+            .await
+            .expect_err("a streamed head with a declared length must be refused");
+        assert!(
+            err.to_string().contains("declares no length"),
+            "unexpected error: {err}"
         );
         answered.await.unwrap();
     }

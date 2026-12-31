@@ -493,6 +493,24 @@ impl Config {
                         .to_string(),
                 ));
             }
+            // The name is a segment of the Redis key prefix (`volucer:kv:<name>:`) and part of the
+            // `SCAN MATCH` pattern `clear()` uses. A `:` lets two stores collide (`a` + key `b:x`
+            // vs `a:b` + key `x`), and a glob character lets `clear()` delete another store's keys.
+            if name.starts_with('.')
+                || name.ends_with('.')
+                || name.contains("..")
+                || name.chars().any(|character| {
+                    character.is_control()
+                        || character.is_whitespace()
+                        || matches!(character, ':' | '*' | '?' | '[' | ']' | '\\' | '/')
+                })
+            {
+                return Err(Error::Config(format!(
+                    "the [kv.{name}] table name is used in the Redis key prefix, so it may not \
+                     contain ':', a glob character ('*', '?', '[', ']'), a slash, a backslash, \
+                     whitespace or '..'; choose a plain name such as \"cache\""
+                )));
+            }
             match storage {
                 KvStorageConfig::Memory(memory) => {
                     // Zero is refused rather than accepted as "unbounded". An unbounded cache is the

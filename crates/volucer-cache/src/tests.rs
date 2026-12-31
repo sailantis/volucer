@@ -68,6 +68,7 @@ fn entry(bytes: usize, lifetime: Duration) -> Entry {
             stored_wall: SystemTime::now(),
             date: SystemTime::now(),
             age_offset: Duration::ZERO,
+            purged_at: None,
         },
         metadata: CachingMetadata::default(),
         lifetime,
@@ -246,6 +247,14 @@ fn a_variant_key_distinguishes_absent_from_empty_and_varies_by_nothing_cheaply()
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, value)| *value)
         }
+
+        fn header_values(&self, name: &str) -> Vec<&str> {
+            self.0
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| *value)
+                .collect()
+        }
     }
     let request = KeyRequest {
         site: "<default>",
@@ -270,6 +279,20 @@ fn a_variant_key_distinguishes_absent_from_empty_and_varies_by_nothing_cheaply()
         "a client that sent no header is not the same representation as one that sent an empty one"
     );
     assert_ne!(empty.as_bytes(), english.as_bytes());
+
+    // Repeated header lines have the combined value RFC 9110 §5.3 defines, so they key the same
+    // as one line spelling that value.
+    let two_lines = VariantKey::build(
+        &primary,
+        &fields,
+        &With(&[("accept-language", "en"), ("accept-language", "de")]),
+    );
+    let combined = VariantKey::build(&primary, &fields, &With(&[("accept-language", "en, de")]));
+    assert_eq!(
+        two_lines.as_bytes(),
+        combined.as_bytes(),
+        "two Accept-Language lines mean the combined value en, de"
+    );
 
     // No stated `Vary` means one representation, and the variant key is the primary plus one separator byte.
     let one = VariantKey::build(&primary, &[], &With(&[]));
@@ -865,6 +888,7 @@ fn timing_ago(age: Duration) -> EntryTiming {
         stored_wall: SystemTime::now() - age,
         date: SystemTime::now() - (age + Duration::from_secs(5)),
         age_offset: Duration::ZERO,
+        purged_at: None,
     }
 }
 
@@ -915,6 +939,60 @@ fn freshness_follows_the_lifetime_then_the_configured_stale_windows() {
         Duration::from_secs(2),
     );
     assert_eq!(dead, Freshness::Expired);
+}
+
+#[test]
+fn freshness_counts_the_age_the_response_already_had_on_arrival() {
+    // Stored this instant, but its Date is 120 seconds old: its current age is 120, not 0, so a
+    // 60-second lifetime is already spent even though the residence here is zero.
+    let now = SystemTime::now();
+    let timing = EntryTiming {
+        stored_at: Instant::now(),
+        stored_wall: now,
+        date: now - Duration::from_secs(120),
+        age_offset: Duration::ZERO,
+        purged_at: None,
+    };
+    let freshness = timing.freshness(
+        Instant::now(),
+        Duration::from_secs(60),
+        &CachingMetadata::default(),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    assert_eq!(freshness, Freshness::Expired);
+}
+
+#[test]
+fn a_soft_purge_measures_the_stale_window_from_the_purge() {
+    // An entry that has already sat in the cache for 300 seconds, soft-purged just now: the stale
+    // window runs from the purge, so it is Stale (while one request refreshes) rather than Expired.
+    let now = Instant::now();
+    let wall = SystemTime::now();
+    let timing = EntryTiming {
+        stored_at: now - Duration::from_secs(300),
+        stored_wall: wall - Duration::from_secs(300),
+        date: wall - Duration::from_secs(300),
+        age_offset: Duration::ZERO,
+        purged_at: Some(now),
+    };
+    let freshness = timing.freshness(
+        now,
+        Duration::ZERO,
+        &CachingMetadata::default(),
+        Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert!(
+        matches!(
+            freshness,
+            Freshness::Stale {
+                permitted_by: StaleCause::WhileRevalidate,
+                ..
+            }
+        ),
+        "an old entry soft-purged now is stale, not expired: {freshness:?}"
+    );
 }
 
 #[test]
@@ -1006,6 +1084,7 @@ fn age_includes_the_time_the_response_spent_upstream_and_not_the_residence_twice
         stored_wall: wall - Duration::from_secs(1),
         date: wall - Duration::from_secs(31),
         age_offset: Duration::ZERO,
+        purged_at: None,
     };
     let age = timing.client_age(now);
     assert!(
@@ -1023,6 +1102,7 @@ fn an_origin_whose_clock_is_ahead_yields_a_zero_age_rather_than_underflowing() {
         stored_wall: SystemTime::now(),
         date: SystemTime::now() + Duration::from_secs(60),
         age_offset: Duration::ZERO,
+        purged_at: None,
     };
     let age = timing.client_age(Instant::now());
     assert!(

@@ -131,11 +131,12 @@ impl Config {
             // bare `scheme://host[:port]`. A path or wildcard could never match and would silently
             // refuse handshakes.
             for origin in &websocket.origins {
-                let bad = !(origin.starts_with("http://") || origin.starts_with("https://"))
-                    || origin.contains(['/', '?', '#', ' ', '\t'])
-                    || origin
-                        .split_once("://")
-                        .is_none_or(|(_, authority)| authority.is_empty());
+                let scheme_ok = origin.starts_with("http://") || origin.starts_with("https://");
+                let authority = origin.split_once("://").map(|(_, authority)| authority);
+                let bad = !scheme_ok
+                    || authority.is_none_or(|authority| {
+                        authority.is_empty() || authority.contains(['/', '?', '#', ' ', '\t'])
+                    });
                 if bad {
                     return Err(Error::Config(format!(
                         "{at}.origins contains {origin:?}, which is not a bare origin like \
@@ -330,6 +331,45 @@ backend = "app"
             .expect("the table is kept");
         assert_eq!(websocket.path, "/ws");
         assert_eq!(websocket.backend, "app");
+    }
+
+    #[test]
+    fn a_bare_origin_allowlist_entry_is_accepted_and_a_path_is_refused() {
+        let accepted = config_with(
+            r#"
+[sites.example.websockets]
+path = "/ws"
+backend = "app"
+origins = ["https://app.example.com", "http://localhost:3000"]
+"#,
+            "",
+        );
+        accepted
+            .validate()
+            .expect("bare scheme://host[:port] origins are valid");
+
+        for bad in [
+            "https://app.example.com/",
+            "https://app.example.com/path",
+            "app.example.com",
+            "http://",
+            "https://app.example.com?x=1",
+        ] {
+            let text = format!(
+                r#"
+[sites.example.websockets]
+path = "/ws"
+backend = "app"
+origins = ["{bad}"]
+"#
+            );
+            let config = config_with(&text, "");
+            let message = config
+                .validate()
+                .expect_err("a non-bare origin must be refused")
+                .to_string();
+            assert!(message.contains("origins"), "{bad}: {message}");
+        }
     }
 
     #[test]

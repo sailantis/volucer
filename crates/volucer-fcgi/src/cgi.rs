@@ -414,43 +414,12 @@ pub fn percent_decode(input: &str) -> String {
 
 /// Percent-decode a URL path, borrowing it when there is nothing to decode.
 ///
-/// Most requests contain no `%` at all, and copying the whole path to discover that is an
-/// allocation per request for nothing. `Cow` makes that case free and leaves the decoding
-/// case exactly as it was.
-///
-/// The scan and the copy are separate passes on purpose: a `Vec` that is only allocated
-/// once a `%` is found means the common path never touches the allocator, rather than
-/// allocating and then throwing the buffer away.
+/// Delegates to [`volucer_core::path::percent_decode`], so the script resolver and the
+/// route/access layers decode a path the same way. The core function works on bytes; an earlier
+/// copy here sliced the `&str` by byte offsets and panicked when a `%XX` sequence was followed
+/// by a multi-byte character (e.g. `/%aé`).
 pub fn percent_decode_cow(input: &str) -> std::borrow::Cow<'_, str> {
-    let bytes = input.as_bytes();
-    if !bytes.contains(&b'%') {
-        return std::borrow::Cow::Borrowed(input);
-    }
-
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = &input[index + 1..index + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-
-    // `String::from_utf8` takes the buffer by value, so a decoded path that is valid UTF-8 —
-    // every `%XX` sequence that spells a character — keeps the allocation it already made
-    // instead of copying out of it. Only a genuinely broken escape (a `%` that is not valid
-    // UTF-8 once decoded, which the spec does not really allow but this must not panic on)
-    // pays for a second pass.
-    match String::from_utf8(out) {
-        Ok(text) => std::borrow::Cow::Owned(text),
-        Err(err) => std::borrow::Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-    }
+    volucer_core::path::percent_decode(input)
 }
 
 /// The parts of a request needed to build the environment.
@@ -1035,6 +1004,10 @@ mod tests {
         assert_eq!(percent_decode("/caf%C3%A9"), "/café");
         assert_eq!(percent_decode("/100%"), "/100%");
         assert_eq!(percent_decode("/%zz"), "/%zz");
+        // A `%` followed by a multi-byte character is not a `%XX` escape; decoding must leave it
+        // alone rather than slice through the character.
+        assert_eq!(percent_decode("/%aé"), "/%aé");
+        assert_eq!(percent_decode("/%é"), "/%é");
     }
 
     #[test]

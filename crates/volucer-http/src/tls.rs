@@ -691,14 +691,20 @@ fn load_keeping(
     // is already covered. Regenerating would take a working certificate out of service on every
     // reload and put it back only when the next `install_cached` ran.
     for site in &certificates.generated_sites {
-        for host in &site.hosts {
-            if named.iter().any(|(claimed, _)| claimed == host) {
-                continue;
-            }
-            let loaded = generate(&site.hosts, &format!("sites.{}.acme", site.name))?;
-            for host in &site.hosts {
-                named.push((host.clone(), Arc::clone(&loaded)));
-            }
+        let missing: Vec<&String> = site
+            .hosts
+            .iter()
+            .filter(|host| !named.iter().any(|(claimed, _)| claimed == *host))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        // The placeholder's SAN covers every name of the site, but only the names that are not
+        // already covered are registered: pushing all of `site.hosts` would overwrite a carried
+        // issued certificate for a host that had just been skipped.
+        let loaded = generate(&site.hosts, &format!("sites.{}.acme", site.name))?;
+        for host in missing {
+            named.push((host.clone(), Arc::clone(&loaded)));
         }
     }
 

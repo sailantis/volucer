@@ -605,6 +605,9 @@ pub(crate) enum OriginBehaviour {
     /// Answer with the request target the origin was asked for, verbatim. The one fixture that can
     /// tell a rewritten path from an untouched one, which is the whole of a route's `strip_prefix`.
     EchoTarget,
+    /// Answer with `Host` and `X-Forwarded-Host` as `host|forwarded`, or `-` when absent. The
+    /// fixture for HTTP/2/3 requests, whose name travels in `:authority` rather than a `Host` header.
+    EchoHost,
     /// Answer with a `Content-Length` and a highly compressible body of exactly that size.
     ///
     /// The shape an origin is in when it can be compressed at all: it measured itself, so this
@@ -1686,6 +1689,24 @@ pub(crate) fn serve_origin(
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("-")
                 .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        OriginBehaviour::EchoHost => {
+            let raw = read_request(&mut stream, false);
+            let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            let last = |name: &str| {
+                head.lines()
+                    .filter_map(|line| line.strip_prefix(name))
+                    .map(|value| value.trim().to_string())
+                    .next_back()
+                    .unwrap_or_else(|| "-".to_string())
+            };
+            let body = format!("{}|{}", last("host:"), last("x-forwarded-host:"));
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
