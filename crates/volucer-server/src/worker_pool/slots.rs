@@ -50,6 +50,38 @@ impl FreeSlots {
     }
 }
 
+/// Returns a queued waiter's count when it leaves the queue for any reason, including a cancelled
+/// future (a client that disconnected while waiting). Without this, each cancellation left
+/// `waiters` higher forever and permanently forced every request onto the slow path.
+struct WaiterGuard<'a> {
+    pool: &'a WorkerPool,
+    active: bool,
+}
+
+impl WaiterGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut free = self
+            .pool
+            .free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        free.waiters = free.waiters.saturating_sub(1);
+        drop(free);
+        // A slot released for this waiter while it was being dropped is handed on.
+        self.pool.released.notify_one();
+        self.pool.slot_freed.notify_one();
+    }
+}
+
 /// A slot handed to one request for as long as it serves it.
 /// The fairness mechanism, and therefore the reason a request cannot be served on a slot
 /// another request is using: a lease can only be obtained for a slot sitting in the pool's
@@ -515,6 +547,10 @@ impl WorkerPool {
             }
         }
 
+        let mut waiter = WaiterGuard {
+            pool: self.as_ref(),
+            active: true,
+        };
         loop {
             // **Registered before the check**, which is what makes a release between the check and
             // the wait impossible to lose: `enable()` arms the notification, and the loop re-checks
@@ -530,6 +566,7 @@ impl WorkerPool {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(index) = free.take_woken() {
                     free.waiters -= 1;
+                    waiter.disarm();
                     // Under the lock, like every other take site: the keepalive must not be able to
                     // observe this slot as free between the free list dropping it and the lease
                     // recording the take. This is the path *every* queued awaited request takes when
@@ -556,6 +593,7 @@ impl WorkerPool {
                     // for a slot that was handed back is the one outcome worth avoiding here.
                     let index = free.take_woken();
                     free.waiters -= 1;
+                    waiter.disarm();
                     if let Some(index) = index {
                         self.mark_leased(index);
                     }
