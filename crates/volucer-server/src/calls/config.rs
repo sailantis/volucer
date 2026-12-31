@@ -58,7 +58,7 @@ const ELIDED_KEY_PARTS: [&str; 7] = [
 ///
 /// This is not belt-and-braces over the name rule: it is the rule for a container, and the two together
 /// are why a `${DATABASE_PASSWORD}` put in the file by the expansion cannot reach a worker.
-const ELIDED_MAPS: [&str; 2] = ["env", "headers"];
+const ELIDED_MAPS: [&str; 3] = ["env", "headers", "users"];
 
 /// What replaces an elided value.
 ///
@@ -335,6 +335,30 @@ mod tests {
                 "{key} should survive as a name:\n{text}"
             );
         }
+    }
+
+    /// `[basic_auth] users` is a map of user names to password hashes: the names survive, the hashes
+    /// do not. A user name is not a secret-looking key, so the name rule alone would pass the hash
+    /// through.
+    #[test]
+    fn a_basic_auth_users_map_loses_its_hashes_and_keeps_its_names() {
+        let description = serde_json::json!({
+            "sites": {
+                "admin": {
+                    "basic_auth": {
+                        "realm": "Admin",
+                        "users": { "alice": "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA" }
+                    }
+                }
+            }
+        });
+
+        let namespace = ConfigNamespace::new(&description);
+        let text = serde_json::to_string(&namespace.serve(&call("config.describe")).result)
+            .expect("serializable");
+        assert!(!text.contains("argon2id"), "{text}");
+        assert!(!text.contains("aGFzaA"), "{text}");
+        assert!(text.contains("alice"), "the user name survives: {text}");
     }
 
     /// A URL keeps its scheme, host and path and loses its userinfo.
