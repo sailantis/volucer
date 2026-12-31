@@ -274,13 +274,6 @@ impl Dispatcher {
             let backend = match role {
                 PreforkRole::Worker => match backend_config {
                     BackendConfig::EmbeddedPrefork(embedded) => {
-                        if connections.is_some() {
-                            return Err(ServerError::Misconfigured {
-                                backend: name.clone(),
-                                reason: "WebSocket endpoints cannot be used with embedded_prefork"
-                                    .to_string(),
-                            });
-                        }
                         Backend::from_prefork_in(name, embedded, config_dir)?
                     }
                     other => {

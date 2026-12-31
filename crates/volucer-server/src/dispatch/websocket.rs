@@ -89,6 +89,10 @@ impl Dispatcher {
                         .params
                         .push((b"REMOTE_USER".to_vec(), user.as_bytes().to_vec()));
                 }
+                // An event bypasses the front-ends' ordinary request path, so the call-plane address
+                // and token have to be added here or an embedded worker serving the event cannot
+                // reach `[rpc]`.
+                self.inject_rpc_params(backend, &mut request);
                 let response = pool
                     .request_async(request)
                     .await

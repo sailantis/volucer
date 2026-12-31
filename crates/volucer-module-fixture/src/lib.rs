@@ -215,6 +215,28 @@ unsafe fn server_value<'a>(request: &VmRequest, name: &str) -> Option<&'a str> {
     None
 }
 
+/// The value of a `$_SERVER`-style entry on a worker request, compared by name.
+///
+/// # Safety
+///
+/// The request's `server` array must be valid for `request.server_count` entries.
+unsafe fn worker_server_value<'a>(request: &VmWorkerRequest, name: &str) -> Option<&'a str> {
+    if request.server.is_null() {
+        return None;
+    }
+    // SAFETY: the caller promised the array.
+    let pairs = unsafe { std::slice::from_raw_parts(request.server, request.server_count) };
+    for pair in pairs {
+        // SAFETY: each pointer is documented to be valid for its length.
+        let pair_name = unsafe { text(pair.name, pair.name_len) };
+        if pair_name == name {
+            // SAFETY: as above.
+            return Some(unsafe { text(pair.value, pair.value_len) });
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // The exported ABI
 // ---------------------------------------------------------------------------
@@ -589,10 +611,22 @@ pub unsafe extern "C" fn vm_worker_run(
         served += 1;
 
         // The body echoes the path, which is what makes the host-facing test able to assert that
-        // one request's data reached one response and did not leak into the next.
+        // one request's data reached one response and did not leak into the next. A WebSocket event
+        // also names its event, connection and payload, so an end-to-end test can see that the
+        // event's parameters and body reached the lane.
         // SAFETY: the host promised the pointers are valid until this iteration's `send`.
         let path = unsafe { text(request.path, request.path_len) };
-        let body = format!("worker {served}: {path}");
+        let payload = unsafe { text(request.body, request.body_len) };
+        let body = match unsafe { worker_server_value(&request, "WEBSOCKET_EVENT") } {
+            Some(event) => {
+                let connection =
+                    unsafe { worker_server_value(&request, "WEBSOCKET_CONNECTION").unwrap_or("") };
+                format!(
+                    "worker {served}: {path} event={event} connection={connection} payload={payload}"
+                )
+            }
+            None => format!("worker {served}: {path}"),
+        };
         let headers = [VmWorkerPair {
             name: b"Content-Type".as_ptr().cast(),
             name_len: 12,

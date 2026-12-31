@@ -11,6 +11,7 @@
 
 #![cfg(unix)]
 
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1479,6 +1480,405 @@ fn a_prefork_roll_applies_on_roll_to_a_worker_scope_cache() {
          again; diagnostics:\n{}",
         server.diagnostics()
     );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A prefork worker answers WebSocket events as ordinary requests and its reply body becomes the
+/// frame, on both reactors.
+fn prefork_websocket_round_trip(name: &str, reactor: Option<&str>) {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch(name);
+    let entrypoint = root.join("worker.php");
+    std::fs::write(&entrypoint, "<?php\n").expect("write the entrypoint");
+    let reactor_line = reactor
+        .map(|reactor| format!("reactor = \"{reactor}\"\n"))
+        .unwrap_or_default();
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"worker\"\n\
+         entrypoint = {entrypoint}\n\
+         {reactor_line}\
+         [sites.example]\n\
+         hosts = [\"example.test\"]\n\
+         document_root = {root}\n\
+         \n\
+         [sites.example.websockets]\n\
+         path = \"/ws\"\n\
+         backend = \"app\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+        entrypoint = toml_string(&entrypoint.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork websocket server did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2)
+        .unwrap_or_else(|| panic!("expected a supervisor, manager and two workers for {address}"));
+
+    // Two connections: a worker must give every connection its own id from its block.
+    let (mut first, head) = websocket_handshake(&address, "/ws");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "the handshake is granted: {head}"
+    );
+    let (opcode, greeting) = websocket_frame(&mut first);
+    assert_eq!(opcode, 0x1, "the open reply is a text frame");
+    let greeting = String::from_utf8_lossy(&greeting).into_owned();
+    assert!(
+        greeting.contains("event=open"),
+        "the open event reached a worker lane: {greeting:?}"
+    );
+    let first_id = websocket_connection(&greeting);
+
+    let (mut second, head) = websocket_handshake(&address, "/ws");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "the handshake is granted: {head}"
+    );
+    let (opcode, second_greeting) = websocket_frame(&mut second);
+    assert_eq!(opcode, 0x1);
+    let second_greeting = String::from_utf8_lossy(&second_greeting).into_owned();
+    let second_id = websocket_connection(&second_greeting);
+    assert_ne!(
+        first_id, second_id,
+        "two connections must not share an id: {first_id} and {second_id}"
+    );
+    for id in [first_id, second_id] {
+        let worker = id >> 32;
+        assert!(
+            worker < 2,
+            "id {id} names worker {worker}, but the deployment has two"
+        );
+    }
+
+    // A message's payload reaches the lane and its answer comes back as the reply frame.
+    first
+        .write_all(&websocket_masked(0x1, b"ping"))
+        .expect("write a message");
+    first.flush().expect("flush");
+    let (opcode, echoed) = websocket_frame(&mut first);
+    assert_eq!(opcode, 0x1, "the message reply is a text frame");
+    let echoed = String::from_utf8_lossy(&echoed).into_owned();
+    assert!(
+        echoed.contains("event=message") && echoed.contains("payload=ping"),
+        "the message event carries the payload to the worker: {echoed:?}"
+    );
+
+    for stream in [&mut first, &mut second] {
+        stream
+            .write_all(&websocket_masked(0x8, &1000u16.to_be_bytes()))
+            .expect("write a close");
+        stream.flush().expect("flush");
+        let (opcode, _) = websocket_frame(stream);
+        assert_eq!(opcode, 0x8, "a close must be answered with a close");
+    }
+    drop(first);
+    drop(second);
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Send one WebSocket handshake and read the response head, leaving the socket open. `None` when the
+/// listener is not accepting yet.
+fn attempt_websocket_handshake(address: &str, path: &str) -> Option<(std::net::TcpStream, String)> {
+    let mut stream = std::net::TcpStream::connect(address).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .ok()?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: example.test\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         \r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => raw.push(byte[0]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => return None,
+        }
+    }
+    Some((stream, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+/// Wait until a prefork worker answers the handshake with `101`.
+fn websocket_handshake(address: &str, path: &str) -> (std::net::TcpStream, String) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = String::new();
+    loop {
+        if let Some((stream, head)) = attempt_websocket_handshake(address, path) {
+            if head.starts_with("HTTP/1.1 101") {
+                return (stream, head);
+            }
+            last = head;
+        }
+        if Instant::now() >= deadline {
+            panic!("the WebSocket handshake at {address} was not granted (last: {last:?})");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One masked client-to-server frame, with a zero mask (legal, and keeps the payload readable).
+fn websocket_masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut frame = Vec::with_capacity(len + 8);
+    frame.push(0x80 | opcode);
+    if len < 126 {
+        frame.push(0x80 | len as u8);
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&[0, 0, 0, 0]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Read one unmasked server-to-client frame.
+fn websocket_frame(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).expect("a frame header");
+    let opcode = header[0] & 0x0f;
+    let len = match header[1] & 0x7f {
+        126 => {
+            let mut wide = [0u8; 2];
+            stream.read_exact(&mut wide).expect("a 16-bit length");
+            u16::from_be_bytes(wide) as usize
+        }
+        length => length as usize,
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).expect("a frame payload");
+    (opcode, payload)
+}
+
+/// The connection id the fixture reports in the open reply: `… connection=<id> …`.
+fn websocket_connection(body: &str) -> u64 {
+    body.split_whitespace()
+        .find_map(|field| field.strip_prefix("connection="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("the open reply names a connection id: {body:?}"))
+}
+
+#[test]
+fn a_prefork_threaded_worker_serves_websocket_events() {
+    prefork_websocket_round_trip("websocket-threaded", None);
+}
+
+#[test]
+fn a_prefork_inline_worker_serves_websocket_events() {
+    prefork_websocket_round_trip("websocket-inline", Some("inline"));
+}
+
+/// The NTS PHP module, when one was built: `VOLUCER_PHP_NTS_MODULE` names the shared object and
+/// `VOLUCER_PHP_SDK` the `volucer-php-sdk` checkout whose `autoload.php` the worker requires.
+fn php_nts_fixture() -> Option<(PathBuf, PathBuf)> {
+    let module = PathBuf::from(std::env::var_os("VOLUCER_PHP_NTS_MODULE")?);
+    let sdk = PathBuf::from(std::env::var_os("VOLUCER_PHP_SDK")?);
+    (module.is_file() && sdk.join("autoload.php").is_file()).then_some((module, sdk))
+}
+
+/// The connection id in the script's open reply: `php open <id>`.
+fn php_open_id(reply: &str) -> u64 {
+    reply
+        .strip_prefix("php open ")
+        .and_then(|id| id.trim().parse().ok())
+        .unwrap_or_else(|| panic!("the open reply names the connection: {reply:?}"))
+}
+
+/// A forked PHP worker joins connections to a channel and publishes to them over `[rpc]`; the
+/// sidecar fans the publish out to every worker's registry and merges the counts.
+///
+/// The script reads the event from `WEBSOCKET_*` server variables and calls `Rpc::connect` with
+/// the `VOLUCER_RPC` / `VOLUCER_RPC_TOKEN` parameters, because the embedded ABI carries no
+/// structured WebSocket event yet.
+#[test]
+fn a_prefork_php_worker_publishes_to_websocket_connections_over_rpc() {
+    require_binary!(binary);
+    let Some((module, sdk)) = php_nts_fixture() else {
+        skip_or_fail!(
+            "no NTS PHP module is available; build one with `scripts/build-php-sdk.sh <php-src> \
+             ~/php-sdk shared nts` and `PHP_SDK_PATH=~/php-sdk cargo build -p volucer-php-module`, \
+             then set VOLUCER_PHP_NTS_MODULE to the .so and VOLUCER_PHP_SDK to the \
+             volucer-php-sdk checkout"
+        );
+    };
+
+    let root = scratch("php-websocket");
+    let entrypoint = root.join("worker.php");
+    let autoload = sdk.join("autoload.php");
+    let php_path = format!(
+        "'{}'",
+        autoload
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+    );
+    let script = format!(
+        r#"<?php
+require {php_path};
+
+while (($request = \Volucer\Worker\take_request()) !== null) {{
+    $server = $request->serverVars();
+    $event = $server['WEBSOCKET_EVENT'] ?? null;
+    if ($event === null) {{
+        \Volucer\Worker\send_response(200, ['Content-Type' => 'text/plain'], 'not a websocket event');
+        continue;
+    }}
+    $connection = (int) ($server['WEBSOCKET_CONNECTION'] ?? 0);
+    $rpc = \Volucer\Rpc::connect(
+        $server['VOLUCER_RPC'] ?? null,
+        $server['VOLUCER_RPC_TOKEN'] ?? null,
+    );
+    if ($event === 'open') {{
+        $rpc->call('websocket.join', ['connection' => $connection, 'channel' => 'lobby']);
+        \Volucer\Worker\send_response(200, ['Content-Type' => 'text/plain'], "php open {{$connection}}");
+    }} elseif ($event === 'message') {{
+        $body = $request->body();
+        $answer = $rpc->websocket()->publish('lobby', 'broadcast: ' . $body, false, $connection);
+        $delivered = is_array($answer) ? ($answer['delivered'] ?? -1) : -1;
+        \Volucer\Worker\send_response(200, ['Content-Type' => 'text/plain'], "php echo {{$body}} delivered={{$delivered}}");
+    }} else {{
+        \Volucer\Worker\send_response(200, [], '');
+    }}
+}}
+"#
+    );
+    std::fs::write(&entrypoint, script).expect("write the entrypoint");
+
+    let Some(rpc_port) = free_port_run(1) else {
+        skip_or_fail!("no free port for the rpc listener");
+    };
+    let rpc_address = format!("127.0.0.1:{rpc_port}");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"worker\"\n\
+         entrypoint = {entrypoint}\n\
+         services = [\"websocket\"]\n\
+         \n\
+         [rpc]\n\
+         listen = {rpc_address}\n\
+         \n\
+         [sites.example]\n\
+         hosts = [\"example.test\"]\n\
+         document_root = {root}\n\
+         \n\
+         [sites.example.websockets]\n\
+         path = \"/ws\"\n\
+         backend = \"app\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&module.display().to_string()),
+        entrypoint = toml_string(&entrypoint.display().to_string()),
+        rpc_address = toml_string(&rpc_address),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) = Server::spawn_args_with_env(&binary, &args, None, &[]) else {
+        panic!("the prefork PHP websocket server did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2)
+        .unwrap_or_else(|| panic!("expected a supervisor, manager and two workers for {address}"));
+
+    // Four connections, each joined to `lobby` by its open event through the worker's `[rpc]` call.
+    let mut connections = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let (mut stream, _) = websocket_handshake(&address, "/ws");
+        let (opcode, open) = websocket_frame(&mut stream);
+        assert_eq!(opcode, 0x1, "the open reply is a text frame");
+        ids.push(php_open_id(&String::from_utf8_lossy(&open)));
+        connections.push(stream);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 4, "every connection has its own id: {ids:?}");
+
+    // A message on the first connection publishes from its worker to the other three, wherever
+    // they were forked.
+    connections[0]
+        .write_all(&websocket_masked(0x1, b"ping"))
+        .expect("write a message");
+    connections[0].flush().expect("flush");
+    let (opcode, reply) = websocket_frame(&mut connections[0]);
+    assert_eq!(opcode, 0x1, "the message reply is a text frame");
+    assert_eq!(
+        String::from_utf8_lossy(&reply),
+        "php echo ping delivered=3",
+        "the publish reached the three other connections and merged the counts"
+    );
+    for stream in connections.iter_mut().skip(1) {
+        let (opcode, broadcast) = websocket_frame(stream);
+        assert_eq!(opcode, 0x1, "the broadcast is a text frame");
+        assert_eq!(String::from_utf8_lossy(&broadcast), "broadcast: ping");
+    }
+
+    for stream in &mut connections {
+        stream
+            .write_all(&websocket_masked(0x8, &1000u16.to_be_bytes()))
+            .expect("write a close");
+        stream.flush().expect("flush");
+        let (opcode, _) = websocket_frame(stream);
+        assert_eq!(opcode, 0x8, "a close must be answered with a close");
+    }
+    drop(connections);
 
     let (status, _) = server.stop_gracefully(Duration::from_secs(15));
     assert!(status.success(), "a drained stop must exit 0");
