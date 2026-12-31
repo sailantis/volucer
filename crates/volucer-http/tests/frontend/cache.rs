@@ -1965,3 +1965,36 @@ fn bypass_reasons_are_published_by_pool_and_reason() {
         "the existing bypass result series is unchanged: {page}"
     );
 }
+
+#[test]
+fn a_path_behind_basic_auth_is_not_served_from_the_shared_cache() {
+    let origin = Origin::start(Answer::Cacheable);
+    let extra = format!(
+        "[server.basic_auth]\nusers = {{ alice = {:?} }}\npaths = [\"/private\"]\n",
+        crate::basic_auth::HASH
+    );
+    let Some(server) = listener_for(&config_for(&origin, &extra)) else {
+        return;
+    };
+    let auth = format!("Authorization: {}\r\n", crate::basic_auth::RIGHT);
+
+    let first = crate::basic_auth::get_with(&server.address, "/private/page", &auth);
+    assert_eq!(first.status, 200, "{first:?}");
+    assert_eq!(origin.requests(), 1);
+
+    let second = crate::basic_auth::get_with(&server.address, "/private/page", &auth);
+    assert_eq!(second.status, 200, "{second:?}");
+    assert_eq!(
+        origin.requests(),
+        2,
+        "a restricted path must reach the origin every time, not the shared cache"
+    );
+
+    // The same listener still caches an unrestricted path.
+    let open = get(&server.address, "/open/page");
+    assert_eq!(open.status, 200, "{open:?}");
+    assert_eq!(origin.requests(), 3);
+    let open_again = get(&server.address, "/open/page");
+    assert_eq!(open_again.status, 200, "{open_again:?}");
+    assert_eq!(origin.requests(), 3, "an unrestricted path is cached");
+}

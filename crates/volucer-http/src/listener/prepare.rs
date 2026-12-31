@@ -295,7 +295,16 @@ pub(super) async fn prepare(
     // the pool's `lock_wait`, and that wait is the only place in this path where a request can be held on the cache's
     // behalf — bounded, and failing open to the origin, which is what makes it an optimisation rather than a
     // dependency.
-    let decision = lookup_cache(&state, site, host, cleartext, &parts, report).await;
+    let decision = lookup_cache(
+        &state,
+        site,
+        host,
+        cleartext,
+        admission.restricted,
+        &parts,
+        report,
+    )
+    .await;
     if let Some(response) = decision.served {
         return Ok(response);
     }
@@ -888,6 +897,7 @@ async fn lookup_cache<'a>(
     site: &volucer_core::sites::ResolvedSite,
     host: Option<&str>,
     cleartext: bool,
+    restricted: bool,
     parts: &hyper::http::request::Parts,
     report: &'a cache_path::Report,
 ) -> cache_path::Decision<'a> {
@@ -906,6 +916,11 @@ async fn lookup_cache<'a>(
         if site_cache.enable_tags {
             report.hide_tags();
         }
+    }
+    // A restricted path is open only to some callers, so a shared entry would hand one caller's
+    // response to another. Neither serve nor store it.
+    if restricted {
+        return cache_path::Decision::uncached();
     }
     cache_path::lookup(
         state.site_cache(&site.name),
@@ -1153,7 +1168,7 @@ async fn dispatch_blocking(
             // Formatted here, inside the blocking path, for the same reason the awaited one is
             // deferred: only the CGI environment reads a string.
             let remote_addr = resolved_peer.map(|address| address.to_string());
-            let mut cgi_request = if streaming_dispatch {
+            let cgi_request = if streaming_dispatch {
                 // The body is on the channel, so the frame carries only the client's own declared
                 //length. `None` for a chunked upload, which then has no `CONTENT_LENGTH` — the
                 //honest answer rather than a fabricated one.

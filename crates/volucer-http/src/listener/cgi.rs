@@ -26,7 +26,7 @@ pub(super) fn prepare_request(
     strip_prefix: Option<&str>,
     default_backend: &str,
 ) -> std::result::Result<(String, volucer_fcgi::Request), BackendFailure> {
-    let mut cgi_request = if skips_stat {
+    let cgi_request = if skips_stat {
         to_cgi_with_routes(
             parts,
             body.unwrap_or_default(),

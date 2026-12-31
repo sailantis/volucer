@@ -443,7 +443,7 @@ impl<'a> Decision<'a> {
     /// is nothing left to offer after a bypass or a hit. The header is therefore written by
     /// [`crate::cache_path::stamp_uncached`], which the listener calls on the response it produced — the only place
     /// that knows whether this deployment asked for the header.
-    fn uncached() -> Self {
+    pub(crate) fn uncached() -> Self {
         Decision {
             served: None,
             fill: None,
