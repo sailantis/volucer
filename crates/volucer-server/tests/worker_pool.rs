@@ -775,7 +775,7 @@ fn a_streamed_response_arrives_before_its_body_is_complete() {
     let pool = std::sync::Arc::new(pool);
 
     let mut relayed = match pool
-        .request_relayed(&get("/stream"), volucer_fcgi::Relay::unknown_length())
+        .request_relayed(&get("/stream"), volucer_fcgi::Relay::above_budget())
         .expect("the worker answered")
     {
         volucer_server::Delivery::Relayed(relayed) => relayed,
@@ -851,7 +851,7 @@ fn a_stream_that_never_ends_is_reported_as_truncated() {
     let pid_before = pool.pids()[0];
 
     let mut relayed = match pool
-        .request_relayed(&get("/stream-boom"), volucer_fcgi::Relay::unknown_length())
+        .request_relayed(&get("/stream-boom"), volucer_fcgi::Relay::above_budget())
         .expect("the head arrived before the failure")
     {
         volucer_server::Delivery::Relayed(relayed) => relayed,

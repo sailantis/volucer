@@ -466,6 +466,16 @@ impl AsyncClient {
                                 },
                             ));
                         }
+                        if relay.is_enabled() {
+                            // A response that may not be relayed has to be buffered whole; refuse
+                            // past the budget rather than allocate without limit.
+                            self.closed_by_backend = true;
+                            return Err(FcgiError::BadRequest(format!(
+                                "the backend response exceeded the {buffer} byte streaming budget \
+                                 and cannot be relayed (a non-2xx status or a sendfile instruction), \
+                                 so it was refused instead of buffered without limit"
+                            )));
+                        }
                     }
                 }
                 RecordType::Stderr => {

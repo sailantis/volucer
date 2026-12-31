@@ -740,7 +740,7 @@ fn a_streamed_response_is_counted_and_recycles_the_slot() {
     let root = std::env::temp_dir().join(format!("volucer-pool-stream-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the document root");
-    // 128 KiB with no `Content-Length`, so `Relay::unknown_length` relays it rather than buffering.
+    // 128 KiB with no `Content-Length`, so `Relay::above_budget` relays it rather than buffering.
     // Echoed in one `str_repeat` so the body arrives in several FastCGI records. **Double quotes**,
     // because PHP single-quoted strings do not interpret `\r\n` and would send the escape literally.
     let script = write_script(
@@ -765,7 +765,7 @@ fn a_streamed_response_is_counted_and_recycles_the_slot() {
     // streamed requests the counter is the *only* thing that can trigger a replacement.
     for round in 0..3 {
         let mut relayed = match pool
-            .request_relayed(&request, 4096, volucer_fcgi::Relay::unknown_length())
+            .request_relayed(&request, 4096, volucer_fcgi::Relay::above_budget())
             .expect("the slot answered")
         {
             Delivery::Relayed(relayed) => relayed,

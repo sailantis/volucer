@@ -1,5 +1,5 @@
 use super::*;
-use crate::pool::address::{port_is_free, slot_address_of, SlotAddress};
+use crate::pool::address::{port_is_free, slot_address_of, slot_index_of, SlotAddress};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use volucer_core::config::SpawnDriver;
@@ -116,6 +116,19 @@ fn a_unix_slot_address_round_trips_through_an_endpoint() {
         #[cfg(windows)]
         SlotAddress::Pipe(name) => panic!("expected a socket, got pipe {name:?}"),
     }
+}
+
+#[test]
+fn a_socket_path_spells_its_slot_index() {
+    let socket = |path: &str| SlotAddress::Socket(PathBuf::from(path));
+    assert_eq!(slot_index_of(&socket("/run/volucer/cgi.0.sock")), 0);
+    assert_eq!(slot_index_of(&socket("/run/volucer/cgi.3.sock")), 3);
+    assert_eq!(slot_index_of(&socket("/run/volucer/cgi.g2.7.sock")), 7);
+    assert_eq!(
+        slot_index_of(&SlotAddress::Port(19_001)),
+        0,
+        "a bare port names no slot"
+    );
 }
 
 #[test]

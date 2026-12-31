@@ -1383,10 +1383,10 @@ temporary disk and almost nothing of PHP's memory. What it does not lift is the 
 `max_body` ceiling, which is a separate piece of work — until then, a deployment that must
 accept very large uploads needs `max_body` raised, or an `upstream` origin.
 
-The relay policy is the same one the FastCGI backends obey, so a non-2xx, an `X-Sendfile`
-instruction and a measured body are all answered as they always were. `stream_threshold = "0"`
-turns relaying off everywhere. A relayed response is never compressed and carries no
-`Content-Length` — both need the whole body, which is what does not exist.
+The relay policy is the same one the FastCGI backends obey, so a non-2xx response and an
+`X-Sendfile` instruction are answered as they always were. `stream_threshold = "0"` turns
+relaying off everywhere. A relayed response is never compressed; it keeps a `Content-Length` the
+application declared and is chunked otherwise.
 
 ## Compression of an origin's answer
 

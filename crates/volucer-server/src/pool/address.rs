@@ -71,13 +71,9 @@ pub(super) fn slot_index_of(address: &SlotAddress) -> u32 {
         #[cfg(windows)]
         SlotAddress::Pipe(name) => name.to_string_lossy().into_owned(),
     };
-    spelled
-        .rsplit_once('.')
-        .and_then(|(_, tail)| {
-            // `cgi.3.sock` and `volucer-cgi.5` both put the index last, with an optional suffix.
-            tail.strip_suffix(".sock").or(Some(tail))
-        })
-        .and_then(|digits| digits.parse().ok())
+    let stem = spelled.strip_suffix(".sock").unwrap_or(&spelled);
+    stem.rsplit_once('.')
+        .and_then(|(_, tail)| tail.parse().ok())
         .unwrap_or(0)
 }
 

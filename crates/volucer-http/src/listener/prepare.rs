@@ -1267,10 +1267,10 @@ async fn dispatch_blocking(
         }
     };
     // **A relayed response is answered from its head, then streamed from the channel.** It cannot be
-    // either of the two branches below: `Relay::unknown_length` already refused to relay a response
-    // that declared its own length — which is what a `X-Sendfile` answer does — and refused one that
-    // was not 2xx, so nothing here can be a sendfile; a 200 streamed reply to a gRPC call is
-    // translated by `grpc_stream_answer`.
+    // either of the two branches below: the relay already refused a non-2xx response and a
+    // `X-Sendfile` answer, so nothing here can be a sendfile; a 200 streamed reply to a gRPC call is
+    // translated by `grpc_stream_answer`. A relayed head keeps any `Content-Length` the application
+    // declared.
     let response = match response {
         volucer_server::Delivery::Buffered(response) => response,
         volucer_server::Delivery::Relayed(relayed) => {

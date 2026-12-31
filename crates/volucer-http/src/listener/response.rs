@@ -124,14 +124,15 @@ pub(super) fn relayed_response(
     let settings = crate::compress::Settings::from(compression);
 
     // The application's headers, as a builder sequence because repeats are meaningful: two
-    // `Set-Cookie` headers are two cookies. `Content-Length` is dropped — this response has no length
-    // to declare, and `hyper` frames a body of unknown size as chunked.
+    // `Set-Cookie` headers are two cookies. `Content-Length` is kept when the application declared
+    // one, so a measured response is relayed with the length it stated; `hyper` frames a body with
+    // no declared length as chunked.
     let mut builder = Response::builder().status(status);
     let pairs: Vec<(HeaderName, HeaderValue)> = headers
         .iter()
         .filter_map(|(name, value)| {
             let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-            if is_hop_by_hop(name.as_str()) || name == CONTENT_LENGTH {
+            if is_hop_by_hop(name.as_str()) {
                 return None;
             }
             let value = HeaderValue::from_bytes(value.as_bytes()).ok()?;

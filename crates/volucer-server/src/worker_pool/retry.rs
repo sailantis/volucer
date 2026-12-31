@@ -29,6 +29,12 @@ pub(super) struct FailedAttempt {
 /// would matter. Neither alone is enough, and using the stage alone is the bug that
 /// makes an application execute a `POST` twice.
 pub(super) fn may_retry(stage: RequestStage, request: &Request) -> bool {
+    // A WebSocket event is delivered once. A handler that ran and died has already seen it, and no
+    // stage can distinguish that from a send that never left — so a replay would deliver the same
+    // chat message twice.
+    if request.websocket.is_some() {
+        return false;
+    }
     match stage {
         // The bytes never left, so there is nothing to run twice.
         RequestStage::Sending => true,
@@ -55,4 +61,34 @@ pub(super) fn is_idempotent(request: &Request) -> bool {
         text_param(&request.params, "REQUEST_METHOD").as_deref(),
         Some("GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event_request() -> Request {
+        Request {
+            params: vec![(b"REQUEST_METHOD".to_vec(), b"GET".to_vec())],
+            websocket: Some(volucer_fcgi::WebSocketEvent {
+                connection: 1,
+                kind: volucer_fcgi::WebSocketEvent::MESSAGE,
+                binary: false,
+            }),
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn a_websocket_event_is_never_replayed() {
+        // The client sent it once. A handler that ran and failed has already seen it, so a replay
+        // would deliver the same message twice — the `GET` verb must not make it look idempotent.
+        let request = event_request();
+        assert!(!may_retry(RequestStage::Sending, &request));
+        assert!(!may_retry(RequestStage::Reading, &request));
+        assert!(
+            may_retry(RequestStage::Sending, &Request::default()),
+            "an ordinary request that never left is still retried"
+        );
+    }
 }

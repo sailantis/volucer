@@ -12,11 +12,11 @@
 //!
 //! # Why there is no retry
 //!
-//! The pool's ordinary rule is "a request that was never *sent* may be sent again", decided by
-//! [`RequestStage`](volucer_worker::codec::RequestStage) and the verb. A WebSocket message has no such
-//! state: the client sent it once, and a handler that ran and failed has already seen it. Replaying
-//! would deliver the same chat message twice. So the retry policy is `false` unconditionally, and the
-//! *client* decides whether to resend — which it can, because it still has a live connection.
+//! The pool's ordinary rule is "a request that was never *sent* may be sent again", decided by the
+//! stage and the verb. A WebSocket message has no such state: the client sent it once, and a handler
+//! that ran and failed has already seen it. Replaying would deliver the same chat message twice. So
+//! the retry rule refuses any request carrying a [`WebSocketEvent`] at every stage, and the *client*
+//! decides whether to resend — which it can, because it still has a live connection.
 //!
 //! # Why the reply is a frame rather than a status
 //!
@@ -27,7 +27,6 @@
 
 use bytes::Bytes;
 use volucer_fcgi::Request;
-use volucer_worker::codec::RequestStage;
 use volucer_worker::message::{RequestHeader, WebSocketEvent, WsKind};
 
 use super::WorkerPool;
@@ -277,15 +276,6 @@ pub(crate) fn request_header(
 ///
 /// A function rather than a constant because the answer is a *policy about this kind of work* rather
 /// than a value the codec produces, and stating it here keeps the pool's retry rule and this note in
-/// one place. `#[allow(dead_code)]` because the exchange is built on `WorkerPool::request`, whose own
-/// retry rule is bounded by the verb and the stage ? and a `GET`, which every event is, is the case
-/// that rule already refuses to replay. So this is the statement of the invariant the choice relies
-/// on, kept beside the choice.
-#[allow(dead_code)]
-pub(crate) fn may_retry(_stage: RequestStage) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,14 +430,6 @@ mod tests {
             None,
             "an empty reply is not a zero-length message"
         );
-    }
-
-    #[test]
-    fn a_message_may_never_be_replayed_at_any_stage() {
-        // The client sent it once. A handler that ran and failed has already seen it, so a replay
-        // would deliver the same chat message twice — which no stage can distinguish.
-        assert!(!may_retry(RequestStage::Sending));
-        assert!(!may_retry(RequestStage::Reading));
     }
 
     #[test]

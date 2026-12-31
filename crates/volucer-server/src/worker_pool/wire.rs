@@ -2264,7 +2264,7 @@ mod tests {
             .post_streamed_async(
                 REQUEST_HEAD.as_bytes().to_vec(),
                 b"",
-                volucer_fcgi::Relay::unknown_length(),
+                volucer_fcgi::Relay::above_budget(),
                 std::time::Duration::from_secs(1),
                 Box::new(move |_done| flag.store(true, AtomicOrdering::Release)),
             )

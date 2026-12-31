@@ -470,46 +470,30 @@ pub fn split_response_body(stdout: &[u8]) -> &[u8] {
 /// A type rather than a `bool`, because the two rules it carries are the interesting part and a
 /// `bool` at a call site cannot carry either:
 ///
-/// - **A response that already states its own length is left alone by default.** `Content-Length`
-///   is the backend telling the client how much to expect, and re-framing it as a chunked stream
-///   throws that away for no gain. A `.php` that reads a 2 MB file and `echo`s it has already paid
-///   for the buffering; a `.php` that generates a CSV does not know its length, which is exactly the
-///   case that has to stream.
+/// - **A response that states its own length keeps it.** The head is relayed as the application
+///   wrote it, `Content-Length` included, so a measured response is never re-framed as chunked.
 /// - **An error is never relayed.** A `502`/`500` page has to be answered as one, with its body
 ///   available to the front-end's error-page machinery, and a status the server may want to rewrite
 ///   must not already be on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Relay {
     enabled: bool,
-    only_without_length: bool,
 }
 
 impl Relay {
     /// Relay nothing: every response is buffered, whatever its size.
     pub fn never() -> Self {
-        Relay {
-            enabled: false,
-            only_without_length: false,
-        }
+        Relay { enabled: false }
     }
 
-    /// Relay any response larger than the caller's buffer, whatever its declared length.
+    /// Relay any 2xx response larger than the caller's buffer, keeping a declared `Content-Length`.
     pub fn above_budget() -> Self {
-        Relay {
-            enabled: true,
-            only_without_length: false,
-        }
+        Relay { enabled: true }
     }
 
-    /// Relay a response larger than the buffer **only when it declares no length**.
-    ///
-    /// The default, and the one that matches what every other server does: a response the backend
-    /// measured is sent as it was measured, and only a response of unknown length is re-framed.
-    pub fn unknown_length() -> Self {
-        Relay {
-            enabled: true,
-            only_without_length: true,
-        }
+    /// Whether this policy relays anything at all.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     /// The relay a deployment's `stream_threshold_bytes` asks for.
@@ -523,7 +507,7 @@ impl Relay {
         if budget == 0 {
             Relay::never()
         } else {
-            Relay::unknown_length()
+            Relay::above_budget()
         }
     }
 
@@ -538,14 +522,11 @@ impl Relay {
     /// what the response says — a `Status:` line, a `Content-Length`, a file name — not about its
     /// spelling.
     ///
-    /// **Three refusals, each for its own reason:**
+    /// **Two refusals, each for its own reason:**
     ///
     /// - **A non-2xx status**, because an error page has to reach the front-end whole: it is the
     ///   answer `error_pages` and the gRPC translation both read, and a status already on the wire
     ///   cannot be rewritten.
-    /// - **A declared `Content-Length`**, when the caller asked for `unknown_length` only. The
-    ///   backend measured its response; re-framing it as a chunked stream throws that measurement
-    ///   away for no gain.
     /// - **A `X-Sendfile`/`X-Accel-Redirect` name.** Such a response is an *instruction*, and the
     ///   front-end answers it from the static layer — which needs the head and nothing else. Relaying
     ///   it would put the reader thread and the file in a race over one slot, so it is answered
@@ -565,12 +546,7 @@ impl Relay {
         }) {
             return false;
         }
-        if !self.only_without_length {
-            return true;
-        }
-        !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        true
     }
 }
 
@@ -951,6 +927,17 @@ impl<T: Read + Write> Client<T> {
                                 keep_conn_requested: self.keep_conn_requested,
                             }));
                         }
+                        if relay.is_enabled() {
+                            // A response that may not be relayed (a non-2xx page, a sendfile
+                            // instruction) has to be buffered whole. Refusing past the budget keeps
+                            // that from becoming an unbounded allocation.
+                            self.closed_by_backend = true;
+                            return Err(FcgiError::BadRequest(format!(
+                                "the backend response exceeded the {buffer} byte streaming budget \
+                                 and cannot be relayed (a non-2xx status or a sendfile instruction), \
+                                 so it was refused instead of buffered without limit"
+                            )));
+                        }
                     }
                 }
                 RecordType::Stderr => {
@@ -1324,24 +1311,42 @@ mod tests {
         let mut reply = framed(RecordType::Stdout, &payload);
         reply.extend(end_record());
 
-        let mut client = client_for(reply.clone());
-        let delivery = client
-            .request_streaming(&a_request(), 512, Relay::unknown_length())
-            .unwrap();
-        assert!(delivery.is_buffered(), "a measured response stays buffered");
-        let Delivery::Buffered(response) = delivery else {
-            unreachable!()
-        };
-        assert_eq!(response.stdout.len(), head.len() + 9000);
-
         let mut client = client_for(reply);
         let delivery = client
             .request_streaming(&a_request(), 512, Relay::above_budget())
             .unwrap();
+        let Delivery::Streamed(stream) = delivery else {
+            panic!("a measured response above the budget is relayed");
+        };
         assert!(
-            !delivery.is_buffered(),
-            "the same response is relayed when the caller says size is the only question"
+            stream
+                .head()
+                .windows(b"Content-Length: 9000".len())
+                .any(|window| window == b"Content-Length: 9000"),
+            "the relayed head keeps the declared length: {:?}",
+            String::from_utf8_lossy(stream.head())
         );
+    }
+
+    #[test]
+    fn a_response_that_may_not_be_relayed_is_refused_past_the_budget() {
+        // A non-2xx page has to be buffered whole, so an oversized one is refused rather than
+        // allocated without limit.
+        let head = b"Status: 500 Internal Server Error\r\n\r\n";
+        let mut payload = head.to_vec();
+        payload.extend(std::iter::repeat_n(b'e', 8192));
+        let mut reply = framed(RecordType::Stdout, &payload);
+        reply.extend(end_record());
+
+        let mut client = client_for(reply);
+        let err = client
+            .request_streaming(&a_request(), 256, Relay::above_budget())
+            .expect_err("an oversized non-2xx body is refused");
+        assert!(
+            err.to_string().contains("streaming budget"),
+            "the refusal names the budget: {err}"
+        );
+        assert!(!client.is_reusable(), "the connection is not reused");
     }
 
     #[test]
@@ -1356,7 +1361,7 @@ mod tests {
 
         let mut client = client_for(reply);
         let delivery = client
-            .request_streaming(&a_request(), 256, Relay::above_budget())
+            .request_streaming(&a_request(), 16384, Relay::above_budget())
             .unwrap();
         assert!(
             delivery.is_buffered(),

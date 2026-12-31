@@ -527,17 +527,21 @@ large downloads.
 Relaying has these effects:
 
 - Responses are not compressed; compression requires the full body.
-- Responses have no `Content-Length` and use `Transfer-Encoding: chunked`.
-- If the backend stops before `END_REQUEST`, Volucer closes the connection without the
-  terminating chunk, so clients can detect truncation.
+- A response that declared `Content-Length` keeps it; one without a length uses
+  `Transfer-Encoding: chunked`.
+- If the backend stops before `END_REQUEST`, Volucer closes the connection before the body is
+  complete — without the terminating chunk, or short of the declared length — so clients can
+  detect truncation.
 
 These responses are not relayed:
 
 | Not relayed | Why |
 |---|---|
-| A response with `Content-Length` | Preserve the length provided by the backend. |
 | A non-2xx response | Error pages require the full body, and a sent status cannot be changed. |
 | An `X-Sendfile` / `X-Accel-Redirect` answer | The static layer handles this instruction, including ranges and validators. See [Static Files](04-STATIC-FILES.md#x-sendfile). |
+
+A response that is not relayed and grows past the threshold is refused rather than buffered
+without limit.
 
 `0` disables relaying for CGI responses, which are then buffered. For `upstream`, it means
 buffer all responses with a declared length; responses without one still stream.

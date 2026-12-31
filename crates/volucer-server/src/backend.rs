@@ -1152,6 +1152,7 @@ impl Backend {
                     if reused
                         && attempt == 0
                         && is_transport_error(&source)
+                        && request_is_idempotent(request)
                         && !is_deadline_expired(&source) =>
                 {
                     tracing::debug!(
@@ -1856,7 +1857,12 @@ impl Backend {
                     pool.release(client);
                     return Ok(response);
                 }
-                Err(source) if reused && attempt == 0 && is_transport_error(&source) => {
+                Err(source)
+                    if reused
+                        && attempt == 0
+                        && is_transport_error(&source)
+                        && request_is_idempotent(request) =>
+                {
                     // The backend closed a connection it had agreed to keep; ask
                     // for a fresh one. The failed client is dropped here, so a
                     // connection that cannot be trusted never goes back in.
@@ -1928,7 +1934,12 @@ impl Backend {
         let delivery = loop {
             match client.request_streaming(request, buffer, relay) {
                 Ok(delivery) => break delivery,
-                Err(source) if reused && attempt == 0 && is_transport_error(&source) => {
+                Err(source)
+                    if reused
+                        && attempt == 0
+                        && is_transport_error(&source)
+                        && request_is_idempotent(request) =>
+                {
                     attempt += 1;
                     tracing::debug!(
                         backend = %name,
@@ -2015,6 +2026,7 @@ impl Backend {
                     if reused
                         && attempt == 0
                         && is_transport_error(&source)
+                        && request_is_idempotent(request)
                         && !is_deadline_expired(&source) =>
                 {
                     attempt += 1;
@@ -2256,6 +2268,26 @@ pub fn is_deadline_expired(err: &volucer_fcgi::FcgiError) -> bool {
 }
 
 ///
+/// Whether replaying `request` cannot cause a second write.
+///
+/// A retry after the request may have been delivered is a second execution, so the FastCGI retry
+/// paths ask this before sending again. `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT` and `DELETE` mean
+/// the same thing twice; `POST` and `PATCH` do not. An absent or unrecognised method is treated as
+/// not idempotent, which is the safe direction.
+pub(crate) fn request_is_idempotent(request: &volucer_fcgi::Request) -> bool {
+    request
+        .params
+        .iter()
+        .find(|(name, _)| name.as_slice() == b"REQUEST_METHOD")
+        .and_then(|(_, value)| std::str::from_utf8(value).ok())
+        .is_some_and(|method| {
+            matches!(
+                method,
+                "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE"
+            )
+        })
+}
+
 /// Shared so both backends treat a dropped connection the same way.
 ///
 /// **A deadline is not a dropped connection**, and it used to be treated as one: `TimedOut` and

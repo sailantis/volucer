@@ -54,6 +54,7 @@ pub(super) fn exchange(
             Err(err)
                 if attempt == 0
                     && retryable(&err)
+                    && crate::backend::request_is_idempotent(request)
                     && !crate::backend::is_deadline_expired(&err) =>
             {
                 attempt += 1;

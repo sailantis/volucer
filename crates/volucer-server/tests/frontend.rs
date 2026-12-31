@@ -2077,8 +2077,9 @@ fn a_backend_that_grants_nothing_is_handed_neither_an_address_nor_a_token() {
 ///    value rather than by length.
 /// 2. **The head arrives before the body.** That is the whole point: a client sees the status and the
 ///    headers while the application is still generating the body.
-/// 3. **A response the backend measured is not relayed.** `Content-Length` is information, and
-///    re-framing a measured response as a chunked stream throws it away.
+/// 3. **A response the backend measured is relayed with its `Content-Length` kept.** The head is
+///    forwarded as the application wrote it, so the length is not thrown away and memory stays
+///    bounded.
 #[test]
 fn a_large_response_is_relayed_chunk_by_chunk_and_never_assembled() {
     let _serial = serial();
@@ -2147,7 +2148,7 @@ echo str_repeat('m', 8192);
             "cgi",
             &request("/"),
             4096,
-            volucer_fcgi::Relay::unknown_length(),
+            volucer_fcgi::Relay::above_budget(),
         )
         .expect("the backend answered")
     {
@@ -2187,28 +2188,35 @@ echo str_repeat('m', 8192);
         "the backend reached END_REQUEST, so the client may be told the response is complete"
     );
 
-    // The measured response takes the other branch, and it must: its `Content-Length` is a fact the
-    // client can use, and re-framing it as chunked would throw that away.
-    let measured = dispatcher
+    // The measured response is relayed too, with its `Content-Length` kept in the head: bounded
+    // memory and the declared length at once.
+    let mut measured = match dispatcher
         .dispatch_to_relayed(
             "cgi",
             &request("/measured.php"),
             4096,
-            volucer_fcgi::Relay::unknown_length(),
+            volucer_fcgi::Relay::above_budget(),
         )
-        .expect("the backend answered");
-    match measured {
-        volucer_server::Delivery::Buffered(response) => {
-            assert!(
-                response.stdout.len() > 8192,
-                "a measured response is returned whole: {} bytes",
-                response.stdout.len()
-            );
+        .expect("the backend answered")
+    {
+        volucer_server::Delivery::Relayed(relayed) => relayed,
+        volucer_server::Delivery::Buffered(_) => {
+            panic!("a measured response above the budget is relayed")
         }
-        volucer_server::Delivery::Relayed(_) => {
-            panic!("a response that declares Content-Length must not be relayed")
-        }
+    };
+    let (status, headers) = measured.parse();
+    assert_eq!(status, 200);
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("content-length") && *value == "8192"),
+        "the relayed head keeps the declared length: {headers:?}"
+    );
+    let mut received = Vec::new();
+    while let Some(chunk) = measured.body.blocking_recv() {
+        received.extend_from_slice(&chunk);
     }
+    assert_eq!(received, vec![b'm'; 8192]);
 }
 
 /// A large response relayed through the FastCGI front-end, record by record.
