@@ -1033,7 +1033,10 @@ impl EmbeddedPool {
             }
         })?;
 
-        let lane = Box::new(worker::Lane::new(Arc::clone(&self.shared)));
+        let lane = Box::new(worker::Lane::new(
+            Arc::clone(&self.shared),
+            worker.websocket_event,
+        ));
         let ops = volucer_module::abi::AbiWorkerOps {
             take_request: worker::take_request,
             send_response: worker::send_response,

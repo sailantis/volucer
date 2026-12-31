@@ -86,12 +86,16 @@ entrypoint = "worker.php"
     .expect("the event is answered in time")
     .expect("the event is served");
 
-    // The fixture echoes the request path, which proves the event reached a worker lane.
+    // The fixture echoes the path and the structured WebSocket fields it received through the ABI.
     match frame {
         Some(volucer_websocket::Frame::Text(payload)) => {
             let text = String::from_utf8_lossy(&payload);
             assert!(
-                text.contains("/ws"),
+                text.contains("/ws")
+                    && text.contains("event=message")
+                    && text.contains("connection=7")
+                    && text.contains("binary=0")
+                    && text.contains("payload=hello"),
                 "the reply frame carries the fixture's worker answer: {text}"
             );
         }

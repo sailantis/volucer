@@ -1590,8 +1590,26 @@ fn prefork_websocket_round_trip(name: &str, reactor: Option<&str>) {
     assert_eq!(opcode, 0x1, "the message reply is a text frame");
     let echoed = String::from_utf8_lossy(&echoed).into_owned();
     assert!(
-        echoed.contains("event=message") && echoed.contains("payload=ping"),
+        echoed.contains("event=message")
+            && echoed.contains("binary=0")
+            && echoed.contains("payload=ping"),
         "the message event carries the payload to the worker: {echoed:?}"
+    );
+
+    // A binary message keeps its frame type and reports the binary flag through the ABI.
+    first
+        .write_all(&websocket_masked(0x2, b"bin"))
+        .expect("write a binary message");
+    first.flush().expect("flush");
+    let (opcode, echoed) = websocket_frame(&mut first);
+    assert_eq!(
+        opcode, 0x2,
+        "a binary message is answered with a binary frame"
+    );
+    let echoed = String::from_utf8_lossy(&echoed).into_owned();
+    assert!(
+        echoed.contains("binary=1") && echoed.contains("payload=bin"),
+        "the binary flag and payload cross the ABI: {echoed:?}"
     );
 
     for stream in [&mut first, &mut second] {
@@ -1711,6 +1729,104 @@ fn a_prefork_inline_worker_serves_websocket_events() {
     prefork_websocket_round_trip("websocket-inline", Some("inline"));
 }
 
+/// A module without the `WEBSOCKET_EVENT` capability gets only the legacy request prefix written to
+/// its shorter `vm_worker_request`; the event still reaches its loop through the ordinary fields.
+#[test]
+fn an_older_module_without_the_websocket_capability_still_serves_events() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+    let root = scratch("websocket-legacy");
+    let entrypoint = root.join("worker.php");
+    std::fs::write(&entrypoint, "<?php\n").expect("write the entrypoint");
+    let config_path = root.join("volucer.toml");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 1\n\
+         request_timeout = \"30s\"\n\
+         mode = \"worker\"\n\
+         entrypoint = {entrypoint}\n\
+         \n\
+         [sites.example]\n\
+         hosts = [\"example.test\"]\n\
+         document_root = {root}\n\
+         \n\
+         [sites.example.websockets]\n\
+         path = \"/ws\"\n\
+         backend = \"app\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+        entrypoint = toml_string(&entrypoint.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) = Server::spawn_args_with_env(
+        &binary,
+        &args,
+        None,
+        &[
+            ("VOLUCER_FIXTURE_UNSAFE", "1"),
+            ("VOLUCER_FIXTURE_NO_WORKER_WEBSOCKET", "1"),
+        ],
+    ) else {
+        panic!("the prefork legacy-websocket server did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 1)
+        .unwrap_or_else(|| panic!("expected a supervisor, manager and worker for {address}"));
+
+    let (mut stream, head) = websocket_handshake(&address, "/ws");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "the handshake is granted: {head}"
+    );
+    let (opcode, greeting) = websocket_frame(&mut stream);
+    assert_eq!(opcode, 0x1);
+    let greeting = String::from_utf8_lossy(&greeting).into_owned();
+    assert!(
+        greeting.contains("/ws") && !greeting.contains("event="),
+        "without the capability the worker sees an ordinary request: {greeting:?}"
+    );
+    stream
+        .write_all(&websocket_masked(0x1, b"ping"))
+        .expect("write a message");
+    stream.flush().expect("flush");
+    let (opcode, echoed) = websocket_frame(&mut stream);
+    assert_eq!(opcode, 0x1);
+    let echoed = String::from_utf8_lossy(&echoed).into_owned();
+    assert!(
+        echoed.contains("/ws") && !echoed.contains("event="),
+        "the message still reaches the lane: {echoed:?}"
+    );
+    stream
+        .write_all(&websocket_masked(0x8, &1000u16.to_be_bytes()))
+        .expect("write a close");
+    stream.flush().expect("flush");
+    let (opcode, _) = websocket_frame(&mut stream);
+    assert_eq!(opcode, 0x8);
+    drop(stream);
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The NTS PHP module, when one was built: `VOLUCER_PHP_NTS_MODULE` names the shared object and
 /// `VOLUCER_PHP_SDK` the `volucer-php-sdk` checkout whose `autoload.php` the worker requires.
 fn php_nts_fixture() -> Option<(PathBuf, PathBuf)> {
@@ -1760,21 +1876,21 @@ fn a_prefork_php_worker_publishes_to_websocket_connections_over_rpc() {
 require {php_path};
 
 while (($request = \Volucer\Worker\take_request()) !== null) {{
-    $server = $request->serverVars();
-    $event = $server['WEBSOCKET_EVENT'] ?? null;
+    $event = $request->websocket();
     if ($event === null) {{
         \Volucer\Worker\send_response(200, ['Content-Type' => 'text/plain'], 'not a websocket event');
         continue;
     }}
-    $connection = (int) ($server['WEBSOCKET_CONNECTION'] ?? 0);
+    $server = $request->serverVars();
+    $connection = (int) $event['connection'];
     $rpc = \Volucer\Rpc::connect(
         $server['VOLUCER_RPC'] ?? null,
         $server['VOLUCER_RPC_TOKEN'] ?? null,
     );
-    if ($event === 'open') {{
+    if ($event['event'] === 'open') {{
         $rpc->call('websocket.join', ['connection' => $connection, 'channel' => 'lobby']);
         \Volucer\Worker\send_response(200, ['Content-Type' => 'text/plain'], "php open {{$connection}}");
-    }} elseif ($event === 'message') {{
+    }} elseif ($event['event'] === 'message') {{
         $body = $request->body();
         $answer = $rpc->websocket()->publish('lobby', 'broadcast: ' . $body, false, $connection);
         $delivered = is_array($answer) ? ($answer['delivered'] ?? -1) : -1;

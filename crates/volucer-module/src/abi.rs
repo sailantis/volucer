@@ -21,6 +21,12 @@ use std::ffi::{c_char, c_int, c_long, c_void};
 /// That is why worker mode did not move it. `vm_capabilities` and `vm_worker_run` are **optional
 /// symbols**, resolved if present and absent if not, and a module built before they existed keeps
 /// loading and keeps serving per-request work.
+///
+/// The WebSocket fields appended to [`AbiWorkerRequest`] follow the same rule through
+/// [`capabilities::WEBSOCKET_EVENT`]: a host writes the longer struct only to a module that
+/// advertises the capability (its `vm_worker_request` can receive it), and writes the
+/// [`AbiWorkerRequestV1`] prefix otherwise. A new module under an older host receives the shorter
+/// prefix into its zero-initialised struct, which leaves `ws_kind` as [`websocket::NONE`].
 pub const ABI_VERSION: c_int = 1;
 
 /// The `VM_CAP_*` bits, shared with the header.
@@ -33,6 +39,24 @@ pub mod capabilities {
     /// `vm_execute_deferred` and `vm_request_finish` are exported: a per-request answer can be
     /// delivered before the interpreter tears its request down.
     pub const DEFERRED_FINISH: u32 = 2;
+    /// The module's `vm_worker_request` has the trailing WebSocket fields of [`super::AbiWorkerRequest`]
+    /// and its envelope exposes them; the host may write the longer struct to `take_request`.
+    pub const WEBSOCKET_EVENT: u32 = 4;
+}
+
+/// Values for the WebSocket fields of [`AbiWorkerRequest`]. `NONE` is zero so a zeroed request is
+/// an ordinary one.
+pub mod websocket {
+    use std::ffi::c_int;
+
+    /// Not a WebSocket event.
+    pub const NONE: c_int = 0;
+    /// The connection opened.
+    pub const OPEN: c_int = 1;
+    /// A message arrived; the body is its payload.
+    pub const MESSAGE: c_int = 2;
+    /// The connection closed.
+    pub const CLOSE: c_int = 3;
 }
 
 // The return codes, shared with the header. `OK` is zero and every failure is negative, so a caller
@@ -280,6 +304,86 @@ pub struct AbiWorkerRequest {
     pub headers: *const AbiWorkerPair,
     /// How many entries `headers` holds.
     pub header_count: usize,
+    /// The WebSocket connection's registry id; zero when `ws_kind` is [`websocket::NONE`].
+    ///
+    /// Only written to a module advertising [`capabilities::WEBSOCKET_EVENT`]; see [`ABI_VERSION`].
+    pub ws_connection: u64,
+    /// One of [`websocket::NONE`], [`websocket::OPEN`], [`websocket::MESSAGE`] or [`websocket::CLOSE`].
+    pub ws_kind: c_int,
+    /// Whether a `message` arrived as a binary frame.
+    pub ws_binary: c_int,
+}
+
+/// The shape of [`AbiWorkerRequest`] before the WebSocket fields.
+///
+/// The host writes this layout to a worker module that does not advertise
+/// [`capabilities::WEBSOCKET_EVENT`]: the older module's `vm_worker_request` is this size, so writing
+/// the longer struct to it would overrun the module's storage. The prefix is identical, so the
+/// module reads every field it knows.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbiWorkerRequestV1 {
+    /// `"GET"`, `"POST"`, …
+    pub method: *const c_char,
+    /// The method's byte length.
+    pub method_len: usize,
+    /// The whole request target, path and query.
+    pub uri: *const c_char,
+    /// The URI's byte length.
+    pub uri_len: usize,
+    /// The path, without a query string.
+    pub path: *const c_char,
+    /// The path's byte length.
+    pub path_len: usize,
+    /// The query string, without the leading `?`.
+    pub query: *const c_char,
+    /// The query's byte length.
+    pub query_len: usize,
+    /// `Content-Type`, or NULL when the request has no body.
+    pub content_type: *const c_char,
+    /// The content type's byte length.
+    pub content_type_len: usize,
+    /// The raw `Cookie` header value, or NULL.
+    pub cookie: *const c_char,
+    /// The cookie's byte length.
+    pub cookie_len: usize,
+    /// The whole request body.
+    pub body: *const c_char,
+    /// The body's byte length.
+    pub body_len: usize,
+    /// `$_SERVER`-style entries.
+    pub server: *const AbiWorkerPair,
+    /// How many entries `server` holds.
+    pub server_count: usize,
+    /// The request headers, separately from `server`.
+    pub headers: *const AbiWorkerPair,
+    /// How many entries `headers` holds.
+    pub header_count: usize,
+}
+
+impl From<&AbiWorkerRequest> for AbiWorkerRequestV1 {
+    fn from(request: &AbiWorkerRequest) -> Self {
+        Self {
+            method: request.method,
+            method_len: request.method_len,
+            uri: request.uri,
+            uri_len: request.uri_len,
+            path: request.path,
+            path_len: request.path_len,
+            query: request.query,
+            query_len: request.query_len,
+            content_type: request.content_type,
+            content_type_len: request.content_type_len,
+            cookie: request.cookie,
+            cookie_len: request.cookie_len,
+            body: request.body,
+            body_len: request.body_len,
+            server: request.server,
+            server_count: request.server_count,
+            headers: request.headers,
+            header_count: request.header_count,
+        }
+    }
 }
 
 /// One response a resident worker lane produced, mirroring `vm_worker_response`.
@@ -394,11 +498,17 @@ impl std::fmt::Debug for LanguageDeferred {
 #[derive(Clone, Copy)]
 pub struct LanguageWorker {
     pub run: unsafe extern "C" fn(*const c_char, *const AbiWorkerOps) -> c_int,
+    /// The module advertises [`capabilities::WEBSOCKET_EVENT`]: its `vm_worker_request` can receive
+    /// the WebSocket fields appended to [`AbiWorkerRequest`].
+    pub websocket_event: bool,
 }
 
 impl std::fmt::Debug for LanguageWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LanguageWorker { run }")
+        f.debug_struct("LanguageWorker")
+            .field("run", &self.run)
+            .field("websocket_event", &self.websocket_event)
+            .finish()
     }
 }
 

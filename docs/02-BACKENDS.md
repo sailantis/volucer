@@ -1261,8 +1261,13 @@ must advertise the `websocket` capability; negotiation is refused if any worker 
 it. For an embedded worker the event arrives as an ordinary request whose `WEBSOCKET_EVENT`,
 `WEBSOCKET_CONNECTION`, `WEBSOCKET_BINARY` and `WEBSOCKET_PROTOCOL` server parameters say what it
 is, whose body is the payload, and whose response body is sent back as the reply frame. The
-structured `websocket` request field is not yet part of the embedded ABI, so an embedded PHP
-worker reads those parameters rather than dispatching through the SDK's `websocket()` handler.
+embedded worker ABI also carries the event as structured fields (`ws_kind`, `ws_connection`,
+`ws_binary`, advertised by the `WEBSOCKET_EVENT` capability), and the PHP shim exposes them as
+`$request->websocket()` — `['event' => 'open'|'message'|'close', 'connection' => int, 'binary' =>
+bool]`, or `null` on an ordinary request. An embedded PHP worker loops on
+`\Volucer\Worker\take_request()` and reads that accessor (or the parameters); the SDK's
+`Worker::run()`/`websocket()` handler dispatch belongs to the worker-protocol backends
+(`worker`, `attach`).
 
 ### What the application is asked
 

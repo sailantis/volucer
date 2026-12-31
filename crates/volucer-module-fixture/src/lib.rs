@@ -215,28 +215,6 @@ unsafe fn server_value<'a>(request: &VmRequest, name: &str) -> Option<&'a str> {
     None
 }
 
-/// The value of a `$_SERVER`-style entry on a worker request, compared by name.
-///
-/// # Safety
-///
-/// The request's `server` array must be valid for `request.server_count` entries.
-unsafe fn worker_server_value<'a>(request: &VmWorkerRequest, name: &str) -> Option<&'a str> {
-    if request.server.is_null() {
-        return None;
-    }
-    // SAFETY: the caller promised the array.
-    let pairs = unsafe { std::slice::from_raw_parts(request.server, request.server_count) };
-    for pair in pairs {
-        // SAFETY: each pointer is documented to be valid for its length.
-        let pair_name = unsafe { text(pair.name, pair.name_len) };
-        if pair_name == name {
-            // SAFETY: as above.
-            return Some(unsafe { text(pair.value, pair.value_len) });
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // The exported ABI
 // ---------------------------------------------------------------------------
@@ -428,11 +406,21 @@ pub extern "C" fn vm_thread_detach() {
 const VM_CAP_WORKER: std::ffi::c_uint = 1;
 /// `VM_CAP_DEFERRED_FINISH`. Mirrors the header.
 const VM_CAP_DEFERRED_FINISH: std::ffi::c_uint = 2;
+/// `VM_CAP_WEBSOCKET_EVENT`. Mirrors the header.
+const VM_CAP_WEBSOCKET_EVENT: std::ffi::c_uint = 4;
+
+/// The `VM_WS_*` values for `VmWorkerRequest::ws_kind`. Mirrors the header.
+const VM_WS_NONE: c_int = 0;
+const VM_WS_OPEN: c_int = 1;
+const VM_WS_MESSAGE: c_int = 2;
+const VM_WS_CLOSE: c_int = 3;
 
 /// What this fixture can do. `VOLUCER_FIXTURE_NO_WORKER=1` reports none, which is how a test proves
 /// that a host asked for worker mode refuses a module that cannot run it.
 /// `VOLUCER_FIXTURE_NO_DEFERRED=1` withholds the split lifecycle, which is how a test proves the
 /// host falls back to the eager `vm_execute` for a module that predates it.
+/// `VOLUCER_FIXTURE_NO_WORKER_WEBSOCKET=1` withholds the extended request, which is how a test
+/// proves the host writes only the legacy prefix to an older module.
 #[no_mangle]
 pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     let mut bits = if env_flag("VOLUCER_FIXTURE_NO_DEFERRED") {
@@ -442,6 +430,9 @@ pub extern "C" fn vm_capabilities() -> std::ffi::c_uint {
     };
     if !env_flag("VOLUCER_FIXTURE_NO_WORKER") {
         bits |= VM_CAP_WORKER;
+    }
+    if !env_flag("VOLUCER_FIXTURE_NO_WORKER_WEBSOCKET") {
+        bits |= VM_CAP_WEBSOCKET_EVENT;
     }
     bits
 }
@@ -506,6 +497,9 @@ pub struct VmWorkerRequest {
     server_count: usize,
     headers: *const VmWorkerPair,
     header_count: usize,
+    ws_connection: u64,
+    ws_kind: c_int,
+    ws_binary: c_int,
 }
 
 /// A response the fixture asks the host to deliver.
@@ -617,15 +611,20 @@ pub unsafe extern "C" fn vm_worker_run(
         // SAFETY: the host promised the pointers are valid until this iteration's `send`.
         let path = unsafe { text(request.path, request.path_len) };
         let payload = unsafe { text(request.body, request.body_len) };
-        let body = match unsafe { worker_server_value(&request, "WEBSOCKET_EVENT") } {
-            Some(event) => {
-                let connection =
-                    unsafe { worker_server_value(&request, "WEBSOCKET_CONNECTION").unwrap_or("") };
+        let body = match request.ws_kind {
+            VM_WS_NONE => format!("worker {served}: {path}"),
+            kind => {
+                let event = match kind {
+                    VM_WS_OPEN => "open",
+                    VM_WS_MESSAGE => "message",
+                    VM_WS_CLOSE => "close",
+                    _ => "unknown",
+                };
                 format!(
-                    "worker {served}: {path} event={event} connection={connection} payload={payload}"
+                    "worker {served}: {path} event={event} connection={} binary={} payload={payload}",
+                    request.ws_connection, request.ws_binary
                 )
             }
-            None => format!("worker {served}: {path}"),
         };
         let headers = [VmWorkerPair {
             name: b"Content-Type".as_ptr().cast(),

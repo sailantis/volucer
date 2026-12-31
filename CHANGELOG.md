@@ -9,6 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Structured WebSocket events in the embedded worker ABI.** The worker request now carries the
+  event's connection id, kind and binary flag as trailing fields, advertised by a new
+  `VM_CAP_WEBSOCKET_EVENT` capability so an older module keeps loading (the host writes only the
+  legacy prefix to it, and a new module under an older host leaves the fields zero). The PHP
+  shim's envelope exposes it as `$request->websocket()`, returning `event`, `connection` and
+  `binary` or `null`; the `WEBSOCKET_*` server parameters remain.
 - **WebSocket routes for `embedded_prefork` too.** Each forked worker serves its own endpoint
   with connection ids reserved per worker (`worker_index << 32`), and the sidecar fans
   `websocket.send`/`publish`/`close`/`join`/`leave`/`connections`/`channels` over per-worker

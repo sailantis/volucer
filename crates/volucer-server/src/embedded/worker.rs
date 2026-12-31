@@ -41,7 +41,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use volucer_module::abi::{AbiWorkerOps, AbiWorkerPair, AbiWorkerRequest, AbiWorkerResponse};
+use volucer_module::abi::{
+    websocket, AbiWorkerOps, AbiWorkerPair, AbiWorkerRequest, AbiWorkerRequestV1, AbiWorkerResponse,
+};
 use volucer_module::LoadedModule;
 
 use crate::error::ServerError;
@@ -78,6 +80,8 @@ struct Handoff {
     body: Vec<u8>,
     server: Vec<AbiWorkerPair>,
     headers: Vec<AbiWorkerPair>,
+    /// The WebSocket event the request reports, if any. `None` on every ordinary request.
+    websocket: Option<volucer_fcgi::WebSocketEvent>,
     /// Where the answer goes. Taken by `send_response`, which is what makes a second answer impossible
     /// rather than merely unlikely: a module that answered twice would otherwise send two answers for one
     /// request, and the second would be delivered to whatever was waiting next.
@@ -111,6 +115,7 @@ impl Handoff {
         // The body is taken out of the request rather than copied: the job is consumed here, and a
         // `clone` would be a second copy of an upload on every request that carries one.
         let body = std::mem::take(&mut request.body);
+        let websocket = request.websocket;
         let request = &request;
         let (uri, query) = params::uri_and_query(request);
         let path = uri.split('?').next().unwrap_or(uri);
@@ -246,6 +251,7 @@ impl Handoff {
             body,
             server,
             headers,
+            websocket,
             reply: Mutex::new(Some(reply)),
         })
     }
@@ -255,6 +261,19 @@ impl Handoff {
         let base = self.arena.as_ptr();
         // SAFETY: every recorded span lies inside `arena`, which is never resized after `build`.
         let at = |(offset, _len): (usize, usize)| unsafe { base.add(offset) };
+        let (ws_kind, ws_connection, ws_binary) = match self.websocket {
+            Some(event) => (
+                match event.kind {
+                    volucer_fcgi::WebSocketEvent::OPEN => websocket::OPEN,
+                    volucer_fcgi::WebSocketEvent::MESSAGE => websocket::MESSAGE,
+                    volucer_fcgi::WebSocketEvent::CLOSE => websocket::CLOSE,
+                    _ => websocket::NONE,
+                },
+                event.connection,
+                i32::from(event.binary),
+            ),
+            None => (websocket::NONE, 0, 0),
+        };
         AbiWorkerRequest {
             method: at(self.method).cast(),
             method_len: self.method.1,
@@ -282,6 +301,9 @@ impl Handoff {
             server_count: self.server.len(),
             headers: self.headers.as_ptr(),
             header_count: self.headers.len(),
+            ws_connection,
+            ws_kind,
+            ws_binary,
         }
     }
 
@@ -300,13 +322,17 @@ impl Handoff {
 pub(super) struct Lane {
     shared: Arc<Shared>,
     current: Mutex<Option<Handoff>>,
+    /// The module advertises the extended `vm_worker_request` with the WebSocket fields; writing it
+    /// to an older module's shorter request would overrun the module's storage.
+    websocket_event: bool,
 }
 
 impl Lane {
-    pub(super) fn new(shared: Arc<Shared>) -> Self {
+    pub(super) fn new(shared: Arc<Shared>, websocket_event: bool) -> Self {
         Self {
             shared,
             current: Mutex::new(None),
+            websocket_event,
         }
     }
 
@@ -380,8 +406,14 @@ pub(super) unsafe extern "C" fn take_request(
 
     match lane.publish(job) {
         Ok(view) => {
-            // SAFETY: `out` is writable, per the check above.
-            unsafe { out.write(view) };
+            // SAFETY: `out` is writable, per the check above. A module without the capability has
+            // the shorter `AbiWorkerRequestV1` storage, so only that prefix is written to it.
+            if lane.websocket_event {
+                unsafe { out.write(view) };
+            } else {
+                let legacy = AbiWorkerRequestV1::from(&view);
+                unsafe { out.cast::<AbiWorkerRequestV1>().write(legacy) };
+            }
             1
         }
         Err(error) => {
@@ -531,7 +563,7 @@ pub(super) fn run_lane(
         }
     };
 
-    let lane = Box::new(Lane::new(Arc::clone(&shared)));
+    let lane = Box::new(Lane::new(Arc::clone(&shared), worker.websocket_event));
     let ops = AbiWorkerOps {
         take_request,
         send_response,

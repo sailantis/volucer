@@ -221,7 +221,10 @@ fn load_raw(path: &Path) -> Result<LoadedModule, ModuleError> {
             .map(|function| *function);
         let worker = match (capabilities, worker_run) {
             (Some(bits), Some(run)) if bits & crate::abi::capabilities::WORKER != 0 => {
-                Some(LanguageWorker { run })
+                Some(LanguageWorker {
+                    run,
+                    websocket_event: bits & crate::abi::capabilities::WEBSOCKET_EVENT != 0,
+                })
             }
             // A module that advertises the capability without exporting the symbol is lying about
             // its own surface, and one that exports the symbol without advertising it is a module
