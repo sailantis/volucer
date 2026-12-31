@@ -21,11 +21,22 @@ fn a_granted_namespace_reaches_the_registry_and_nothing_else_does() {
     let directory = Arc::new(PoolDirectory::default());
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     assert!(
-        worker_registry(&[], &config, &directory, &stores, &None, &None, &None).is_empty(),
+        worker_registry(
+            "app",
+            &[],
+            &config,
+            &directory,
+            &stores,
+            &None,
+            &None,
+            &None
+        )
+        .is_empty(),
         "no services must mean no namespaces"
     );
 
     let granted = worker_registry(
+        "app",
         &["config".to_string()],
         &config,
         &directory,
@@ -53,6 +64,7 @@ fn a_granted_namespace_reaches_the_registry_and_nothing_else_does() {
     ));
     for name in volucer_core::config::CALL_NAMESPACES {
         let registry = worker_registry(
+            "app",
             &[name.to_string()],
             &config,
             &directory,
@@ -98,6 +110,7 @@ fn every_catalogued_method_reaches_an_answering_arm() {
         volucer_websocket::RegistryLimits::default(),
     ));
     let registry = worker_registry(
+        "app",
         &all,
         &config,
         &directory,
@@ -179,6 +192,7 @@ fn a_namespace_wide_grant_still_covers_every_verb() {
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
 
     let registry = worker_registry(
+        "app",
         &["workers".to_string()],
         &config,
         &directory,
@@ -198,6 +212,7 @@ fn a_namespace_wide_grant_still_covers_every_verb() {
 
     // And a grant naming one verb does *not* cover the other, which is the whole point.
     let narrow = worker_registry(
+        "app",
         &["workers.list".to_string()],
         &config,
         &directory,
@@ -274,6 +289,7 @@ fn a_granted_lock_service_is_reachable_through_the_registry() {
         .expect("a [lock] table builds a backend");
 
     let registry = worker_registry(
+        "app",
         &["lock".to_string()],
         &config,
         &directory,
@@ -326,6 +342,7 @@ fn a_lock_service_with_no_backend_installs_nothing() {
     );
 
     let registry = worker_registry(
+        "app",
         &["lock".to_string()],
         &config,
         &directory,
@@ -394,6 +411,7 @@ fn two_granted_storages_share_one_kv_namespace() {
     let directory = Arc::new(PoolDirectory::default());
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     let registry = worker_registry(
+        "app",
         &["kv.sessions".to_string(), "kv.cache".to_string()],
         &config,
         &directory,
@@ -452,6 +470,7 @@ fn two_storages_in_one_namespace_do_not_share_their_map() {
     let directory = Arc::new(PoolDirectory::default());
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     let registry = worker_registry(
+        "app",
         &["kv.sessions".to_string(), "kv.cache".to_string()],
         &config,
         &directory,
@@ -496,6 +515,7 @@ fn a_storage_outside_a_backends_grant_is_refused_by_name() {
     let directory = Arc::new(PoolDirectory::default());
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     let registry = worker_registry(
+        "app",
         &["kv.sessions".to_string()],
         &config,
         &directory,

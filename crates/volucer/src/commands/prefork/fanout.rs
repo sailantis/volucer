@@ -793,6 +793,10 @@ fn answer_websocket_request(
             let site = value.get("site").and_then(|s| s.as_str()).unwrap_or("");
             serde_json::json!({ "count": registry.count(site) })
         }
+        "ws.siteOf" => match id() {
+            Some(id) => serde_json::json!({ "site": registry.site_of(id) }),
+            None => serde_json::json!({ "error": "ws.siteOf needs a connection" }),
+        },
         other => serde_json::json!({ "error": format!("unknown websocket operation {other:?}") }),
     }
 }
@@ -873,6 +877,20 @@ impl LiveConnections for FanOutConnections {
         })
         .into_iter()
         .sum()
+    }
+
+    fn site_of(&self, id: ConnectionId) -> Option<String> {
+        self.call(
+            worker_of(id),
+            &serde_json::json!({ "op": "ws.siteOf", "connection": id.get() }),
+        )
+        .ok()
+        .and_then(|value| {
+            value
+                .get("site")
+                .and_then(|site| site.as_str())
+                .map(str::to_string)
+        })
     }
 
     fn count(&self, site: &str) -> usize {

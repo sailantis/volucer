@@ -28,6 +28,7 @@ use super::pools::PoolDirectory;
 /// reachable from a `Config` built in a test and never validated, and a silently ignored name would make
 /// that test lie.
 pub(super) fn worker_registry(
+    backend: &str,
     services: &[String],
     config: &Config,
     directory: &Arc<PoolDirectory>,
@@ -139,10 +140,24 @@ pub(super) fn worker_registry(
             // nobody fills. That is the same shape the lock and jobs arms take, and for the same
             // reason: "the server refused the call" is a worse message than "no registry was given".
             "websocket" => match connections {
-                Some(connections) => registry = registry.with_grants(
-                    WebSocketNamespace::new(Arc::clone(connections)),
-                    grants.clone(),
-                ),
+                Some(connections) => {
+                    // A worker backend may only reach connections of the sites whose endpoint names
+                    // it; a process-wide registry would let one tenant drive another's clients.
+                    let sites: Vec<String> = config
+                        .sites
+                        .iter()
+                        .filter(|(_, site)| {
+                            site.websockets
+                                .as_ref()
+                                .is_some_and(|websocket| websocket.backend == backend)
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    registry = registry.with_grants(
+                        WebSocketNamespace::for_sites(Arc::clone(connections), sites),
+                        grants.clone(),
+                    )
+                }
                 None => tracing::error!(
                     "a worker is granted the `websocket` service but no registry was installed; its \
                      calls will be refused, which means the front-end built no WebSocket route"

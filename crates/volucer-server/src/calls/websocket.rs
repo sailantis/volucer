@@ -34,6 +34,10 @@ pub struct WebSocketNamespace {
     /// The live connections, shared with the front-end that created them — or a proxy that fans
     /// calls out to the processes that own them (under `embedded_prefork`).
     connections: Arc<dyn LiveConnections>,
+    /// Sites this backend may reach, or `None` for every site (the operator-level `[rpc]` caller
+    /// and tests). A backend granted `websocket` is confined to the sites whose WebSocket
+    /// endpoint names that backend.
+    sites: Option<Vec<String>>,
 }
 
 /// What the `websocket` namespace needs from a set of live connections.
@@ -45,6 +49,7 @@ pub trait LiveConnections: Send + Sync {
     fn limits(&self) -> volucer_websocket::RegistryLimits;
     fn total(&self) -> usize;
     fn count(&self, site: &str) -> usize;
+    fn site_of(&self, id: volucer_websocket::ConnectionId) -> Option<String>;
     fn in_channel(&self, site: &str, channel: &str) -> Vec<volucer_websocket::ConnectionId>;
     fn channels_of(&self, id: volucer_websocket::ConnectionId) -> Vec<String>;
     fn send(
@@ -80,6 +85,9 @@ impl LiveConnections for volucer_websocket::ConnectionRegistry {
     }
     fn count(&self, site: &str) -> usize {
         ConnectionRegistry::count(self, site)
+    }
+    fn site_of(&self, id: volucer_websocket::ConnectionId) -> Option<String> {
+        ConnectionRegistry::site_of(self, id)
     }
     fn in_channel(&self, site: &str, channel: &str) -> Vec<volucer_websocket::ConnectionId> {
         ConnectionRegistry::in_channel(self, site, channel)
@@ -128,9 +136,40 @@ impl LiveConnections for volucer_websocket::ConnectionRegistry {
 }
 
 impl WebSocketNamespace {
-    /// A namespace over a deployment's connections.
+    /// A namespace over a deployment's connections, reaching every site.
     pub fn new(connections: Arc<dyn LiveConnections>) -> Self {
-        WebSocketNamespace { connections }
+        WebSocketNamespace {
+            connections,
+            sites: None,
+        }
+    }
+
+    /// A namespace confined to `sites`: a worker backend may only reach connections belonging to
+    /// the sites whose WebSocket endpoint names it.
+    pub fn for_sites(connections: Arc<dyn LiveConnections>, sites: Vec<String>) -> Self {
+        WebSocketNamespace {
+            connections,
+            sites: Some(sites),
+        }
+    }
+
+    fn allows_site(&self, site: &str) -> bool {
+        self.sites
+            .as_ref()
+            .is_none_or(|sites| sites.iter().any(|allowed| allowed == site))
+    }
+
+    /// Refuse a connection id outside this backend's sites, before the registry is touched.
+    fn reachable(&self, id: volucer_websocket::ConnectionId) -> Option<Return> {
+        let Some(sites) = &self.sites else {
+            return None;
+        };
+        match self.connections.site_of(id) {
+            Some(site) if sites.iter().any(|allowed| allowed == &site) => None,
+            _ => Some(Return::refused(format!(
+                "connection {id} is not reachable from this backend"
+            ))),
+        }
     }
 
     /// The connection a call names, or the refusal that says why there is none.
@@ -241,6 +280,9 @@ impl Namespace for WebSocketNamespace {
                     Ok(id) => id,
                     Err(refusal) => return refusal,
                 };
+                if let Some(refusal) = self.reachable(id) {
+                    return refusal;
+                }
                 let payload = match Self::payload_of(&params, "websocket.send", limit) {
                     Ok(payload) => payload,
                     Err(refusal) => return refusal,
@@ -287,7 +329,12 @@ impl Namespace for WebSocketNamespace {
                 // configuration — so the registry answers where that channel lives. Two sites sharing a
                 // channel name is an ambiguity that is reported rather than resolved, because picking one
                 // would silently drop the other site's listeners.
-                let sites = self.connections.sites_with_channel(&channel);
+                let sites: Vec<String> = self
+                    .connections
+                    .sites_with_channel(&channel)
+                    .into_iter()
+                    .filter(|site| self.allows_site(site))
+                    .collect();
                 match sites.as_slice() {
                     [] => Self::report(volucer_websocket::PublishOutcome::NoConnections),
                     [site] => {
@@ -320,6 +367,9 @@ impl Namespace for WebSocketNamespace {
                     Ok(id) => id,
                     Err(refusal) => return refusal,
                 };
+                if let Some(refusal) = self.reachable(id) {
+                    return refusal;
+                }
                 // The code is a `CloseCode` and not a number, so that a caller cannot send `1005` or
                 // `1006` — the two codes RFC 6455 §7.4.1 forbids sending — by naming them.
                 let code = match params.unsigned("code") {
@@ -349,6 +399,9 @@ impl Namespace for WebSocketNamespace {
                     Ok(id) => id,
                     Err(refusal) => return refusal,
                 };
+                if let Some(refusal) = self.reachable(id) {
+                    return refusal;
+                }
                 let channel = match params.required_string("channel") {
                     Ok(channel) if !channel.is_empty() => channel,
                     Ok(_) => {
@@ -368,6 +421,9 @@ impl Namespace for WebSocketNamespace {
                     Ok(id) => id,
                     Err(refusal) => return refusal,
                 };
+                if let Some(refusal) = self.reachable(id) {
+                    return refusal;
+                }
                 let channel = match params.required_string("channel") {
                     Ok(channel) if !channel.is_empty() => channel,
                     Ok(_) => {
@@ -383,6 +439,9 @@ impl Namespace for WebSocketNamespace {
                     Ok(id) => id,
                     Err(refusal) => return refusal,
                 };
+                if let Some(refusal) = self.reachable(id) {
+                    return refusal;
+                }
                 // An unknown id answers an empty list rather than a refusal, for the reason `join`
                 // gives: a connection closes between a handler reading its id and asking about it, and
                 // an empty list is the honest answer to "what is this connection in" for a connection
@@ -402,13 +461,21 @@ impl Namespace for WebSocketNamespace {
                             .connections
                             .sites_with_channel(&channel)
                             .iter()
+                            .filter(|site| self.allows_site(site))
                             .map(|site| self.connections.in_channel(site, &channel).len())
                             .sum();
                         Return::ok(serde_json::json!({ "connections": count }))
                     }
-                    Ok(None) => Return::ok(
-                        serde_json::json!({ "connections": self.connections.total() }),
-                    ),
+                    Ok(None) => {
+                        let count = match &self.sites {
+                            Some(sites) => sites
+                                .iter()
+                                .map(|site| self.connections.count(site))
+                                .sum(),
+                            None => self.connections.total(),
+                        };
+                        Return::ok(serde_json::json!({ "connections": count }))
+                    }
                     Err(err) => Return::refused(format!(
                         "websocket.connections was called with {err}"
                     )),
@@ -416,8 +483,20 @@ impl Namespace for WebSocketNamespace {
             }
             "websocket.channels" => {
                 let sites = match params.string("site") {
-                    Ok(Some(site)) => vec![site],
-                    Ok(None) => self.connections.sites(),
+                    Ok(Some(site)) => {
+                        if !self.allows_site(&site) {
+                            return Return::refused(format!(
+                                "site {site:?} is not reachable from this backend"
+                            ));
+                        }
+                        vec![site]
+                    }
+                    Ok(None) => self
+                        .connections
+                        .sites()
+                        .into_iter()
+                        .filter(|site| self.allows_site(site))
+                        .collect(),
                     Err(err) => {
                         return Return::refused(format!(
                             "websocket.channels was called with {err}"
@@ -813,5 +892,53 @@ mod tests {
             serde_json::json!({ "channel": "room", "data": "aGk=" }),
         ));
         assert!(!answer.ok, "a plural namespace must not route");
+    }
+    #[test]
+    fn a_backend_scoped_namespace_cannot_reach_another_sites_connections() {
+        let registry = Arc::new(volucer_websocket::ConnectionRegistry::new(
+            volucer_websocket::RegistryLimits::default(),
+        ));
+        let _alpha = registry.register("alpha").expect("under the cap");
+        let beta = registry.register("beta").expect("under the cap");
+        let beta_id = beta.id();
+        registry.join(beta_id, "room");
+
+        let namespace = WebSocketNamespace::for_sites(
+            Arc::clone(&registry) as Arc<dyn LiveConnections>,
+            vec!["alpha".to_string()],
+        );
+
+        let answer = namespace.serve(&call(
+            "websocket.send",
+            serde_json::json!({ "connection": beta_id.get(), "data": "aGk=" }),
+        ));
+        assert!(
+            !answer.ok,
+            "a connection on another site must be refused: {answer:?}"
+        );
+
+        let answer = namespace.serve(&call(
+            "websocket.publish",
+            serde_json::json!({ "channel": "room", "data": "aGk=" }),
+        ));
+        assert!(answer.ok, "{answer:?}");
+        assert_eq!(answer.result.unwrap()["delivered"], 0);
+
+        let answer = namespace.serve(&call("websocket.connections", serde_json::json!({})));
+        assert!(answer.ok, "{answer:?}");
+        assert_eq!(
+            answer.result.unwrap()["connections"],
+            1,
+            "only alpha's connection"
+        );
+
+        let answer = namespace.serve(&call(
+            "websocket.channels",
+            serde_json::json!({ "site": "beta" }),
+        ));
+        assert!(
+            !answer.ok,
+            "another site's channels must be refused: {answer:?}"
+        );
     }
 }

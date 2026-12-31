@@ -303,6 +303,15 @@ impl ConnectionRegistry {
         ids
     }
 
+    /// The site a connection belongs to, or `None` if the id is not open.
+    pub fn site_of(&self, id: ConnectionId) -> Option<String> {
+        self.connections
+            .lock()
+            .expect("the connections lock is never poisoned: no code panics while holding it")
+            .get(&id)
+            .map(|connection| connection.site.clone())
+    }
+
     /// The channels a connection is in.
     ///
     /// Answers an empty list for an unknown id rather than an error, so that "it was just closed"

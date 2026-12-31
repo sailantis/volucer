@@ -294,6 +294,7 @@ impl Dispatcher {
                     Arc::new(MethodRegistry::new())
                 } else {
                     Arc::new(worker_registry(
+                        name,
                         services,
                         config,
                         &directory,
