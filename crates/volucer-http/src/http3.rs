@@ -707,7 +707,7 @@ async fn serve_connection(
                     });
                 }
                 // No more streams will be opened: the connection is closing.
-                Ok(None) => break,
+                        Ok(None) => break,
                 Err(err) => {
                     tracing::debug!(%remote, %err, "http3 accept failed");
                     break;
@@ -717,7 +717,8 @@ async fn serve_connection(
             Some(_finished) = requests.join_next(), if !requests.is_empty() => {}
         }
     }
-    requests.shutdown().await;
+    // Let in-flight responses finish rather than cancelling them when the connection sends GOAWAY.
+    while requests.join_next().await.is_some() {}
 }
 
 /// Resolve, dispatch and answer one HTTP/3 request.
@@ -734,9 +735,14 @@ async fn serve_request(
     local: Option<std::net::IpAddr>,
     client_cert: Option<volucer_worker::message::ClientCert>,
 ) {
-    let (request, mut stream) = match resolver.resolve_request().await {
-        Ok(pair) => pair,
-        Err(err) => {
+    let resolved = tokio::time::timeout(
+        front_end.limits().header_read_timeout,
+        resolver.resolve_request(),
+    )
+    .await;
+    let (request, mut stream) = match resolved {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             // `h3` has already answered a too-large header section with a 431 and reset the stream
             // — see `ResolvedRequest::resolve`. Counting it is what makes an attack visible, and
             // answering 431 rather than dropping is what the amplification test pins.
@@ -749,6 +755,10 @@ async fn serve_request(
             } else {
                 tracing::debug!(%err, "http3 request failed to resolve");
             }
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("http3 request head timed out");
             return;
         }
     };
@@ -767,14 +777,14 @@ async fn serve_request(
     if let Err(err) = pre_body_checks(&front_end, request.headers(), resolved_peer) {
         let response = handle_http3(
             request.map(|()| Payload::Buffered(Bytes::new())),
-            front_end,
+            Arc::clone(&front_end),
             peer,
             local,
             client_cert,
             Some(err),
         )
         .await;
-        respond(&mut stream, response).await;
+        respond(&mut stream, response, front_end.limits().send_timeout).await;
         return;
     }
     request.extensions_mut().insert(PreChecked);
@@ -814,14 +824,14 @@ async fn serve_request(
                 // TCP. A configured error page for the status is rendered there too.
                 let response = handle_http3(
                     request.map(|()| Payload::Buffered(Bytes::new())),
-                    front_end,
+                    Arc::clone(&front_end),
                     peer,
                     local,
                     client_cert,
                     Some(refusal),
                 )
                 .await;
-                respond(&mut stream, response).await;
+                respond(&mut stream, response, front_end.limits().send_timeout).await;
                 return;
             }
             Err(err) => {
@@ -851,7 +861,7 @@ async fn serve_request(
     // (`Sec-WebSocket-Accept`, the subprotocol), and `serve_websocket` cannot start until the head
     // has been flushed ? here, `respond` ? has happened.
     if let Some(Tunnel3 { route, owned }) = response.extensions().get::<Tunnel3>().cloned() {
-        respond(&mut stream, response).await;
+        respond(&mut stream, response, front_end.limits().send_timeout).await;
 
         let socket = H3Stream::new(stream);
         let stop = front_end.shutdown_token();
@@ -869,7 +879,7 @@ async fn serve_request(
         return;
     }
 
-    respond(&mut stream, response).await;
+    respond(&mut stream, response, front_end.limits().send_timeout).await;
 }
 
 /// An [`h3`] request stream as the `AsyncRead`/`AsyncWrite` pair the frame loop needs.
@@ -1136,6 +1146,7 @@ async fn read_body(
 async fn respond(
     stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     response: Response<ResponseBody>,
+    send_timeout: std::time::Duration,
 ) {
     let (mut parts, body) = response.into_parts();
     if !parts.headers.contains_key(hyper::header::DATE) {
@@ -1149,10 +1160,23 @@ async fn respond(
     // `h3` takes the head as `Response<()>`, so the body is separated here rather than by a second
     // builder: the head must be sent before the first data frame is produced, and `send_response`
     // is what does that.
-    if let Err(err) = stream.send_response(Response::from_parts(parts, ())).await {
-        tracing::debug!(%err, "http3 response head failed");
-        stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-        return;
+    match tokio::time::timeout(
+        send_timeout,
+        stream.send_response(Response::from_parts(parts, ())),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "http3 response head failed");
+            stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("http3 response head timed out");
+            stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            return;
+        }
     }
 
     let mut body = body;
@@ -1168,18 +1192,32 @@ async fn respond(
         // One `match` on the frame's own parts: `Frame`'s accessors consume it, so asking it twice
         // would move it twice.
         match frame.into_data().map_err(|frame| frame.into_trailers()) {
-            Ok(data) => {
-                if let Err(err) = stream.send_data(data).await {
+            Ok(data) => match tokio::time::timeout(send_timeout, stream.send_data(data)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
                     tracing::debug!(%err, "http3 response body failed");
                     stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                     return;
                 }
-            }
-            Err(Ok(trailers)) => {
-                if let Err(err) = stream.send_trailers(trailers).await {
-                    tracing::debug!(%err, "http3 response trailers failed");
+                Err(_) => {
+                    tracing::debug!("http3 response body timed out");
                     stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                     return;
+                }
+            },
+            Err(Ok(trailers)) => {
+                match tokio::time::timeout(send_timeout, stream.send_trailers(trailers)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "http3 response trailers failed");
+                        stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("http3 response trailers timed out");
+                        stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                        return;
+                    }
                 }
             }
             // Neither data nor trailers, which this server never produces.
@@ -1187,8 +1225,10 @@ async fn respond(
         }
     }
 
-    if let Err(err) = stream.finish().await {
-        tracing::debug!(%err, "http3 response finish failed");
+    match tokio::time::timeout(send_timeout, stream.finish()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!(%err, "http3 response finish failed"),
+        Err(_) => tracing::debug!("http3 response finish timed out"),
     }
 }
 

@@ -168,12 +168,22 @@ impl HealthTable {
     ///
     /// Returns `true` when this success re-admitted an ejected member (including a half-open
     /// trial), which is what the caller logs as a recovery.
-    pub(crate) fn success_at(&self, index: usize) -> bool {
+    pub(crate) fn success_at(&self, index: usize, trial: bool) -> bool {
         let member = &self.members[index];
-        member.failures.store(0, Ordering::Relaxed);
-        let was_ejected = member.ejected_until.swap(0, Ordering::AcqRel) != 0;
-        let was_trial = member.trial.swap(false, Ordering::AcqRel);
-        was_ejected || was_trial
+        if trial {
+            member.failures.store(0, Ordering::Relaxed);
+            let was_ejected = member.ejected_until.swap(0, Ordering::AcqRel) != 0;
+            member.trial.store(false, Ordering::Release);
+            return was_ejected;
+        }
+        // A stale request that started before an ejection must not clear the half-open state or
+        // the ejection itself.
+        if member.ejected_until.load(Ordering::Acquire) == 0
+            && !member.trial.load(Ordering::Acquire)
+        {
+            member.failures.store(0, Ordering::Relaxed);
+        }
+        false
     }
 
     /// Record a failed request for `index`.
@@ -187,7 +197,7 @@ impl HealthTable {
             .failures
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        if failures < self.failure_threshold {
+        if failures < self.failure_threshold && !trial {
             return None;
         }
         let now_ms = self.now_millis(now);
@@ -311,7 +321,7 @@ impl PoolRequest {
         if self.finished.swap(true, Ordering::AcqRel) {
             return false;
         }
-        self.pool.table.success_at(self.index)
+        self.pool.table.success_at(self.index, self.trial)
     }
 
     /// Record a transport failure or a 5xx response head.
@@ -403,7 +413,7 @@ mod tests {
             "one failure is below two"
         );
         assert!(
-            !table.success_at(0),
+            !table.success_at(0, false),
             "a healthy success reports no recovery"
         );
         assert_eq!(
@@ -452,7 +462,10 @@ mod tests {
             .select_at(base + COOLDOWN * 2 + Duration::from_millis(3))
             .expect("a second trial");
         assert!(trial.trial);
-        assert!(table.success_at(0), "success on the trial reports recovery");
+        assert!(
+            table.success_at(0, true),
+            "success on the trial reports recovery"
+        );
         let healthy = table
             .select_at(base + COOLDOWN * 2 + Duration::from_millis(3))
             .expect("healthy again");
