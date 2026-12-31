@@ -22,6 +22,7 @@ pub(super) fn prepare_request(
     outbound_traceparent: Option<&str>,
     front_end: &FrontEnd,
     skips_stat: bool,
+    cleartext: bool,
     strip_prefix: Option<&str>,
     default_backend: &str,
 ) -> std::result::Result<(String, volucer_fcgi::Request), BackendFailure> {
@@ -46,6 +47,7 @@ pub(super) fn prepare_request(
             false,
         )?
     };
+    set_https_param(&mut cgi_request, cleartext);
     if let Some(traceparent) = outbound_traceparent {
         set_cgi_param(&mut cgi_request, "HTTP_TRACEPARENT", traceparent);
     }
@@ -422,7 +424,8 @@ fn build_cgi(
         server_name,
         server_port,
         body_len: body_len_used,
-        // Nothing can arrive here over HTTPS yet.
+        // The scheme is not known to this translation; the dispatch path adds `HTTPS=on` from the
+        // listener's TLS state with `set_https_param`.
         https: false,
     };
 

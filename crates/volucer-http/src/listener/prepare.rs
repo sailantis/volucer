@@ -586,6 +586,7 @@ pub(super) async fn prepare(
             &site.routes,
             &site.script_extensions,
             skips_stat,
+            cleartext,
             outbound_traceparent,
             strip_prefix,
             stream_threshold,
@@ -621,6 +622,7 @@ pub(super) async fn prepare(
             routing,
             &site.routes,
             skips_stat,
+            cleartext,
             outbound_traceparent,
             pump,
             stream_threshold,
@@ -986,6 +988,7 @@ async fn dispatch_awaited(
     routes: &[volucer_core::config::RouteConfig],
     script_extensions: &volucer_core::ScriptExtensions,
     skips_stat: bool,
+    cleartext: bool,
     outbound_traceparent: Option<String>,
     strip_prefix: Option<String>,
     stream_threshold: usize,
@@ -1033,6 +1036,7 @@ async fn dispatch_awaited(
             outbound_traceparent.as_deref(),
             front_end,
             true,
+            cleartext,
             strip_prefix.as_deref(),
             default_backend,
         )
@@ -1063,6 +1067,7 @@ async fn dispatch_awaited(
                 prepare_traceparent.as_deref(),
                 &prepare_front_end,
                 skips_stat,
+                cleartext,
                 prepare_strip.as_deref(),
                 &prepare_default,
             )
@@ -1128,6 +1133,7 @@ async fn dispatch_blocking(
     routing: &Routing,
     routes: &[volucer_core::config::RouteConfig],
     skips_stat: bool,
+    cleartext: bool,
     outbound_traceparent: Option<String>,
     pump: Option<BodyPump>,
     stream_threshold: usize,
@@ -1190,6 +1196,7 @@ async fn dispatch_blocking(
                     false,
                 )?
             };
+            set_https_param(&mut cgi_request, cleartext);
             // Replaces whatever `HTTP_TRACEPARENT` the client's own header produced, rather than
             // being added beside it: two `HTTP_TRACEPARENT` entries in one `PARAMS` block is a
             // request whose parent is chosen by whichever entry a backend happens to read first.

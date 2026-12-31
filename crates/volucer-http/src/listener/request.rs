@@ -541,6 +541,16 @@ pub(super) fn set_cgi_param(request: &mut volucer_fcgi::Request, name: &str, val
     }
 }
 
+/// Record the scheme the connection actually used as CGI's `HTTPS`.
+///
+/// A backend reads `HTTPS` to choose secure cookies and absolute URLs, so it must come from the
+/// listener's TLS state and never from a client header.
+pub(super) fn set_https_param(request: &mut volucer_fcgi::Request, cleartext: bool) {
+    if !cleartext {
+        set_cgi_param(request, "HTTPS", "on");
+    }
+}
+
 /// The HTTP side of [`volucer_core::HeaderLookup`].
 ///
 /// A newtype rather than an `impl` on `HeaderMap`, because `HeaderMap` is `hyper`'s type and the
@@ -622,5 +632,34 @@ fn apply_response_headers(headers: &mut hyper::HeaderMap, rules: &volucer_core::
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(request: &volucer_fcgi::Request) -> Vec<String> {
+        request
+            .params
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{}={}",
+                    String::from_utf8_lossy(key),
+                    String::from_utf8_lossy(value)
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn https_is_reported_only_when_the_connection_is_tls() {
+        let mut request = volucer_fcgi::Request::default();
+        set_https_param(&mut request, true);
+        assert!(!params(&request).iter().any(|p| p.starts_with("HTTPS=")));
+
+        set_https_param(&mut request, false);
+        assert!(params(&request).contains(&"HTTPS=on".to_string()));
     }
 }
