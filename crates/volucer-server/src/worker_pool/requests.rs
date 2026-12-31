@@ -693,6 +693,36 @@ impl WorkerPool {
         }
     }
 
+    /// Terminate a worker whose streamed response has produced no chunk for `timeout`, so the
+    /// blocking pipe read unblocks and the ending replaces the slot instead of holding it forever.
+    fn watch_stream(
+        self: &Arc<Self>,
+        index: usize,
+        activity: Arc<super::exchange::StreamActivity>,
+        timeout: Duration,
+    ) {
+        let pool = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            let interval = (timeout / 4).max(Duration::from_millis(25));
+            std::thread::sleep(interval);
+            if activity.is_finished() {
+                return;
+            }
+            if activity.stalled_for(timeout) {
+                tracing::warn!(
+                    backend = %pool.name,
+                    slot = index,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "a streamed worker response stalled; terminating the worker"
+                );
+                if let Ok(mut slot) = pool.slots[index].lock() {
+                    slot.terminate();
+                }
+                return;
+            }
+        });
+    }
+
     /// Replace the worker behind a streamed exchange that failed, **unless its ending already did**.
     ///
     /// A streamed response reports its own ending through `on_end`, which is
@@ -778,6 +808,7 @@ impl WorkerPool {
         // exchange thread once the last frame is read. Exactly the synchronous path's ending. Shared
         // with `repair_streamed_slot` so a fatal opening failure replaces the worker only once.
         let ended = Arc::new(std::sync::Mutex::new(None));
+        let activity = super::exchange::StreamActivity::new();
         let waiting = {
             let mut slot = self.slots[index]
                 .lock()
@@ -824,6 +855,7 @@ impl WorkerPool {
                         head,
                         &request.body,
                         relay,
+                        Arc::clone(&activity),
                         Box::new(move |done| {
                             if let Some(ending) =
                                 finished.lock().ok().and_then(|mut held| held.take())
@@ -891,7 +923,10 @@ impl WorkerPool {
 
         match outcome {
             Ok(crate::pool::Opened::Buffered(response)) => Ok(Delivery::Buffered(response)),
-            Ok(crate::pool::Opened::Relayed(opened)) => Ok(Delivery::Relayed(opened.relayed)),
+            Ok(crate::pool::Opened::Relayed(opened)) => {
+                self.watch_stream(index, activity, self.spec.request_timeout);
+                Ok(Delivery::Relayed(opened.relayed))
+            }
             Err((stage, source)) => Err(FailedAttempt {
                 source: ServerError::WorkerProtocol {
                     backend: self.name.clone(),
@@ -1198,12 +1233,14 @@ impl WorkerPool {
         // replaces the worker, and replacing again here would kill the healthy replacement.
         let ended = Arc::new(std::sync::Mutex::new(Some(ending)));
         let finished = Arc::clone(&ended);
+        let activity = super::exchange::StreamActivity::new();
         let outcome = match slot.exchange.as_mut() {
             Some(SlotExchange::Threaded(exchange)) => exchange.request_streamed(
                 head,
                 &request.body,
                 self.spec.request_timeout,
                 relay,
+                Arc::clone(&activity),
                 Box::new(move |done| {
                     if let Some(ending) = finished.lock().ok().and_then(|mut held| held.take()) {
                         ending.finish(done);
@@ -1287,7 +1324,10 @@ impl WorkerPool {
             }
             // A streamed response. Its ending has already been reported to the pool on the exchange
             // thread, so there is nothing left to decide here.
-            Ok(Err(opening)) => Ok(crate::pool::Delivery::Relayed(opening.relayed)),
+            Ok(Err(opening)) => {
+                self.watch_stream(index, activity, self.spec.request_timeout);
+                Ok(crate::pool::Delivery::Relayed(opening.relayed))
+            }
             Err((stage, source)) => {
                 // `owned` was moved into the ending, which has already run — `pump_streamed` calls
                 // it on every path before returning — so the slot is back in the free list.

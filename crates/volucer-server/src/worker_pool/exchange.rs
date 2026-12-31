@@ -4,6 +4,7 @@
 //! per-request thread cost; see [`ChannelExchange`].
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 use volucer_worker::codec::RequestStage;
 use volucer_worker::codec::WorkerResponse;
@@ -31,6 +32,51 @@ pub(super) type Channel = BoundedChannel;
 /// only has to say which call it made. Both answer `None` for a response, because
 /// the only exchange that produces one is [`Exchange::Request`] — the handshake is
 /// already done by the time this thread starts.
+/// When the current streamed response last produced a chunk, so a watchdog can tell a slow body
+/// from a stalled worker. Shared between the exchange thread that pumps the body and the pool.
+#[derive(Debug)]
+pub(super) struct StreamActivity {
+    started: std::time::Instant,
+    last_micros: std::sync::atomic::AtomicU64,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl StreamActivity {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(StreamActivity {
+            started: std::time::Instant::now(),
+            last_micros: std::sync::atomic::AtomicU64::new(0),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn touch(&self) {
+        self.last_micros.store(
+            self.started.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn finish(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether no chunk has arrived for at least `timeout`.
+    pub(super) fn stalled_for(&self, timeout: std::time::Duration) -> bool {
+        if self.is_finished() {
+            return false;
+        }
+        let now = self.started.elapsed().as_micros() as u64;
+        let last = self.last_micros.load(std::sync::atomic::Ordering::Relaxed);
+        std::time::Duration::from_micros(now.saturating_sub(last)) >= timeout
+    }
+}
+
 pub(super) enum Exchange {
     /// Send one request and collect its whole response.
     ///
@@ -110,6 +156,7 @@ pub(super) enum Exchange {
         relay: volucer_fcgi::Relay,
         events: std::sync::mpsc::Sender<StreamEvent>,
         on_end: Box<dyn FnOnce(StreamDone) + Send>,
+        activity: Arc<StreamActivity>,
     },
     /// Send one request and answer on a `tokio` channel, so the caller can `await` it.
     ///
@@ -143,6 +190,7 @@ pub(super) enum Exchange {
         head: Vec<u8>,
         body: Vec<u8>,
         relay: volucer_fcgi::Relay,
+        activity: Arc<StreamActivity>,
         /// The opening, told once. `Head` means the caller already has a response head and the body
         /// is arriving on `crate::relay`'s channel; the other two are complete answers.
         opening: tokio::sync::oneshot::Sender<StreamEvent>,
@@ -293,6 +341,7 @@ impl Exchange {
                 head,
                 body,
                 relay,
+                activity,
                 opening,
                 on_end,
             } => {
@@ -310,6 +359,7 @@ impl Exchange {
                     head,
                     &body,
                     relay,
+                    &activity,
                     &mut |event| match opening.borrow_mut().take() {
                         Some(sender) => sender.send(event).is_ok(),
                         // A second event means there was more than one opening, which the pump
@@ -385,6 +435,7 @@ impl Exchange {
                 relay,
                 events,
                 on_end,
+                activity,
             } => {
                 // `Private`: `run`'s return value would otherwise be queued on the answer channel
                 // that `round_trip` reads, and this caller stops reading after one message — so it
@@ -397,6 +448,7 @@ impl Exchange {
                     head,
                     &body,
                     relay,
+                    &activity,
                     &mut |event| events.send(event).is_ok(),
                     on_end,
                     &mut *on_stage,
@@ -443,6 +495,7 @@ fn pump_streamed(
     head: Vec<u8>,
     body: &[u8],
     relay: volucer_fcgi::Relay,
+    activity: &StreamActivity,
     emit: &mut dyn FnMut(StreamEvent) -> bool,
     on_end: Box<dyn FnOnce(StreamDone) + Send>,
     on_stage: &mut dyn FnMut(RequestStage),
@@ -475,7 +528,10 @@ fn pump_streamed(
                 let mut collected = Vec::new();
                 let drained = loop {
                     match channel.next_chunk() {
-                        Ok(Some(chunk)) => collected.extend_from_slice(&chunk),
+                        Ok(Some(chunk)) => {
+                            activity.touch();
+                            collected.extend_from_slice(&chunk);
+                        }
                         Ok(None) => break Ok(()),
                         Err(err) => break Err(err),
                     }
@@ -512,9 +568,9 @@ fn pump_streamed(
                     // Nobody will read this body, so pumping it is pointless — but the pipe still
                     // has to reach `END`, or the worker blocks writing into a full one and the slot
                     // is lost.
-                    drain_stream(channel)
+                    drain_stream(channel, activity)
                 } else {
-                    pump_body(channel, &sender, &verdict)
+                    pump_body(channel, &sender, &verdict, activity)
                 }
             }
         }
@@ -549,6 +605,7 @@ fn pump_streamed(
         Err(_) => None,
     };
     let body_ended = matches!(outcome, Ok(()));
+    activity.finish();
     on_end(StreamDone {
         end: end.clone(),
         complete: body_ended && (end.is_some() || !saw_stream),
@@ -561,15 +618,17 @@ fn pump_body(
     channel: &mut Channel,
     sender: &crate::relay::Sender,
     verdict: &crate::relay::Verdict,
+    activity: &StreamActivity,
 ) -> std::result::Result<(), WorkerError> {
     loop {
         match channel.next_chunk() {
             Ok(Some(chunk)) => {
+                activity.touch();
                 // **A client that went away is not a reason to stop reading.** `blocking_send`
                 // returns `Err` once the receiver is dropped, and walking off here would leave the
                 // worker blocked writing into a full pipe — the slot would never be reusable.
                 if sender.blocking_send(bytes::Bytes::from(chunk)).is_err() {
-                    return drain_stream(channel);
+                    return drain_stream(channel, activity);
                 }
             }
             Ok(None) => {
@@ -592,10 +651,16 @@ fn pump_body(
 ///
 /// The one caller is "the client went away", and the reason it exists is the pipe rather than the
 /// client: a worker mid-body keeps writing, and a reader that walks off leaves it blocked forever.
-fn drain_stream(channel: &mut Channel) -> std::result::Result<(), WorkerError> {
+fn drain_stream(
+    channel: &mut Channel,
+    activity: &StreamActivity,
+) -> std::result::Result<(), WorkerError> {
     loop {
         match channel.next_chunk() {
-            Ok(Some(_)) => continue,
+            Ok(Some(_)) => {
+                activity.touch();
+                continue;
+            }
             Ok(None) => return Ok(()),
             Err(err) => return Err(err),
         }
@@ -835,6 +900,7 @@ impl ChannelExchange {
         body: &[u8],
         timeout: Duration,
         relay: volucer_fcgi::Relay,
+        activity: Arc<StreamActivity>,
         on_end: Box<dyn FnOnce(StreamDone) + Send>,
     ) -> std::result::Result<
         std::result::Result<volucer_worker::codec::WorkerResponse, crate::pool::RelayOpening>,
@@ -858,6 +924,7 @@ impl ChannelExchange {
             head,
             body: body.to_vec(),
             relay,
+            activity,
             events: events_tx,
             on_end,
         })
@@ -1069,6 +1136,7 @@ impl ChannelExchange {
         head: Vec<u8>,
         body: &[u8],
         relay: volucer_fcgi::Relay,
+        activity: Arc<StreamActivity>,
         on_end: Box<dyn FnOnce(StreamDone) + Send>,
     ) -> std::result::Result<
         impl std::future::Future<
@@ -1082,6 +1150,7 @@ impl ChannelExchange {
             head,
             body: body.to_vec(),
             relay,
+            activity,
             opening: opening_tx,
             on_end,
         })
@@ -1426,5 +1495,24 @@ mod tests {
                 Poll::Pending => std::thread::park(),
             }
         }
+    }
+    #[test]
+    fn stream_activity_reports_a_stall_until_chunks_or_the_end() {
+        let activity = StreamActivity::new();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            activity.stalled_for(Duration::from_millis(1)),
+            "no chunk after the deadline is a stall"
+        );
+        activity.touch();
+        assert!(
+            !activity.stalled_for(Duration::from_secs(60)),
+            "a fresh chunk clears the stall"
+        );
+        activity.finish();
+        assert!(
+            !activity.stalled_for(Duration::from_millis(1)),
+            "a finished stream is never stalled"
+        );
     }
 }
