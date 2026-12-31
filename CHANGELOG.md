@@ -58,6 +58,51 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server parameters. Requires an `[rpc]` table; `workers.reset` stays refused because embedded lanes
   are not a managed pool.
 
+### Security
+
+- **WebSocket handshakes now check `Origin`.** A browser handshake whose `Origin` is not the
+  request's own scheme/host/port is refused with `403` unless the site lists it in the new
+  `[sites.<name>.websockets] origins` table (e.g. `origins = ["https://app.example.com"]`).
+  Non-browser clients that send no `Origin` are unaffected. This closes cross-site WebSocket
+  hijacking; cross-origin browser clients must add their origin to the allowlist.
+- **Client IP resolution walks `X-Forwarded-For` right to left** and skips addresses inside
+  `trusted_subnets`, so a client-supplied prefix is not believed. The default
+  `trusted_headers` is now `X-Forwarded-For` only; deployments relying on `Forwarded`,
+  `X-Real-Ip` or a CDN header must name it explicitly.
+- **`config.describe` elides basic-auth password hashes** (the `users` map values) as well as
+  other credentials.
+- **Percent-encoded `?`/`#` no longer split routes and path protection differently**, closing a
+  bypass of `basic_auth`/`path_access` on paths like `/admin%3F...`.
+- **Restricted paths bypass the response cache** on lookup and store, so one authenticated user's
+  response is not served to another.
+- **The blocking dispatch path applies `strip_prefix` and `strip_headers`**, matching the awaited
+  path for streamed uploads.
+- **Package install validates manifest path components and `SUMS` names and refuses symlinks**,
+  keeping verification and installation inside the package directory.
+- **AMQP settles are bound to the pipeline and link generation** that issued the delivery tag, so
+  a late ack cannot settle an unrelated job after a reconnect.
+- **Basic-auth attempts are throttled on Unix-socket listeners** through a shared bucket instead
+  of being unlimited.
+- **The WebSocket call namespace is scoped to the sites whose endpoint names the backend**, so a
+  worker cannot reach another site's connections or channels.
+
+### Fixed
+
+- **`HTTPS=on` is set in the CGI environment for TLS connections**, so frameworks build `https://`
+  URLs and mark cookies `Secure`.
+- **Compression preserves the application's `Vary` headers** instead of dropping them, avoiding
+  cache key poisoning.
+- **Oversized cache `stale-while-revalidate`/`stale-if-error` directives are clamped**, and
+  duration arithmetic guards against overflow panics.
+- **WebSocket capability observations no longer overwrite the streaming-body capability record**.
+- **TLS handshake and plaintext sniff are bounded by `header_read_timeout`**, closing a slowloris
+  exhaustion of `max_connections`.
+- **Worker pool hardening:** cancelled queued requests return their waiter count; telemetry
+  buffers are bounded and streamed `STDERR` is scoped to its request; a streamed fatal failure
+  replaces a worker once; streamed response chunks are bounded by `request_timeout` (async
+  exchange) and a stalled blocking stream terminates its worker; `workers.restart` no longer
+  blocks on a slot mutex on attach backends.
+
 ## [0.10.0] - 2026-12-30
 
 Tenth minor release and the first stable one of the 0.10 line: access control (basic
