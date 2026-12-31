@@ -279,8 +279,8 @@ impl BasicAuth {
 
     /// Judge a request's `Authorization` value without hashing anything.
     ///
-    /// `peer` is the client as `[server.proxy]` resolved it. With no address (a unix socket) there
-    /// is nobody to charge an attempt to, as with the rate limit.
+    /// `peer` is the client as `[server.proxy]` resolved it. With no address (a unix socket) every
+    /// attempt shares one global bucket, so guessing is still throttled.
     pub fn begin(
         self: &Arc<Self>,
         header: Option<&[u8]>,
@@ -308,12 +308,12 @@ impl BasicAuth {
         let outcome = match pending.get(&digest) {
             Some(outcome) => Arc::clone(outcome),
             None => {
-                if let Some(peer) = peer {
-                    if let Verdict::Limited { retry_after, .. } =
-                        self.attempts.check(Identity::Address(peer), now)
-                    {
-                        return AuthStep::Limited(retry_after);
-                    }
+                let identity = match peer {
+                    Some(peer) => Identity::Address(peer),
+                    None => Identity::Global,
+                };
+                if let Verdict::Limited { retry_after, .. } = self.attempts.check(identity, now) {
+                    return AuthStep::Limited(retry_after);
                 }
                 let outcome = Arc::new(OnceLock::new());
                 if pending.len() >= MAX_REMEMBERED {
@@ -560,6 +560,20 @@ pub(crate) mod tests {
             admit(&auth, Some(&header("alice", "secret"))),
             Err("limited")
         );
+    }
+
+    #[test]
+    fn a_unix_listener_without_a_peer_still_throttles_guesses() {
+        let auth = policy(&[("alice", "secret")], 1);
+        let step = auth.begin(Some(&header("alice", "wrong")), None, Instant::now());
+        let AuthStep::Verify(attempt) = step else {
+            panic!("expected a verification, got {step:?}");
+        };
+        assert!(attempt.verify().is_none());
+        assert!(matches!(
+            auth.begin(Some(&header("alice", "wrong2")), None, Instant::now()),
+            AuthStep::Limited(_)
+        ));
     }
 
     #[test]
