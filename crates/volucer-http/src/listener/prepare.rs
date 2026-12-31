@@ -623,6 +623,7 @@ pub(super) async fn prepare(
             &site.routes,
             skips_stat,
             cleartext,
+            strip_prefix,
             outbound_traceparent,
             pump,
             stream_threshold,
@@ -1134,6 +1135,7 @@ async fn dispatch_blocking(
     routes: &[volucer_core::config::RouteConfig],
     skips_stat: bool,
     cleartext: bool,
+    strip_prefix: Option<String>,
     outbound_traceparent: Option<String>,
     pump: Option<BodyPump>,
     stream_threshold: usize,
@@ -1196,23 +1198,15 @@ async fn dispatch_blocking(
                     false,
                 )?
             };
-            set_https_param(&mut cgi_request, cleartext);
-            // Replaces whatever `HTTP_TRACEPARENT` the client's own header produced, rather than
-            // being added beside it: two `HTTP_TRACEPARENT` entries in one `PARAMS` block is a
-            // request whose parent is chosen by whichever entry a backend happens to read first.
-            if let Some(traceparent) = &outbound_traceparent {
-                set_cgi_param(&mut cgi_request, "HTTP_TRACEPARENT", traceparent);
-            }
-            // The call plane's address, when this backend's application may reach it. The same rule
-            // the FastCGI front-end applies, reached from the other side: one helper, so the two
-            // cannot disagree about which backends have a grant.
-            let selected = front_end
-                .dispatcher
-                .backend_for_routes_or(&routes, &cgi_request, &default_backend)
-                .to_string();
-            front_end
-                .dispatcher
-                .inject_rpc_params(&selected, &mut cgi_request);
+            let (selected, cgi_request) = finalize_cgi_request(
+                &front_end,
+                &routes,
+                &default_backend,
+                cleartext,
+                strip_prefix.as_deref(),
+                outbound_traceparent.as_deref(),
+                cgi_request,
+            );
             // The site's own table, so the routing decision above and the dispatch agree.
             //
             // Mapped rather than mapped to an HTTP status here, because *which* mapping applies depends

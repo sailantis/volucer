@@ -47,6 +47,29 @@ pub(super) fn prepare_request(
             false,
         )?
     };
+    Ok(finalize_cgi_request(
+        front_end,
+        routes,
+        default_backend,
+        cleartext,
+        strip_prefix,
+        outbound_traceparent,
+        cgi_request,
+    ))
+}
+
+/// The steps after the environment is built that every dispatch path must apply: the scheme, the
+/// trace header, the backend choice, the prefix rewrite, the stripped headers and the RPC
+/// parameters. Shared so the awaited and blocking paths cannot disagree.
+pub(super) fn finalize_cgi_request(
+    front_end: &FrontEnd,
+    routes: &[volucer_core::config::RouteConfig],
+    default_backend: &str,
+    cleartext: bool,
+    strip_prefix: Option<&str>,
+    outbound_traceparent: Option<&str>,
+    mut cgi_request: volucer_fcgi::Request,
+) -> (String, volucer_fcgi::Request) {
     set_https_param(&mut cgi_request, cleartext);
     if let Some(traceparent) = outbound_traceparent {
         set_cgi_param(&mut cgi_request, "HTTP_TRACEPARENT", traceparent);
@@ -92,7 +115,7 @@ pub(super) fn prepare_request(
     front_end
         .dispatcher
         .inject_rpc_params(&selected, &mut cgi_request);
-    Ok((selected, cgi_request))
+    (selected, cgi_request)
 }
 
 /// Build the CGI request a backend understands.
