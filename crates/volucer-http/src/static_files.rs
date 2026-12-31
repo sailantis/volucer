@@ -170,6 +170,9 @@ struct ServeFile {
     length: u64,
     modified: Option<SystemTime>,
     open: Option<File>,
+    /// The original path, when a precompressed variant is being served: the content type is the
+    /// original file's, not the variant's `.br`/`.gz` extension.
+    content_type_path: Option<PathBuf>,
 }
 
 /// One entry in a generated directory listing.
@@ -378,6 +381,13 @@ fn plan(
         Resolution::Outside => return Plan::Forbidden,
     };
 
+    // **The checks below read the canonical spelling of the request path**, the one routing and
+    // access control already judge. Windows resolves `index.php::$DATA` and `index.php.` to the
+    // same file as `index.php`, so a raw check would miss the script guard; a percent-encoded or
+    // dot-segment spelling is likewise reduced before the extension lists are asked. The file is
+    // still resolved from the raw path (that is deliberate — see `resolve_under_root`).
+    let checked = volucer_core::path::canonical_path(owned.path);
+
     // **`deny` is decided first, before even the script guard**, because it is the only list that
     // can only ever *refuse*. Putting it first is what makes `deny = [".php"]` answer `403` rather
     // than the guard's quiet hand-over to the backend — the promise that a denied extension is
@@ -387,7 +397,7 @@ fn plan(
     // Checked on the *request* path (`owned.path`), matching the guard: a route root strips its
     // prefix before joining, and what must be judged is the name the client asked for rather than
     // the one the mount happens to hold. A directory index is the exception — see below.
-    if files.extensions.decide(owned.path) == ExtensionVerdict::Deny {
+    if files.extensions.decide(checked.as_ref()) == ExtensionVerdict::Deny {
         return Plan::Forbidden;
     }
 
@@ -406,7 +416,7 @@ fn plan(
     // The script guard asks about the *request* path, not the stripped one: a route root may make the
     // two differ (the prefix is not inside the mount), and what must never be served is the path the
     // client asked for. `owned.path` is that, so this reads it rather than the local `path`.
-    if files.script_extensions.matches(owned.path) {
+    if files.script_extensions.matches(checked.as_ref()) {
         return Plan::NotAFile;
     }
 
@@ -414,7 +424,7 @@ fn plan(
     // the one exception and the reason this is not simply `return`: `/assets/` has no extension at
     // all, so an allowlist would hand every directory to the application and stop `index.html`
     // being served. The index is judged below, against its own name, as the file it is.
-    match files.extensions.decide(owned.path) {
+    match files.extensions.decide(checked.as_ref()) {
         // `deny` already answered above, so this arm is unreachable — kept exhaustive rather than
         // wildcarded so a future variant cannot be silently treated as "serve it".
         ExtensionVerdict::Deny => return Plan::Forbidden,
@@ -779,14 +789,23 @@ fn describe(
     owned: &Owned<'_>,
     files: &StaticFiles,
 ) -> Plan {
-    let (path, encoding, length, open) =
-        choose_encoding(&path, metadata.len(), open, &owned.wanted, files);
+    let original = (files.config.precompressed && owned.wanted.accept_encoding.is_some())
+        .then(|| path.clone());
+    let (path, encoding, length, modified, open) = choose_encoding(
+        &path,
+        metadata.len(),
+        metadata.modified().ok(),
+        open,
+        &owned.wanted,
+        files,
+    );
     Plan::File(ServeFile {
         path,
         encoding,
         length,
-        modified: metadata.modified().ok(),
+        modified,
         open,
+        content_type_path: if encoding.is_some() { original } else { None },
     })
 }
 
@@ -863,7 +882,9 @@ async fn answer(
         length,
         modified,
         open,
+        content_type_path,
     } = file;
+    let content_type_path = content_type_path.as_deref().unwrap_or(&path);
     let mut headers = HeaderMap::new();
 
     // A `Last-Modified` that cannot be formatted would be worse than none: a
@@ -888,7 +909,7 @@ async fn answer(
     headers.insert(ETAG, tag.parse().expect("a quoted etag"));
     headers.insert(
         CONTENT_TYPE,
-        content_type(&path, &files.config.mime_types)
+        content_type(content_type_path, &files.config.mime_types)
             .parse()
             .expect("validated at startup"),
     );
@@ -961,6 +982,7 @@ async fn answer(
         Some(Ranges::Many(ranges)) => {
             multi_range(
                 &path,
+                content_type_path,
                 ranges,
                 length,
                 &headers,
@@ -1157,18 +1179,26 @@ fn header(headers: &HeaderMap, name: hyper::header::HeaderName) -> Option<&str> 
 /// file with a different length; the metadata the answer is built from is the
 /// variant's own, so a `Last-Modified` and a length never describe the original
 /// while the bytes come from the variant.
+#[allow(clippy::type_complexity)]
 fn choose_encoding(
     path: &Path,
     length: u64,
+    modified: Option<SystemTime>,
     open: Option<File>,
     wanted: &Wanted<'_>,
     files: &StaticFiles,
-) -> (PathBuf, Option<&'static str>, u64, Option<File>) {
+) -> (
+    PathBuf,
+    Option<&'static str>,
+    u64,
+    Option<SystemTime>,
+    Option<File>,
+) {
     if !files.config.precompressed {
-        return (path.to_path_buf(), None, length, open);
+        return (path.to_path_buf(), None, length, modified, open);
     }
     let Some(accept) = wanted.accept_encoding else {
-        return (path.to_path_buf(), None, length, open);
+        return (path.to_path_buf(), None, length, modified, open);
     };
 
     // Brotli first: it is smaller than gzip for text, so when the client accepts
@@ -1180,14 +1210,20 @@ fn choose_encoding(
         let candidate = PathBuf::from(format!("{}{suffix}", path.display()));
         // Opened rather than stat-ed, and its handle kept: it is the file the body
         // will be read from, so this costs one handle where a `stat` and a later
-        // `open` would cost two. A variant is never the answer to a `304`: it is a
-        // different file from the one the validator was computed for.
+        // `open` would cost two. The variant's own metadata is what the validators
+        // and length describe, because those bytes are the ones being served.
         if let Some((file, metadata)) = measure(&candidate, false) {
-            return (candidate, Some(encoding), metadata.len(), file);
+            return (
+                candidate,
+                Some(encoding),
+                metadata.len(),
+                metadata.modified().ok(),
+                file,
+            );
         }
     }
 
-    (path.to_path_buf(), None, length, open)
+    (path.to_path_buf(), None, length, modified, open)
 }
 
 /// Whether an `Accept-Encoding` value offers this encoding with a non-zero
@@ -1497,6 +1533,7 @@ pub async fn sendfile(
             // backend named, and the file is opened here from the path it
             // returned so the bytes come from the file that was checked.
             open: None,
+            content_type_path: None,
         },
     )
     .await
@@ -1578,6 +1615,7 @@ impl Body for FileBody {
 /// byte is read.
 async fn multi_range(
     path: &Path,
+    content_type_path: &Path,
     ranges: Vec<ByteRange>,
     total: u64,
     headers: &HeaderMap,
@@ -1609,7 +1647,11 @@ async fn multi_range(
     for range in &ranges {
         out.extend_from_slice(format!("--{MULTIPART_BOUNDARY}\r\n").as_bytes());
         out.extend_from_slice(
-            format!("Content-Type: {}\r\n", content_type(path, mime_types)).as_bytes(),
+            format!(
+                "Content-Type: {}\r\n",
+                content_type(content_type_path, mime_types)
+            )
+            .as_bytes(),
         );
         out.extend_from_slice(
             format!("Content-Range: {}\r\n\r\n", range.content_range(total)).as_bytes(),
@@ -2443,7 +2485,17 @@ mod tests {
         let files = layer(&root, true);
         let headers = no_headers();
 
-        for path in ["/index.php", "/app.php", "/legacy.phtml", "/old.php3"] {
+        for path in [
+            "/index.php",
+            "/app.php",
+            "/legacy.phtml",
+            "/old.php3",
+            // The spellings the filesystem resolves to the same file: a Windows stream suffix,
+            // a trailing dot, and a percent-encoded name.
+            "/index.php::$DATA",
+            "/index.php.",
+            "/%69ndex.php",
+        ] {
             let outcome = plan(&owned(path, &headers), &files, None, None);
             assert_eq!(name_of(&outcome), "not a file", "{path} must go to PHP");
         }
@@ -2714,7 +2766,10 @@ mod tests {
             };
             let plain = layer(&root, true);
 
-            async fn pick(files: &StaticFiles, accept: &str) -> (String, Option<String>, usize) {
+            async fn pick(
+                files: &StaticFiles,
+                accept: &str,
+            ) -> (String, Option<String>, usize, Option<String>) {
                 let mut headers = HeaderMap::new();
                 headers.insert(ACCEPT_ENCODING, accept.parse().unwrap());
                 let response = respond(request(&Method::GET, "/app.js", &headers), files)
@@ -2724,6 +2779,10 @@ mod tests {
                 let encoding = response
                     .headers()
                     .get(CONTENT_ENCODING)
+                    .map(|value| value.to_str().unwrap().to_string());
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
                     .map(|value| value.to_str().unwrap().to_string());
                 let body = response
                     .into_body()
@@ -2735,25 +2794,31 @@ mod tests {
                     String::from_utf8_lossy(&body).into_owned(),
                     encoding,
                     body.len(),
+                    content_type,
                 )
             }
 
-            // Brotli wins when both are on offer, because it is smaller.
-            let (body, encoding, _) = pick(&files, "gzip, br").await;
+            // Brotli wins when both are on offer, because it is smaller. The content type is the
+            // original file's, not `application/brotli` from the `.br` suffix.
+            let (body, encoding, _, content_type) = pick(&files, "gzip, br").await;
             assert_eq!(body, "brotli");
             assert_eq!(encoding.as_deref(), Some("br"));
+            assert_eq!(
+                content_type.as_deref(),
+                Some("text/javascript; charset=utf-8")
+            );
 
-            let (body, encoding, _) = pick(&files, "gzip").await;
+            let (body, encoding, _, _) = pick(&files, "gzip").await;
             assert_eq!(body, "gzipped");
             assert_eq!(encoding.as_deref(), Some("gzip"));
 
             // A client that wants none of them gets the original.
-            let (body, encoding, _) = pick(&files, "identity").await;
+            let (body, encoding, _, _) = pick(&files, "identity").await;
             assert_eq!(body, "plain");
             assert_eq!(encoding, None);
 
             // And with the feature off, always the original.
-            let (body, encoding, _) = pick(&plain, "gzip, br").await;
+            let (body, encoding, _, _) = pick(&plain, "gzip, br").await;
             assert_eq!(body, "plain");
             assert_eq!(encoding, None);
 

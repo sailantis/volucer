@@ -640,12 +640,16 @@ fn close_code_from_wire(code: u16) -> Option<volucer_websocket::CloseCode> {
 /// - **`:protocol` is `websocket`.** `hyper` surfaces it as [`hyper::ext::Protocol`], which is the
 ///   extension the client half writes ? one spelling for one fact, in both directions. A `CONNECT`
 ///   without it is a request to tunnel TCP, which this server does not do.
-/// - **The version is HTTP/2.** Over HTTP/1.1 a `CONNECT` means the same tunnel request, and the
+/// - **The version is HTTP/2 or HTTP/3.** Both carry `:protocol`; HTTP/3's extended `CONNECT` is
+///   the same RFC 8441 shape. Over HTTP/1.1 a `CONNECT` means the same tunnel request, and the
 ///   `:protocol` extension cannot have come from a header ? so accepting one would be inventing a
 ///   protocol that no client speaks.
 pub(super) fn is_websocket_connect(parts: &hyper::http::request::Parts) -> bool {
     parts.method == hyper::Method::CONNECT
-        && parts.version == hyper::Version::HTTP_2
+        && matches!(
+            parts.version,
+            hyper::Version::HTTP_2 | hyper::Version::HTTP_3
+        )
         && parts
             .extensions
             .get::<hyper::ext::Protocol>()
@@ -897,4 +901,32 @@ pub(super) async fn websocket_upgrade(
     // `Open` dispatch available to a future change without re-plumbing the signature.
     let _ = remote_addr;
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_websocket_connect;
+
+    fn connect(version: hyper::Version) -> hyper::http::request::Parts {
+        let mut request = hyper::Request::builder()
+            .method(hyper::Method::CONNECT)
+            .version(version)
+            .uri("https://example.test/ws")
+            .body(())
+            .expect("a CONNECT request");
+        request
+            .extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        request.into_parts().0
+    }
+
+    #[test]
+    fn an_extended_connect_is_recognised_on_http_2_and_http_3_and_not_on_http_1() {
+        assert!(is_websocket_connect(&connect(hyper::Version::HTTP_2)));
+        assert!(
+            is_websocket_connect(&connect(hyper::Version::HTTP_3)),
+            "HTTP/3 carries the same RFC 8441 extended CONNECT"
+        );
+        assert!(!is_websocket_connect(&connect(hyper::Version::HTTP_11)));
+    }
 }

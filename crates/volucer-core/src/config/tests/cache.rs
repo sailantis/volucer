@@ -233,6 +233,28 @@ max_bytes = "1GiB"
         message.contains("collides with the default pool"),
         "one name for two tables is refused rather than resolved by order: {message}"
     );
+
+    // A pool name becomes a directory component under `server.cache.path`; a traversal or absolute
+    // name would write cache files outside it.
+    for escaped in ["../escape", "/tmp/elsewhere", "a/b", "C:drive", ".."] {
+        let text = format!(
+            r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.cache]
+enabled = true
+
+[server.cache.pools."{escaped}"]
+max_bytes = "1GiB"
+"#
+        );
+        let message = refuse(&text);
+        assert!(
+            message.contains("used as a directory name"),
+            "{escaped:?} must be refused as a path component: {message}"
+        );
+    }
 }
 
 #[test]
@@ -504,6 +526,16 @@ paths = ["/cart/*"]
             .is_some(),
         "`/login` is one path, not a prefix"
     );
+
+    // A bypass and a rule see the canonical path, the same one the router matched: a percent-encoded
+    // or dot-segment spelling of `/admin/users` must still bypass.
+    for spelling in ["/%61dmin/users", "/x/../admin/users", "/admin%2Fusers"] {
+        assert_eq!(
+            shop.decide(&request("GET", spelling, &NONE)),
+            CacheDecision::Bypass(BypassReason::Path),
+            "{spelling} reaches the admin route and must bypass like /admin/users"
+        );
+    }
 }
 
 #[test]

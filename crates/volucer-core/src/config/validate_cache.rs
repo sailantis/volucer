@@ -235,6 +235,20 @@ impl Config {
                     "server.cache.pools contains a pool with an empty name".to_string(),
                 ));
             }
+            // A named disk pool gets `cache.path.join(name)` as its directory, so the name is one
+            // path component: a separator, a drive prefix or a parent name would write outside the
+            // configured directory.
+            if name == "."
+                || name == ".."
+                || name.contains(['/', '\\', ':', '\0'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(Error::Config(format!(
+                    "server.cache.pools contains the pool name {name:?}, which is used as a \
+                     directory name under server.cache.path; use a name without '/', '\\', ':' or \
+                     control characters, and not \".\" or \"..\""
+                )));
+            }
             let resolved = pool.resolved_against(cache);
             let bound = resolved.max_bytes.unwrap_or(cache.max_bytes);
             let object = resolved.max_object_bytes.unwrap_or(cache.max_object_bytes);

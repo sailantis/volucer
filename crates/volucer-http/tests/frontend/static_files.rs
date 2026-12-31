@@ -559,6 +559,11 @@ fn a_precompressed_variant_is_served_when_it_is_accepted() {
     assert_eq!(response.text(), "brotli-bytes");
     assert_eq!(response.header("content-encoding"), Some("br"));
     assert_eq!(
+        response.header("content-type"),
+        Some("text/javascript; charset=utf-8"),
+        "the content type is the original file's, not the variant's extension"
+    );
+    assert_eq!(
         response.header("vary"),
         Some("accept-encoding"),
         "a cache has to key on the encoding"

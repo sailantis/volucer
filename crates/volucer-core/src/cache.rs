@@ -473,10 +473,23 @@ impl ResolvedSiteCache {
         if !self.enabled {
             return CacheDecision::Disabled;
         }
-        if let Some(reason) = self.bypass.reason(request) {
+        // The path a matcher sees is the canonical one: routing and access control resolve percent
+        // escapes and `..` before deciding, so a bypass that read the raw spelling would miss
+        // `/%61dmin/users` while the router still sent it to `/admin`.
+        let canonical = crate::path::canonical_path(request.path);
+        let canonical_request = CacheRequest {
+            method: request.method,
+            path: canonical.as_ref(),
+            host: request.host,
+            headers: request.headers,
+        };
+        if let Some(reason) = self.bypass.reason(&canonical_request) {
             return CacheDecision::Bypass(reason);
         }
-        if let Some(rule) = self.request_rules().find(|rule| rule.matches(request)) {
+        if let Some(rule) = self
+            .request_rules()
+            .find(|rule| rule.matches(&canonical_request))
+        {
             return CacheDecision::Cache(rule.policy(self));
         }
         CacheDecision::Cache(self.policy())

@@ -824,18 +824,11 @@ async fn serve_request(
     // stream for every request ? there is no `OnUpgrade` to await, and the frame loop is handed the
     // bytes directly through [`H3Stream`].
     //
-    // The head is still written first: an extended `CONNECT` is granted with a `200` and no body,
-    // and `serve_websocket` cannot start until `hyper`'s equivalent of "the head has been flushed"
-    // ? here, `send_response` ? has happened.
+    // The head is still written first: the granted `200` carries the handshake headers
+    // (`Sec-WebSocket-Accept`, the subprotocol), and `serve_websocket` cannot start until the head
+    // has been flushed ? here, `respond` ? has happened.
     if let Some(Tunnel3 { route, owned }) = response.extensions().get::<Tunnel3>().cloned() {
-        respond(
-            &mut stream,
-            Response::builder()
-                .status(hyper::StatusCode::OK)
-                .body(ResponseBody::default())
-                .expect("an empty granted switch is a valid response"),
-        )
-        .await;
+        respond(&mut stream, response).await;
 
         let socket = H3Stream::new(stream);
         let stop = front_end.shutdown_token();
