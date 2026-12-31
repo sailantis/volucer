@@ -190,6 +190,8 @@ mod tests {
             "/admin",
             "/admin/",
             "/admin/users?page=1",
+            "/admin%3Fanything",
+            "/admin%23anything",
             "/%61dmin",
             "/%41DMIN/x",
             "/Admin",

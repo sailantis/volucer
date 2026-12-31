@@ -95,6 +95,10 @@ pub(crate) fn segments(target: &str) -> Spellings {
 /// (clamped at the root) and is kept in the literal list.
 fn spellings(target: &str, fold: bool) -> Spellings {
     let decoded = percent_decode(path_of(target));
+    // A `%3F` or `%23` is a query or fragment delimiter to the application once decoded, so the
+    // path ends there. Without this, a route that cuts the canonical path at `?` and a protection
+    // that does not would disagree about `/admin%3Fanything`.
+    let decoded = decoded.split(['?', '#']).next().unwrap_or(&decoded);
     let mut resolved: Vec<String> = Vec::new();
     let mut literal: Vec<String> = Vec::new();
 
@@ -344,6 +348,8 @@ mod tests {
             "/uploads%20/shell.php",
             "/uploads/shell.php?x=1",
             "/uploads/shell.php#frag",
+            "/uploads/shell.php%3Fx=1",
+            "/uploads/shell.php%23frag",
         ] {
             assert_eq!(
                 canonical_path(target),
