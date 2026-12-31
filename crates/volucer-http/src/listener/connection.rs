@@ -196,15 +196,35 @@ pub(super) async fn serve_accepted(
         return;
     };
 
-    if accept_plain && !stream.starts_with_tls_handshake().await {
-        front_end
-            .stats
-            .plaintext_on_tls_port
-            .fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = serve_connection(stream, front_end, peer, local, true, None, stop).await {
-            tracing::debug!(peer = ?peer.client(), %err, "http connection ended");
+    if accept_plain {
+        match tokio::time::timeout(
+            front_end.limits.header_read_timeout,
+            stream.starts_with_tls_handshake(),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                front_end
+                    .stats
+                    .plaintext_on_tls_port
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Err(err) =
+                    serve_connection(stream, front_end, peer, local, true, None, stop).await
+                {
+                    tracing::debug!(peer = ?peer.client(), %err, "http connection ended");
+                }
+                return;
+            }
+            Err(_) => {
+                front_end
+                    .stats
+                    .handshake_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(peer = ?peer.client(), "tls handshake timed out before a first byte");
+                return;
+            }
         }
-        return;
     }
 
     // A forked prefork worker does not own the ACME state that holds the challenge key, so an
@@ -218,8 +238,13 @@ pub(super) async fn serve_accepted(
         return;
     }
 
-    match acceptor.accept(stream).await {
-        Ok(tls_stream) => {
+    let handshake = tokio::time::timeout(
+        front_end.limits.header_read_timeout,
+        acceptor.accept(stream),
+    )
+    .await;
+    match handshake {
+        Ok(Ok(tls_stream)) => {
             front_end.stats.handshakes.fetch_add(1, Ordering::Relaxed);
             // The certificate the handshake verified, if the listener asked for one. Read from
             // rustls' session before the stream is handed on, so every request on this connection
@@ -239,13 +264,20 @@ pub(super) async fn serve_accepted(
         }
         // A failed handshake is not an error worth propagating: it is a client that could not
         // negotiate, and it is counted so a port that nothing can connect to is visible rather
-        // than silent.
-        Err(err) => {
+        // than silent. A timeout is the same outcome: the connection is dropped.
+        Ok(Err(err)) => {
             front_end
                 .stats
                 .handshake_failures
                 .fetch_add(1, Ordering::Relaxed);
             tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
+        }
+        Err(_) => {
+            front_end
+                .stats
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(peer = ?peer.client(), "tls handshake timed out");
         }
     }
 }
@@ -277,20 +309,30 @@ async fn serve_tls_with_relay(
     stop: tokio_util::sync::CancellationToken,
 ) {
     let stream = RecordingStream::new(stream);
-    let handshake =
-        match tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
-            .await
-        {
-            Ok(handshake) => handshake,
-            Err(err) => {
-                front_end
-                    .stats
-                    .handshake_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
-                return;
-            }
-        };
+    let handshake = match tokio::time::timeout(
+        front_end.limits.header_read_timeout,
+        tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream),
+    )
+    .await
+    {
+        Ok(Ok(handshake)) => handshake,
+        Ok(Err(err)) => {
+            front_end
+                .stats
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
+            return;
+        }
+        Err(_) => {
+            front_end
+                .stats
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(peer = ?peer.client(), "tls handshake timed out");
+            return;
+        }
+    };
 
     if rustls_acme::is_tls_alpn_challenge(&handshake.client_hello()) {
         let hello = handshake.io.recorded().to_vec();
@@ -305,8 +347,13 @@ async fn serve_tls_with_relay(
     // runs on `Accepted` directly, exactly like a listener with no relay.
     let io = handshake.io.into_inner();
     let handshake = tokio_rustls::StartHandshake::from_parts(handshake.accepted, io);
-    match handshake.into_stream(Arc::clone(acceptor.config())).await {
-        Ok(tls_stream) => {
+    let handshake = tokio::time::timeout(
+        front_end.limits.header_read_timeout,
+        handshake.into_stream(Arc::clone(acceptor.config())),
+    )
+    .await;
+    match handshake {
+        Ok(Ok(tls_stream)) => {
             front_end.stats.handshakes.fetch_add(1, Ordering::Relaxed);
             // The certificate the handshake verified, if the listener asked for one. Read from
             // rustls' session before the stream is handed on, so every request on this connection
@@ -324,12 +371,19 @@ async fn serve_tls_with_relay(
                 tracing::debug!(peer = ?peer.client(), %err, "https connection ended");
             }
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             front_end
                 .stats
                 .handshake_failures
                 .fetch_add(1, Ordering::Relaxed);
             tracing::debug!(peer = ?peer.client(), %err, "tls handshake failed");
+        }
+        Err(_) => {
+            front_end
+                .stats
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(peer = ?peer.client(), "tls handshake timed out");
         }
     }
 }
