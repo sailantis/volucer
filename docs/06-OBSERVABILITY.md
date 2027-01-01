@@ -641,10 +641,14 @@ measured value for gauges, drawn on a fixed five-minute window that fills from r
 polls appear at the right edge, older points scroll left and are dropped once they leave the window),
 with a small dot on every captured sample so flat lines still show where data arrived. Charts have
 clean y-axis ticks, minute-aligned time labels, a legend showing the latest reading per series, and a
-hover or keyboard crosshair and readout; each chart carries its own table view, collapsed under
-`Table`. Families with nine to thirty-two series stay tables with a single-hue sparkline per row,
-wider families stay plain tables, and a table with more than eight rows starts collapsed. The history
-lives in the page's memory only, starts when the page opens and is lost on reload. It works with any
+hover or keyboard crosshair and readout; clicking a legend entry hides or shows that series (hidden
+series are dimmed and left out of the scale and readout). Counter and gauge families whose samples
+carry a `backend` label — such as `volucer_backend_request_total` — are split into one card per
+backend. Each chart carries its own table view, collapsed under `Table`, and a table's open or
+closed state survives refreshes. The header's Pause button stops polling and Resume continues it.
+Families with nine to thirty-two series stay tables with a single-hue sparkline per row, wider
+families stay plain tables, and a table with more than eight rows starts collapsed. The history lives
+in the page's memory only, starts when the page opens and is lost on reload. It works with any
 `metrics.path` and `prefix`; both are injected into the page when it is served.
 
 `[status.dashboard]` requires `[status.metrics]`: validation refuses the table without it, and

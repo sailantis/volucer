@@ -75,6 +75,19 @@
   }
   .pill.live { color: var(--ok); border-color: currentColor; }
   .pill.error { color: var(--err); border-color: currentColor; }
+  .action {
+    margin-left: auto;
+    padding: 4px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .action:hover { border-color: var(--axis); }
+  .action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .muted { color: var(--muted); font-size: 12px; }
   h2 {
     font-size: 12px;
@@ -117,7 +130,24 @@
     font-size: 12px;
     color: var(--muted);
   }
-  .legend-item { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+  .legend-item:hover .legend-label { color: var(--text); }
+  .legend-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .legend-item.off { opacity: 0.45; }
+  .legend-item.off .legend-label { text-decoration: line-through; }
+  .facet { color: var(--muted); font-size: 12px; }
   .legend-key { width: 14px; height: 2px; border-radius: 1px; flex: none; }
   .legend-label { overflow-wrap: anywhere; }
   .legend-value { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -201,6 +231,7 @@
   <h1>Volucer</h1>
   <span id="state" class="pill">connecting</span>
   <span id="updated" class="muted"></span>
+  <button id="pause" class="action" type="button">Pause</button>
 </header>
 <main id="app"><p class="muted">Waiting for the first scrape…</p></main>
 <script>
@@ -230,10 +261,14 @@ const CATEGORIES = [
 const app = document.getElementById("app");
 const stateEl = document.getElementById("state");
 const updatedEl = document.getElementById("updated");
+const pauseEl = document.getElementById("pause");
 let previous = new Map();
 let histories = new Map();
 let polls = [];
 let seriesSlots = new Map();
+let hiddenSeries = new Set();
+let openTables = new Set();
+let paused = false;
 
 function bareName(name) {
   return METRICS_PREFIX && name.startsWith(METRICS_PREFIX) ? name.slice(METRICS_PREFIX.length) : name;
@@ -481,12 +516,21 @@ function sparkline(values) {
     '" aria-hidden="true">' + shapes + "</svg>";
 }
 
-function buildLegend(family, rows) {
+function buildLegend(family, rows, scope, repaint) {
   const legend = document.createElement("div");
   legend.className = "legend";
   for (const row of rows) {
-    const item = document.createElement("span");
-    item.className = "legend-item";
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "legend-item" + (row.hidden ? " off" : "");
+    item.setAttribute("aria-pressed", row.hidden ? "false" : "true");
+    item.title = row.hidden ? "Show series" : "Hide series";
+    item.addEventListener("click", () => {
+      const id = scope + "\u0000" + row.key;
+      if (hiddenSeries.has(id)) hiddenSeries.delete(id);
+      else hiddenSeries.add(id);
+      repaint();
+    });
     const key = document.createElement("span");
     key.className = "legend-key s" + row.slot;
     const label = document.createElement("span");
@@ -504,7 +548,8 @@ function buildLegend(family, rows) {
 
 function buildChart(family, rows) {
   const n = polls.length;
-  const series = rows.map(row => {
+  const visibleRows = rows.filter(row => !row.hidden);
+  const series = visibleRows.map(row => {
     const history = row.history || [];
     const pad = Math.max(0, n - history.length);
     return { row, values: new Array(pad).fill(null).concat(history) };
@@ -546,8 +591,8 @@ function buildChart(family, rows) {
   }
   const lineParts = [];
   const markerParts = [];
-  series.forEach((s, si) => {
-    const cls = "s" + rows[si].slot;
+  series.forEach(s => {
+    const cls = "s" + s.row.slot;
     let points = [];
     const flush = () => {
       if (points.length > 1) {
@@ -578,7 +623,7 @@ function buildChart(family, rows) {
   parts.push(...lineParts, ...markerParts);
   parts.push('<line class="crosshair" x1="0" x2="0" y1="' + PLOT.top + '" y2="' +
     (PLOT.top + plotH) + '"/>');
-  rows.forEach(row => {
+  visibleRows.forEach(row => {
     parts.push('<circle class="hover-dot s' + row.slot + '" r="4" cx="0" cy="0"/>');
   });
 
@@ -595,7 +640,7 @@ function buildChart(family, rows) {
   const tipTime = document.createElement("div");
   tipTime.className = "tip-time";
   tooltip.append(tipTime);
-  const tipValues = rows.map(row => {
+  const tipValues = visibleRows.map(row => {
     const line = document.createElement("div");
     line.className = "tip-row";
     const key = document.createElement("span");
@@ -728,9 +773,24 @@ function buildTable(family, rows, showTrend) {
   return table;
 }
 
-function renderFamily(family, now, nextPrevious, nextHistories) {
-  const box = document.createElement("section");
-  box.className = "family";
+function tableDetails(scope, summaryText, child) {
+  const details = document.createElement("details");
+  details.className = "table-view";
+  const key = "table:" + scope;
+  details.open = openTables.has(key);
+  details.addEventListener("toggle", () => {
+    if (details.open) openTables.add(key);
+    else openTables.delete(key);
+  });
+  const summary = document.createElement("summary");
+  summary.textContent = summaryText;
+  details.append(summary, child);
+  return details;
+}
+
+function paintCard(family, rows, facet, box) {
+  const scope = family.name + (facet ? "\u0000" + facet.value : "");
+  box.replaceChildren();
   const head = document.createElement("div");
   head.className = "family-head";
   const name = document.createElement("span");
@@ -743,6 +803,12 @@ function renderFamily(family, now, nextPrevious, nextHistories) {
     kind.textContent = family.type;
     head.append(kind);
   }
+  if (facet) {
+    const tag = document.createElement("span");
+    tag.className = "facet";
+    tag.textContent = facet.label + '="' + facet.value + '"';
+    head.append(tag);
+  }
   box.append(head);
   if (family.help) {
     const help = document.createElement("p");
@@ -750,22 +816,56 @@ function renderFamily(family, now, nextPrevious, nextHistories) {
     help.textContent = family.help;
     box.append(help);
   }
-  if (family.samples.length === 0) {
+  if (!rows) {
     const empty = document.createElement("p");
     empty.className = "muted";
     empty.textContent = "No samples yet.";
     box.append(empty);
+    return;
+  }
+  const isCounter = family.type === "counter";
+  const isGauge = family.type === "gauge";
+  const isChart = (isCounter || isGauge) && rows.length <= CHART_SERIES_LIMIT;
+  const recordHistory = (isCounter || isGauge) && rows.length <= SPARKLINE_LIMIT;
+  if (isChart) {
+    const chartRows = rows.slice().sort((a, b) => a.key.localeCompare(b.key));
+    const slots = assignSlots(scope, chartRows.map(row => row.key));
+    chartRows.forEach(row => {
+      row.slot = slots.get(row.key);
+      row.hidden = hiddenSeries.has(scope + "\u0000" + row.key);
+    });
+    if (chartRows.length > 1 || chartRows.some(row => row.seriesLabel !== "")) {
+      box.append(buildLegend(family, chartRows, scope, () => paintCard(family, rows, facet, box)));
+    }
+    box.append(buildChart(family, chartRows));
+    box.append(tableDetails(scope, "Table", buildTable(family, rows, false)));
+    return;
+  }
+  if (rows.length > 8) {
+    box.append(tableDetails(scope, "Table (" + rows.length + " series)", buildTable(family, rows, recordHistory)));
+  } else {
+    box.append(buildTable(family, rows, recordHistory));
+  }
+}
+
+function renderFamily(family, now, nextPrevious, nextHistories, facet) {
+  const box = document.createElement("section");
+  box.className = "family";
+  if (family.samples.length === 0) {
+    paintCard(family, null, facet, box);
     return box;
   }
   const isCounter = family.type === "counter";
   const isGauge = family.type === "gauge";
   const recordHistory = (isCounter || isGauge) && family.samples.length <= SPARKLINE_LIMIT;
-  const isChart = (isCounter || isGauge) && family.samples.length <= CHART_SERIES_LIMIT;
   const rows = family.samples.map(sample => {
     const suffix = sample.sampleName === family.name ? "" : sample.sampleName.slice(family.name.length);
-    const labelPart = labelText(sample.labels);
-    const displayLabel = suffix && labelPart ? suffix + " " + labelPart : (suffix || labelPart || "—");
-    const key = sample.sampleName + "\u0000" + labelPart;
+    const fullLabels = labelText(sample.labels);
+    const shownLabels = facet
+      ? labelText(sample.labels.filter(([name]) => name !== facet.label))
+      : fullLabels;
+    const displayLabel = suffix && shownLabels ? suffix + " " + shownLabels : (suffix || shownLabels || "—");
+    const key = sample.sampleName + "\u0000" + fullLabels;
     let rate = null;
     if (isCounter) {
       const prior = previous.get(key);
@@ -786,39 +886,33 @@ function renderFamily(family, now, nextPrevious, nextHistories) {
     return {
       key,
       displayLabel,
-      seriesLabel: labelPart || suffix || "",
+      seriesLabel: shownLabels || suffix || "",
       value: sample.value,
       rate,
       history,
     };
   });
-  if (isChart) {
-    const chartRows = rows.slice().sort((a, b) => a.key.localeCompare(b.key));
-    const slots = assignSlots(family.name, chartRows.map(row => row.key));
-    chartRows.forEach(row => { row.slot = slots.get(row.key); });
-    if (chartRows.length > 1 || chartRows.some(row => row.seriesLabel !== "")) {
-      box.append(buildLegend(family, chartRows));
-    }
-    box.append(buildChart(family, chartRows));
-    const details = document.createElement("details");
-    details.className = "table-view";
-    const summary = document.createElement("summary");
-    summary.textContent = "Table";
-    details.append(summary, buildTable(family, rows, false));
-    box.append(details);
-    return box;
-  }
-  if (rows.length > 8) {
-    const details = document.createElement("details");
-    details.className = "table-view";
-    const summary = document.createElement("summary");
-    summary.textContent = "Table (" + rows.length + " series)";
-    details.append(summary, buildTable(family, rows, recordHistory));
-    box.append(details);
-  } else {
-    box.append(buildTable(family, rows, recordHistory));
-  }
+  paintCard(family, rows, facet, box);
   return box;
+}
+
+function facetByBackend(family) {
+  if (family.type !== "counter" && family.type !== "gauge") return [{ family, facet: null }];
+  const groups = new Map();
+  for (const sample of family.samples) {
+    const backend = sample.labels.find(([name]) => name === "backend");
+    if (!backend) return [{ family, facet: null }];
+    if (!groups.has(backend[1])) groups.set(backend[1], []);
+    groups.get(backend[1]).push(sample);
+  }
+  if (groups.size === 0) return [{ family, facet: null }];
+  if (groups.size === 1) {
+    return [{ family, facet: { label: "backend", value: [...groups.keys()][0] } }];
+  }
+  return Array.from(groups, ([value, samples]) => ({
+    family: { ...family, samples },
+    facet: { label: "backend", value },
+  })).sort((a, b) => a.facet.value.localeCompare(b.facet.value));
 }
 
 function render(families, now) {
@@ -844,7 +938,9 @@ function render(families, now) {
     const grid = document.createElement("div");
     grid.className = "grid";
     for (const family of list) {
-      grid.append(renderFamily(family, now, nextPrevious, nextHistories));
+      for (const part of facetByBackend(family)) {
+        grid.append(renderFamily(part.family, now, nextPrevious, nextHistories, part.facet));
+      }
     }
     group.append(heading, grid);
     app.append(group);
@@ -860,23 +956,43 @@ function render(families, now) {
 }
 
 async function poll() {
+  if (paused) {
+    setTimeout(poll, REFRESH_MS);
+    return;
+  }
   if (!document.hidden) {
     try {
       const response = await fetch(METRICS_PATH, { cache: "no-store" });
       if (!response.ok) throw new Error("HTTP " + response.status);
       const text = await response.text();
       render(parseExposition(text), Date.now());
-      stateEl.textContent = "live";
-      stateEl.className = "pill live";
+      if (!paused) {
+        stateEl.textContent = "live";
+        stateEl.className = "pill live";
+      }
       updatedEl.textContent = "updated " + new Date().toLocaleTimeString();
     } catch (err) {
-      stateEl.textContent = "error";
-      stateEl.className = "pill error";
-      updatedEl.textContent = err && err.message ? err.message : String(err);
+      if (!paused) {
+        stateEl.textContent = "error";
+        stateEl.className = "pill error";
+        updatedEl.textContent = err && err.message ? err.message : String(err);
+      }
     }
   }
   setTimeout(poll, REFRESH_MS);
 }
+
+pauseEl.addEventListener("click", () => {
+  paused = !paused;
+  pauseEl.textContent = paused ? "Resume" : "Pause";
+  if (paused) {
+    stateEl.textContent = "paused";
+    stateEl.className = "pill";
+  } else {
+    stateEl.textContent = "connecting";
+    stateEl.className = "pill";
+  }
+});
 
 poll();
 </script>
