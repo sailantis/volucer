@@ -8,6 +8,12 @@ use super::super::jobs::build_queues;
 use super::super::registry::worker_registry;
 use super::super::storage::{build_locks, build_stores};
 use super::*;
+/// Call-plane counters over the storages a test built, so a namespace's calls are countable.
+fn stats_for(
+    stores: &BTreeMap<String, Arc<dyn volucer_kv::Store>>,
+) -> Arc<crate::call_stats::CallStats> {
+    Arc::new(crate::call_stats::CallStats::new(stores.keys().cloned()))
+}
 /// A misspelled namespace in `services` is refused at validation, and a *valid* one builds a
 /// registry — the two halves of the same rule.
 ///
@@ -23,6 +29,7 @@ fn a_granted_namespace_reaches_the_registry_and_nothing_else_does() {
     assert!(
         worker_registry(
             "app",
+            &stats_for(&stores),
             &[],
             &config,
             &directory,
@@ -37,6 +44,7 @@ fn a_granted_namespace_reaches_the_registry_and_nothing_else_does() {
 
     let granted = worker_registry(
         "app",
+        &stats_for(&stores),
         &["config".to_string()],
         &config,
         &directory,
@@ -65,6 +73,7 @@ fn a_granted_namespace_reaches_the_registry_and_nothing_else_does() {
     for name in volucer_core::config::CALL_NAMESPACES {
         let registry = worker_registry(
             "app",
+            &stats_for(&stores),
             &[name.to_string()],
             &config,
             &directory,
@@ -111,6 +120,7 @@ fn every_catalogued_method_reaches_an_answering_arm() {
     ));
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &all,
         &config,
         &directory,
@@ -193,6 +203,7 @@ fn a_namespace_wide_grant_still_covers_every_verb() {
 
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &["workers".to_string()],
         &config,
         &directory,
@@ -213,6 +224,7 @@ fn a_namespace_wide_grant_still_covers_every_verb() {
     // And a grant naming one verb does *not* cover the other, which is the whole point.
     let narrow = worker_registry(
         "app",
+        &stats_for(&stores),
         &["workers.list".to_string()],
         &config,
         &directory,
@@ -290,6 +302,7 @@ fn a_granted_lock_service_is_reachable_through_the_registry() {
 
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &["lock".to_string()],
         &config,
         &directory,
@@ -343,6 +356,7 @@ fn a_lock_service_with_no_backend_installs_nothing() {
 
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &["lock".to_string()],
         &config,
         &directory,
@@ -412,6 +426,7 @@ fn two_granted_storages_share_one_kv_namespace() {
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &["kv.sessions".to_string(), "kv.cache".to_string()],
         &config,
         &directory,
@@ -471,6 +486,7 @@ fn two_storages_in_one_namespace_do_not_share_their_map() {
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &["kv.sessions".to_string(), "kv.cache".to_string()],
         &config,
         &directory,
@@ -516,6 +532,7 @@ fn a_storage_outside_a_backends_grant_is_refused_by_name() {
     let stores = build_stores(&config, Path::new("")).expect("no storage needs a server");
     let registry = worker_registry(
         "app",
+        &stats_for(&stores),
         &["kv.sessions".to_string()],
         &config,
         &directory,

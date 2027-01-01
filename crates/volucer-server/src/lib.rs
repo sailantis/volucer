@@ -6,6 +6,7 @@
 pub mod attach_supervisor;
 pub mod backend;
 pub mod build;
+pub mod call_stats;
 pub mod calls;
 pub mod dispatch;
 pub mod embedded;

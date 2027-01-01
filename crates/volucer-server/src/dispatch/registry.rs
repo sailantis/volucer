@@ -30,6 +30,7 @@ use super::pools::PoolDirectory;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn worker_registry(
     backend: &str,
+    stats: &Arc<crate::call_stats::CallStats>,
     services: &[String],
     config: &Config,
     directory: &Arc<PoolDirectory>,
@@ -95,7 +96,10 @@ pub(super) fn worker_registry(
             }
         }
         if !reachable.is_empty() {
-            registry = registry.with_grants(KvNamespace::new(reachable), grants.clone());
+            registry = registry.with_grants(
+                KvNamespace::new(reachable).with_stats(Arc::clone(stats)),
+                grants.clone(),
+            );
         }
     }
 
@@ -118,8 +122,10 @@ pub(super) fn worker_registry(
             // reachable from a `Config` built in a test and never validated.
             "lock" => match locks {
                 Some(locks) => {
-                    registry = registry
-                        .with_grants(LockNamespace::new(Arc::clone(locks)), grants.clone())
+                    registry = registry.with_grants(
+                        LockNamespace::new(Arc::clone(locks)).with_stats(Arc::clone(stats)),
+                        grants.clone(),
+                    )
                 }
                 None => tracing::error!(
                     "a worker is granted the `lock` service but no lock backend was built; its calls \

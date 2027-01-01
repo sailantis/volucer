@@ -53,12 +53,21 @@ pub struct LockNamespace {
     /// `None` when the deployment configured no `[lock]` table. The namespace is then not installed at
     /// all — see `dispatch.rs` — so this is a belt for a test, not a path a worker can reach.
     locks: Arc<dyn volucer_lock::Locks>,
+    /// Process-wide call counters, when built by the dispatcher for a metrics scrape.
+    stats: Option<Arc<crate::call_stats::CallStats>>,
 }
 
 impl LockNamespace {
     /// A namespace over one lock backend.
     pub fn new(locks: Arc<dyn volucer_lock::Locks>) -> Self {
-        LockNamespace { locks }
+        LockNamespace { locks, stats: None }
+    }
+
+    /// Share `stats` so every call is counted for the metrics scrape.
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<crate::call_stats::CallStats>) -> Self {
+        self.stats = Some(stats);
+        self
     }
 
     /// The resource a call names, or a refusal.
@@ -219,6 +228,38 @@ impl Namespace for LockNamespace {
     }
 
     fn serve(&self, call: &Call) -> Return {
+        let result = self.dispatch(call);
+        if let Some(stats) = &self.stats {
+            if let Some(verb) = call
+                .name
+                .strip_prefix("lock.")
+                .filter(|verb| !verb.is_empty())
+            {
+                // A successful acquisition that did not acquire is contention, not "ok": it is
+                // the reading a lock graph exists for, and folding it into ok would hide it.
+                let contended = matches!(verb, "acquire" | "try_acquire")
+                    && result.ok
+                    && result
+                        .result
+                        .as_ref()
+                        .and_then(|value| value.get("acquired"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false);
+                let outcome = if contended {
+                    volucer_metrics::calls::Outcome::Contended
+                } else {
+                    crate::call_stats::outcome_of(&result)
+                };
+                stats.record_lock(verb, outcome);
+            }
+        }
+        result
+    }
+}
+
+impl LockNamespace {
+    /// The call itself, without the metrics bookkeeping around it.
+    fn dispatch(&self, call: &Call) -> Return {
         let params = match Params::from_value(&call.params, &call.name) {
             Ok(params) => params,
             Err(err) => {
@@ -398,6 +439,55 @@ mod tests {
         let backend = Arc::new(volucer_lock::MemoryLocks::new());
         let namespace = LockNamespace::new(Arc::clone(&backend) as Arc<dyn volucer_lock::Locks>);
         (namespace, backend)
+    }
+
+    #[test]
+    fn contention_is_counted_apart_from_ok_and_refusals() {
+        let backend = Arc::new(volucer_lock::MemoryLocks::new());
+        let stats = Arc::new(crate::call_stats::CallStats::new(Vec::new()));
+        let namespace = LockNamespace::new(Arc::clone(&backend) as Arc<dyn volucer_lock::Locks>)
+            .with_stats(Arc::clone(&stats));
+
+        let first = namespace.serve(&call_with(
+            "lock.acquire",
+            serde_json::json!({"resource": "r", "id": "a"}),
+        ));
+        assert!(first.ok, "{first:?}");
+        let second = namespace.serve(&call_with(
+            "lock.acquire",
+            serde_json::json!({"resource": "r", "id": "b"}),
+        ));
+        assert!(
+            second.ok,
+            "contention is an answer, not a failure: {second:?}"
+        );
+        assert_eq!(
+            second.result.as_ref().expect("a result")["acquired"],
+            serde_json::json!(false)
+        );
+        let refused = namespace.serve(&call_with("lock.acquire", serde_json::json!({})));
+        assert!(!refused.ok, "a missing resource is refused: {refused:?}");
+
+        let registry = volucer_metrics::Registry::new();
+        volucer_metrics::calls::describe(&registry);
+        stats.publish(&registry);
+        let rendered = registry.render();
+        assert!(
+            rendered.contains("volucer_lock_calls_total{operation=\"acquire\",outcome=\"ok\"} 1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "volucer_lock_calls_total{operation=\"acquire\",outcome=\"contended\"} 1\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "volucer_lock_calls_total{operation=\"acquire\",outcome=\"refused\"} 1\n"
+            ),
+            "{rendered}"
+        );
     }
 
     /// The `id` an answer carried, or a panic explaining what the answer was instead.

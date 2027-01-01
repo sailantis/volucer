@@ -215,6 +215,9 @@ impl Dispatcher {
         } else {
             build_queues(config)?
         };
+        // Call-plane counters, sized from the configured KV storages. One instance per process so
+        // two backends granted the same storage report one total.
+        let call_stats = Arc::new(crate::call_stats::CallStats::new(stores.keys().cloned()));
 
         // One engine per `[modules.<name>]` (or per inline embedded_language backend): several
         // backends referencing the same module share the started engine while each keeps its own
@@ -295,6 +298,7 @@ impl Dispatcher {
                 } else {
                     Arc::new(worker_registry(
                         name,
+                        &call_stats,
                         services,
                         config,
                         &directory,
@@ -465,6 +469,7 @@ impl Dispatcher {
             registries,
             connections,
             request_metrics: crate::request_stats::RequestMetrics::default(),
+            call_stats,
         })
     }
 }

@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub mod backend;
+pub mod calls;
 pub mod http;
 pub mod jobs;
 pub mod listener;

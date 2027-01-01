@@ -1995,6 +1995,7 @@ static METRICS: std::sync::LazyLock<volucer_metrics::Registry> = std::sync::Lazy
     let registry = volucer_metrics::Registry::new();
     volucer_metrics::http::describe(&registry);
     volucer_metrics::backend::describe(&registry);
+    volucer_metrics::calls::describe(&registry);
     volucer_metrics::jobs::describe(&registry);
     volucer_metrics::listener::describe(&registry);
     registry

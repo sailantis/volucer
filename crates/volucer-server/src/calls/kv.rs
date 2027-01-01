@@ -36,6 +36,8 @@ pub struct KvNamespace {
     /// storages must be stable between two runs, or an operator comparing two log lines sees a difference
     /// that is not there.
     storages: BTreeMap<String, Arc<dyn volucer_kv::Store>>,
+    /// Process-wide call counters, when built by the dispatcher for a metrics scrape.
+    stats: Option<Arc<crate::call_stats::CallStats>>,
 }
 
 /// A call's storage and verb, or the reason there is nothing to serve.
@@ -56,13 +58,24 @@ enum Resolved<'a> {
 impl KvNamespace {
     /// A namespace over the storages one backend may reach.
     pub fn new(storages: BTreeMap<String, Arc<dyn volucer_kv::Store>>) -> Self {
-        KvNamespace { storages }
+        KvNamespace {
+            storages,
+            stats: None,
+        }
+    }
+
+    /// Share `stats` so every call is counted for the metrics scrape.
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<crate::call_stats::CallStats>) -> Self {
+        self.stats = Some(stats);
+        self
     }
 
     /// A namespace with no storages, which refuses every call by name.
     pub fn empty() -> Self {
         KvNamespace {
             storages: BTreeMap::new(),
+            stats: None,
         }
     }
 
@@ -198,6 +211,23 @@ impl Namespace for KvNamespace {
     }
 
     fn serve(&self, call: &Call) -> Return {
+        let result = self.dispatch(call);
+        if let Some(stats) = &self.stats {
+            if let Some((storage, verb)) = split_storage_verb(&call.name) {
+                // Only a storage this namespace may reach is counted: the label comes from the
+                // call's own name, so an ungranted or unknown one would be client-chosen.
+                if !verb.is_empty() && self.storages.contains_key(storage) {
+                    stats.record_kv(storage, verb, crate::call_stats::outcome_of(&result));
+                }
+            }
+        }
+        result
+    }
+}
+
+impl KvNamespace {
+    /// The call itself, without the metrics bookkeeping around it.
+    fn dispatch(&self, call: &Call) -> Return {
         let (store, params, verb) = match self.resolve(call) {
             Resolved::Ready {
                 store,
@@ -524,6 +554,55 @@ mod tests {
     /// Both directions are checked against one store: what `setMultiple` wrote must be readable by
     /// `get`, and what `getMultiple` reads must be what `set` wrote. One assertion would pass with both
     /// sides consistently wrong.
+    #[test]
+    fn calls_are_counted_by_storage_operation_and_outcome() {
+        let stats = Arc::new(crate::call_stats::CallStats::new(["cache".to_string()]));
+        let namespace = kv().with_stats(Arc::clone(&stats));
+        let encoded = |text: &str| crate::params::encode_base64(text.as_bytes());
+
+        let written = namespace.serve(&call_with(
+            "kv.cache.set",
+            serde_json::json!({"key": encoded("a"), "value": encoded("b")}),
+        ));
+        assert!(written.ok, "{written:?}");
+        let fetched = namespace.serve(&call_with(
+            "kv.cache.get",
+            serde_json::json!({"key": encoded("a")}),
+        ));
+        assert!(fetched.ok, "{fetched:?}");
+        let refused = namespace.serve(&call_with("kv.cache.get", serde_json::json!({})));
+        assert!(!refused.ok, "a missing key is refused: {refused:?}");
+        // A storage this namespace may not reach is not counted under its own name.
+        let _ = namespace.serve(&call_with(
+            "kv.other.get",
+            serde_json::json!({"key": encoded("a")}),
+        ));
+
+        let registry = volucer_metrics::Registry::new();
+        volucer_metrics::calls::describe(&registry);
+        stats.publish(&registry);
+        let rendered = registry.render();
+        assert!(
+            rendered.contains(
+                "volucer_kv_calls_total{operation=\"set\",outcome=\"ok\",storage=\"cache\"} 1\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "volucer_kv_calls_total{operation=\"get\",outcome=\"ok\",storage=\"cache\"} 1\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "volucer_kv_calls_total{operation=\"get\",outcome=\"refused\",storage=\"cache\"} 1\n"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("other"), "{rendered}");
+    }
+
     #[test]
     fn a_batch_key_is_base64_in_both_directions() {
         let namespace = kv();

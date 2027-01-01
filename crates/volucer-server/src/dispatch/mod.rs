@@ -155,4 +155,6 @@ pub struct Dispatcher {
     /// which reach this dispatcher by name after the answer is final — and because the counters are
     /// only allocated when the deployment actually has a metrics consumer.
     request_metrics: crate::request_stats::RequestMetrics,
+    /// KV and lock call counters shared by every backend's namespace, published on a scrape.
+    call_stats: Arc<crate::call_stats::CallStats>,
 }
