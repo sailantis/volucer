@@ -33,6 +33,23 @@ fn check_listener_platform(key: &str, spec: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` is one of the status listener's own routes, or inside their prefixes.
+///
+/// Shared by `[status.metrics]` and `[status.dashboard]`: either table claiming one of these would
+/// shadow the route it names.
+fn status_owns_path(path: &str) -> bool {
+    const EXACT: [&str; 6] = [
+        "/health",
+        "/ready",
+        "/workers",
+        "/cache",
+        "/upstream",
+        "/external",
+    ];
+    const PREFIXES: [&str; 4] = ["/workers/", "/cache/", "/upstream/", "/external/"];
+    EXACT.contains(&path) || PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
 impl Config {
     /// Reject configurations that cannot work, with actionable messages.
     pub fn validate(&self) -> Result<()> {
@@ -189,21 +206,12 @@ impl Config {
                 // The exposition path may not collide with a probe: two endpoints on one listener
                 // that answer one path would make one of them unreachable, and which one won would
                 // be decided by the order of the arms in `answer` rather than by the file.
-                if matches!(metrics.path.as_str(), "/health" | "/ready" | "/workers") {
+                if status_owns_path(&metrics.path) {
                     return Err(Error::Config(format!(
                         "status.metrics.path is {:?}, which is one of this listener's own routes; \
                          the exposition needs a path of its own",
                         metrics.path
                     )));
-                }
-                if let Some(exposed) = metrics.path.strip_prefix("/workers/") {
-                    if !exposed.is_empty() {
-                        return Err(Error::Config(format!(
-                            "status.metrics.path is {:?}, which is inside the worker-control \
-                             route's own prefix; the exposition needs a path of its own",
-                            metrics.path
-                        )));
-                    }
                 }
                 // A collected name is validated as a *whole* metric name rather than as a prefix, and the
                 // two rules are not the same: a prefix may be empty and may not begin with a digit, while
@@ -256,6 +264,36 @@ impl Config {
                              non-negative number"
                         )));
                     }
+                }
+            }
+            if let Some(dashboard) = &status.dashboard {
+                if !dashboard.path.starts_with('/') {
+                    return Err(Error::Config(format!(
+                        "status.dashboard.path {:?} must start with '/', e.g. \"/\"",
+                        dashboard.path
+                    )));
+                }
+                let Some(metrics) = &status.metrics else {
+                    return Err(Error::Config(
+                        "status.dashboard is configured, but [status.metrics] is absent; the \
+                         dashboard reads the exposition, so add [status.metrics] or remove the \
+                         dashboard table"
+                            .to_string(),
+                    ));
+                };
+                if status_owns_path(&dashboard.path) {
+                    return Err(Error::Config(format!(
+                        "status.dashboard.path is {:?}, which is one of this listener's own routes; \
+                         the dashboard needs a path of its own",
+                        dashboard.path
+                    )));
+                }
+                if dashboard.path == metrics.path {
+                    return Err(Error::Config(format!(
+                        "status.dashboard.path is {:?}, the same as status.metrics.path; the page \
+                         and the exposition need different paths",
+                        dashboard.path
+                    )));
                 }
             }
             if let Some(allow) = &status.allow {

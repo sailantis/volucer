@@ -2234,6 +2234,22 @@ pub(crate) fn check(
                     None => "disabled ([status.metrics] is absent)".to_string(),
                 }
             );
+            println!(
+                "    dashboard:        {}",
+                match &status.dashboard {
+                    Some(dashboard) => format!(
+                        "{} on this listener at {}{}",
+                        dashboard.path,
+                        status.listen,
+                        if status.basic_auth.is_some() {
+                            " (behind [status.basic_auth])"
+                        } else {
+                            " (no authentication)"
+                        }
+                    ),
+                    None => "disabled ([status.dashboard] is absent)".to_string(),
+                }
+            );
             // Hashes stay out of this report, as they do for `[server.basic_auth]`; the user names
             // and the scope are what an operator checks the policy against.
             println!(

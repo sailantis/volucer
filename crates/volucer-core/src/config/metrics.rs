@@ -190,6 +190,10 @@ pub struct StatusConfig {
     #[serde(default)]
     pub allow: Option<Vec<String>>,
 
+    /// The live metrics page at `path`. Absent means no page; requires `[status.metrics]`.
+    #[serde(default)]
+    pub dashboard: Option<StatusDashboard>,
+
     /// The pre-0.8 spelling of [`StatusConfig::allow`].
     #[serde(default, skip_serializing)]
     pub workers: Option<StatusWorkers>,
@@ -205,6 +209,23 @@ pub struct StatusConfig {
     /// The pre-0.4 spelling of [`StatusConfig::allow`].
     #[serde(default, skip_serializing)]
     pub allow_worker_reset: Option<bool>,
+}
+
+/// `[status.dashboard]`: a self-contained live view of the metrics endpoint.
+///
+/// Present-is-enablement, like every other `[status.*]` table. Requires `[status.metrics]`: the
+/// page reads the exposition, and a dashboard without one would be a blank page rather than a
+/// misconfiguration message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusDashboard {
+    /// The path the page is served at. Defaults to `/`.
+    #[serde(default = "default_dashboard_path")]
+    pub path: String,
+}
+
+fn default_dashboard_path() -> String {
+    "/".to_string()
 }
 
 /// `/health` and `/ready`: two endpoints on one path pair, both always present.

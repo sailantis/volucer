@@ -375,6 +375,7 @@ pub(crate) fn build_status_with_cache(
 
     let services = volucer_http::StatusServices {
         metrics,
+        dashboard: status.dashboard.clone(),
         // Always present: `[status]` without probes would be an address that answers nothing, and
         // the operator who wrote one is configuring a probe rather than an empty socket.
         readiness: Some(readiness()),

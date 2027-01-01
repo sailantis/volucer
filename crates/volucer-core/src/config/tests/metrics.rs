@@ -516,3 +516,79 @@ users_file = "users"
     assert!(table.policy("status.basic_auth").is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_dashboard_defaults_to_root_and_requires_metrics() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+[status]
+listen = "127.0.0.1:2112"
+
+[status.dashboard]
+
+[status.metrics]
+"#;
+    let config = Config::from_toml(text).expect("config parses");
+    config.validate().expect("valid");
+    let status = config.status.expect("present");
+    let dashboard = status.dashboard.expect("present");
+    assert_eq!(dashboard.path, "/");
+}
+
+#[test]
+fn a_dashboard_without_metrics_is_refused() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+[status]
+listen = "127.0.0.1:2112"
+
+[status.dashboard]
+path = "/status"
+"#;
+    let config = Config::from_toml(text).expect("config parses");
+    let err = config.validate().expect_err("must be refused");
+    assert!(err.to_string().contains("status.dashboard"), "{err}");
+    assert!(err.to_string().contains("[status.metrics]"), "{err}");
+}
+
+#[test]
+fn a_dashboard_path_may_not_collide_with_listener_routes_or_metrics() {
+    for path in [
+        "/health",
+        "/ready",
+        "/workers",
+        "/workers/3",
+        "/cache",
+        "/upstream",
+        "/external",
+        "/metrics",
+    ] {
+        let text = format!(
+            "[server]\nhttp = \"127.0.0.1:8080\"\n[status]\nlisten = \"127.0.0.1:2112\"\n\
+             \n[status.metrics]\n\n[status.dashboard]\npath = \"{path}\"\n"
+        );
+        let config = Config::from_toml(&text).expect("config parses");
+        let err = config.validate().expect_err("must be refused");
+        assert!(err.to_string().contains(path), "{path}: {err}");
+    }
+}
+
+#[test]
+fn a_dashboard_path_without_a_leading_slash_is_refused() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+[status]
+listen = "127.0.0.1:2112"
+
+[status.metrics]
+
+[status.dashboard]
+path = "status"
+"#;
+    let config = Config::from_toml(text).expect("config parses");
+    let err = config.validate().expect_err("must be refused");
+    assert!(err.to_string().contains("must start with"), "{err}");
+}

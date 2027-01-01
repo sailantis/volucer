@@ -138,6 +138,136 @@ fn metrics_services() -> StatusServices {
 }
 
 #[test]
+fn the_dashboard_is_served_at_the_configured_path_with_the_metrics_path_injected() {
+    let source = FixedSource::at("/custom-metrics");
+    source
+        .registry
+        .describe("rr_test_total", volucer_metrics::Kind::Counter, "A counter");
+    source.registry.counter_add("rr_test_total", &[], 1);
+    let services = StatusServices {
+        metrics: Some(Arc::new(source)),
+        dashboard: Some(volucer_core::config::StatusDashboard {
+            path: "/".to_string(),
+        }),
+        ..StatusServices::default()
+    };
+    let running = RunningStatus::start("127.0.0.1:0", services).expect("start");
+    let (head, body) = get(running.local_addr(), "/");
+
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: text/html; charset=utf-8"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "the live page must not be cached: {head}"
+    );
+    assert!(
+        body.contains("const METRICS_PATH = \"/custom-metrics\";"),
+        "the configured metrics path is injected as a JSON string: {body}"
+    );
+    assert!(
+        body.contains("const METRICS_PREFIX = \"\";"),
+        "no prefix is configured here: {body}"
+    );
+    assert!(
+        !body.contains("__VOLUCER_METRICS_PATH__") && !body.contains("__VOLUCER_METRICS_PREFIX__"),
+        "every placeholder is replaced: {body}"
+    );
+    assert!(
+        !body.contains("http://") && !body.contains("https://"),
+        "the page must not depend on any external resource: {body}"
+    );
+
+    let (head, _) = get(running.local_addr(), "/?refresh=1");
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "a query string does not change the path: {head}"
+    );
+    running.stop();
+}
+
+#[test]
+fn the_dashboard_injects_a_configured_prefix_and_answers_head_without_a_body() {
+    let source = FixedSource {
+        registry: volucer_metrics::Registry::new(),
+        path: "/metrics".to_string(),
+        prefix: Some("myapp_".to_string()),
+    };
+    let services = StatusServices {
+        metrics: Some(Arc::new(source)),
+        dashboard: Some(volucer_core::config::StatusDashboard {
+            path: "/status".to_string(),
+        }),
+        ..StatusServices::default()
+    };
+    let running = RunningStatus::start("127.0.0.1:0", services).expect("start");
+    let (head, body) = get(running.local_addr(), "/status");
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(
+        body.contains("const METRICS_PREFIX = \"myapp_\";"),
+        "{body}"
+    );
+
+    let (head, body) = request(running.local_addr(), "HEAD", "/status");
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(body.is_empty(), "HEAD carries no body: {body:?}");
+    running.stop();
+}
+
+#[test]
+fn the_dashboard_is_absent_when_unconfigured_or_without_metrics() {
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            metrics: Some(Arc::new(FixedSource::at("/metrics"))),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+    let (head, _) = get(running.local_addr(), "/");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    running.stop();
+
+    // A page without a metrics source cannot load anything, so the route does not exist.
+    let running = RunningStatus::start(
+        "127.0.0.1:0",
+        StatusServices {
+            dashboard: Some(volucer_core::config::StatusDashboard {
+                path: "/".to_string(),
+            }),
+            ..StatusServices::default()
+        },
+    )
+    .expect("start");
+    let (head, _) = get(running.local_addr(), "/");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    running.stop();
+}
+
+#[test]
+fn the_dashboard_sits_behind_the_status_password() {
+    let source = FixedSource::at("/metrics");
+    let services = StatusServices {
+        metrics: Some(Arc::new(source)),
+        dashboard: Some(volucer_core::config::StatusDashboard {
+            path: "/".to_string(),
+        }),
+        auth: Some(status_auth(&["/health", "/ready"], 10)),
+        ..StatusServices::default()
+    };
+    let running = RunningStatus::start("127.0.0.1:0", services).expect("start");
+    let (head, _) = request_with_auth(running.local_addr(), "/", None);
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let (head, _) = request_with_auth(running.local_addr(), "/", Some(STATUS_RIGHT));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    running.stop();
+}
+
+#[test]
 fn the_exposition_is_served_at_the_configured_path() {
     let running = RunningStatus::start("127.0.0.1:0", metrics_services()).expect("start");
     let (head, body) = get(running.local_addr(), "/metrics");

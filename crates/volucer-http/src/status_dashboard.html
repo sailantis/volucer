@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Volucer status</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --border: #d9dde3;
+    --text: #1c2128;
+    --muted: #5b6573;
+    --accent: #0b6bcb;
+    --ok: #1a7f37;
+    --err: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216;
+      --panel: #171c22;
+      --border: #2a323c;
+      --text: #e6ebf1;
+      --muted: #93a0b0;
+      --accent: #6cb6ff;
+      --ok: #3fb950;
+      --err: #ff6b6b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  .pill {
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .pill.live { color: var(--ok); border-color: currentColor; }
+  .pill.error { color: var(--err); border-color: currentColor; }
+  .muted { color: var(--muted); font-size: 12px; }
+  h2 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin: 22px 0 8px;
+  }
+  .family {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  .family-head {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    flex-wrap: wrap;
+  }
+  .family-name { font-weight: 600; word-break: break-all; }
+  .kind { color: var(--accent); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .help { color: var(--muted); margin: 2px 0 8px; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: 3px 8px 3px 0; vertical-align: top; }
+  th { font-weight: 500; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+  td.labels { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+  td.value { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; }
+  td.rate { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Volucer</h1>
+  <span id="state" class="pill">connecting</span>
+  <span id="updated" class="muted"></span>
+</header>
+<main id="app"><p class="muted">Waiting for the first scrape…</p></main>
+<script>
+"use strict";
+const METRICS_PATH = __VOLUCER_METRICS_PATH__;
+const METRICS_PREFIX = __VOLUCER_METRICS_PREFIX__;
+const REFRESH_MS = 2000;
+
+const CATEGORIES = [
+  { title: "Workers & pools", match: n => n.startsWith("rr_http_") || n.startsWith("volucer_backend_") || n.startsWith("volucer_metrics_") },
+  { title: "Listeners & network", match: n => n.startsWith("volucer_listener_") || n.startsWith("volucer_http3_") || n.startsWith("volucer_websocket_") },
+  { title: "HTTP cache", match: n => n.startsWith("volucer_cache_") },
+  { title: "Jobs", match: n => n.startsWith("volucer_jobs_") },
+  { title: "KV & locks", match: n => n.startsWith("volucer_kv_") || n.startsWith("volucer_lock_") },
+];
+
+const app = document.getElementById("app");
+const stateEl = document.getElementById("state");
+const updatedEl = document.getElementById("updated");
+let previous = new Map();
+
+function bareName(name) {
+  return METRICS_PREFIX && name.startsWith(METRICS_PREFIX) ? name.slice(METRICS_PREFIX.length) : name;
+}
+
+function categoryOf(name) {
+  const bare = bareName(name);
+  for (const category of CATEGORIES) {
+    if (category.match(bare)) return category.title;
+  }
+  return "Application";
+}
+
+function findClosingBrace(line, open) {
+  let quoted = false;
+  for (let i = open + 1; i < line.length; i++) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch === "\\") i++;
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === "}") {
+      return i;
+    }
+  }
+  return line.length - 1;
+}
+
+function parseLabels(text) {
+  const labels = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && (text[i] === "," || text[i] === " ")) i++;
+    if (i >= text.length) break;
+    const nameStart = i;
+    while (i < text.length && text[i] !== "=") i++;
+    const name = text.slice(nameStart, i).trim();
+    if (text[i] !== "=") break;
+    i++;
+    if (text[i] !== '"') break;
+    i++;
+    let value = "";
+    while (i < text.length && text[i] !== '"') {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        const next = text[i + 1];
+        value += next === "n" ? "\n" : next;
+        i += 2;
+      } else {
+        value += text[i++];
+      }
+    }
+    i++;
+    if (name) labels.push([name, value]);
+  }
+  return labels;
+}
+
+function parseNumber(token) {
+  if (token === "+Inf") return Infinity;
+  if (token === "-Inf") return -Infinity;
+  if (token === "NaN") return NaN;
+  return Number(token);
+}
+
+function parseExposition(text) {
+  const families = new Map();
+  const familyOf = name => {
+    if (families.has(name)) return families.get(name);
+    for (const suffix of ["_bucket", "_sum", "_count"]) {
+      if (name.endsWith(suffix)) {
+        const base = name.slice(0, -suffix.length);
+        if (families.has(base)) return families.get(base);
+      }
+    }
+    return null;
+  };
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    if (line.startsWith("# HELP ")) {
+      const rest = line.slice(7);
+      const space = rest.indexOf(" ");
+      const name = space === -1 ? rest : rest.slice(0, space);
+      const help = space === -1 ? "" : rest.slice(space + 1);
+      const existing = families.get(name);
+      if (existing) existing.help = help;
+      else families.set(name, { name, help, type: "", samples: [] });
+    } else if (line.startsWith("# TYPE ")) {
+      const rest = line.slice(7);
+      const space = rest.indexOf(" ");
+      const name = space === -1 ? rest : rest.slice(0, space);
+      const type = space === -1 ? "" : rest.slice(space + 1);
+      const existing = families.get(name);
+      if (existing) existing.type = type;
+      else families.set(name, { name, help: "", type, samples: [] });
+    } else if (line.startsWith("#")) {
+      continue;
+    } else {
+      let i = 0;
+      while (i < line.length && line[i] !== "{" && line[i] !== " " && line[i] !== "\t") i++;
+      const sampleName = line.slice(0, i);
+      let labels = [];
+      if (line[i] === "{") {
+        const end = findClosingBrace(line, i);
+        labels = parseLabels(line.slice(i + 1, end));
+        i = end + 1;
+      }
+      const tokens = line.slice(i).trim().split(/\s+/);
+      if (!tokens[0]) continue;
+      const value = parseNumber(tokens[0]);
+      const family = familyOf(sampleName);
+      if (family) family.samples.push({ sampleName, labels, value });
+    }
+  }
+  return Array.from(families.values());
+}
+
+function labelText(labels) {
+  return labels.map(([name, value]) => name + '="' + value + '"').join(", ");
+}
+
+function formatValue(value) {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "+Inf";
+  if (value === -Infinity) return "-Inf";
+  if (Number.isInteger(value)) return String(value);
+  return value.toPrecision(6).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function formatRate(rate) {
+  if (rate === null) return "";
+  if (Math.abs(rate) >= 1000) return formatValue(Math.round(rate)) + "/s";
+  return rate.toFixed(rate >= 10 ? 1 : 2) + "/s";
+}
+
+function render(families, now) {
+  const nextPrevious = new Map();
+  const groups = new Map();
+  for (const family of families) {
+    const category = categoryOf(family.name);
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(family);
+  }
+  app.replaceChildren();
+  const order = [...CATEGORIES.map(c => c.title), "Application"];
+  for (const title of order) {
+    const list = groups.get(title);
+    if (!list || list.length === 0) continue;
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    app.append(heading);
+    for (const family of list) {
+      app.append(renderFamily(family, now, nextPrevious));
+    }
+  }
+  previous = nextPrevious;
+  if (families.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "The exposition is empty.";
+    app.append(empty);
+  }
+}
+
+function renderFamily(family, now, nextPrevious) {
+  const box = document.createElement("section");
+  box.className = "family";
+  const head = document.createElement("div");
+  head.className = "family-head";
+  const name = document.createElement("span");
+  name.className = "family-name";
+  name.textContent = family.name;
+  head.append(name);
+  if (family.type) {
+    const kind = document.createElement("span");
+    kind.className = "kind";
+    kind.textContent = family.type;
+    head.append(kind);
+  }
+  box.append(head);
+  if (family.help) {
+    const help = document.createElement("p");
+    help.className = "help";
+    help.textContent = family.help;
+    box.append(help);
+  }
+  if (family.samples.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No samples yet.";
+    box.append(empty);
+    return box;
+  }
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  for (const label of ["Series", "Value", family.type === "counter" ? "Rate" : ""]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headerRow.append(th);
+  }
+  thead.append(headerRow);
+  table.append(thead);
+  const tbody = document.createElement("tbody");
+  for (const sample of family.samples) {
+    const row = document.createElement("tr");
+    const labelCell = document.createElement("td");
+    labelCell.className = "labels";
+    const suffix = sample.sampleName === family.name ? "" : sample.sampleName.slice(family.name.length);
+    const labelPart = labelText(sample.labels);
+    labelCell.textContent = suffix && labelPart ? suffix + " " + labelPart : (suffix || labelPart || "—");
+    row.append(labelCell);
+
+    const valueCell = document.createElement("td");
+    valueCell.className = "value";
+    valueCell.textContent = formatValue(sample.value);
+    row.append(valueCell);
+
+    const rateCell = document.createElement("td");
+    rateCell.className = "rate";
+    if (family.type === "counter") {
+      const key = sample.sampleName + "\u0000" + labelPart;
+      const prior = previous.get(key);
+      let rate = null;
+      if (prior && now > prior.at && sample.value >= prior.value) {
+        rate = ((sample.value - prior.value) * 1000) / (now - prior.at);
+      }
+      rateCell.textContent = formatRate(rate);
+      nextPrevious.set(key, { value: sample.value, at: now });
+    }
+    row.append(rateCell);
+    tbody.append(row);
+  }
+  table.append(tbody);
+  box.append(table);
+  return box;
+}
+
+async function poll() {
+  if (!document.hidden) {
+    try {
+      const response = await fetch(METRICS_PATH, { cache: "no-store" });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const text = await response.text();
+      render(parseExposition(text), performance.now());
+      stateEl.textContent = "live";
+      stateEl.className = "pill live";
+      updatedEl.textContent = "updated " + new Date().toLocaleTimeString();
+    } catch (err) {
+      stateEl.textContent = "error";
+      stateEl.className = "pill error";
+      updatedEl.textContent = err && err.message ? err.message : String(err);
+    }
+  }
+  setTimeout(poll, REFRESH_MS);
+}
+
+poll();
+</script>
+</body>
+</html>

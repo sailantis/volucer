@@ -291,6 +291,11 @@ impl MetricsSource for Registry {
 pub struct StatusServices {
     /// The exposition behind the metrics path, or `None` to serve no metrics endpoint.
     pub metrics: Option<Arc<dyn MetricsSource>>,
+    /// The live dashboard page, when `[status.dashboard]` is configured.
+    ///
+    /// The page reads the metrics endpoint on the same listener, so validation requires
+    /// `[status.metrics]` with it. Present-is-enablement, like the other `[status.*]` tables.
+    pub dashboard: Option<volucer_core::config::StatusDashboard>,
     /// Readiness, behind `/health` and `/ready`, or `None` to serve neither.
     pub readiness: Option<Arc<dyn Readiness>>,
     /// What to answer when not ready.
@@ -379,6 +384,7 @@ impl Default for StatusServices {
     fn default() -> Self {
         StatusServices {
             metrics: None,
+            dashboard: None,
             readiness: None,
             unavailable_status: 503,
             workers: None,
@@ -399,6 +405,7 @@ impl std::fmt::Debug for StatusServices {
         // use for.
         f.debug_struct("StatusServices")
             .field("metrics", &self.metrics.is_some())
+            .field("dashboard", &self.dashboard.is_some())
             .field("readiness", &self.readiness.is_some())
             .field("unavailable_status", &self.unavailable_status)
             .field("workers", &self.workers.is_some())
@@ -1677,6 +1684,25 @@ async fn answer(
         }
     }
 
+    // The live dashboard, when `[status.dashboard]` is configured. It reads the exposition above,
+    // so validation refuses the table without `[status.metrics]`; a listener built by hand without
+    // one answers 404 rather than a page that can never load.
+    if let (Some(dashboard), Some(metrics)) = (&services.dashboard, &services.metrics) {
+        if path == dashboard.path {
+            let body = if method == hyper::Method::HEAD {
+                String::new()
+            } else {
+                dashboard_html(metrics.path(), metrics.prefix())
+            };
+            let mut response = text(StatusCode::OK, body, "text/html; charset=utf-8");
+            response.headers_mut().insert(
+                hyper::header::CACHE_CONTROL,
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            return response;
+        }
+    }
+
     // A method other than `GET`/`HEAD` on a read-only path was answered above, before the paths that
     // return; the 404 is the last word for a path this listener does not serve.
 
@@ -2308,6 +2334,21 @@ fn percent_decode(value: &str) -> String {
         }
     }
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The self-contained dashboard page, embedded so the binary serves it without a filesystem read.
+const DASHBOARD_TEMPLATE: &str = include_str!("status_dashboard.html");
+
+/// Render the dashboard with the metrics path and prefix injected as JSON string literals.
+///
+/// JSON-encoded rather than interpolated raw: validation only requires the path to start with `/`,
+/// so a configured path could contain a quote or backslash that would otherwise break the script.
+fn dashboard_html(metrics_path: &str, prefix: Option<&str>) -> String {
+    let path = serde_json::to_string(metrics_path).unwrap_or_else(|_| "\"/metrics\"".to_string());
+    let prefix = serde_json::to_string(prefix.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
+    DASHBOARD_TEMPLATE
+        .replace("__VOLUCER_METRICS_PATH__", &path)
+        .replace("__VOLUCER_METRICS_PREFIX__", &prefix)
 }
 
 /// A JSON answer, with the length that comes from the body.
