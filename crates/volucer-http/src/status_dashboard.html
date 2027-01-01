@@ -137,6 +137,7 @@
   .chart .crosshair { stroke: var(--axis); stroke-width: 1; display: none; }
   .chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
   .chart .dot { stroke: var(--panel); stroke-width: 2; }
+  .chart .point { stroke: none; }
   .chart .hover-dot { display: none; stroke: var(--panel); stroke-width: 2; }
   .chart .line.s0 { stroke: var(--series-1); }
   .chart .line.s1 { stroke: var(--series-2); }
@@ -146,14 +147,14 @@
   .chart .line.s5 { stroke: var(--series-6); }
   .chart .line.s6 { stroke: var(--series-7); }
   .chart .line.s7 { stroke: var(--series-8); }
-  .chart .dot.s0, .chart .hover-dot.s0 { fill: var(--series-1); }
-  .chart .dot.s1, .chart .hover-dot.s1 { fill: var(--series-2); }
-  .chart .dot.s2, .chart .hover-dot.s2 { fill: var(--series-3); }
-  .chart .dot.s3, .chart .hover-dot.s3 { fill: var(--series-4); }
-  .chart .dot.s4, .chart .hover-dot.s4 { fill: var(--series-5); }
-  .chart .dot.s5, .chart .hover-dot.s5 { fill: var(--series-6); }
-  .chart .dot.s6, .chart .hover-dot.s6 { fill: var(--series-7); }
-  .chart .dot.s7, .chart .hover-dot.s7 { fill: var(--series-8); }
+  .chart .point.s0, .chart .dot.s0, .chart .hover-dot.s0 { fill: var(--series-1); }
+  .chart .point.s1, .chart .dot.s1, .chart .hover-dot.s1 { fill: var(--series-2); }
+  .chart .point.s2, .chart .dot.s2, .chart .hover-dot.s2 { fill: var(--series-3); }
+  .chart .point.s3, .chart .dot.s3, .chart .hover-dot.s3 { fill: var(--series-4); }
+  .chart .point.s4, .chart .dot.s4, .chart .hover-dot.s4 { fill: var(--series-5); }
+  .chart .point.s5, .chart .dot.s5, .chart .hover-dot.s5 { fill: var(--series-6); }
+  .chart .point.s6, .chart .dot.s6, .chart .hover-dot.s6 { fill: var(--series-7); }
+  .chart .point.s7, .chart .dot.s7, .chart .hover-dot.s7 { fill: var(--series-8); }
   .legend-key.s0, .tip-key.s0 { background: var(--series-1); }
   .legend-key.s1, .tip-key.s1 { background: var(--series-2); }
   .legend-key.s2, .tip-key.s2 { background: var(--series-3); }
@@ -207,8 +208,9 @@
 const METRICS_PATH = __VOLUCER_METRICS_PATH__;
 const METRICS_PREFIX = __VOLUCER_METRICS_PREFIX__;
 const REFRESH_MS = 2000;
-// Client-side only: about two minutes of polls at the default interval.
-const HISTORY_LENGTH = 60;
+// Client-side only: a fixed five-minute window that fills from right to left.
+const WINDOW_MS = 5 * 60 * 1000;
+const WINDOW_POINTS = Math.round(WINDOW_MS / REFRESH_MS);
 // Counter rates and gauges get a chart card up to the validated eight-hue palette.
 const CHART_SERIES_LIMIT = 8;
 // Wider families stay tables with single-hue sparklines.
@@ -416,17 +418,12 @@ function axisFormatter(axisMax, step) {
   };
 }
 
-function xTickIndexes(n) {
-  if (n <= 0) return [];
-  if (n === 1) return [0];
-  const span = n - 1;
-  for (const intervals of [4, 3, 2]) {
-    if (span % intervals === 0) {
-      return Array.from({ length: intervals + 1 }, (_, k) => (k * span) / intervals);
-    }
-  }
-  return [...new Set([0, Math.round(span / 4), Math.round(span / 2),
-    Math.round((span * 3) / 4), span])];
+function timeTicks(start, end) {
+  const ticks = [];
+  const step = 60000;
+  let t = Math.ceil(start / step) * step;
+  for (; t <= end; t += step) ticks.push(t);
+  return ticks;
 }
 
 function assignSlots(familyName, keys) {
@@ -457,7 +454,7 @@ function sparkline(values) {
   const min = Math.min(...numbers);
   const max = Math.max(...numbers);
   const span = max - min;
-  const step = (W - 2 * PAD) / (HISTORY_LENGTH - 1);
+  const step = (W - 2 * PAD) / (WINDOW_POINTS - 1);
   const y = v => span === 0 ? H / 2 : PAD + (H - 2 * PAD) * (1 - (v - min) / span);
   const segments = [];
   let segment = [];
@@ -522,7 +519,10 @@ function buildChart(family, rows) {
   const formatY = axisFormatter(axis.max, axis.step);
   const plotW = CHART_W - PLOT.left - PLOT.right;
   const plotH = CHART_H - PLOT.top - PLOT.bottom;
-  const xAt = i => n <= 1 ? PLOT.left + plotW / 2 : PLOT.left + (i / (n - 1)) * plotW;
+  const end = polls[n - 1];
+  const start = end - WINDOW_MS;
+  const xAtTime = t => PLOT.left + ((t - start) / WINDOW_MS) * plotW;
+  const xAt = i => xAtTime(polls[i]);
   const yAt = v => PLOT.top + plotH * (1 - (v - axis.min) / (axis.max - axis.min));
   const parts = [];
   for (const tick of axis.ticks) {
@@ -535,18 +535,23 @@ function buildChart(family, rows) {
   const baselineY = yAt(axis.min).toFixed(1);
   parts.push('<line class="baseline" x1="' + PLOT.left + '" x2="' + (PLOT.left + plotW) +
     '" y1="' + baselineY + '" y2="' + baselineY + '"/>');
-  const tickIndexes = xTickIndexes(n);
-  for (const i of tickIndexes) {
-    const anchor = tickIndexes.length === 1 ? "middle" : i === 0 ? "start" : i === n - 1 ? "end" : "middle";
-    parts.push('<text class="tick" x="' + xAt(i).toFixed(1) + '" y="' + (CHART_H - 6) +
-      '" text-anchor="' + anchor + '">' + formatClock(polls[i]) + "</text>");
+  for (const t of timeTicks(start, end)) {
+    const x = xAtTime(t);
+    const label = x.toFixed(1);
+    parts.push('<line class="grid" x1="' + label + '" x2="' + label + '" y1="' + PLOT.top +
+      '" y2="' + (PLOT.top + plotH) + '"/>');
+    const anchor = x > PLOT.left + plotW - 24 ? "end" : x < PLOT.left + 24 ? "start" : "middle";
+    parts.push('<text class="tick" x="' + label + '" y="' + (CHART_H - 6) +
+      '" text-anchor="' + anchor + '">' + formatClock(t) + "</text>");
   }
+  const lineParts = [];
+  const markerParts = [];
   series.forEach((s, si) => {
     const cls = "s" + rows[si].slot;
     let points = [];
     const flush = () => {
       if (points.length > 1) {
-        parts.push('<polyline class="line ' + cls + '" points="' + points.join(" ") + '"/>');
+        lineParts.push('<polyline class="line ' + cls + '" points="' + points.join(" ") + '"/>');
       }
       points = [];
     };
@@ -555,18 +560,22 @@ function buildChart(family, rows) {
         flush();
         return;
       }
-      points.push(xAt(i).toFixed(1) + "," + yAt(v).toFixed(1));
+      const px = xAt(i).toFixed(1);
+      const py = yAt(v).toFixed(1);
+      points.push(px + "," + py);
+      markerParts.push('<circle class="point ' + cls + '" cx="' + px + '" cy="' + py + '" r="1.6"/>');
     });
     flush();
     for (let i = s.values.length - 1; i >= 0; i--) {
       const v = s.values[i];
       if (v !== null && Number.isFinite(v)) {
-        parts.push('<circle class="dot ' + cls + '" cx="' + xAt(i).toFixed(1) +
+        markerParts.push('<circle class="dot ' + cls + '" cx="' + xAt(i).toFixed(1) +
           '" cy="' + yAt(v).toFixed(1) + '" r="4"/>');
         break;
       }
     }
   });
+  parts.push(...lineParts, ...markerParts);
   parts.push('<line class="crosshair" x1="0" x2="0" y1="' + PLOT.top + '" y2="' +
     (PLOT.top + plotH) + '"/>');
   rows.forEach(row => {
@@ -644,8 +653,17 @@ function buildChart(family, rows) {
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || n === 0) return n - 1;
     const vx = ((clientX - rect.left) / rect.width) * CHART_W;
-    const ratio = (vx - PLOT.left) / plotW;
-    return Math.round(Math.max(0, Math.min(1, ratio)) * Math.max(0, n - 1));
+    const at = start + ((vx - PLOT.left) / plotW) * WINDOW_MS;
+    let best = n - 1;
+    let bestDiff = Infinity;
+    for (let i = 0; i < n; i++) {
+      const diff = Math.abs(polls[i] - at);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = i;
+      }
+    }
+    return best;
   };
   svg.addEventListener("pointermove", e => showAt(indexAt(e.clientX)));
   svg.addEventListener("pointerleave", hide);
@@ -758,7 +776,9 @@ function renderFamily(family, now, nextPrevious, nextHistories) {
     }
     let history = null;
     if (recordHistory) {
-      history = (histories.get(key) || []).slice(-(HISTORY_LENGTH - 1));
+      const keep = polls.length - 1;
+      const priorHistory = histories.get(key) || [];
+      history = keep > 0 ? priorHistory.slice(-keep) : [];
       const plotted = isCounter ? rate : sample.value;
       history.push(plotted !== null && Number.isFinite(plotted) ? plotted : null);
       nextHistories.set(key, history);
@@ -802,7 +822,7 @@ function renderFamily(family, now, nextPrevious, nextHistories) {
 }
 
 function render(families, now) {
-  polls = polls.concat(now).slice(-HISTORY_LENGTH);
+  polls = polls.concat(now).filter(t => t >= now - WINDOW_MS);
   const nextPrevious = new Map();
   const nextHistories = new Map();
   const groups = new Map();
