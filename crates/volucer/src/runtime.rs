@@ -300,6 +300,7 @@ pub(crate) fn build_status(
         pools,
         cache_control(pools),
         process,
+        None,
         config_dir,
     )
 }
@@ -308,7 +309,8 @@ pub(crate) fn build_status(
 ///
 /// The prefork sidecar's control is a fan-out over the workers (plus any shared pools), not the
 /// sidecar's own `Pools` — so the listener is built with the control the caller assembled, while
-/// `pools` still feeds the metric scrape.
+/// `pools` still feeds the metric scrape. `workers` is the exposition fan-out for the same
+/// reason; a single-process deployment passes `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_status_with_cache(
     config: &Config,
@@ -319,6 +321,7 @@ pub(crate) fn build_status_with_cache(
     pools: &Arc<volucer_cache::Pools>,
     control: Option<Arc<dyn volucer_http::CacheControl>>,
     process: &Arc<crate::ProcessMetrics>,
+    workers: Option<Arc<dyn RemoteMetrics>>,
     config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
@@ -366,6 +369,7 @@ pub(crate) fn build_status_with_cache(
             // caching off.
             pools: Arc::clone(pools),
             process: Arc::clone(process),
+            workers: workers.clone(),
             registry: &METRICS,
             path: metrics.path.clone(),
             prefix: metrics.prefix.clone(),

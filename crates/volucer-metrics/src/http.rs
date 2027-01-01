@@ -136,6 +136,34 @@ pub fn describe(registry: &Registry) {
     );
 }
 
+/// Register the `rr_http_embedded_*` families an embedded backend publishes.
+///
+/// Separate from [`describe`] because that function is the `rr_http_*` set dashboards already
+/// query and a test asserts its membership literally; these four are the embedded pool's own
+/// readings and are described only where an embedded backend exists.
+pub fn describe_embedded(registry: &Registry) {
+    registry.describe(
+        "rr_http_embedded_lanes",
+        crate::Kind::Gauge,
+        "Interpreter lanes available to an embedded backend",
+    );
+    registry.describe(
+        "rr_http_embedded_lanes_live",
+        crate::Kind::Gauge,
+        "Interpreter lanes currently registered with the interpreter",
+    );
+    registry.describe(
+        "rr_http_embedded_refused_total",
+        crate::Kind::Counter,
+        "Requests an embedded module refused outright since startup",
+    );
+    registry.describe(
+        "rr_http_embedded_module_api",
+        crate::Kind::Gauge,
+        "Module API version an embedded module implements",
+    );
+}
+
 /// A name volucer has and RoadRunner does not, kept out of [`PREFIX`] on purpose.
 ///
 /// The `rr_http_*` set is an **interface with dashboards that already exist**, and a test asserts its

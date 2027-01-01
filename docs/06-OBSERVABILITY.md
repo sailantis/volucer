@@ -646,6 +646,24 @@ sits behind `[status.basic_auth]` like every other route on the listener — kee
 loopback or a private interface, and set a password if it is reachable by others. It answers `GET`
 and `HEAD` only, with `Cache-Control: no-store`.
 
+### Under `embedded_prefork`
+
+With `kind = "embedded_prefork"` the `[status]` listener and the workers run in separate
+processes: the sidecar serves `/metrics`, while the HTTP/HTTPS/HTTP3 listeners and the request
+counters live in each forked worker. On every scrape the sidecar asks each worker for its own
+exposition over the worker control socket and sums the series into its own page — request totals
+and histograms, listener/TLS/HTTP3/WebSocket counters, and the embedded backend's lanes, refused
+and module-identity families. Series are summed across workers, not labelled by worker index
+(the label set stays bounded).
+
+The fan-out is best-effort: a worker that cannot be reached is skipped with a warning, so the
+scrape answers with the remaining workers' numbers rather than failing. A worker that is replaced
+restarts its counters from zero, which shows up as a counter reset that `rate()` handles. Jobs,
+KV/lock call counts, shared cache pools and their `volucer_cache_*` series are owned by the
+sidecar and are published there as usual; worker-scope cache pools are reported on `/cache` but
+have no `volucer_cache_*` series, and OTLP metric push (`[telemetry.metrics]`) from the sidecar
+reads only the sidecar's own registry, not the workers'.
+
 ## Trace context
 
 Volucer parses and continues the W3C `traceparent` header. When a valid header is present,

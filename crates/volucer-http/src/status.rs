@@ -254,9 +254,9 @@ impl Readiness for AlwaysReady {
 pub trait MetricsSource: Send + Sync {
     /// Take a fresh reading, before the render below.
     ///
-    /// Called on every scrape and expected to be cheap: the CLI's implementation walks the worker
-    /// pools and does a handful of atomic stores each. A slow implementation here is a slow scrape,
-    /// which is why it is a separate method rather than something the caller cannot see.
+    /// Called on every scrape, on a blocking thread so an implementation may do blocking I/O (the
+    /// prefork sidecar dials its workers): the CLI's single-process implementation walks the worker
+    /// pools and does a handful of atomic stores each.
     fn refresh(&self) {}
 
     /// Render the exposition.
@@ -1670,11 +1670,29 @@ async fn answer(
             // Taken *before* the render, and that ordering is the whole reason this is a trait:
             // the pool gauges are a reading of live state, so a scrape that rendered first would
             // report whatever the previous scrape left behind — or nothing at all, on the first one.
-            metrics.refresh();
-            let rendered = metrics.render();
-            let body = match metrics.prefix() {
-                Some(prefix) => prefix_metrics(&rendered, prefix),
-                None => rendered,
+            //
+            // On the blocking pool: the prefork sidecar's implementation dials every worker over
+            // its control socket, and blocking one of the status listener's two runtime threads on
+            // that would stall `/health` and `/ready` with it.
+            let metrics = Arc::clone(metrics);
+            let scraped = tokio::task::spawn_blocking(move || {
+                metrics.refresh();
+                let rendered = metrics.render();
+                match metrics.prefix() {
+                    Some(prefix) => prefix_metrics(&rendered, prefix),
+                    None => rendered,
+                }
+            })
+            .await;
+            let body = match scraped {
+                Ok(body) => body,
+                Err(_) => {
+                    return text(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "metrics scrape failed\n".to_string(),
+                        "text/plain; charset=utf-8",
+                    )
+                }
             };
             return text(
                 StatusCode::OK,

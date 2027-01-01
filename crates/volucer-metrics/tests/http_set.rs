@@ -389,3 +389,18 @@ fn publish_requests_writes_absolute_totals_and_histogram_buckets() {
         "publishing the same total twice must not double it: {rendered}"
     );
 }
+
+#[test]
+fn embedded_families_are_described_by_their_own_set() {
+    let registry = Registry::new();
+    http::describe_embedded(&registry);
+    assert_eq!(
+        registry.names(),
+        vec![
+            "rr_http_embedded_lanes",
+            "rr_http_embedded_lanes_live",
+            "rr_http_embedded_module_api",
+            "rr_http_embedded_refused_total",
+        ]
+    );
+}

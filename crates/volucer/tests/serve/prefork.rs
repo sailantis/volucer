@@ -1298,6 +1298,117 @@ fn a_worker_scope_cache_is_controlled_through_the_sidecar_fanout() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The sidecar's scrape sums the workers' request and listener counters: each worker answers the
+/// sidecar's `metrics` control request with its own exposition, and the sidecar merges the texts.
+#[test]
+fn a_prefork_scrape_sums_the_workers_request_and_listener_metrics() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch("metrics-scrape");
+    let config_path = root.join("volucer.toml");
+    let Some(status_port) = free_port_run(1) else {
+        skip_or_fail!("no free port for the status listener");
+    };
+    let status_address = format!("127.0.0.1:{status_port}");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [status]\n\
+         listen = {status_address}\n\
+         \n\
+         [status.metrics]\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+        status_address = toml_string(&status_address),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with status metrics did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(&status_address).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let requests = 6;
+    for index in 0..requests {
+        let response = http_get(&address, &format!("/metrics-fixture-{index}"));
+        assert_eq!(response.status, 200, "request {index} was served");
+    }
+
+    let scraped = http_get(&status_address, "/metrics");
+    assert_eq!(scraped.status, 200, "GET /metrics: {}", scraped.text());
+    let body = scraped.text();
+    let value = |series: &str| -> Option<f64> {
+        body.lines().find_map(|line| {
+            let (key, value) = line.rsplit_once(' ')?;
+            (key == series).then(|| value.parse().ok()).flatten()
+        })
+    };
+    assert!(
+        value("volucer_backend_request_total{backend=\"app\",status=\"200\"}")
+            .is_some_and(|count| count >= requests as f64),
+        "the workers' request totals are summed into the scrape:\n{body}"
+    );
+    assert!(
+        value("volucer_listener_requests_total{listener=\"http\"}")
+            .is_some_and(|count| count >= requests as f64),
+        "the workers' listener totals are summed into the scrape:\n{body}"
+    );
+    assert!(
+        value("rr_http_embedded_lanes{backend=\"app\"}").is_some_and(|lanes| lanes >= 2.0),
+        "both workers' lanes are summed:\n{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|line| line.starts_with("rr_http_embedded_module_api{")
+                && line
+                    .rsplit_once(' ')
+                    .is_some_and(|(_, value)| value.parse::<f64>().is_ok_and(|v| v > 0.0))),
+        "the embedded module identity is published once (not multiplied by the worker count):\n{body}"
+    );
+    assert_eq!(
+        body.lines()
+            .filter(|line| line.starts_with("# TYPE volucer_backend_request_total "))
+            .count(),
+        1,
+        "a merged family has one header:\n{body}"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `http_request` with a body, for the `POST /cache/*` routes.
 fn http_request_with_body(address: &str, method: &str, path: &str, body: &str) -> HttpResponse {
     use std::io::{Read, Write};

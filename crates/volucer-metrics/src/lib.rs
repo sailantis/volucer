@@ -48,6 +48,9 @@ pub mod calls;
 pub mod http;
 pub mod jobs;
 pub mod listener;
+pub mod merge;
+
+pub use merge::merge_expositions;
 
 /// How many distinct label sets one metric name may have.
 ///

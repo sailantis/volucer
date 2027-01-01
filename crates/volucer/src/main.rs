@@ -1949,9 +1949,20 @@ struct DispatcherMetrics {
     pools: Arc<volucer_cache::Pools>,
     /// The listeners, registered as they start, so a scrape reports their counters too.
     process: Arc<ProcessMetrics>,
+    /// Other processes' expositions to merge into this one, for the prefork sidecar whose workers
+    /// serve the requests. `None` for a single-process deployment.
+    workers: Option<Arc<dyn RemoteMetrics>>,
     registry: &'static volucer_metrics::Registry,
     path: String,
     prefix: Option<String>,
+}
+
+/// Another process's exposition, scraped when this one's status page is.
+///
+/// Text rather than a registry, because each process owns its registry and the wire between them
+/// is the workers' control socket. The prefork sidecar implements this over those sockets.
+pub(crate) trait RemoteMetrics: Send + Sync {
+    fn scrape(&self) -> Vec<String>;
 }
 
 impl volucer_http::MetricsSource for DispatcherMetrics {
@@ -1966,7 +1977,18 @@ impl volucer_http::MetricsSource for DispatcherMetrics {
     }
 
     fn render(&self) -> String {
-        self.registry.render()
+        let rendered = self.registry.render();
+        match &self.workers {
+            Some(workers) => {
+                let parts = workers.scrape();
+                if parts.is_empty() {
+                    rendered
+                } else {
+                    volucer_metrics::merge_expositions(&rendered, &parts)
+                }
+            }
+            None => rendered,
+        }
     }
 
     fn path(&self) -> &str {
@@ -1994,6 +2016,7 @@ impl volucer_http::MetricsSource for DispatcherMetrics {
 static METRICS: std::sync::LazyLock<volucer_metrics::Registry> = std::sync::LazyLock::new(|| {
     let registry = volucer_metrics::Registry::new();
     volucer_metrics::http::describe(&registry);
+    volucer_metrics::http::describe_embedded(&registry);
     volucer_metrics::backend::describe(&registry);
     volucer_metrics::calls::describe(&registry);
     volucer_metrics::jobs::describe(&registry);

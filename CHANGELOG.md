@@ -27,10 +27,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `[status]` listener (default path `/`) that polls the metrics endpoint, groups families by area
   and shows counters with a per-second rate. No external assets or dependencies; requires
   `[status.metrics]` and inherits `[status.basic_auth]`.
+- **Prefork metrics aggregation.** Under `kind = "embedded_prefork"`, workers record request and
+  listener metrics and answer a `metrics` control request; the sidecar's `/metrics` (and dashboard)
+  now sums the workers' exposition into its own. Worker-scope cache pools and the sidecar's OTLP
+  metric push remain per-process.
 
 ### Fixed
 
 - `rr_http_embedded_refused_total` was re-added on every scrape; it is now set to the absolute total.
+- `rr_http_embedded_*` (`lanes`, `lanes_live`, `refused_total`, `module_api`) are now declared in
+  the registry, so an embedded backend's series actually render on a scrape instead of being
+  refused as undeclared.
 
 ## [0.11.0-rc.1] - 2027-01-01
 

@@ -367,8 +367,112 @@ fn round_trip(path: &Path, request: &str, timeout: Duration) -> Result<String, S
 }
 
 // ---------------------------------------------------------------------------------------------
+// Metrics fan-out
+// ---------------------------------------------------------------------------------------------
+
+/// The sidecar's scrape over the workers' control sockets.
+///
+/// Each worker answers with its own rendered exposition; the sidecar merges the texts into its
+/// own (`volucer_metrics::merge_expositions`). Best-effort like the cache fan-out: a worker that
+/// cannot be reached is skipped with a warning, so one dead process costs the scrape that
+/// worker's share rather than the whole page.
+pub(crate) struct FanOutMetrics {
+    workers: Vec<PathBuf>,
+    timeout: Duration,
+}
+
+impl FanOutMetrics {
+    pub(crate) fn new(base: &Path, worker_count: usize) -> Self {
+        let workers = (0..worker_count)
+            .map(|index| worker_socket_path(base, index))
+            .collect();
+        FanOutMetrics {
+            workers,
+            timeout: WORKER_TIMEOUT,
+        }
+    }
+
+    /// Scrape every worker, in parallel so a hung worker costs at most one timeout overall.
+    pub(crate) fn scrape(&self) -> Vec<String> {
+        let request = format!("{}\n", serde_json::json!({ "op": "metrics" }));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .workers
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let request = &request;
+                    let timeout = self.timeout;
+                    scope.spawn(move || (index, round_trip(path, request, timeout)))
+                })
+                .collect();
+            let mut out = Vec::new();
+            for handle in handles {
+                let Ok((index, result)) = handle.join() else {
+                    continue;
+                };
+                match result {
+                    Ok(body) => match decode_metrics_reply(&body) {
+                        Ok(text) => out.push(text),
+                        Err(reason) => tracing::warn!(
+                            worker = index,
+                            reason = %reason,
+                            "metrics fan-out: a worker's answer could not be read; it was skipped"
+                        ),
+                    },
+                    Err(reason) => tracing::warn!(
+                        worker = index,
+                        reason = %reason,
+                        "metrics fan-out: a worker could not be reached; it was skipped"
+                    ),
+                }
+            }
+            out
+        })
+    }
+}
+
+impl crate::RemoteMetrics for FanOutMetrics {
+    fn scrape(&self) -> Vec<String> {
+        FanOutMetrics::scrape(self)
+    }
+}
+
+/// Decode one worker's `{"metrics": "..."}` answer.
+fn decode_metrics_reply(body: &str) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body.trim()).map_err(|err| format!("bad JSON answer: {err}"))?;
+    if let Some(error) = value.get("error").and_then(|value| value.as_str()) {
+        return Err(error.to_string());
+    }
+    value
+        .get("metrics")
+        .and_then(|metrics| metrics.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "a metrics answer carried no metrics".to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
 // The worker's side
 // ---------------------------------------------------------------------------------------------
+
+/// What a worker needs to render its own metrics on request.
+///
+/// The request counters and the listener atomics live in the worker process, so the scrape is a
+/// publish into the worker's own registry followed by a render of it — the same two steps the
+/// single-process status listener takes.
+pub(crate) struct WorkerMetrics {
+    pub(crate) dispatcher: Arc<volucer_server::Dispatcher>,
+    pub(crate) process: Arc<crate::ProcessMetrics>,
+}
+
+impl WorkerMetrics {
+    fn render(&self) -> String {
+        self.dispatcher.publish_metrics(&crate::METRICS);
+        self.process.publish(&crate::METRICS);
+        crate::METRICS.render()
+    }
+}
 
 /// Answer one control request from the worker's own pools.
 ///
@@ -378,6 +482,7 @@ fn round_trip(path: &Path, request: &str, timeout: Duration) -> Result<String, S
 pub(crate) fn answer_worker_request(
     pools: &volucer_cache::Pools,
     websocket: &Option<Arc<ConnectionRegistry>>,
+    metrics: Option<&WorkerMetrics>,
     request: &str,
 ) -> serde_json::Value {
     let value: serde_json::Value = match serde_json::from_str(request.trim()) {
@@ -391,6 +496,10 @@ pub(crate) fn answer_worker_request(
         }
     }
     match operation {
+        "metrics" => match metrics {
+            Some(metrics) => serde_json::json!({ "metrics": metrics.render() }),
+            None => serde_json::json!({ "error": "this worker does not publish metrics" }),
+        },
         "describe" => worker_describe(pools),
         "purge" => {
             let url = value.get("url").and_then(|url| url.as_str()).unwrap_or("");
@@ -509,6 +618,7 @@ pub(crate) fn serve_worker_control(
     listener: std::os::unix::net::UnixListener,
     pools: Arc<volucer_cache::Pools>,
     websocket: Option<Arc<ConnectionRegistry>>,
+    metrics: Option<WorkerMetrics>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::io::{BufRead, BufReader, Write};
@@ -522,7 +632,7 @@ pub(crate) fn serve_worker_control(
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() && !line.is_empty() {
-                    let answer = answer_worker_request(&pools, &websocket, &line);
+                    let answer = answer_worker_request(&pools, &websocket, metrics.as_ref(), &line);
                     let mut stream = reader.into_inner();
                     let _ = stream.write_all(format!("{answer}\n").as_bytes());
                     let _ = stream.flush();
@@ -581,6 +691,65 @@ mod tests {
             .expect_err("no worker was reachable, so the purge must not read as zero matched");
         assert!(error.contains("reached no cache"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_metrics_fanout_with_no_socket_returns_no_parts() {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-fanout-metrics-empty-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create");
+        let metrics = FanOutMetrics::new(&dir.join("base.sock"), 2);
+        assert!(metrics.scrape().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_answers_the_metrics_operation_over_its_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-fanout-metrics-live-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create");
+        let base = dir.join("base.sock");
+        let path = worker_socket_path(&base, 0);
+        let listener = UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read");
+            assert!(line.contains("\"op\":\"metrics\""), "{line}");
+            let answer = serde_json::json!({ "metrics": "# TYPE app_x gauge\napp_x 1\n" });
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(format!("{answer}\n").as_bytes())
+                .expect("write");
+            stream.flush().expect("flush");
+        });
+
+        let metrics = FanOutMetrics::new(&base, 1);
+        let parts = metrics.scrape();
+        server.join().expect("the worker thread");
+        assert_eq!(parts, vec!["# TYPE app_x gauge\napp_x 1\n".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_without_metrics_answers_an_error() {
+        let answer = answer_worker_request(
+            &volucer_cache::Pools::default(),
+            &None,
+            None,
+            &serde_json::json!({ "op": "metrics" }).to_string(),
+        );
+        assert!(answer["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("metrics")));
     }
 }
 
@@ -1130,6 +1299,7 @@ mod websocket_tests {
         let joined = answer_worker_request(
             &volucer_cache::Pools::default(),
             &websocket,
+            None,
             &serde_json::json!({ "op": "ws.join", "connection": id.get(), "channel": "room" })
                 .to_string(),
         );
@@ -1138,6 +1308,7 @@ mod websocket_tests {
         let sent = answer_worker_request(
             &volucer_cache::Pools::default(),
             &websocket,
+            None,
             &serde_json::json!({
                 "op": "ws.send",
                 "connection": id.get(),
@@ -1158,6 +1329,7 @@ mod websocket_tests {
         let channels = answer_worker_request(
             &volucer_cache::Pools::default(),
             &websocket,
+            None,
             &serde_json::json!({ "op": "ws.channelsOf", "connection": id.get() }).to_string(),
         );
         assert_eq!(channels["channels"], serde_json::json!(["room"]));

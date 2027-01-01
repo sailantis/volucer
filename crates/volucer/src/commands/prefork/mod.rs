@@ -1621,8 +1621,19 @@ fn sidecar_main(
 
     let cache_control = build_sidecar_cache_control(config, &cache_pools);
     // The sidecar serves the status listener but no request listeners of its own, so there are no
-    // listener counters to publish from this process.
+    // listener counters to publish from this process. The workers' counters are scraped over
+    // their control sockets and merged into the sidecar's exposition on every scrape.
     let process = Arc::new(crate::ProcessMetrics::default());
+    let worker_metrics: Option<Arc<dyn crate::RemoteMetrics>> = fanout::control_socket_from_env()
+        .and_then(|base| {
+            let worker_count = prefork_backend(config)
+                .map(|(_, embedded)| embedded.processes as usize)
+                .unwrap_or(0);
+            (worker_count > 0).then(|| {
+                Arc::new(fanout::FanOutMetrics::new(&base, worker_count))
+                    as Arc<dyn crate::RemoteMetrics>
+            })
+        });
     let status = match crate::runtime::build_status_with_cache(
         config,
         &dispatcher,
@@ -1632,6 +1643,7 @@ fn sidecar_main(
         &cache_pools,
         cache_control,
         &process,
+        worker_metrics,
         config_dir,
     ) {
         Ok(status) => status,
@@ -2204,6 +2216,19 @@ fn worker_main(
         connections.clone(),
         rpc_secret,
     )?);
+    // The same condition as `serve`: a metrics consumer exists when either the status listener
+    // exposes `/metrics` or telemetry pushes it. Without it the request path records nothing.
+    if config
+        .status
+        .as_ref()
+        .is_some_and(|status| status.metrics.is_some())
+        || config
+            .telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.metrics.is_some())
+    {
+        dispatcher.enable_request_metrics();
+    }
 
     let (observe, telemetry) = build_observability_with_exporter(config, config_dir)
         .map_err(|reason| ServerError::Listener { reason })?;
@@ -2226,7 +2251,15 @@ fn worker_main(
     // The socket is bound **here**, synchronously, before the worker reports ready, so the
     // supervisor's `on_roll` fan-out cannot race the listener thread's bind.
     let has_websocket = connections.is_some();
-    if (!cache_pools.is_empty() && !config.server.cache.scope().is_shared()) || has_websocket {
+    let scrape_metrics = config
+        .status
+        .as_ref()
+        .is_some_and(|status| status.metrics.is_some());
+    let process = Arc::new(crate::ProcessMetrics::default());
+    if (!cache_pools.is_empty() && !config.server.cache.scope().is_shared())
+        || has_websocket
+        || scrape_metrics
+    {
         match fanout::control_socket_from_env() {
             Some(base) => {
                 let path = fanout::worker_socket_path(&base, index);
@@ -2235,10 +2268,20 @@ fn worker_main(
                         let pools = Arc::clone(&cache_pools);
                         let stopping = Arc::clone(&stop);
                         let websocket = connections.clone();
+                        let metrics = fanout::WorkerMetrics {
+                            dispatcher: Arc::clone(&dispatcher),
+                            process: Arc::clone(&process),
+                        };
                         if let Err(err) = std::thread::Builder::new()
                             .name(format!("cache-ctl-{index}"))
                             .spawn(move || {
-                                fanout::serve_worker_control(listener, pools, websocket, stopping)
+                                fanout::serve_worker_control(
+                                    listener,
+                                    pools,
+                                    websocket,
+                                    Some(metrics),
+                                    stopping,
+                                )
                             })
                         {
                             tracing::warn!(
@@ -2431,6 +2474,13 @@ fn worker_main(
             .map_err(|err| ServerError::Listener {
                 reason: err.to_string(),
             })?;
+            process.add_http_listener(
+                "http",
+                http.stats(),
+                speaks_tls,
+                has_websocket,
+                config.server.proxy_protocol,
+            );
             shutdowns.push(http.shutdown_handle());
             tasks.push(tokio::spawn(async move {
                 if let Err(err) = http.run().await {
@@ -2465,6 +2515,13 @@ fn worker_main(
             .map_err(|err| ServerError::Listener {
                 reason: err.to_string(),
             })?;
+            process.add_http_listener(
+                "https",
+                https.stats(),
+                true,
+                has_websocket,
+                config.server.proxy_protocol,
+            );
             shutdowns.push(https.shutdown_handle());
             tasks.push(tokio::spawn(async move {
                 if let Err(err) = https.run().await {
@@ -2487,25 +2544,25 @@ fn worker_main(
             })?;
             let handles = base_handles.clone().with_tls(Arc::clone(resolver));
             let socket = reservation.worker_socket()?;
-            Some(
-                volucer_http::RunningHttp3::start_with_socket(
-                    socket,
-                    &reservation.address(),
-                    Arc::clone(&dispatcher),
-                    handles,
-                    limits,
-                    ListenerSettings {
-                        tls: Some(volucer_http::TlsSettings { config, config_dir }),
-                        https_port: None,
-                        alt_svc_port: None,
-                        shutdown_timeout,
-                        threads: Some(1),
-                    },
-                )
-                .map_err(|err| ServerError::Listener {
-                    reason: err.to_string(),
-                })?,
+            let running = volucer_http::RunningHttp3::start_with_socket(
+                socket,
+                &reservation.address(),
+                Arc::clone(&dispatcher),
+                handles,
+                limits,
+                ListenerSettings {
+                    tls: Some(volucer_http::TlsSettings { config, config_dir }),
+                    https_port: None,
+                    alt_svc_port: None,
+                    shutdown_timeout,
+                    threads: Some(1),
+                },
             )
+            .map_err(|err| ServerError::Listener {
+                reason: err.to_string(),
+            })?;
+            process.add_http3_listener("http3", running.stats());
+            Some(running)
         }
         None => None,
     };
