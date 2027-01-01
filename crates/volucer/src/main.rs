@@ -1988,6 +1988,7 @@ impl volucer_http::MetricsSource for DispatcherMetrics {
 static METRICS: std::sync::LazyLock<volucer_metrics::Registry> = std::sync::LazyLock::new(|| {
     let registry = volucer_metrics::Registry::new();
     volucer_metrics::http::describe(&registry);
+    volucer_metrics::backend::describe(&registry);
     registry
 });
 

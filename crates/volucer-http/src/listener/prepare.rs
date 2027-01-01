@@ -59,6 +59,10 @@ pub(super) async fn prepare(
     // What the access rules decided, filled in here and read by `handle_over` for the same reason:
     // the answer to a restricted path is rewritten whichever way it was produced.
     admission: &mut Admission,
+    // The backend a dispatch reached, filled in by the helper that dispatches and read by
+    // `handle_over` once the final status is known, so the request metrics count only requests that
+    // really reached a backend.
+    selected_backend: &mut Option<String>,
     // `None` when observability consumes no identity — see `handle_over`. Every reader is guarded
     // by `needs_request_identity`, so the absent case is the one that reads nothing.
     context: Option<&volucer_observe::RequestContext>,
@@ -646,6 +650,7 @@ pub(super) async fn prepare(
             &answer,
             cache_fill,
             default_backend,
+            selected_backend,
         )
         .await
     } else {
@@ -683,6 +688,7 @@ pub(super) async fn prepare(
             &answer,
             cache_fill,
             default_backend,
+            selected_backend,
         )
         .await
     }
@@ -1055,6 +1061,7 @@ async fn dispatch_awaited(
     answer: &Answer<'_>,
     cache_fill: Option<cache_path::CacheFill<'_>>,
     default_backend: &str,
+    selected_backend: &mut Option<String>,
 ) -> Result<Response<ResponseBody>> {
     // **A request whose path cannot name a script is prepared and dispatched without leaving
     // the runtime thread.**
@@ -1145,16 +1152,21 @@ async fn dispatch_awaited(
         // `stat` — and `cgi_request` is not read again after this point, so handing it over costs a
         // move. The `clone()` this replaces was measured at 40 allocations and 1,225 ns on a
         // twenty-entry request, the largest single stage of host work around the interpreter.
-        Ok((selected, cgi_request)) => front_end
-            .dispatcher
-            .dispatch_to_relayed_async(
-                &selected,
-                cgi_request,
-                stream_threshold,
-                volucer_fcgi::Relay::for_threshold(stream_threshold),
-            )
-            .await
-            .map_err(BackendFailure::Backend),
+        Ok((selected, cgi_request)) => {
+            // Set before the exchange so a backend failure is counted against the backend that
+            // failed, not dropped as an uncounted request.
+            *selected_backend = Some(selected.clone());
+            front_end
+                .dispatcher
+                .dispatch_to_relayed_async(
+                    &selected,
+                    cgi_request,
+                    stream_threshold,
+                    volucer_fcgi::Relay::for_threshold(stream_threshold),
+                )
+                .await
+                .map_err(BackendFailure::Backend)
+        }
         Err(failure) => Err(failure),
     };
 
@@ -1201,18 +1213,23 @@ async fn dispatch_blocking(
     answer: &Answer<'_>,
     cache_fill: Option<cache_path::CacheFill<'_>>,
     default_backend: &str,
+    selected_backend: &mut Option<String>,
 ) -> Result<Response<ResponseBody>> {
     let routing = routing.clone();
     let routes = routes.to_vec();
     let default_backend = default_backend.to_string();
     let front_end = Arc::clone(front_end);
     let streaming_dispatch = pump.is_some();
-    let blocking =
-        tokio::task::spawn_blocking(move || -> std::result::Result<_, BackendFailure> {
+    let blocking = tokio::task::spawn_blocking(
+        move || -> (
+            Option<String>,
+            std::result::Result<volucer_server::Delivery, BackendFailure>,
+        ) {
             // Formatted here, inside the blocking path, for the same reason the awaited one is
             // deferred: only the CGI environment reads a string.
             let remote_addr = resolved_peer.map(|address| address.to_string());
-            let cgi_request = if streaming_dispatch {
+            let built = (|| -> std::result::Result<_, BackendFailure> {
+            Ok(if streaming_dispatch {
                 // The body is on the channel, so the frame carries only the client's own declared
                 //length. `None` for a chunked upload, which then has no `CONTENT_LENGTH` — the
                 //honest answer rather than a fabricated one.
@@ -1256,6 +1273,12 @@ async fn dispatch_blocking(
                     remote_addr.as_deref(),
                     false,
                 )?
+            })
+            })();
+            let cgi_request = match built {
+                Ok(cgi_request) => cgi_request,
+                // Nothing was dispatched, so there is no backend to charge the failure to.
+                Err(err) => return (None, Err(err)),
             };
             let (selected, cgi_request) = finalize_cgi_request(
                 &front_end,
@@ -1275,7 +1298,7 @@ async fn dispatch_blocking(
             // **A large response is relayed rather than returned**, and the threshold is the
             // deployment's own. That is the only branch between the two: a caller that gets
             // `Relayed` has a header block and a body still being produced.
-            match pump {
+            let delivery = match pump {
                 // The request body is on the channel, so the exchange thread pulls it a frame at a
                 // time. `request_streaming` returns a complete *response*, so it is wrapped as
                 // `Buffered` and the relay threshold above still applies to what came back.
@@ -1293,15 +1316,24 @@ async fn dispatch_blocking(
                         volucer_fcgi::Relay::for_threshold(stream_threshold),
                     )
                     .map_err(BackendFailure::Backend),
-            }
-        });
+            };
+            // The backend is returned beside the outcome so a failed dispatch is still counted
+            // against the backend that failed.
+            (Some(selected), delivery)
+        },
+    );
     let response = match blocking.await {
-        Ok(Ok(response)) => response,
-        // A request that never reached a backend: a 404 and a 403 mean what they always meant,
-        // because there is no call whose outcome a gRPC status could describe.
-        Ok(Err(BackendFailure::Request(err))) => return Err(err),
-        Ok(Err(BackendFailure::Backend(err))) => {
-            return Err(map_backend_failure(err, answer.is_grpc))
+        Ok((selected, result)) => {
+            *selected_backend = selected;
+            match result {
+                Ok(response) => response,
+                // A request that never reached a backend: a 404 and a 403 mean what they always
+                // meant, because there is no call whose outcome a gRPC status could describe.
+                Err(BackendFailure::Request(err)) => return Err(err),
+                Err(BackendFailure::Backend(err)) => {
+                    return Err(map_backend_failure(err, answer.is_grpc))
+                }
+            }
         }
         Err(err) => {
             return Err(HttpError::BadGateway(format!(

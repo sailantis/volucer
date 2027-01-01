@@ -1399,7 +1399,9 @@ impl Backend {
                     &[("backend", name.as_str())],
                     pool.lanes_live() as f64,
                 );
-                registry.counter_add(
+                // A cumulative total from the pool, so it is set rather than added: adding it on
+                // every scrape would multiply it by the number of scrapes.
+                registry.counter_set(
                     "rr_http_embedded_refused_total",
                     &[("backend", name.as_str())],
                     pool.refused() as u64,

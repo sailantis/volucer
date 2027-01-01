@@ -181,6 +181,15 @@ async fn handle_over(
     // failure before resolution, which belongs to no site and takes the default's pages.
     let mut resolved_error_pages: Option<(Arc<Reloaded>, String)> = None;
     let mut admission = Admission::default();
+    // Filled in by `prepare` only when the request actually reached a backend, and recorded below
+    // once the final status is known. `None` for a static file, a cache hit, a redirect or a
+    // failure before dispatch — none of which is a backend's request.
+    let mut selected_backend: Option<String> = None;
+    // Only when something consumes metrics: every other deployment avoids the clock read.
+    let metrics_started = front_end
+        .dispatcher
+        .request_metrics_enabled()
+        .then(std::time::Instant::now);
     let prepared = match pre_body_failure {
         Some(err) => Err(err),
         None => {
@@ -194,6 +203,7 @@ async fn handle_over(
                 &cache_report,
                 &mut resolved_error_pages,
                 &mut admission,
+                &mut selected_backend,
                 // The request's identity, taken in `handle` before anything could fail. `None` when
                 // observability consumes none, so the path costs no clock read, no random and no header
                 // scan; every reader below is already behind a guard that implies `Some`.
@@ -247,6 +257,15 @@ async fn handle_over(
             error_response(&err, page.as_deref())
         }
     };
+    // Recorded once the status is final — after the error mapping and before any of the rewrites
+    // below, which do not change it. A request that never selected a backend is not counted.
+    if let (Some(started), Some(backend)) = (metrics_started, selected_backend.as_deref()) {
+        front_end.dispatcher.record_request(
+            backend,
+            response.status().as_u16(),
+            started.elapsed().as_secs_f64(),
+        );
+    }
 
     // **A granted protocol switch leaves the ordinary response path entirely.** `hyper` has already
     // written the `101` and finished framing this connection; the body is a raw socket, and every

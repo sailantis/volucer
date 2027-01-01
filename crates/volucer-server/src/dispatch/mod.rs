@@ -149,4 +149,10 @@ pub struct Dispatcher {
     /// into it. A dispatcher built without one refuses the namespace rather than installing one over
     /// a registry nobody fills, which would answer every publish with "no connections" for ever.
     connections: Option<Arc<volucer_websocket::ConnectionRegistry>>,
+    /// Per-backend request counting for the metrics scrape.
+    ///
+    /// A separate field from the backends themselves because the recording side is the *front-ends*,
+    /// which reach this dispatcher by name after the answer is final — and because the counters are
+    /// only allocated when the deployment actually has a metrics consumer.
+    request_metrics: crate::request_stats::RequestMetrics,
 }

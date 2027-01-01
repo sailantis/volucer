@@ -543,3 +543,89 @@ fn a_snapshot_carries_the_same_series_the_render_does() {
         .expect("declared");
     assert!(family.samples.is_empty());
 }
+
+/// `histogram_set` publishes a source's absolute bucket totals, not an increment: two scrapes
+/// with the same state render the same numbers.
+#[test]
+fn histogram_set_publishes_absolute_counts() {
+    use volucer_metrics::HistogramSnapshot;
+
+    let registry = Registry::new();
+    registry.describe_histogram(
+        "rr_http_request_duration_seconds",
+        "Request duration",
+        &[0.1, 0.5],
+    );
+    let snapshot = HistogramSnapshot {
+        counts: vec![1, 2],
+        sum: 0.75,
+        count: 3,
+    };
+    registry.histogram_set(
+        "rr_http_request_duration_seconds",
+        &[("status", "200")],
+        &snapshot,
+    );
+    let once = registry.render();
+    registry.histogram_set(
+        "rr_http_request_duration_seconds",
+        &[("status", "200")],
+        &snapshot,
+    );
+    let twice = registry.render();
+    assert_eq!(
+        once, twice,
+        "setting the same totals again must not accumulate"
+    );
+    assert!(
+        once.contains("rr_http_request_duration_seconds_bucket{le=\"0.1\",status=\"200\"} 1\n"),
+        "{once}"
+    );
+    assert!(
+        once.contains("rr_http_request_duration_seconds_bucket{le=\"+Inf\",status=\"200\"} 3\n"),
+        "{once}"
+    );
+    assert!(
+        once.contains("rr_http_request_duration_seconds_sum{status=\"200\"} 0.75\n"),
+        "{once}"
+    );
+    assert_eq!(registry.refused_series(), Vec::new());
+}
+
+/// A snapshot that cannot describe the histogram — wrong length, non-cumulative counts, a total
+/// below the last bucket, a non-finite sum — is refused rather than written.
+#[test]
+fn histogram_set_refuses_a_snapshot_that_does_not_fit() {
+    use volucer_metrics::HistogramSnapshot;
+
+    let registry = Registry::new();
+    registry.describe_histogram("rr_h", "Bounds", &[0.1, 0.5]);
+    let bad = [
+        HistogramSnapshot {
+            counts: vec![1],
+            sum: 0.1,
+            count: 1,
+        },
+        HistogramSnapshot {
+            counts: vec![2, 1],
+            sum: 0.1,
+            count: 2,
+        },
+        HistogramSnapshot {
+            counts: vec![1, 2],
+            sum: 0.1,
+            count: 1,
+        },
+        HistogramSnapshot {
+            counts: vec![1, 2],
+            sum: f64::NAN,
+            count: 2,
+        },
+    ];
+    for snapshot in bad {
+        registry.histogram_set("rr_h", &[], &snapshot);
+    }
+    assert!(!registry.render().contains("rr_h"));
+    let refused = registry.refused_series();
+    assert_eq!(refused, vec![("rr_h:bad-sample".to_string(), 4)]);
+}

@@ -186,6 +186,15 @@ impl WorkerPool {
                 workers,
             },
         );
+        volucer_metrics::http::set_requests_queue(registry, self.waiters());
+        volucer_metrics::http::set_uptime_seconds(
+            registry,
+            self.started_at.elapsed().as_secs_f64(),
+        );
+        volucer_metrics::http::publish_no_free_workers_total(
+            registry,
+            self.no_free_workers.load(Ordering::Relaxed),
+        );
     }
 
     /// Move a consumer's telemetry into the pool's queue for the next scrape.

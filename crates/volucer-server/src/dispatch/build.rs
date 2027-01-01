@@ -464,6 +464,7 @@ impl Dispatcher {
                 .unwrap_or_default(),
             registries,
             connections,
+            request_metrics: crate::request_stats::RequestMetrics::default(),
         })
     }
 }

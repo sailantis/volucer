@@ -350,6 +350,10 @@ pub struct WorkerPool {
     /// Requests served, so a total can be read as a mean. Counts *attempts*, so a
     /// request the pool replayed on a second slot counts twice.
     served: AtomicU64,
+    /// When this pool started, for `rr_http_uptime_seconds`.
+    started_at: std::time::Instant,
+    /// Requests that found no slot free and had to wait, for `rr_http_no_free_workers_total`.
+    no_free_workers: AtomicU64,
     /// `memory_limit_mb` in bytes, worked out once.
     memory_limit_bytes: Option<u64>,
     max_requests: Option<u64>,

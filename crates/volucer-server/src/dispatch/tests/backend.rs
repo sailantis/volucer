@@ -152,3 +152,59 @@ fn startup_fails_on_a_misconfigured_backend_rather_than_on_first_request() {
     );
     assert!(Dispatcher::from_config(&config, cgi::Routing::default()).is_err());
 }
+
+/// Request statistics are recorded only after `enable_request_metrics`, and are published as
+/// `volucer_backend_*` for every backend kind. An `external` backend is not a worker pool, so it
+/// contributes nothing to the pool-scoped `rr_http_request_*` aggregate.
+#[test]
+fn request_metrics_publish_per_backend_after_enable() {
+    let config = config_with(
+        &[
+            ("app", unreachable_backend()),
+            ("other", unreachable_backend()),
+        ],
+        "app",
+    );
+    let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
+    let registry = volucer_metrics::Registry::new();
+    volucer_metrics::http::describe(&registry);
+    volucer_metrics::backend::describe(&registry);
+
+    dispatcher.record_request("app", 200, 0.01);
+    dispatcher.publish_metrics(&registry);
+    assert!(
+        !registry.render().contains("volucer_backend_"),
+        "nothing is recorded before the metrics consumer enables it"
+    );
+
+    dispatcher.enable_request_metrics();
+    assert!(dispatcher.request_metrics_enabled());
+    dispatcher.record_request("app", 200, 0.01);
+    dispatcher.record_request("app", 500, 2.0);
+    dispatcher.record_request("other", 404, 0.001);
+    dispatcher.record_request("nope", 200, 0.001);
+    dispatcher.publish_metrics(&registry);
+    let rendered = registry.render();
+    assert!(
+        rendered.contains("volucer_backend_request_total{backend=\"app\",status=\"200\"} 1\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("volucer_backend_request_total{backend=\"app\",status=\"500\"} 1\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("volucer_backend_request_total{backend=\"other\",status=\"404\"} 1\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "volucer_backend_request_duration_seconds_count{backend=\"app\",status=\"200\"} 1\n"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("rr_http_request_total"),
+        "external backends are not worker pools: {rendered}"
+    );
+}

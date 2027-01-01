@@ -43,6 +43,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+pub mod backend;
 pub mod http;
 
 /// How many distinct label sets one metric name may have.
@@ -133,6 +134,28 @@ impl Histogram {
             }
         }
         landed
+    }
+}
+
+/// A histogram's absolute state, as [`Registry::histogram_set`] publishes it.
+///
+/// `counts` are cumulative bucket counts, one per bound the histogram was declared with; the
+/// implicit `+Inf` bucket is `count`. The shape mirrors [`SampleValue::Histogram`], minus the bounds
+/// because the registry already holds those from the declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistogramSnapshot {
+    pub counts: Vec<u64>,
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl HistogramSnapshot {
+    /// Whether this snapshot can be stored in a histogram with `bounds` bounds.
+    fn fits(&self, bounds: usize) -> bool {
+        self.counts.len() == bounds
+            && self.sum.is_finite()
+            && self.counts.windows(2).all(|pair| pair[0] <= pair[1])
+            && self.counts.last().is_none_or(|last| *last <= self.count)
     }
 }
 
@@ -505,6 +528,51 @@ impl Registry {
             },
             Err(refusal) => self.refuse(name, refusal),
         }
+    }
+
+    /// Write a histogram's absolute state, as a source that totals its own observations publishes it.
+    ///
+    /// **The histogram counterpart of [`Registry::counter_set`], and for the same reason.** A source
+    /// that keeps its own lock-free bucket counts for the request path cannot call [`Registry::observe`]
+    /// on a scrape without inventing observations; it publishes the totals it already holds. The
+    /// snapshot is refused as a `BadSample` when it cannot describe this histogram: a bucket count
+    /// array of the wrong length, counts that are not cumulative, a total smaller than the last
+    /// bucket, or a sum that is not finite. Refused rather than stored, because an exposition whose
+    /// buckets are not non-decreasing is rejected by Prometheus for every quantile while its
+    /// `_count` and `_sum` still look right.
+    pub fn histogram_set(&self, name: &str, labels: &[(&str, &str)], snapshot: &HistogramSnapshot) {
+        // Validated before `metric_for` creates the series, so a refused snapshot leaves no
+        // zero-valued series behind — the same rule `record` follows for a bad counter sample.
+        if let Some(bounds) = self.histogram_bounds(name) {
+            if !snapshot.fits(bounds) {
+                self.refuse(name, Refusal::BadSample);
+                return;
+            }
+        }
+        match self.metric_for(name, owned(labels)) {
+            Ok(metric) => match &*metric {
+                Metric::Histogram(histogram) => {
+                    for (slot, count) in histogram.counts.iter().zip(&snapshot.counts) {
+                        slot.store(*count, Ordering::Relaxed);
+                    }
+                    histogram
+                        .sum_bits
+                        .store(snapshot.sum.to_bits(), Ordering::Relaxed);
+                    histogram.count.store(snapshot.count, Ordering::Relaxed);
+                }
+                _ => self.refuse_mismatch(name),
+            },
+            Err(refusal) => self.refuse(name, refusal),
+        }
+    }
+
+    /// The bucket count of a declared histogram, or `None` when the name is absent or another kind.
+    fn histogram_bounds(&self, name: &str) -> Option<usize> {
+        let families = self.families.read().expect("the registry lock");
+        families
+            .get(name)
+            .filter(|family| family.kind == Kind::Histogram)
+            .map(|family| family.bounds.len())
     }
 
     /// Set a gauge. The value is stored as `f64` bits, because there is no `AtomicF64`.

@@ -130,6 +130,19 @@ pub(crate) fn serve(
     for name in dispatcher.backend_names() {
         tracing::info!(backend = %name, "backend ready");
     }
+    // Request statistics are only allocated when something consumes metrics: a scrape on the status
+    // listener or the periodic OTLP push. Every other deployment pays one relaxed flag check.
+    if config
+        .status
+        .as_ref()
+        .is_some_and(|status| status.metrics.is_some())
+        || config
+            .telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.metrics.is_some())
+    {
+        dispatcher.enable_request_metrics();
+    }
 
     // **The cache, resolved and allocated once — before any listener binds.**
     //

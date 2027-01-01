@@ -87,6 +87,86 @@ impl Dispatcher {
         for backend in self.backends.values() {
             backend.publish_metrics(registry);
         }
+        self.publish_request_metrics(registry);
+    }
+
+    /// Start recording per-backend request statistics for the metrics scrape.
+    ///
+    /// Called once at startup when the deployment has a metrics consumer (`[status.metrics]` or
+    /// `[telemetry.metrics]`). Before it runs the request path checks one relaxed flag and records
+    /// nothing, so a deployment with no metrics pays neither the clock read nor the counters.
+    pub fn enable_request_metrics(&self) {
+        self.request_metrics.enable(self.backends.keys().cloned());
+    }
+
+    /// Whether request statistics are being recorded.
+    pub fn request_metrics_enabled(&self) -> bool {
+        self.request_metrics.enabled()
+    }
+
+    /// Record one completed request served by `backend`.
+    ///
+    /// `status` is the status the client saw, and `seconds` the wall time from the request arriving
+    /// to its answer being ready. A no-op when [`Self::enable_request_metrics`] has not been called.
+    pub fn record_request(&self, backend: &str, status: u16, seconds: f64) {
+        self.request_metrics.record(backend, status, seconds);
+    }
+
+    /// Publish every backend's request totals, plus the `rr_http_*` aggregate for worker pools.
+    fn publish_request_metrics(&self, registry: &volucer_metrics::Registry) {
+        use std::collections::BTreeMap;
+
+        use volucer_metrics::http::{RequestSeries, DURATION_BUCKET_COUNT};
+
+        let mut per_backend: Vec<(String, Vec<RequestSeries>)> = Vec::new();
+        let mut worker_aggregate: BTreeMap<u16, (u64, [u64; DURATION_BUCKET_COUNT], f64)> =
+            BTreeMap::new();
+        for (name, backend) in &self.backends {
+            let Some(series) = self.request_metrics.series(name) else {
+                continue;
+            };
+            if series.is_empty() {
+                continue;
+            }
+            // `rr_http_*` is pool-scoped: only a worker pool is what RoadRunner's set describes.
+            // Every other kind is covered by `volucer_backend_*` alone.
+            if matches!(backend, crate::backend::Backend::Worker { .. }) {
+                for entry in &series {
+                    let slot = worker_aggregate.entry(entry.status).or_insert((
+                        0,
+                        [0; DURATION_BUCKET_COUNT],
+                        0.0,
+                    ));
+                    slot.0 += entry.count;
+                    for (total, bucket) in slot.1.iter_mut().zip(entry.buckets.iter()) {
+                        *total += *bucket;
+                    }
+                    slot.2 += entry.sum;
+                }
+            }
+            per_backend.push((name.clone(), series));
+        }
+        if per_backend.is_empty() {
+            return;
+        }
+        let views: Vec<volucer_metrics::backend::BackendSeries<'_>> = per_backend
+            .iter()
+            .map(|(name, series)| volucer_metrics::backend::BackendSeries {
+                backend: name.as_str(),
+                series,
+            })
+            .collect();
+        volucer_metrics::backend::publish(registry, &views);
+        let aggregate: Vec<RequestSeries> = worker_aggregate
+            .into_iter()
+            .map(|(status, (count, buckets, sum))| RequestSeries {
+                status,
+                count,
+                buckets,
+                sum,
+            })
+            .collect();
+        volucer_metrics::http::publish_requests(registry, &aggregate);
     }
 
     /// Requests the named backend is admitting right now, or `None` when it has no such counter.

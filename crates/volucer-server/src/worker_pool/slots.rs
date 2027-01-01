@@ -481,6 +481,14 @@ impl WorkerPool {
         Ok(Lease { pool: self, index })
     }
 
+    /// How many requests are parked waiting for a slot right now.
+    pub(crate) fn waiters(&self) -> usize {
+        self.free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiters
+    }
+
     /// Take a slot for a *streamed* request, as something that can outlive this call.
     ///
     /// Same acquisition as [`Self::acquire`] and deliberately not a second implementation: a streamed
@@ -527,6 +535,7 @@ impl WorkerPool {
             });
         };
 
+        self.no_free_workers.fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + limit;
         {
             let mut free = self
@@ -637,6 +646,7 @@ impl WorkerPool {
             });
         };
 
+        self.no_free_workers.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + limit;
         let mut free = self
             .free

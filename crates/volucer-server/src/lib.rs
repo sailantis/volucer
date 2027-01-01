@@ -23,6 +23,7 @@ pub mod params;
 pub mod pool;
 pub mod relay;
 pub mod reload_command;
+pub mod request_stats;
 pub mod respawn;
 pub mod rpc;
 pub mod upstream_pool;

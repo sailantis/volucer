@@ -337,3 +337,55 @@ fn every_kind_the_set_uses_is_public() {
     assert_eq!(Kind::Gauge.as_str(), "gauge");
     assert_eq!(Kind::Histogram.as_str(), "histogram");
 }
+
+/// Scrape-time publication of the request counters: absolute totals, so a second scrape with no
+/// traffic reports the same numbers rather than adding them again.
+#[test]
+fn publish_requests_writes_absolute_totals_and_histogram_buckets() {
+    let registry = registry_with_the_set();
+    let mut buckets = [0u64; http::DURATION_BUCKET_COUNT];
+    for bucket in &mut buckets[2..] {
+        *bucket = 2;
+    }
+    let series = [
+        http::RequestSeries {
+            status: 200,
+            count: 2,
+            buckets,
+            sum: 0.32,
+        },
+        http::RequestSeries {
+            status: 500,
+            count: 0,
+            buckets: [0; http::DURATION_BUCKET_COUNT],
+            sum: 0.0,
+        },
+    ];
+    http::publish_requests(&registry, &series);
+    http::publish_requests(&registry, &series);
+    http::publish_no_free_workers_total(&registry, 4);
+    http::publish_no_free_workers_total(&registry, 4);
+
+    let rendered = registry.render();
+    assert!(
+        rendered.contains("rr_http_request_total{status=\"200\"} 2\n"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("status=\"500\""),
+        "a status with no requests is not published: {rendered}"
+    );
+    assert!(
+        rendered.contains("rr_http_request_duration_seconds_count{status=\"200\"} 2\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered
+            .contains("rr_http_request_duration_seconds_bucket{le=\"0.025\",status=\"200\"} 2\n"),
+        "the third bound (0.025) starts the cumulative buckets: {rendered}"
+    );
+    assert!(
+        rendered.contains("rr_http_no_free_workers_total 4\n"),
+        "publishing the same total twice must not double it: {rendered}"
+    );
+}

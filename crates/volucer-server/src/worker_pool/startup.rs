@@ -252,6 +252,8 @@ impl WorkerPool {
             },
             measure_wait,
             served: AtomicU64::new(0),
+            started_at: std::time::Instant::now(),
+            no_free_workers: AtomicU64::new(0),
             memory_limit_bytes: memory_limit.map(volucer_core::ByteSize::as_u64),
             max_requests,
             pending_metrics: Mutex::new(PendingMetrics::default()),

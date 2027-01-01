@@ -50,6 +50,25 @@ pub const DURATION_BUCKETS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 60.0,
 ];
 
+/// How many buckets [`DURATION_BUCKETS`] describes.
+pub const DURATION_BUCKET_COUNT: usize = DURATION_BUCKETS.len();
+
+/// One response status's request count and duration histogram, as a scrape publishes it.
+///
+/// The recording side keeps these in lock-free atomics and hands the totals over on a scrape: the
+/// registry is not touched on the request path, and the counters are published with `counter_set`
+/// so a scrape never doubles them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestSeries {
+    pub status: u16,
+    /// Requests served with this status.
+    pub count: u64,
+    /// Cumulative bucket counts, one per [`DURATION_BUCKETS`] bound.
+    pub buckets: [u64; DURATION_BUCKET_COUNT],
+    /// Sum of the observed durations, in seconds.
+    pub sum: f64,
+}
+
 /// Register every metric in the set.
 ///
 /// Called once at startup, and idempotent — a second call with the same names and help is a no-op,
@@ -224,6 +243,35 @@ pub fn set_uptime_seconds(registry: &Registry, seconds: f64) {
 /// Record a request that found no worker free.
 pub fn count_no_free_workers(registry: &Registry) {
     registry.counter_add(&name("no_free_workers_total"), &[], 1);
+}
+
+/// Publish a worker pool's request totals and duration histogram on a scrape.
+///
+/// Every status with a count is written absolutely, so two scrapes without traffic report the same
+/// numbers. An empty slice publishes nothing: a deployment with no worker pool has no such series.
+pub fn publish_requests(registry: &Registry, series: &[RequestSeries]) {
+    for entry in series {
+        if entry.count == 0 {
+            continue;
+        }
+        let status = entry.status.to_string();
+        let labels = [("status", status.as_str())];
+        registry.counter_set(&name("request_total"), &labels, entry.count);
+        registry.histogram_set(
+            &name("request_duration_seconds"),
+            &labels,
+            &crate::HistogramSnapshot {
+                counts: entry.buckets.to_vec(),
+                sum: entry.sum,
+                count: entry.count,
+            },
+        );
+    }
+}
+
+/// Publish the absolute number of requests that found no worker free and waited.
+pub fn publish_no_free_workers_total(registry: &Registry, total: u64) {
+    registry.counter_set(&name("no_free_workers_total"), &[], total);
 }
 
 /// Count worker-emitted samples this pool refused because its queue was full.
