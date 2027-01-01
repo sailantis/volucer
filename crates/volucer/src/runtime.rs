@@ -18,6 +18,7 @@ use crate::*;
 pub(crate) fn build_observability_with_exporter(
     config: &Config,
     config_dir: &Path,
+    refresh: Box<dyn Fn() + Send + Sync>,
 ) -> std::result::Result<(volucer_observe::Observability, Telemetry), String> {
     let (default_log, id_header) = match &config.server.access_log {
         Some(log) => open_access_log(log, config_dir, "server.access_log")?,
@@ -105,7 +106,7 @@ pub(crate) fn build_observability_with_exporter(
 
     let metrics = match &telemetry.metrics {
         Some(metrics_config) => {
-            let source = Box::new(|| crate::METRICS.snapshot());
+            let source = metrics_source(refresh);
             match volucer_otlp::MetricsExporter::start(telemetry, source) {
                 Ok(metrics) => {
                     tracing::info!(
@@ -140,6 +141,21 @@ pub(crate) fn build_observability_with_exporter(
             metrics,
         },
     ))
+}
+
+/// The source a periodic OTLP metric push reads: take a fresh reading first, then snapshot the
+/// process registry.
+///
+/// Without the reading the push would repeat whatever a previous scrape left behind — or nothing
+/// at all in a process nothing scrapes, which is every prefork worker and the sidecar. The push
+/// and the `/metrics` scrape therefore report the same numbers.
+pub(crate) fn metrics_source(
+    refresh: Box<dyn Fn() + Send + Sync>,
+) -> Box<dyn Fn() -> Vec<volucer_metrics::MetricFamily> + Send + Sync> {
+    Box::new(move || {
+        refresh();
+        crate::METRICS.snapshot()
+    })
 }
 
 /// Open one access log from its configuration: path, format/template and adoption header.
@@ -369,7 +385,7 @@ pub(crate) fn build_status_with_cache(
             // caching off.
             pools: Arc::clone(pools),
             process: Arc::clone(process),
-            workers: workers.clone(),
+            workers: workers.map(RemoteExposition::new),
             registry: &METRICS,
             path: metrics.path.clone(),
             prefix: metrics.prefix.clone(),

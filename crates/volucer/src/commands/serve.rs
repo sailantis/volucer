@@ -314,8 +314,22 @@ pub(crate) fn serve(
     // The exporter comes back with it and is held for the rest of the run: dropping it stops the
     // thread, and its last flush is what puts the final seconds of a deployment's traffic into its
     // traces. `telemetry` is therefore deliberately *not* a local of a helper.
-    let (observe, telemetry) = build_observability_with_exporter(&config, &source.dir())
-        .map_err(|reason| ServerError::Listener { reason })?;
+    // The listeners register their counters here as they start: the status listener is up before
+    // them so readiness answers during boot, and a scrape reads whatever has registered so far.
+    // Built before the observability handle so the periodic OTLP metric push can publish the same
+    // live readings a scrape does.
+    let process = Arc::new(crate::ProcessMetrics::default());
+    let refresh_dispatcher = Arc::clone(&dispatcher);
+    let refresh_pools = Arc::clone(&cache_pools);
+    let refresh_process = Arc::clone(&process);
+    let (observe, telemetry) = build_observability_with_exporter(
+        &config,
+        &source.dir(),
+        Box::new(move || {
+            crate::publish_process_metrics(&refresh_dispatcher, &refresh_pools, &refresh_process);
+        }),
+    )
+    .map_err(|reason| ServerError::Listener { reason })?;
     let observe = Arc::new(observe);
     if let Some(endpoint) = telemetry.endpoint() {
         println!("  telemetry:        {endpoint}");
@@ -653,9 +667,6 @@ pub(crate) fn serve(
     // The cache stores are handed over as well, because a scrape is the one place they are read: the front-ends
     // write the counters and nothing else publishes them, so a process that did not pass them here would describe
     // a family of meters that never appears on the page.
-    // The listeners register their counters here as they start: the status listener is up before
-    // them so readiness answers during boot, and a scrape reads whatever has registered so far.
-    let process = Arc::new(crate::ProcessMetrics::default());
     if let Some(listener) = &fastcgi {
         process.add_fastcgi_listener(listener.stats());
     }

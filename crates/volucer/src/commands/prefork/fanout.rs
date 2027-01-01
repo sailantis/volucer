@@ -393,7 +393,11 @@ impl FanOutMetrics {
     }
 
     /// Scrape every worker, in parallel so a hung worker costs at most one timeout overall.
-    pub(crate) fn scrape(&self) -> Vec<String> {
+    ///
+    /// Each part carries its worker slot and the instance id that answered: the merge keeps
+    /// per-worker counter baselines, so a rolled worker whose counters restart at zero is told
+    /// apart from one that merely grew.
+    pub(crate) fn scrape(&self) -> Vec<volucer_metrics::ExpositionPart> {
         let request = format!("{}\n", serde_json::json!({ "op": "metrics" }));
         std::thread::scope(|scope| {
             let handles: Vec<_> = self
@@ -413,7 +417,11 @@ impl FanOutMetrics {
                 };
                 match result {
                     Ok(body) => match decode_metrics_reply(&body) {
-                        Ok(text) => out.push(text),
+                        Ok((instance, text)) => out.push(volucer_metrics::ExpositionPart {
+                            worker: index,
+                            instance,
+                            text,
+                        }),
                         Err(reason) => tracing::warn!(
                             worker = index,
                             reason = %reason,
@@ -433,23 +441,27 @@ impl FanOutMetrics {
 }
 
 impl crate::RemoteMetrics for FanOutMetrics {
-    fn scrape(&self) -> Vec<String> {
+    fn scrape(&self) -> Vec<volucer_metrics::ExpositionPart> {
         FanOutMetrics::scrape(self)
     }
 }
 
-/// Decode one worker's `{"metrics": "..."}` answer.
-fn decode_metrics_reply(body: &str) -> Result<String, String> {
+/// Decode one worker's `{"metrics": "...", "instance": "..."}` answer.
+fn decode_metrics_reply(body: &str) -> Result<(String, String), String> {
     let value: serde_json::Value =
         serde_json::from_str(body.trim()).map_err(|err| format!("bad JSON answer: {err}"))?;
     if let Some(error) = value.get("error").and_then(|value| value.as_str()) {
         return Err(error.to_string());
     }
-    value
+    let instance = value
+        .get("instance")
+        .and_then(|instance| instance.as_str())
+        .ok_or_else(|| "a metrics answer carried no instance".to_string())?;
+    let text = value
         .get("metrics")
         .and_then(|metrics| metrics.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "a metrics answer carried no metrics".to_string())
+        .ok_or_else(|| "a metrics answer carried no metrics".to_string())?;
+    Ok((instance.to_string(), text.to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -464,12 +476,22 @@ fn decode_metrics_reply(body: &str) -> Result<String, String> {
 pub(crate) struct WorkerMetrics {
     pub(crate) dispatcher: Arc<volucer_server::Dispatcher>,
     pub(crate) process: Arc<crate::ProcessMetrics>,
+    /// This worker's own cache pools, only for a `scope = "worker"` cache. A shared pool is the
+    /// one region every worker maps and the sidecar already publishes it, so publishing it here
+    /// too would multiply it by the worker count.
+    pub(crate) pools: Option<Arc<volucer_cache::Pools>>,
+    /// Identifies this process across scrapes (pid plus start nanos), so the sidecar tells a
+    /// replaced worker's restarted counters from a running worker's growth.
+    pub(crate) instance: String,
 }
 
 impl WorkerMetrics {
     fn render(&self) -> String {
         self.dispatcher.publish_metrics(&crate::METRICS);
         self.process.publish(&crate::METRICS);
+        if let Some(pools) = &self.pools {
+            pools.publish_metrics(&crate::METRICS);
+        }
         crate::METRICS.render()
     }
 }
@@ -497,7 +519,10 @@ pub(crate) fn answer_worker_request(
     }
     match operation {
         "metrics" => match metrics {
-            Some(metrics) => serde_json::json!({ "metrics": metrics.render() }),
+            Some(metrics) => serde_json::json!({
+                "metrics": metrics.render(),
+                "instance": metrics.instance,
+            }),
             None => serde_json::json!({ "error": "this worker does not publish metrics" }),
         },
         "describe" => worker_describe(pools),
@@ -724,7 +749,10 @@ mod tests {
             let mut line = String::new();
             reader.read_line(&mut line).expect("read");
             assert!(line.contains("\"op\":\"metrics\""), "{line}");
-            let answer = serde_json::json!({ "metrics": "# TYPE app_x gauge\napp_x 1\n" });
+            let answer = serde_json::json!({
+                "metrics": "# TYPE app_x gauge\napp_x 1\n",
+                "instance": "worker-0-test",
+            });
             let mut stream = reader.into_inner();
             stream
                 .write_all(format!("{answer}\n").as_bytes())
@@ -735,7 +763,14 @@ mod tests {
         let metrics = FanOutMetrics::new(&base, 1);
         let parts = metrics.scrape();
         server.join().expect("the worker thread");
-        assert_eq!(parts, vec!["# TYPE app_x gauge\napp_x 1\n".to_string()]);
+        assert_eq!(
+            parts,
+            vec![volucer_metrics::ExpositionPart {
+                worker: 0,
+                instance: "worker-0-test".to_string(),
+                text: "# TYPE app_x gauge\napp_x 1\n".to_string(),
+            }]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

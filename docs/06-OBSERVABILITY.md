@@ -652,17 +652,25 @@ With `kind = "embedded_prefork"` the `[status]` listener and the workers run in 
 processes: the sidecar serves `/metrics`, while the HTTP/HTTPS/HTTP3 listeners and the request
 counters live in each forked worker. On every scrape the sidecar asks each worker for its own
 exposition over the worker control socket and sums the series into its own page — request totals
-and histograms, listener/TLS/HTTP3/WebSocket counters, and the embedded backend's lanes, refused
-and module-identity families. Series are summed across workers, not labelled by worker index
-(the label set stays bounded).
+and histograms, listener/TLS/HTTP3/WebSocket counters, the embedded backend's lanes, refused and
+module-identity families, and a worker-scope cache's `volucer_cache_*` series (a shared pool is
+published once by the sidecar). Series are summed across workers, not labelled by worker index
+(the label set stays bounded); the gauges that describe one configured bound or identity
+(`volucer_cache_max_bytes`, `rr_http_embedded_module_api`, `rr_http_uptime_seconds`) keep the
+largest reading instead of being multiplied by the worker count.
 
-The fan-out is best-effort: a worker that cannot be reached is skipped with a warning, so the
-scrape answers with the remaining workers' numbers rather than failing. A worker that is replaced
-restarts its counters from zero, which shows up as a counter reset that `rate()` handles. Jobs,
-KV/lock call counts, shared cache pools and their `volucer_cache_*` series are owned by the
-sidecar and are published there as usual; worker-scope cache pools are reported on `/cache` but
-have no `volucer_cache_*` series, and OTLP metric push (`[telemetry.metrics]`) from the sidecar
-reads only the sidecar's own registry, not the workers'.
+Counters are merged as per-worker deltas: the sidecar remembers what each worker last reported, so
+a worker that is replaced and restarts its counters at zero keeps the merged total monotonic — its
+new count is added rather than making the total drop, which Prometheus `rate()` would read as a
+reset and turn into a spike. A worker that cannot be reached is skipped with a warning: its
+accumulated counters keep their last total and its gauges have no reading for that scrape. The
+final increments of a draining worker during a roll may be lost if it served requests after the
+last scrape before its socket was replaced.
+
+Jobs, KV/lock call counts and shared cache pools are owned by the sidecar and are published there
+as usual. With `[telemetry.metrics]` every process pushes its own series: each worker and the
+sidecar refresh their registry before the periodic snapshot, and each push carries its own
+`service.instance.id`, so the collector sees one instance per process.
 
 ## Trace context
 
@@ -767,7 +775,9 @@ interval = "15s"     # default
 ```
 
 Every interval the process snapshots its registry and `POST`s OTLP/JSON to `/v1/metrics` on the
-same collector, with the same `headers` and `timeout` as traces. Counters are cumulative monotonic
+same collector, with the same `headers` and `timeout` as traces. The registry is refreshed with the
+same live reading `/metrics` takes before each snapshot, so a process nobody scrapes — a prefork
+worker or the sidecar — still pushes its current numbers. Counters are cumulative monotonic
 sums, gauges are gauges, and histograms use cumulative temporality with per-bucket counts. The
 resource carries `service.instance.id` (the process id), so forked workers are distinct series.
 Failed exports are logged once per outage and dropped — there is no retry queue — matching the trace

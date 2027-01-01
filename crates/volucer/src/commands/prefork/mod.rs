@@ -1634,6 +1634,38 @@ fn sidecar_main(
                     as Arc<dyn crate::RemoteMetrics>
             })
         });
+    // The sidecar owns jobs, KV/lock calls and shared cache pools; its own OTLP push carries those
+    // under the sidecar's resource, while each worker pushes its own process's series (the
+    // exporter tags every push with `service.instance.id`). Without a refresh before the snapshot
+    // the push would repeat whatever a scrape last wrote — nothing, in a process nobody scrapes.
+    let sidecar_metrics = config.telemetry.as_ref().and_then(|telemetry| {
+        telemetry.metrics.as_ref()?;
+        let refresh_dispatcher = Arc::clone(&dispatcher);
+        let refresh_pools = Arc::clone(&cache_pools);
+        let refresh_process = Arc::clone(&process);
+        let source = crate::runtime::metrics_source(Box::new(move || {
+            crate::publish_process_metrics(&refresh_dispatcher, &refresh_pools, &refresh_process);
+        }));
+        match volucer_otlp::MetricsExporter::start(telemetry, source) {
+            Ok(exporter) => {
+                tracing::info!(
+                    endpoint = exporter.endpoint(),
+                    service = %telemetry.service_name,
+                    "prefork sidecar metrics export enabled"
+                );
+                Some(Arc::new(exporter))
+            }
+            Err(err) => {
+                tracing::error!(
+                    endpoint = %telemetry.endpoint,
+                    %err,
+                    "metrics export could not start, so no metrics will be exported; the server is \
+                     unaffected"
+                );
+                None
+            }
+        }
+    });
     let status = match crate::runtime::build_status_with_cache(
         config,
         &dispatcher,
@@ -1772,6 +1804,14 @@ fn sidecar_main(
     }
     if let Some(status) = status {
         status.stop();
+    }
+    if let Some(exporter) = sidecar_metrics {
+        exporter.stop();
+        let counts = exporter.counts();
+        println!(
+            "telemetry: {} metric export(s) accepted, {} lost to the collector",
+            counts.exported, counts.failed
+        );
     }
     drop(consumers);
     tracing::info!("prefork sidecar stopped");
@@ -2229,10 +2269,13 @@ fn worker_main(
     {
         dispatcher.enable_request_metrics();
     }
-
-    let (observe, telemetry) = build_observability_with_exporter(config, config_dir)
-        .map_err(|reason| ServerError::Listener { reason })?;
-    let observe = Arc::new(observe);
+    if let Some(metrics) = config
+        .status
+        .as_ref()
+        .and_then(|status| status.metrics.as_ref())
+    {
+        crate::runtime::describe_collected(metrics);
+    }
 
     let (site_cache, cache_pools) =
         volucer_cache::Pools::from_config_prefork(config, config_dir, index).map_err(|reason| {
@@ -2243,6 +2286,36 @@ fn worker_main(
         })?;
     let site_cache = Arc::new(site_cache);
     let cache_pools: Arc<volucer_cache::Pools> = cache_pools;
+
+    // The listeners register their counters here as they start; the cache pools and this process's
+    // own readings are the rest of what a scrape or a periodic OTLP metric push reports.
+    let process = Arc::new(crate::ProcessMetrics::default());
+    // A worker-scope pool belongs to this worker alone, so it is published from here; a shared
+    // pool is the one region every worker maps and the sidecar publishes it, so publishing it here
+    // too would multiply it by the worker count.
+    let worker_pools = (!cache_pools.is_empty() && !config.server.cache.scope().is_shared())
+        .then(|| Arc::clone(&cache_pools));
+    if worker_pools.is_some() {
+        volucer_cache::metrics::describe(crate::metrics_registry());
+    }
+
+    let refresh_dispatcher = Arc::clone(&dispatcher);
+    let refresh_process = Arc::clone(&process);
+    let refresh_pools = worker_pools.clone();
+    let (observe, telemetry) = build_observability_with_exporter(
+        config,
+        config_dir,
+        Box::new(move || {
+            let registry = crate::metrics_registry();
+            refresh_dispatcher.publish_metrics(registry);
+            refresh_process.publish(registry);
+            if let Some(pools) = &refresh_pools {
+                pools.publish_metrics(registry);
+            }
+        }),
+    )
+    .map_err(|reason| ServerError::Listener { reason })?;
+    let observe = Arc::new(observe);
 
     // The sidecar's cache-control fan-out reaches this worker over its own socket; it answers using
     // the same store methods the single-process cache routes call. A worker-scope pool is one this
@@ -2255,7 +2328,6 @@ fn worker_main(
         .status
         .as_ref()
         .is_some_and(|status| status.metrics.is_some());
-    let process = Arc::new(crate::ProcessMetrics::default());
     if (!cache_pools.is_empty() && !config.server.cache.scope().is_shared())
         || has_websocket
         || scrape_metrics
@@ -2271,6 +2343,14 @@ fn worker_main(
                         let metrics = fanout::WorkerMetrics {
                             dispatcher: Arc::clone(&dispatcher),
                             process: Arc::clone(&process),
+                            pools: worker_pools.clone(),
+                            instance: format!(
+                                "{}-{}",
+                                std::process::id(),
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |since| since.as_nanos())
+                            ),
                         };
                         if let Err(err) = std::thread::Builder::new()
                             .name(format!("cache-ctl-{index}"))

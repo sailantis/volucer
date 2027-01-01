@@ -29,8 +29,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `[status.metrics]` and inherits `[status.basic_auth]`.
 - **Prefork metrics aggregation.** Under `kind = "embedded_prefork"`, workers record request and
   listener metrics and answer a `metrics` control request; the sidecar's `/metrics` (and dashboard)
-  now sums the workers' exposition into its own. Worker-scope cache pools and the sidecar's OTLP
-  metric push remain per-process.
+  now sums the workers' exposition into its own, including worker-scope `volucer_cache_*` series.
+  Counters are accumulated as per-worker deltas, so a replaced worker's restarted counters do not
+  make the merged total drop.
+- **OTLP metric push reads live state.** `[telemetry.metrics]` refreshes the registry before each
+  snapshot, and the prefork sidecar and workers each push their own series with their own
+  `service.instance.id`.
 
 ### Fixed
 

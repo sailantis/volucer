@@ -1,6 +1,8 @@
 //! What merging several processes' expositions produces, for `embedded_prefork`.
 
-use volucer_metrics::{merge_expositions, Kind, Registry};
+use volucer_metrics::{
+    merge_expositions, ExpositionMerger, ExpositionPart, HistogramSnapshot, Kind, Registry,
+};
 
 fn part(build: impl FnOnce(&Registry)) -> String {
     let registry = Registry::new();
@@ -126,4 +128,175 @@ fn labels_with_spaces_and_escapes_are_kept_verbatim_and_garbage_is_skipped() {
         "{merged}"
     );
     assert!(merged.contains("app_x{note=\"NaN\"} NaN\n"), "{merged}");
+}
+
+fn request_counter(count: u64) -> String {
+    part(|registry| {
+        registry.describe("rr_http_request_total", Kind::Counter, "Requests served");
+        registry.counter_set("rr_http_request_total", &[("status", "200")], count);
+    })
+}
+
+fn from_instance(worker: usize, instance: &str, text: String) -> ExpositionPart {
+    ExpositionPart {
+        worker,
+        instance: instance.to_string(),
+        text,
+    }
+}
+
+#[test]
+fn a_worker_restart_keeps_the_merged_counter_monotonic() {
+    let mut merger = ExpositionMerger::new();
+    let scrape = |merger: &mut ExpositionMerger, instance: &str, count: u64| {
+        merger.merge("", &[from_instance(0, instance, request_counter(count))])
+    };
+
+    assert!(scrape(&mut merger, "a", 5).contains("rr_http_request_total{status=\"200\"} 5\n"));
+    assert!(scrape(&mut merger, "a", 8).contains("rr_http_request_total{status=\"200\"} 8\n"));
+    // The worker was replaced and its counter restarted at 2: the merged total keeps going up.
+    assert!(scrape(&mut merger, "b", 2).contains("rr_http_request_total{status=\"200\"} 10\n"));
+    // A replacement that already served more than the old baseline is still a restart: the
+    // instance changed, so all of its 4 requests are new rather than a delta from 2.
+    assert!(scrape(&mut merger, "c", 4).contains("rr_http_request_total{status=\"200\"} 14\n"));
+}
+
+#[test]
+fn a_missing_worker_keeps_its_contribution_and_deltas_stay_correct_when_it_returns() {
+    let mut merger = ExpositionMerger::new();
+    let scrape = |merger: &mut ExpositionMerger, parts: &[ExpositionPart]| merger.merge("", parts);
+
+    let both = scrape(
+        &mut merger,
+        &[
+            from_instance(0, "a", request_counter(10)),
+            from_instance(1, "b", request_counter(4)),
+        ],
+    );
+    assert!(
+        both.contains("rr_http_request_total{status=\"200\"} 14\n"),
+        "{both}"
+    );
+
+    // Worker 1 was unreachable: its accumulated share stays, worker 0's delta is added.
+    let one = scrape(&mut merger, &[from_instance(0, "a", request_counter(12))]);
+    assert!(
+        one.contains("rr_http_request_total{status=\"200\"} 16\n"),
+        "{one}"
+    );
+
+    // Worker 1 is back with one more request since last time.
+    let back = scrape(
+        &mut merger,
+        &[
+            from_instance(0, "a", request_counter(12)),
+            from_instance(1, "b", request_counter(5)),
+        ],
+    );
+    assert!(
+        back.contains("rr_http_request_total{status=\"200\"} 17\n"),
+        "{back}"
+    );
+}
+
+#[test]
+fn gauges_are_readings_not_accumulated() {
+    let connections = |open: f64| {
+        part(|registry| {
+            registry.describe(
+                "volucer_listener_connections",
+                Kind::Gauge,
+                "Open connections",
+            );
+            registry.gauge_set(
+                "volucer_listener_connections",
+                &[("listener", "http")],
+                open,
+            );
+        })
+    };
+    let mut merger = ExpositionMerger::new();
+    assert!(merger
+        .merge("", &[from_instance(0, "a", connections(2.0))])
+        .contains("volucer_listener_connections{listener=\"http\"} 2\n"));
+    assert!(merger
+        .merge("", &[from_instance(0, "a", connections(3.0))])
+        .contains("volucer_listener_connections{listener=\"http\"} 3\n"));
+}
+
+#[test]
+fn histogram_lines_accumulate_as_deltas_across_scrapes() {
+    let histogram = |hits: u64, sum: f64| {
+        part(|registry| {
+            registry.describe_histogram("req_latency", "Latency", &[0.1, 1.0]);
+            registry.histogram_set(
+                "req_latency",
+                &[("status", "200")],
+                &HistogramSnapshot {
+                    counts: vec![hits, hits],
+                    sum,
+                    count: hits,
+                },
+            );
+        })
+    };
+    let mut merger = ExpositionMerger::new();
+    let first = merger.merge("", &[from_instance(0, "a", histogram(2, 0.25))]);
+    assert!(
+        first.contains("req_latency_count{status=\"200\"} 2\n"),
+        "{first}"
+    );
+    assert!(
+        first.contains("req_latency_sum{status=\"200\"} 0.25\n"),
+        "{first}"
+    );
+
+    let second = merger.merge("", &[from_instance(0, "a", histogram(3, 0.5))]);
+    assert!(
+        second.contains("req_latency_bucket{le=\"+Inf\",status=\"200\"} 3\n"),
+        "{second}"
+    );
+    assert!(
+        second.contains("req_latency_count{status=\"200\"} 3\n"),
+        "{second}"
+    );
+    assert!(
+        second.contains("req_latency_sum{status=\"200\"} 0.5\n"),
+        "{second}"
+    );
+}
+
+#[test]
+fn the_base_absolute_and_worker_totals_add_without_double_counting() {
+    let lookups = |hits: u64| {
+        part(|registry| {
+            registry.describe("volucer_cache_lookup_total", Kind::Counter, "Lookups");
+            registry.counter_set(
+                "volucer_cache_lookup_total",
+                &[("result", "hit"), ("pool", "default")],
+                hits,
+            );
+        })
+    };
+    let mut merger = ExpositionMerger::new();
+    let series = "volucer_cache_lookup_total{pool=\"default\",result=\"hit\"}";
+    let first = merger.merge(&lookups(100), &[from_instance(0, "a", lookups(5))]);
+    assert!(first.contains(&format!("{series} 105\n")), "{first}");
+    let second = merger.merge(&lookups(101), &[from_instance(0, "a", lookups(8))]);
+    assert!(second.contains(&format!("{series} 109\n")), "{second}");
+}
+
+#[test]
+fn the_cache_byte_bound_is_taken_once_not_summed() {
+    let pool = || {
+        part(|registry| {
+            registry.describe("volucer_cache_max_bytes", Kind::Gauge, "The byte bound");
+            registry.gauge_set("volucer_cache_max_bytes", &[("pool", "default")], 1024.0);
+        })
+    };
+    let merged = merge_expositions("", &[pool(), pool()]);
+    assert!(
+        merged.contains("volucer_cache_max_bytes{pool=\"default\"} 1024\n"),
+        "{merged}"
+    );
 }

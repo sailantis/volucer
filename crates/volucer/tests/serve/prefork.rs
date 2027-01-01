@@ -1178,6 +1178,8 @@ fn a_worker_scope_cache_is_controlled_through_the_sidecar_fanout() {
          listen = {status_address}\n\
          allow = [\"cache.read\", \"cache.purge\", \"cache.ban\"]\n\
          \n\
+         [status.metrics]\n\
+         \n\
          [backends.app]\n\
          kind = \"embedded_prefork\"\n\
          module = {module}\n\
@@ -1227,6 +1229,29 @@ fn a_worker_scope_cache_is_controlled_through_the_sidecar_fanout() {
         }
     }
     assert!(filled, "a worker stored and then served the entry");
+
+    // The scrape sums the workers' cache pool gauges and reports the configured byte bound once.
+    let scraped = http_get(&status_address, "/metrics");
+    assert_eq!(scraped.status, 200, "GET /metrics: {}", scraped.text());
+    let metrics = scraped.text();
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line.starts_with("volucer_cache_entries{")
+                && line
+                    .rsplit_once(' ')
+                    .is_some_and(|(_, value)| value.parse::<f64>().is_ok_and(|n| n >= 1.0))),
+        "the worker-scope cache's entries are merged into the scrape:\n{metrics}"
+    );
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line.starts_with("volucer_cache_max_bytes{")
+                && line.rsplit_once(' ').is_some_and(|(_, value)| value
+                    .parse::<f64>()
+                    .is_ok_and(|n| n == 16.0 * 1024.0 * 1024.0))),
+        "the byte bound is reported once, not multiplied per worker:\n{metrics}"
+    );
 
     // Every worker's cache reports through the fan-out.
     let report = http_get(&status_address, "/cache");
@@ -1358,6 +1383,34 @@ fn a_prefork_scrape_sums_the_workers_request_and_listener_metrics() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // The two workers are the sibling leaves of the manager. Picking "a leaf" instead would risk
+    // the sidecar, which is also a leaf but is not replaced when killed. The tree may still be
+    // filling in right after the readiness byte, so poll for both siblings.
+    let (processes, worker) = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let processes = processes_naming(&config_path);
+            let mut children: std::collections::HashMap<i32, Vec<i32>> =
+                std::collections::HashMap::new();
+            for process in &processes {
+                if !processes.iter().any(|other| other.ppid == process.pid) {
+                    children.entry(process.ppid).or_default().push(process.pid);
+                }
+            }
+            if let Some(pids) = children.values().find(|pids| pids.len() >= 2) {
+                break (processes, pids[0]);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the tree never showed two worker siblings: {:?}",
+                processes
+                    .iter()
+                    .map(|process| (process.pid, process.ppid))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
 
     let requests = 6;
     for index in 0..requests {
@@ -1402,6 +1455,231 @@ fn a_prefork_scrape_sums_the_workers_request_and_listener_metrics() {
             .count(),
         1,
         "a merged family has one header:\n{body}"
+    );
+
+    // Kill a worker and let the manager replace it: its replacement's counters restart at zero,
+    // and the merged total must keep going up rather than drop like a counter reset.
+    let worker_parent = processes
+        .iter()
+        .find(|process| process.pid == worker)
+        .map(|process| process.ppid)
+        .expect("the worker has a parent");
+    let before_kill: Vec<i32> = processes_naming(&config_path)
+        .iter()
+        .map(|process| process.pid)
+        .collect();
+    // SAFETY: kill(2) with a pid from the tree this test started.
+    assert_eq!(unsafe { libc_kill(worker, libc::SIGKILL) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let after = processes_naming(&config_path);
+        let replaced = !after.iter().any(|process| process.pid == worker)
+            && after.iter().any(|process| {
+                process.ppid == worker_parent && !before_kill.contains(&process.pid)
+            });
+        if replaced {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the manager did not replace the killed worker; tree now: {:?}",
+            processes_naming(&config_path)
+                .iter()
+                .map(|process| (process.pid, process.ppid))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let series = "volucer_backend_request_total{backend=\"app\",status=\"200\"}";
+    let before_restart = value(series).expect("the series is in the first scrape");
+    for index in 0..3 {
+        let response = http_get(&address, &format!("/after-restart-{index}"));
+        assert_eq!(response.status, 200, "request {index} after the restart");
+    }
+    let rescraped = http_get(&status_address, "/metrics");
+    assert_eq!(rescraped.status, 200, "GET /metrics after restart");
+    let after_body = rescraped.text();
+    let after_restart = after_body
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.rsplit_once(' ')?;
+            (key == series).then(|| value.parse::<f64>().ok()).flatten()
+        })
+        .expect("the series is in the second scrape");
+    assert!(
+        after_restart >= before_restart + 3.0,
+        "a replaced worker restarts at zero but the merged total keeps going: before \
+         {before_restart}, after {after_restart}:\n{after_body}"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `[telemetry.metrics]` under `embedded_prefork`: every worker pushes its own process's series
+/// (each process export carries its own `service.instance.id`), with a fresh reading before each
+/// snapshot — a worker nobody scrapes would otherwise push nothing at all.
+#[test]
+fn a_prefork_deployment_pushes_its_metrics_over_otlp() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch("otlp-metrics");
+    let config_path = root.join("volucer.toml");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the collector");
+    let collector_address = listener.local_addr().expect("collector address");
+    listener
+        .set_nonblocking(true)
+        .expect("the collector listener is non-blocking");
+    let received: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collector_stop = Arc::new(AtomicBool::new(false));
+    let collector = {
+        let received = Arc::clone(&received);
+        let stop = Arc::clone(&collector_stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut raw = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&chunk[..n]);
+                                    if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let head_end = raw
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n")
+                            .map(|position| position + 4)
+                            .unwrap_or(raw.len());
+                        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                        let content_length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while raw.len() < head_end + content_length {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        let end = (head_end + content_length).min(raw.len());
+                        let body = String::from_utf8_lossy(&raw[head_end..end]).to_string();
+                        received
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(format!("{head}\n{body}"));
+                        let response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                        Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })
+    };
+
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [telemetry]\n\
+         endpoint = \"http://{collector_address}\"\n\
+         service_name = \"prefork-metrics-test\"\n\
+         \n\
+         [telemetry.metrics]\n\
+         interval = \"100ms\"\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with telemetry metrics did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+
+    for index in 0..3 {
+        let response = http_get(&address, &format!("/otlp-fixture-{index}"));
+        assert_eq!(response.status, 200, "request {index} was served");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = None;
+    while Instant::now() < deadline {
+        {
+            let batches = received
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(batch) = batches.iter().find(|batch| {
+                batch.starts_with("POST /v1/metrics")
+                    && batch.contains("volucer_backend_request_total")
+            }) {
+                found = Some(batch.clone());
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    collector_stop.store(true, Ordering::Relaxed);
+    let _ = collector.join();
+    let batch = found.unwrap_or_else(|| {
+        panic!(
+            "no worker pushed its request totals to /v1/metrics; received: {:?}",
+            received
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|batch| batch.chars().take(120).collect::<String>())
+                .collect::<Vec<_>>()
+        )
+    });
+    assert!(
+        batch.contains("service.instance.id"),
+        "each process's push carries its own instance id: {batch}"
     );
 
     let (status, _) = server.stop_gracefully(Duration::from_secs(15));

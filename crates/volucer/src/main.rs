@@ -1951,7 +1951,7 @@ struct DispatcherMetrics {
     process: Arc<ProcessMetrics>,
     /// Other processes' expositions to merge into this one, for the prefork sidecar whose workers
     /// serve the requests. `None` for a single-process deployment.
-    workers: Option<Arc<dyn RemoteMetrics>>,
+    workers: Option<RemoteExposition>,
     registry: &'static volucer_metrics::Registry,
     path: String,
     prefix: Option<String>,
@@ -1962,29 +1962,63 @@ struct DispatcherMetrics {
 /// Text rather than a registry, because each process owns its registry and the wire between them
 /// is the workers' control socket. The prefork sidecar implements this over those sockets.
 pub(crate) trait RemoteMetrics: Send + Sync {
-    fn scrape(&self) -> Vec<String>;
+    /// The parts that answered this scrape, each tagged with the worker slot and the instance
+    /// that produced it.
+    fn scrape(&self) -> Vec<volucer_metrics::ExpositionPart>;
+}
+
+/// A remote source plus the merge state that keeps worker counters monotonic across scrapes and
+/// worker restarts.
+struct RemoteExposition {
+    source: Arc<dyn RemoteMetrics>,
+    merger: std::sync::Mutex<volucer_metrics::ExpositionMerger>,
+}
+
+impl RemoteExposition {
+    fn new(source: Arc<dyn RemoteMetrics>) -> Self {
+        RemoteExposition {
+            source,
+            merger: std::sync::Mutex::new(volucer_metrics::ExpositionMerger::new()),
+        }
+    }
+}
+
+/// Publish every live counter of this process into the process registry: the dispatcher's pools,
+/// request totals and jobs, the cache pools and the registered listeners. The one publish sequence
+/// a scrape and the periodic OTLP push share.
+pub(crate) fn publish_process_metrics(
+    dispatcher: &Dispatcher,
+    pools: &volucer_cache::Pools,
+    process: &ProcessMetrics,
+) {
+    let registry = metrics_registry();
+    dispatcher.publish_metrics(registry);
+    // **The only place the cache numbers are written**, and the reason they were absent from the page
+    // before: `describe` alone registers a family, and the registry omits a published family with no
+    // series. A deployment that cached nothing and one whose counters were never published rendered the
+    // same empty page.
+    pools.publish_metrics(registry);
+    process.publish(registry);
 }
 
 impl volucer_http::MetricsSource for DispatcherMetrics {
     fn refresh(&self) {
-        self.dispatcher.publish_metrics(self.registry);
-        // **The only place the cache numbers are written**, and the reason they were absent from the page
-        // before: `describe` alone registers a family, and the registry omits a published family with no
-        // series. A deployment that cached nothing and one whose counters were never published rendered the
-        // same empty page.
-        self.pools.publish_metrics(self.registry);
-        self.process.publish(self.registry);
+        publish_process_metrics(&self.dispatcher, &self.pools, &self.process);
     }
 
     fn render(&self) -> String {
         let rendered = self.registry.render();
         match &self.workers {
             Some(workers) => {
-                let parts = workers.scrape();
+                let parts = workers.source.scrape();
                 if parts.is_empty() {
                     rendered
                 } else {
-                    volucer_metrics::merge_expositions(&rendered, &parts)
+                    let mut merger = workers
+                        .merger
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    merger.merge(&rendered, &parts)
                 }
             }
             None => rendered,
