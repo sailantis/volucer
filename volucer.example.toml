@@ -797,6 +797,16 @@ fastcgi = "127.0.0.1:9080"
 #   that changes at every hop cannot correlate a client's log with this one.
 #   Set it to "" to always generate a fresh one instead, which is what nginx does.
 #   A malformed value from a client is replaced rather than refused.
+# queue_capacity = 8192          # optional: enable batched writes (see below)
+#
+# By default every record is written and flushed before the request completes, so
+# the log is on disk the moment a request ends. That is one syscall and one lock
+# per request, which is right for an audit log but not for a firehose feeding a
+# time database. Setting `queue_capacity` moves writes onto a background thread:
+# records are queued (up to this many) and written and flushed in batches. When
+# the queue is full a record is dropped and counted rather than stalling a request,
+# and at most one unwritten batch can be lost on a crash. SIGHUP and shutdown
+# flush what is queued, so a rotation loses nothing accepted before it.
 #
 # The line is nginx's `combined` format with three fields appended, so a script
 # written for nginx keeps working and reads this too:

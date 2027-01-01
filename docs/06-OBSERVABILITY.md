@@ -23,6 +23,7 @@ request_id_header = "X-Request-Id"
 | `format`            | string | `"combined"`     | `"combined"`, `"json"` or `"custom"`.                     |
 | `template`          | string | absent           | The format string for `format = "custom"`; required with it and refused otherwise. |
 | `request_id_header` | string | `"X-Request-Id"` | The header to adopt a request id from.                    |
+| `queue_capacity`    | integer | absent          | Positive: enable batched writes with a queue of this many records. Absent: synchronous writes. |
 
 Volucer does not create the parent directory. If it does not exist or cannot be opened,
 startup reports the problem once and the server continues without writing the access log.
@@ -175,6 +176,36 @@ reloads. Volucer does not rotate logs by size or age; use a system log-rotation 
 deployment's retention policy. `SIGHUP` does not change any log's path, format, template or
 `request_id_header`; these settings are read at startup (for both `[server.access_log]` and
 `[sites.<name>.access_log]`).
+
+### Batched writes
+
+By default every record is rendered and then written **and flushed** before the request that
+produced it completes. That is one syscall and one process-wide lock per request, which is what
+makes a record survive a crash and makes "it was written" observable in the same call — right for
+an audit log, and limiting for a firehose feeding a time database.
+
+Set `queue_capacity` to move writes onto a background thread:
+
+```toml
+[server.access_log]
+path = "-"
+format = "json"
+queue_capacity = 8192      # records buffered before new ones are dropped
+```
+
+- Records are rendered on the request path as before, then handed to a bounded queue with a
+  non-blocking send. A background thread drains the queue, coalesces up to 1024 lines (or 256 KiB)
+  into one buffer, and performs **one write and one flush** per batch.
+- **A full queue drops and counts** — the request path never blocks on the log. The first drop is
+  reported once as a warning; `volucer` does not expose the count outside the process.
+- **Semantics change**: a record is no longer durably written when `record` returns, and at most
+  one unwritten batch can be lost on a crash. `flush()` (shutdown), `SIGHUP` (rotation) and
+  dropping the log drain the queue and flush first, so a rotation never loses records accepted
+  before it and never writes post-reopen records into the renamed file.
+- `queue_capacity = 0` is refused; omit the key to keep synchronous writes. A disabled or
+  unopenable log spawns no thread.
+- The setting exists on `[sites.<name>.access_log]` too (same keys; each log gets its own queue
+  and writer thread).
 
 ### What it is not
 

@@ -191,6 +191,7 @@ fn open_access_log(
             where_,
             format = ?log.format,
             adopt = header.as_deref().unwrap_or("(never)"),
+            queue_capacity = ?log.queue_capacity,
             "access logging enabled to stdout"
         );
         volucer_observe::access_log::AccessLog::to_stdout(format)
@@ -200,9 +201,14 @@ fn open_access_log(
             path = %path.display(),
             format = ?log.format,
             adopt = header.as_deref().unwrap_or("(never)"),
+            queue_capacity = ?log.queue_capacity,
             "access logging enabled"
         );
         volucer_observe::access_log::AccessLog::open(&path, format)
+    };
+    let logging = match log.queue_capacity {
+        Some(capacity) => logging.with_queue(capacity),
+        None => logging,
     };
     Ok((logging, header))
 }

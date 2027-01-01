@@ -2702,6 +2702,9 @@ fn worker_main(
         }
     });
 
+    // Drain batched access logs before the exporter stops: their queue lives in memory until the
+    // writer thread flushes, and shutdown is the last chance to write it.
+    observe.flush_access_logs();
     telemetry.stop();
     Ok(())
 }

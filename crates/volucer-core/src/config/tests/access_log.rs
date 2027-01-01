@@ -422,3 +422,73 @@ path = ""
         "{err}"
     );
 }
+
+/// `queue_capacity` opts a log into batched writes; unset keeps the synchronous default, and zero
+/// is refused because a queue that can hold nothing would drop every record.
+#[test]
+fn a_queue_capacity_opts_an_access_log_into_batched_writes() {
+    let text = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.access_log]
+path = "-"
+format = "json"
+queue_capacity = 8192
+
+[sites.alpha]
+hosts = ["alpha.test"]
+document_root = "/srv/alpha"
+
+[sites.alpha.access_log]
+path = "alpha.log"
+queue_capacity = 512
+"#;
+    let config = Config::from_toml(text).expect("parses");
+    config.validate().expect("valid");
+    let server = config.server.access_log.expect("the table is present");
+    assert_eq!(server.queue_capacity, Some(8192));
+    match config.sites["alpha"].access_log.as_ref().expect("table") {
+        TableOrOff::Table(log) => assert_eq!(log.queue_capacity, Some(512)),
+        other => panic!("expected a table, got {other:?}"),
+    }
+
+    // Unset is the synchronous default, not zero or a default capacity.
+    let sync = r#"
+[server]
+http = "127.0.0.1:8080"
+
+[server.access_log]
+path = "logs/access.log"
+"#;
+    let config = Config::from_toml(sync).expect("parses");
+    config.validate().expect("valid");
+    assert_eq!(
+        config.server.access_log.expect("present").queue_capacity,
+        None
+    );
+
+    // Zero is refused and the message says how to ask for synchronous writes instead.
+    let zero = text.replace("queue_capacity = 8192", "queue_capacity = 0");
+    let config = Config::from_toml(&zero).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("queue_capacity = 0 must be refused");
+    assert!(
+        err.to_string().contains("server.access_log.queue_capacity")
+            && err.to_string().contains("synchronous"),
+        "{err}"
+    );
+
+    // The site table's zero names the site.
+    let site_zero = text.replace("queue_capacity = 512", "queue_capacity = 0");
+    let config = Config::from_toml(&site_zero).expect("parses");
+    let err = config
+        .validate()
+        .expect_err("site queue_capacity = 0 must be refused");
+    assert!(
+        err.to_string()
+            .contains("sites.alpha.access_log.queue_capacity"),
+        "{err}"
+    );
+}

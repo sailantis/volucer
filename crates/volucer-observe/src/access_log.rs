@@ -22,8 +22,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// One completed request.
 ///
@@ -365,10 +367,11 @@ impl Format {
 
 /// The access log's destination.
 ///
-/// A `Mutex<BufWriter<File>>` and not a channel: a channel would need a draining task, and the
-/// draining task's existence would be a second thing that can fail silently. Appending under a
-/// short lock is what nginx does at bottom, and it makes "the record was written" observable in the
-/// same call that produces it.
+/// **Synchronous by default**: a record is rendered, appended under a short lock and flushed before
+/// `record` returns, which makes "the record was written" observable in the same call that produces
+/// it — what nginx does at bottom, and what an audit log wants. Setting `queue_capacity` (see
+/// [`AccessLog::with_queue`]) moves the write onto a background thread and batches it instead; the
+/// default is kept because the synchronous guarantee is the one a crash-survival promise rests on.
 pub struct AccessLog {
     format: Format,
     /// Where the file lives, so it can be reopened without the configuration.
@@ -378,6 +381,19 @@ pub struct AccessLog {
     /// deployment edited anything, which is what makes `logrotate` work. The reload has no reason to
     /// know a path, and giving it one would be a second place the path could be wrong.
     path: Option<PathBuf>,
+    /// The sink and the flags, shared with the batch writer thread when one is running.
+    shared: Arc<Shared>,
+    /// `Some` when batched writes were requested: records go through a bounded queue to the writer
+    /// thread instead of being written on the request thread.
+    queue: Option<Queue>,
+}
+
+/// The state a write changes: the sink itself, and the flags every path updates.
+///
+/// An `Arc` rather than fields on [`AccessLog`] because the batch writer thread outlives the call
+/// that spawned it and has to mark the sink broken, disable it and report once — the same rules
+/// the synchronous path follows, in the same place.
+struct Shared {
     sink: Mutex<Sink>,
     /// Whether the sink currently writes anywhere.
     ///
@@ -391,6 +407,24 @@ pub struct AccessLog {
     /// reports on every attempt turns one fault into a flood, and the flood is what an operator
     /// then has to read past to find the cause.
     reported: AtomicBool,
+    /// Records the batched writer dropped because the queue was full.
+    dropped: AtomicU64,
+}
+
+/// One message for the batch writer thread.
+enum Message {
+    /// A rendered record, newline included.
+    Line(String),
+    /// Flush what is queued and answer on the channel; [`AccessLog::flush`] and
+    /// [`AccessLog::reopen`] wait on it so ordering across a rotation is preserved.
+    Sync(Sender<()>),
+}
+
+/// A running batch writer: the bounded queue's sending half and the thread draining it.
+struct Queue {
+    capacity: usize,
+    sender: SyncSender<Message>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Where records go: a stream, a file, nowhere on purpose, or nowhere because something failed.
@@ -437,9 +471,13 @@ impl AccessLog {
         let log = Self {
             format,
             path: Some(path.to_path_buf()),
-            sink: Mutex::new(sink),
-            enabled: AtomicBool::new(enabled),
-            reported: AtomicBool::new(false),
+            shared: Arc::new(Shared {
+                sink: Mutex::new(sink),
+                enabled: AtomicBool::new(enabled),
+                reported: AtomicBool::new(false),
+                dropped: AtomicU64::new(0),
+            }),
+            queue: None,
         };
         if broken {
             log.report_once();
@@ -470,9 +508,13 @@ impl AccessLog {
             // false for it, which is the honest answer rather than a rotation silently doing nothing
             // to a log that was never rotated.
             path: None,
-            sink: Mutex::new(Sink::Stream),
-            enabled: AtomicBool::new(true),
-            reported: AtomicBool::new(false),
+            shared: Arc::new(Shared {
+                sink: Mutex::new(Sink::Stream),
+                enabled: AtomicBool::new(true),
+                reported: AtomicBool::new(false),
+                dropped: AtomicU64::new(0),
+            }),
+            queue: None,
         }
     }
 
@@ -489,11 +531,74 @@ impl AccessLog {
             // No path, so `reopen` has nothing to do: this is the one state a `SIGHUP` must not
             // change, because a deployment that configured no access log must not acquire one.
             path: None,
-            sink: Mutex::new(Sink::Nowhere),
-            enabled: AtomicBool::new(false),
-            // Already reported as far as anything downstream cares: a disabled log is not a fault.
-            reported: AtomicBool::new(true),
+            shared: Arc::new(Shared {
+                sink: Mutex::new(Sink::Nowhere),
+                enabled: AtomicBool::new(false),
+                // Already reported as far as anything downstream cares: a disabled log is not a fault.
+                reported: AtomicBool::new(true),
+                dropped: AtomicU64::new(0),
+            }),
+            queue: None,
         }
+    }
+
+    /// Send records through a bounded queue to a background writer thread.
+    ///
+    /// `capacity` is how many records may wait before [`AccessLog::record`] starts dropping them;
+    /// configuration refuses zero. A disabled log spawns no thread and stays synchronous. If the
+    /// thread cannot be started the log stays synchronous rather than losing records — the same
+    /// direction a failed file open takes.
+    ///
+    /// **The trade against the default**: the writer writes and flushes one coalesced chunk per
+    /// drain instead of one flush per record, so a busy deployment makes a handful of syscalls a
+    /// second instead of one per request. In exchange, a record is not durably written when
+    /// `record` returns, and at most one unwritten batch is lost on a crash. `flush`, `reopen` and
+    /// dropping the log all drain the queue first.
+    #[must_use]
+    pub fn with_queue(self, capacity: usize) -> Self {
+        let nowhere = matches!(
+            &*self
+                .shared
+                .sink
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+            Sink::Nowhere
+        );
+        if self.queue.is_some() || nowhere {
+            return self;
+        }
+        // Defensive floor: configuration refuses zero, and a rendezvous channel would make every
+        // record a drop unless the thread happened to be waiting.
+        let capacity = capacity.max(1);
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let shared = Arc::clone(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name("volucer-access-log".to_string())
+            .spawn(move || writer_loop(shared, receiver));
+        match spawned {
+            Ok(thread) => {
+                let mut this = self;
+                this.queue = Some(Queue {
+                    capacity,
+                    sender,
+                    thread: Mutex::new(Some(thread)),
+                });
+                this
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "the access log's writer thread could not be started; writes stay synchronous"
+                );
+                self
+            }
+        }
+    }
+
+    /// How many records the batched writer dropped because the queue was full.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::Relaxed)
     }
 
     /// Close the current file and open the path again, for `logrotate`.
@@ -525,7 +630,13 @@ impl AccessLog {
         let Some(path) = self.path.as_deref() else {
             return false;
         };
-        let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        // Batched mode: drain the queue into the *current* sink first, so records accepted before
+        // the rotation reach the file that is about to be renamed rather than the new one, and no
+        // line written after the reopen goes to the old inode.
+        if let Some(queue) = &self.queue {
+            self.sync_writer(queue);
+        }
+        let mut sink = self.shared.sink.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*sink, Sink::Nowhere) {
             return false;
         }
@@ -542,11 +653,11 @@ impl AccessLog {
         match Self::open_sink(path) {
             Ok(file) => {
                 *sink = Sink::File(file);
-                self.enabled.store(true, Ordering::SeqCst);
+                self.shared.enabled.store(true, Ordering::SeqCst);
                 // Reset, so a *later* failure is reported once again. Without this a log that broke
                 // once, was repaired by a rotation, and broke again would be silent from the second
                 // time on — the warning budget having been spent on the first.
-                self.reported.store(false, Ordering::SeqCst);
+                self.shared.reported.store(false, Ordering::SeqCst);
                 true
             }
             Err(reason) => {
@@ -555,12 +666,23 @@ impl AccessLog {
                 // inode — the exact failure this method exists to end. So the sink becomes broken and
                 // the operator is told, once.
                 *sink = Sink::Broken(reason);
-                self.enabled.store(false, Ordering::SeqCst);
-                self.reported.store(false, Ordering::SeqCst);
+                self.shared.enabled.store(false, Ordering::SeqCst);
+                self.shared.reported.store(false, Ordering::SeqCst);
                 drop(sink);
                 self.report_once();
                 flushed
             }
+        }
+    }
+
+    /// Wait for the batch writer to have handled everything queued before this call.
+    ///
+    /// A barrier rather than a lock: the queue is FIFO, so a `Sync` message reaches the writer only
+    /// after every line sent before it, and the writer acks after writing them and flushing.
+    fn sync_writer(&self, queue: &Queue) {
+        let (ack_sender, ack_receiver) = mpsc::channel::<()>();
+        if queue.sender.send(Message::Sync(ack_sender)).is_ok() {
+            let _ = ack_receiver.recv();
         }
     }
 
@@ -584,29 +706,83 @@ impl AccessLog {
     /// for that.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        self.shared.enabled.load(Ordering::SeqCst)
     }
 
     /// Write one record.
     ///
     /// Never returns an error and never panics in a way a request can see. A failure marks the sink
-    /// broken so the next call is cheap, and is reported once.
+    /// broken so the next call is cheap, and is reported once. With a queue configured the line is
+    /// handed to the writer thread without blocking; a full queue drops and counts it.
     pub fn record(&self, record: &Record<'_>) {
         let line = match &self.format {
             Format::Combined => combined(record),
             Format::Json => json(record),
             Format::Custom(template) => template.render(record),
         };
+        if let Some(queue) = &self.queue {
+            match queue.sender.try_send(Message::Line(line)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => self.note_dropped(queue.capacity),
+                // The writer is gone only if it panicked. Falling back to the synchronous write
+                // keeps the record rather than losing every later one silently.
+                Err(TrySendError::Disconnected(Message::Line(line))) => {
+                    self.shared.write(&line);
+                }
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+            return;
+        }
+        self.shared.write(&line);
+    }
+
+    /// Count one record dropped at a full queue, reporting the first drop once.
+    fn note_dropped(&self, capacity: usize) {
+        let total = self.shared.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if total == 1 {
+            tracing::warn!(
+                capacity,
+                "the access log's queue is full, so records are being dropped; this is reported \
+                 once. Requests are unaffected"
+            );
+        }
+    }
+
+    /// Flush what is buffered.
+    ///
+    /// In batched mode this drains the queue and waits for the writer to flush the sink, so a
+    /// caller that returns from `flush` knows every earlier record has been written.
+    pub fn flush(&self) {
+        if let Some(queue) = &self.queue {
+            self.sync_writer(queue);
+            return;
+        }
+        self.shared.flush_sink();
+    }
+
+    /// Report a broken sink once, at `error` because a lost access log is a real loss.
+    fn report_once(&self) {
+        self.shared.report_once();
+    }
+}
+
+impl Shared {
+    /// Write and flush one rendered chunk: a line on the synchronous path, or a whole batch on the
+    /// writer thread's.
+    ///
+    /// Never returns an error and never panics in a way a request can see. A failure marks the sink
+    /// broken so the next call is cheap, and is reported once.
+    fn write(&self, chunk: &str) {
         let mut failed = false;
         {
             let mut sink = self.sink.lock().unwrap_or_else(|err| err.into_inner());
             let mut file_error = None;
             match &mut *sink {
-                // One `write_all` of one line, then a flush. The flush is what makes the record survive a
+                // One `write_all` of the chunk, then a flush. The flush is what makes the record survive a
                 // crash rather than sitting in the buffer — and a log you cannot trust after a crash is a
                 // log that is missing exactly the request you wanted.
                 Sink::File(file) => {
-                    if let Err(err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
+                    if let Err(err) = file.write_all(chunk.as_bytes()).and_then(|()| file.flush()) {
                         file_error = Some(err.to_string());
                     }
                 }
@@ -618,7 +794,7 @@ impl AccessLog {
                     use std::io::Write;
                     let mut out = std::io::stdout();
                     if out
-                        .write_all(line.as_bytes())
+                        .write_all(chunk.as_bytes())
                         .and_then(|()| out.flush())
                         .is_err()
                     {
@@ -639,8 +815,8 @@ impl AccessLog {
         }
     }
 
-    /// Flush what is buffered.
-    pub fn flush(&self) {
+    /// Flush the sink without writing anything.
+    fn flush_sink(&self) {
         use std::io::Write;
         match &mut *self.sink.lock().unwrap_or_else(|e| e.into_inner()) {
             Sink::File(file) => {
@@ -674,9 +850,83 @@ impl AccessLog {
     }
 }
 
+/// The batch writer: take rendered lines from the queue, coalesce them, write and flush one chunk.
+///
+/// Fixed bounds so one burst cannot make the batch — and the temporary string — enormous: a full
+/// batch is a single write and a single flush, which is the whole point of the thread.
+fn writer_loop(shared: Arc<Shared>, receiver: Receiver<Message>) {
+    const MAX_BATCH_LINES: usize = 1024;
+    const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+    let mut batch = String::with_capacity(4096);
+    loop {
+        // Block until there is something to do, which is what makes an idle log cost nothing.
+        let Ok(first) = receiver.recv() else {
+            break;
+        };
+        batch.clear();
+        let mut lines = 0usize;
+        let mut pending = Some(first);
+        while let Some(message) = pending.take() {
+            match message {
+                Message::Line(line) => {
+                    // `lines > 0` so an empty batch is never written — a single line larger than
+                    // the byte cap still goes out as its own write rather than an empty one first.
+                    if lines > 0
+                        && (lines >= MAX_BATCH_LINES || batch.len() + line.len() > MAX_BATCH_BYTES)
+                    {
+                        // Write what is accumulated and carry this line into the next round, so a
+                        // burst larger than one batch is split rather than buffered whole.
+                        shared.write(&batch);
+                        batch.clear();
+                        lines = 0;
+                    }
+                    batch.push_str(&line);
+                    lines += 1;
+                }
+                Message::Sync(ack) => {
+                    if !batch.is_empty() {
+                        shared.write(&batch);
+                        batch.clear();
+                    }
+                    shared.flush_sink();
+                    let _ = ack.send(());
+                    break;
+                }
+            }
+            if lines >= MAX_BATCH_LINES || batch.len() >= MAX_BATCH_BYTES {
+                break;
+            }
+            if let Ok(message) = receiver.try_recv() {
+                pending = Some(message);
+            }
+        }
+        if !batch.is_empty() {
+            shared.write(&batch);
+        }
+    }
+    // Every sender is gone and the queue is drained: flush whatever the sink still buffers.
+    shared.flush_sink();
+}
+
+impl Drop for AccessLog {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            // Dropping the sender disconnects the channel, so the writer drains what is queued,
+            // flushes and exits; joining it is what makes that final flush observable.
+            let Queue { sender, thread, .. } = queue;
+            drop(sender);
+            let handle = thread.lock().unwrap_or_else(|err| err.into_inner()).take();
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for AccessLog {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let sink = match &*self.sink.lock().unwrap_or_else(|e| e.into_inner()) {
+        let sink = match &*self.shared.sink.lock().unwrap_or_else(|e| e.into_inner()) {
             Sink::File(_) => "file",
             Sink::Stream => "stdout",
             Sink::Broken(_) => "broken",
@@ -687,6 +937,7 @@ impl std::fmt::Debug for AccessLog {
             .field("format", &self.format)
             .field("path", &self.path)
             .field("sink", &sink)
+            .field("queue_capacity", &self.queue.as_ref().map(|q| q.capacity))
             .finish()
     }
 }
@@ -1420,5 +1671,121 @@ mod tests {
         log.record(&record());
         log.flush();
         assert!(log.is_enabled(), "a write does not change which sink it is");
+    }
+
+    fn temp_log_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "volucer-observe-access-log-{tag}-{}-{:?}.log",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    /// Batched mode writes what is queued on `flush`, and drops nothing on the way.
+    #[test]
+    fn batched_records_reach_the_file_after_flush() {
+        let path = temp_log_path("batched-flush");
+        let _ = std::fs::remove_file(&path);
+        let log = AccessLog::open(&path, Format::Json).with_queue(64);
+        assert!(log.is_enabled());
+        for status in [200u16, 404, 500] {
+            let mut record = record();
+            record.status = status;
+            log.record(&record);
+        }
+        log.flush();
+        let text = std::fs::read_to_string(&path).expect("the log was written");
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(log.dropped(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A full queue drops and counts instead of blocking the caller — the decision the whole
+    /// batched mode rests on, the same one the trace exporter's queue makes.
+    #[test]
+    fn a_full_queue_drops_and_counts_rather_than_blocking() {
+        let path = temp_log_path("batched-full");
+        let _ = std::fs::remove_file(&path);
+        let log = AccessLog::open(&path, Format::Combined).with_queue(2);
+        assert!(log.is_enabled());
+        // Hold the sink lock so the writer thread cannot drain: once it is blocked on the lock,
+        // the queue fills and the records after that must be dropped rather than wait.
+        let guard = log.shared.sink.lock().expect("the sink lock");
+        log.record(&record());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..10 {
+            log.record(&record());
+        }
+        let dropped = log.dropped();
+        assert!(
+            dropped >= 8,
+            "a 2-record queue must drop at least 8 of 10 records, dropped {dropped}"
+        );
+        drop(guard);
+        log.flush();
+        let text = std::fs::read_to_string(&path).expect("the log was written");
+        assert!(
+            text.lines().count() <= 3,
+            "only the queued records were written: {text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Batched mode still follows a rotation: the lines queued before `reopen` land in the
+    /// rotated file, and the ones after land in the fresh one.
+    #[test]
+    fn a_batched_reopen_flushes_queued_lines_to_the_old_file_before_switching() {
+        let dir = std::env::temp_dir().join(format!(
+            "volucer-observe-batched-reopen-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let path = dir.join("access.log");
+        let rotated = dir.join("access.log.1");
+
+        let log = AccessLog::open(&path, Format::Combined).with_queue(64);
+        assert!(log.is_enabled());
+        log.record(&record());
+        // No explicit flush: the reopen itself must drain the queue into the old file.
+        std::fs::rename(&path, &rotated).expect("rename the log");
+        assert!(
+            log.reopen(),
+            "the path is writable, so a reopen must succeed"
+        );
+        log.record(&record());
+        log.flush();
+
+        let rotated_text = std::fs::read_to_string(&rotated).expect("rotated file readable");
+        assert_eq!(
+            rotated_text.lines().count(),
+            1,
+            "the queued line reached the old file: {rotated_text}"
+        );
+        let fresh = std::fs::read_to_string(&path).expect("fresh file readable");
+        assert_eq!(
+            fresh.lines().count(),
+            1,
+            "the post-reopen line reached the new file: {fresh}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping a batched log joins the writer thread and flushes what was queued.
+    #[test]
+    fn dropping_a_batched_log_flushes_what_was_queued() {
+        let path = temp_log_path("batched-drop");
+        let _ = std::fs::remove_file(&path);
+        {
+            let log = AccessLog::open(&path, Format::Combined).with_queue(64);
+            assert!(log.is_enabled());
+            log.record(&record());
+            log.record(&record());
+            // No flush: dropping the log must drain the queue and flush the writer thread.
+        }
+        let text = std::fs::read_to_string(&path).expect("the log was written on drop");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let _ = std::fs::remove_file(&path);
     }
 }

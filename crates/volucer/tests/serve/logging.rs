@@ -514,3 +514,72 @@ fn the_worker_list_and_the_reset_agree_about_a_worker_in_a_second_pool() {
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Batched access logs (`queue_capacity`) still write every request, just from a background
+/// thread — the path a high-rate deployment uses to keep the write off the request thread.
+#[test]
+fn a_batched_access_log_writes_records_from_its_writer_thread() {
+    require_binary!(binary);
+    let root = std::env::temp_dir().join(format!("volucer-batched-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create the root");
+
+    let config_path = root.join("volucer.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+[server]
+http = "127.0.0.1:0"
+document_root = "."
+static_files = false
+
+[server.access_log]
+path = "access.log"
+format = "json"
+queue_capacity = 64
+"#,
+    )
+    .expect("write the config");
+
+    let Some(server) = Server::start(&binary, &config_path) else {
+        panic!("the server did not start with a batched access log configured");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the configuration asked for an HTTP listener");
+
+    http_get(&address, "/batched-one");
+    http_get(&address, "/batched-two");
+
+    // The writer thread flushes on its own; poll briefly rather than assume an instant flush,
+    // because a batched log is allowed to write a moment after the response.
+    let path = root.join("access.log");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let text = loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if text.lines().count() >= 2 {
+                break text;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the batched access log never received both records"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].contains("\"target\":\"/batched-one\""),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("\"target\":\"/batched-two\""),
+        "{}",
+        lines[1]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

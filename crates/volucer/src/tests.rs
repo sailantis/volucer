@@ -1869,6 +1869,7 @@ fn the_check_time_and_runtime_access_log_template_grammars_agree() {
             format: volucer_core::config::AccessLogFormat::Custom,
             template: Some(template.to_string()),
             request_id_header: "X-Request-Id".to_string(),
+            queue_capacity: None,
         };
         let checked = log.validate("server.access_log").is_ok();
         let compiled =

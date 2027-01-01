@@ -495,6 +495,18 @@ impl Observability {
         any
     }
 
+    /// Flush every access log's buffered records, for shutdown.
+    ///
+    /// Synchronous logs write and flush per record, so this matters only for a log with a queue:
+    /// it drains the queue and waits for the writer thread's flush before the process exits, so
+    /// the records accepted just before shutdown are written rather than lost.
+    pub fn flush_access_logs(&self) {
+        self.access_log.flush();
+        for log in self.site_access_logs.values() {
+            log.flush();
+        }
+    }
+
     /// The `traceparent` a backend should receive, or `None` when this server is not injecting.
     ///
     /// **The one place "which header does the backend see" is decided**, exactly as [`Self::begin`]

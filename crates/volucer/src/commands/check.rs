@@ -1987,6 +1987,12 @@ pub(crate) fn check(
                     name => format!("adopt and echo {name}"),
                 }
             );
+            if let Some(capacity) = log.queue_capacity {
+                println!(
+                    "    batching: queued up to {capacity} record(s), written in batches by a \
+                     background thread (dropped and counted when the queue is full)"
+                );
+            }
             // Reported rather than warned about, because serving without an access log is a valid
             // outcome and the runtime already says so once — this is the *pre-start* answer, which
             // is what `check` is for.
@@ -2070,6 +2076,11 @@ pub(crate) fn check(
                             header => format!("adopt and echo {header}"),
                         }
                     );
+                    if let Some(capacity) = log.queue_capacity {
+                        println!(
+                            "      batching: queued up to {capacity} record(s), written in batches"
+                        );
+                    }
                 }
             }
         }

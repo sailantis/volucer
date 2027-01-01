@@ -893,6 +893,22 @@ pub struct AccessLogConfig {
     /// client's malformed one is replaced rather than refused; see `volucer-observe`.
     #[serde(default = "default_request_id_header")]
     pub request_id_header: String,
+
+    /// How many records the background writer may hold before it starts dropping them.
+    ///
+    /// **Absent means synchronous**, which is the existing promise: every record is written and
+    /// flushed before the request that produced it finishes, so the log is on disk the moment the
+    /// request completes and a crash loses nothing that was logged. That per-record flush is one
+    /// syscall under one process-wide lock, which is the right trade for an audit log and the
+    /// wrong one for a firehose feeding a time database.
+    ///
+    /// Setting a positive capacity enables batched writes: records are queued without blocking the
+    /// request path and a background thread writes and flushes them in batches. When the queue is
+    /// full a record is dropped and counted rather than stalling a request. The trade is explicit —
+    /// at most one unwritten batch can be lost on a crash, and `SIGHUP` (rotation) and shutdown
+    /// flush what is queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_capacity: Option<usize>,
 }
 
 /// A site's own access log: a table replacing `[server.access_log]` as a whole, or `false` to
@@ -952,6 +968,12 @@ impl AccessLogConfig {
         if self.path.as_os_str().is_empty() {
             return Err(format!(
                 "{where_} has an empty `path`, so there is no destination; write a file path, or \"-\" for the process's stdout"
+            ));
+        }
+        if self.queue_capacity == Some(0) {
+            return Err(format!(
+                "{where_}.queue_capacity is 0, so no record could ever be queued; leave the key \
+                 out for synchronous writes, or give the number of records the writer may hold"
             ));
         }
         match (self.format, self.template.as_deref()) {

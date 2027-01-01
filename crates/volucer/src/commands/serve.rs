@@ -988,7 +988,9 @@ pub(crate) fn serve(
             front_controller_flag: front_controller_flag.map(str::to_string),
             registry,
             tls: tls_state.clone(),
-            observe,
+            // A second handle so the shutdown path below can drain batched access logs after
+            // the reloader has been handed the same logs.
+            observe: Arc::clone(&observe),
             rate_limit,
             access,
             sendfile: Arc::clone(&sendfile),
@@ -1120,6 +1122,10 @@ pub(crate) fn serve(
     // point: stopping it joins the thread and flushes the final batch, so the numbers a reader is
     // about to see are final. A summary that reported the counts before the flush would understate
     // every run by up to one batch — and understate exactly the runs that ended cleanly.
+    //
+    // Access logs are drained here too: a batched log holds records in memory until its writer
+    // thread flushes, and shutdown is the last chance to write them.
+    observe.flush_access_logs();
     telemetry.stop();
     if let Some(counts) = telemetry.counts() {
         println!(
