@@ -24,9 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `volucer_lock_calls_total{operation,outcome}` with outcomes `ok`, `contended`, `refused`,
   `unknown_state`; contention is reported separately from success.
 - **Built-in live status page.** `[status.dashboard]` serves a self-contained HTML page on the
-  `[status]` listener (default path `/`) that polls the metrics endpoint, groups families by area
-  and shows counters with a per-second rate and sparklines of the last 60 polls. No external assets
-  or dependencies; requires `[status.metrics]` and inherits `[status.basic_auth]`.
+  `[status]` listener (default path `/`) that polls the metrics endpoint and shows each area in a
+  two-column card grid: counter and gauge families with up to eight series get line charts of the
+  last 60 polls (rate for counters, value for gauges) with axes, legend, hover/keyboard readout and
+  a table view; wider families stay tables with sparklines. No external assets or dependencies;
+  requires `[status.metrics]` and inherits `[status.basic_auth]`.
 - **Prefork metrics aggregation.** Under `kind = "embedded_prefork"`, workers record request and
   listener metrics and answer a `metrics` control request; the sidecar's `/metrics` (and dashboard)
   now sums the workers' exposition into its own, including worker-scope `volucer_cache_*` series.

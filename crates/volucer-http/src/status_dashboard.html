@@ -7,25 +7,45 @@
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #f6f7f9;
+    --bg: #f9f9f9;
     --panel: #ffffff;
-    --border: #d9dde3;
-    --text: #1c2128;
-    --muted: #5b6573;
-    --accent: #0b6bcb;
+    --border: rgba(11, 11, 11, 0.10);
+    --text: #191919;
+    --muted: #666666;
+    --accent: #257de0;
     --ok: #1a7f37;
     --err: #c62828;
+    --grid: #e7e7e7;
+    --axis: #c2c2c2;
+    --series-1: #257de0;
+    --series-2: #f47230;
+    --series-3: #00b894;
+    --series-4: #f2a600;
+    --series-5: #ee7fac;
+    --series-6: #008a17;
+    --series-7: #6a4ce2;
+    --series-8: #ec4647;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0f1216;
-      --panel: #171c22;
-      --border: #2a323c;
-      --text: #e6ebf1;
-      --muted: #93a0b0;
-      --accent: #6cb6ff;
+      --bg: #0b0b0b;
+      --panel: #191919;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #efefef;
+      --muted: #9c9c9c;
+      --accent: #338ced;
       --ok: #3fb950;
       --err: #ff6b6b;
+      --grid: #303030;
+      --axis: #474747;
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --series-3: #00a888;
+      --series-4: #d28e05;
+      --series-5: #e24d8b;
+      --series-6: #0aac23;
+      --series-7: #9887ef;
+      --series-8: #eb6263;
     }
   }
   * { box-sizing: border-box; }
@@ -63,12 +83,22 @@
     color: var(--muted);
     margin: 22px 0 8px;
   }
+  .group { margin-bottom: 8px; }
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  @media (min-width: 900px) {
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   .family {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin-bottom: 10px;
+    border-radius: 10px;
+    padding: 14px 16px 12px;
+    min-width: 0;
   }
   .family-head {
     display: flex;
@@ -76,15 +106,89 @@
     align-items: baseline;
     flex-wrap: wrap;
   }
-  .family-name { font-weight: 600; word-break: break-all; }
+  .family-name { font-weight: 600; font-size: 15px; word-break: break-word; }
   .kind { color: var(--accent); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
   .help { color: var(--muted); margin: 2px 0 8px; font-size: 12px; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    margin: 8px 0 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+  .legend-key { width: 14px; height: 2px; border-radius: 1px; flex: none; }
+  .legend-label { overflow-wrap: anywhere; }
+  .legend-value { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .chart { position: relative; margin-top: 6px; outline: none; }
+  .chart:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  .chart svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 560 / 220;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  .chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .chart .grid { stroke: var(--grid); stroke-width: 1; }
+  .chart .baseline { stroke: var(--axis); stroke-width: 1; }
+  .chart .crosshair { stroke: var(--axis); stroke-width: 1; display: none; }
+  .chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart .dot { stroke: var(--panel); stroke-width: 2; }
+  .chart .hover-dot { display: none; stroke: var(--panel); stroke-width: 2; }
+  .chart .line.s0 { stroke: var(--series-1); }
+  .chart .line.s1 { stroke: var(--series-2); }
+  .chart .line.s2 { stroke: var(--series-3); }
+  .chart .line.s3 { stroke: var(--series-4); }
+  .chart .line.s4 { stroke: var(--series-5); }
+  .chart .line.s5 { stroke: var(--series-6); }
+  .chart .line.s6 { stroke: var(--series-7); }
+  .chart .line.s7 { stroke: var(--series-8); }
+  .chart .dot.s0, .chart .hover-dot.s0 { fill: var(--series-1); }
+  .chart .dot.s1, .chart .hover-dot.s1 { fill: var(--series-2); }
+  .chart .dot.s2, .chart .hover-dot.s2 { fill: var(--series-3); }
+  .chart .dot.s3, .chart .hover-dot.s3 { fill: var(--series-4); }
+  .chart .dot.s4, .chart .hover-dot.s4 { fill: var(--series-5); }
+  .chart .dot.s5, .chart .hover-dot.s5 { fill: var(--series-6); }
+  .chart .dot.s6, .chart .hover-dot.s6 { fill: var(--series-7); }
+  .chart .dot.s7, .chart .hover-dot.s7 { fill: var(--series-8); }
+  .legend-key.s0, .tip-key.s0 { background: var(--series-1); }
+  .legend-key.s1, .tip-key.s1 { background: var(--series-2); }
+  .legend-key.s2, .tip-key.s2 { background: var(--series-3); }
+  .legend-key.s3, .tip-key.s3 { background: var(--series-4); }
+  .legend-key.s4, .tip-key.s4 { background: var(--series-5); }
+  .legend-key.s5, .tip-key.s5 { background: var(--series-6); }
+  .legend-key.s6, .tip-key.s6 { background: var(--series-7); }
+  .legend-key.s7, .tip-key.s7 { background: var(--series-8); }
+  .tooltip {
+    position: absolute;
+    z-index: 2;
+    display: none;
+    pointer-events: none;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+    min-width: max-content;
+  }
+  .tip-time { color: var(--muted); font-size: 11px; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
+  .tip-row { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .tip-key { width: 10px; height: 2px; border-radius: 1px; flex: none; }
+  .tip-value { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tip-label { color: var(--muted); }
+  .table-view { margin-top: 8px; }
+  .table-view summary { color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; }
+  .table-view summary:hover { color: var(--text); }
   table { width: 100%; border-collapse: collapse; }
   td, th { text-align: left; padding: 3px 8px 3px 0; vertical-align: top; }
   th { font-weight: 500; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
   td.labels { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
-  td.value { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; }
-  td.rate { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; }
+  td.value { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; font-variant-numeric: tabular-nums; }
+  td.rate { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; font-variant-numeric: tabular-nums; }
   td.trend { width: 1%; padding-left: 8px; }
   .spark { display: block; color: var(--accent); }
   .spark polyline { fill: none; stroke: currentColor; stroke-width: 1.5; }
@@ -105,8 +209,13 @@ const METRICS_PREFIX = __VOLUCER_METRICS_PREFIX__;
 const REFRESH_MS = 2000;
 // Client-side only: about two minutes of polls at the default interval.
 const HISTORY_LENGTH = 60;
-// Families with more series than this stay tables; the chart column would be noise.
+// Counter rates and gauges get a chart card up to the validated eight-hue palette.
+const CHART_SERIES_LIMIT = 8;
+// Wider families stay tables with single-hue sparklines.
 const SPARKLINE_LIMIT = 32;
+const CHART_W = 560;
+const CHART_H = 220;
+const PLOT = { left: 56, right: 14, top: 12, bottom: 26 };
 
 const CATEGORIES = [
   { title: "Workers & pools", match: n => n.startsWith("rr_http_") || n.startsWith("volucer_backend_") || n.startsWith("volucer_metrics_") },
@@ -121,6 +230,8 @@ const stateEl = document.getElementById("state");
 const updatedEl = document.getElementById("updated");
 let previous = new Map();
 let histories = new Map();
+let polls = [];
+let seriesSlots = new Map();
 
 function bareName(name) {
   return METRICS_PREFIX && name.startsWith(METRICS_PREFIX) ? name.slice(METRICS_PREFIX.length) : name;
@@ -257,6 +368,88 @@ function formatRate(rate) {
   return rate.toFixed(rate >= 10 ? 1 : 2) + "/s";
 }
 
+function formatPlotted(family, value) {
+  return family.type === "counter" ? formatRate(value) : formatValue(value);
+}
+
+function formatClock(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, "0");
+  return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+
+function niceStep(raw) {
+  if (!(raw > 0)) return 1;
+  const power = Math.pow(10, Math.floor(Math.log10(raw)));
+  const fraction = raw / power;
+  const nice = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10;
+  return nice * power;
+}
+
+function computeAxis(values) {
+  let min = 0;
+  let max = 0;
+  for (const v of values) {
+    if (v === null || !Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (max === min) max = min + 1;
+  const step = niceStep((max - min) / 4);
+  const axisMin = Math.floor(min / step) * step;
+  const axisMax = Math.ceil(max / step) * step;
+  const ticks = [];
+  const count = Math.round((axisMax - axisMin) / step);
+  for (let i = 0; i <= count && i <= 8; i++) ticks.push(axisMin + i * step);
+  return { min: axisMin, max: axisMax, step, ticks };
+}
+
+function axisFormatter(axisMax, step) {
+  const compact = axisMax >= 10000;
+  return value => {
+    if (compact) {
+      if (Math.abs(value) >= 1e6) return formatValue(value / 1e6) + "M";
+      if (Math.abs(value) >= 1e3) return formatValue(value / 1e3) + "K";
+    }
+    const digits = step < 1 ? Math.min(4, Math.ceil(-Math.log10(step))) : 0;
+    return value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  };
+}
+
+function xTickIndexes(n) {
+  if (n <= 0) return [];
+  if (n === 1) return [0];
+  const span = n - 1;
+  for (const intervals of [4, 3, 2]) {
+    if (span % intervals === 0) {
+      return Array.from({ length: intervals + 1 }, (_, k) => (k * span) / intervals);
+    }
+  }
+  return [...new Set([0, Math.round(span / 4), Math.round(span / 2),
+    Math.round((span * 3) / 4), span])];
+}
+
+function assignSlots(familyName, keys) {
+  const prior = seriesSlots.get(familyName) || new Map();
+  const next = new Map();
+  const used = new Set();
+  for (const key of keys) {
+    if (prior.has(key) && !used.has(prior.get(key))) {
+      next.set(key, prior.get(key));
+      used.add(prior.get(key));
+    }
+  }
+  for (const key of keys) {
+    if (next.has(key)) continue;
+    let slot = 0;
+    while (used.has(slot)) slot++;
+    next.set(key, slot);
+    used.add(slot);
+  }
+  seriesSlots.set(familyName, next);
+  return next;
+}
+
 function sparkline(values) {
   const numbers = values.filter(v => v !== null);
   if (numbers.length === 0) return "";
@@ -291,36 +484,230 @@ function sparkline(values) {
     '" aria-hidden="true">' + shapes + "</svg>";
 }
 
-function render(families, now) {
-  const nextPrevious = new Map();
-  const nextHistories = new Map();
-  const groups = new Map();
-  for (const family of families) {
-    const category = categoryOf(family.name);
-    if (!groups.has(category)) groups.set(category, []);
-    groups.get(category).push(family);
+function buildLegend(family, rows) {
+  const legend = document.createElement("div");
+  legend.className = "legend";
+  for (const row of rows) {
+    const item = document.createElement("span");
+    item.className = "legend-item";
+    const key = document.createElement("span");
+    key.className = "legend-key s" + row.slot;
+    const label = document.createElement("span");
+    label.className = "legend-label";
+    label.textContent = row.seriesLabel || "—";
+    const value = document.createElement("span");
+    value.className = "legend-value";
+    const measured = family.type === "counter" ? row.rate : row.value;
+    value.textContent = measured !== null && Number.isFinite(measured) ? formatPlotted(family, measured) : "—";
+    item.append(key, label, value);
+    legend.append(item);
   }
-  app.replaceChildren();
-  const order = [...CATEGORIES.map(c => c.title), "Application"];
-  for (const title of order) {
-    const list = groups.get(title);
-    if (!list || list.length === 0) continue;
-    list.sort((a, b) => a.name.localeCompare(b.name));
-    const heading = document.createElement("h2");
-    heading.textContent = title;
-    app.append(heading);
-    for (const family of list) {
-      app.append(renderFamily(family, now, nextPrevious, nextHistories));
+  return legend;
+}
+
+function buildChart(family, rows) {
+  const n = polls.length;
+  const series = rows.map(row => {
+    const history = row.history || [];
+    const pad = Math.max(0, n - history.length);
+    return { row, values: new Array(pad).fill(null).concat(history) };
+  });
+  const allValues = [];
+  for (const s of series) {
+    for (const v of s.values) {
+      if (v !== null && Number.isFinite(v)) allValues.push(v);
     }
   }
-  previous = nextPrevious;
-  histories = nextHistories;
-  if (families.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "The exposition is empty.";
-    app.append(empty);
+  const axis = computeAxis(allValues);
+  const formatY = axisFormatter(axis.max, axis.step);
+  const plotW = CHART_W - PLOT.left - PLOT.right;
+  const plotH = CHART_H - PLOT.top - PLOT.bottom;
+  const xAt = i => n <= 1 ? PLOT.left + plotW / 2 : PLOT.left + (i / (n - 1)) * plotW;
+  const yAt = v => PLOT.top + plotH * (1 - (v - axis.min) / (axis.max - axis.min));
+  const parts = [];
+  for (const tick of axis.ticks) {
+    const y = yAt(tick).toFixed(1);
+    parts.push('<line class="grid" x1="' + PLOT.left + '" x2="' + (PLOT.left + plotW) +
+      '" y1="' + y + '" y2="' + y + '"/>');
+    parts.push('<text class="tick" x="' + (PLOT.left - 8) + '" y="' + y +
+      '" text-anchor="end" dominant-baseline="middle">' + formatY(tick) + "</text>");
   }
+  const baselineY = yAt(axis.min).toFixed(1);
+  parts.push('<line class="baseline" x1="' + PLOT.left + '" x2="' + (PLOT.left + plotW) +
+    '" y1="' + baselineY + '" y2="' + baselineY + '"/>');
+  const tickIndexes = xTickIndexes(n);
+  for (const i of tickIndexes) {
+    const anchor = tickIndexes.length === 1 ? "middle" : i === 0 ? "start" : i === n - 1 ? "end" : "middle";
+    parts.push('<text class="tick" x="' + xAt(i).toFixed(1) + '" y="' + (CHART_H - 6) +
+      '" text-anchor="' + anchor + '">' + formatClock(polls[i]) + "</text>");
+  }
+  series.forEach((s, si) => {
+    const cls = "s" + rows[si].slot;
+    let points = [];
+    const flush = () => {
+      if (points.length > 1) {
+        parts.push('<polyline class="line ' + cls + '" points="' + points.join(" ") + '"/>');
+      }
+      points = [];
+    };
+    s.values.forEach((v, i) => {
+      if (v === null || !Number.isFinite(v)) {
+        flush();
+        return;
+      }
+      points.push(xAt(i).toFixed(1) + "," + yAt(v).toFixed(1));
+    });
+    flush();
+    for (let i = s.values.length - 1; i >= 0; i--) {
+      const v = s.values[i];
+      if (v !== null && Number.isFinite(v)) {
+        parts.push('<circle class="dot ' + cls + '" cx="' + xAt(i).toFixed(1) +
+          '" cy="' + yAt(v).toFixed(1) + '" r="4"/>');
+        break;
+      }
+    }
+  });
+  parts.push('<line class="crosshair" x1="0" x2="0" y1="' + PLOT.top + '" y2="' +
+    (PLOT.top + plotH) + '"/>');
+  rows.forEach(row => {
+    parts.push('<circle class="hover-dot s' + row.slot + '" r="4" cx="0" cy="0"/>');
+  });
+
+  const chart = document.createElement("div");
+  chart.className = "chart";
+  chart.tabIndex = 0;
+  chart.setAttribute("role", "img");
+  chart.setAttribute("aria-label", family.name + " over time. Exact values are in the table.");
+  chart.innerHTML = '<svg viewBox="0 0 ' + CHART_W + " " + CHART_H +
+    '" preserveAspectRatio="xMidYMid meet">' + parts.join("") + "</svg>";
+
+  const tooltip = document.createElement("div");
+  tooltip.className = "tooltip";
+  const tipTime = document.createElement("div");
+  tipTime.className = "tip-time";
+  tooltip.append(tipTime);
+  const tipValues = rows.map(row => {
+    const line = document.createElement("div");
+    line.className = "tip-row";
+    const key = document.createElement("span");
+    key.className = "tip-key s" + row.slot;
+    const value = document.createElement("span");
+    value.className = "tip-value";
+    const label = document.createElement("span");
+    label.className = "tip-label";
+    label.textContent = row.seriesLabel || "—";
+    line.append(key, value, label);
+    tooltip.append(line);
+    return value;
+  });
+  chart.append(tooltip);
+
+  const svg = chart.querySelector("svg");
+  const crosshair = svg.querySelector(".crosshair");
+  const dots = Array.from(svg.querySelectorAll(".hover-dot"));
+  let active = -1;
+  const showAt = index => {
+    if (n === 0) return;
+    active = Math.max(0, Math.min(n - 1, index));
+    const x = xAt(active);
+    crosshair.setAttribute("x1", x.toFixed(1));
+    crosshair.setAttribute("x2", x.toFixed(1));
+    crosshair.style.display = "block";
+    tipTime.textContent = formatClock(polls[active]);
+    series.forEach((s, si) => {
+      const v = s.values[active];
+      const finite = v !== null && Number.isFinite(v);
+      if (finite) {
+        dots[si].setAttribute("cx", x.toFixed(1));
+        dots[si].setAttribute("cy", yAt(v).toFixed(1));
+        dots[si].style.display = "block";
+      } else {
+        dots[si].style.display = "none";
+      }
+      tipValues[si].textContent = finite ? formatPlotted(family, v) : "—";
+    });
+    tooltip.style.display = "block";
+    const rect = svg.getBoundingClientRect();
+    const scale = rect.width > 0 ? rect.width / CHART_W : 1;
+    const px = x * scale;
+    const width = tooltip.offsetWidth;
+    tooltip.style.left = (px + 14 + width > rect.width ? Math.max(0, px - width - 14) : px + 14) + "px";
+    tooltip.style.top = (PLOT.top * scale) + "px";
+  };
+  const hide = () => {
+    active = -1;
+    crosshair.style.display = "none";
+    dots.forEach(d => { d.style.display = "none"; });
+    tooltip.style.display = "none";
+  };
+  const indexAt = clientX => {
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || n === 0) return n - 1;
+    const vx = ((clientX - rect.left) / rect.width) * CHART_W;
+    const ratio = (vx - PLOT.left) / plotW;
+    return Math.round(Math.max(0, Math.min(1, ratio)) * Math.max(0, n - 1));
+  };
+  svg.addEventListener("pointermove", e => showAt(indexAt(e.clientX)));
+  svg.addEventListener("pointerleave", hide);
+  chart.addEventListener("focus", () => showAt(active >= 0 ? active : n - 1));
+  chart.addEventListener("blur", hide);
+  chart.addEventListener("keydown", e => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      showAt((active < 0 ? n : active) - 1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      showAt((active < 0 ? -1 : active) + 1);
+    } else if (e.key === "Escape") {
+      hide();
+    }
+  });
+  return chart;
+}
+
+function buildTable(family, rows, showTrend) {
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  const headers = ["Series", "Value"];
+  if (family.type === "counter") headers.push("Rate");
+  if (showTrend) headers.push("Trend");
+  for (const label of headers) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headerRow.append(th);
+  }
+  thead.append(headerRow);
+  table.append(thead);
+  const tbody = document.createElement("tbody");
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    const labelCell = document.createElement("td");
+    labelCell.className = "labels";
+    labelCell.textContent = row.displayLabel;
+    tr.append(labelCell);
+
+    const valueCell = document.createElement("td");
+    valueCell.className = "value";
+    valueCell.textContent = formatValue(row.value);
+    tr.append(valueCell);
+
+    if (family.type === "counter") {
+      const rateCell = document.createElement("td");
+      rateCell.className = "rate";
+      rateCell.textContent = formatRate(row.rate);
+      tr.append(rateCell);
+    }
+    if (showTrend) {
+      const trendCell = document.createElement("td");
+      trendCell.className = "trend";
+      trendCell.innerHTML = sparkline(row.history || []);
+      tr.append(trendCell);
+    }
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  return table;
 }
 
 function renderFamily(family, now, nextPrevious, nextHistories) {
@@ -352,65 +739,104 @@ function renderFamily(family, now, nextPrevious, nextHistories) {
     box.append(empty);
     return box;
   }
-  const showTrend = (family.type === "counter" || family.type === "gauge") &&
-    family.samples.length <= SPARKLINE_LIMIT;
-  const table = document.createElement("table");
-  const thead = document.createElement("thead");
-  const headerRow = document.createElement("tr");
-  const headers = ["Series", "Value"];
-  if (family.type === "counter") headers.push("Rate");
-  if (showTrend) headers.push("Trend");
-  for (const label of headers) {
-    const th = document.createElement("th");
-    th.textContent = label;
-    headerRow.append(th);
-  }
-  thead.append(headerRow);
-  table.append(thead);
-  const tbody = document.createElement("tbody");
-  for (const sample of family.samples) {
-    const row = document.createElement("tr");
-    const labelCell = document.createElement("td");
-    labelCell.className = "labels";
+  const isCounter = family.type === "counter";
+  const isGauge = family.type === "gauge";
+  const recordHistory = (isCounter || isGauge) && family.samples.length <= SPARKLINE_LIMIT;
+  const isChart = (isCounter || isGauge) && family.samples.length <= CHART_SERIES_LIMIT;
+  const rows = family.samples.map(sample => {
     const suffix = sample.sampleName === family.name ? "" : sample.sampleName.slice(family.name.length);
     const labelPart = labelText(sample.labels);
-    labelCell.textContent = suffix && labelPart ? suffix + " " + labelPart : (suffix || labelPart || "—");
-    row.append(labelCell);
-
-    const valueCell = document.createElement("td");
-    valueCell.className = "value";
-    valueCell.textContent = formatValue(sample.value);
-    row.append(valueCell);
-
+    const displayLabel = suffix && labelPart ? suffix + " " + labelPart : (suffix || labelPart || "—");
     const key = sample.sampleName + "\u0000" + labelPart;
     let rate = null;
-    if (family.type === "counter") {
+    if (isCounter) {
       const prior = previous.get(key);
       if (prior && now > prior.at && sample.value >= prior.value) {
         rate = ((sample.value - prior.value) * 1000) / (now - prior.at);
       }
       nextPrevious.set(key, { value: sample.value, at: now });
-      const rateCell = document.createElement("td");
-      rateCell.className = "rate";
-      rateCell.textContent = formatRate(rate);
-      row.append(rateCell);
     }
-
-    if (showTrend) {
-      const measured = family.type === "counter" ? rate : sample.value;
-      const history = (histories.get(key) || []).slice(-(HISTORY_LENGTH - 1));
-      history.push(Number.isFinite(measured) ? measured : null);
+    let history = null;
+    if (recordHistory) {
+      history = (histories.get(key) || []).slice(-(HISTORY_LENGTH - 1));
+      const plotted = isCounter ? rate : sample.value;
+      history.push(plotted !== null && Number.isFinite(plotted) ? plotted : null);
       nextHistories.set(key, history);
-      const trendCell = document.createElement("td");
-      trendCell.className = "trend";
-      trendCell.innerHTML = sparkline(history);
-      row.append(trendCell);
     }
-    tbody.append(row);
+    return {
+      key,
+      displayLabel,
+      seriesLabel: labelPart || suffix || "",
+      value: sample.value,
+      rate,
+      history,
+    };
+  });
+  if (isChart) {
+    const chartRows = rows.slice().sort((a, b) => a.key.localeCompare(b.key));
+    const slots = assignSlots(family.name, chartRows.map(row => row.key));
+    chartRows.forEach(row => { row.slot = slots.get(row.key); });
+    if (chartRows.length > 1 || chartRows.some(row => row.seriesLabel !== "")) {
+      box.append(buildLegend(family, chartRows));
+    }
+    box.append(buildChart(family, chartRows));
+    const details = document.createElement("details");
+    details.className = "table-view";
+    const summary = document.createElement("summary");
+    summary.textContent = "Table";
+    details.append(summary, buildTable(family, rows, false));
+    box.append(details);
+    return box;
   }
-  table.append(tbody);
-  box.append(table);
+  if (rows.length > 8) {
+    const details = document.createElement("details");
+    details.className = "table-view";
+    const summary = document.createElement("summary");
+    summary.textContent = "Table (" + rows.length + " series)";
+    details.append(summary, buildTable(family, rows, recordHistory));
+    box.append(details);
+  } else {
+    box.append(buildTable(family, rows, recordHistory));
+  }
   return box;
+}
+
+function render(families, now) {
+  polls = polls.concat(now).slice(-HISTORY_LENGTH);
+  const nextPrevious = new Map();
+  const nextHistories = new Map();
+  const groups = new Map();
+  for (const family of families) {
+    const category = categoryOf(family.name);
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(family);
+  }
+  app.replaceChildren();
+  const order = [...CATEGORIES.map(c => c.title), "Application"];
+  for (const title of order) {
+    const list = groups.get(title);
+    if (!list || list.length === 0) continue;
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    const group = document.createElement("section");
+    group.className = "group";
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const family of list) {
+      grid.append(renderFamily(family, now, nextPrevious, nextHistories));
+    }
+    group.append(heading, grid);
+    app.append(group);
+  }
+  previous = nextPrevious;
+  histories = nextHistories;
+  if (families.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "The exposition is empty.";
+    app.append(empty);
+  }
 }
 
 async function poll() {
@@ -419,7 +845,7 @@ async function poll() {
       const response = await fetch(METRICS_PATH, { cache: "no-store" });
       if (!response.ok) throw new Error("HTTP " + response.status);
       const text = await response.text();
-      render(parseExposition(text), performance.now());
+      render(parseExposition(text), Date.now());
       stateEl.textContent = "live";
       stateEl.className = "pill live";
       updatedEl.textContent = "updated " + new Date().toLocaleTimeString();
