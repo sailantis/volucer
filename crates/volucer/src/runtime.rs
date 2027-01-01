@@ -280,6 +280,7 @@ pub(crate) fn describe_collected(metrics: &volucer_core::config::StatusMetrics) 
 /// wants two paths on one port, and two ports would be two things to firewall. Which endpoints exist
 /// is decided by which sub-tables are present: `[status.metrics]` absent serves no exposition,
 /// `[status] allow` absent serves no worker-control route, and the probes are always there.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_status(
     config: &Config,
     dispatcher: &Arc<Dispatcher>,
@@ -287,6 +288,7 @@ pub(crate) fn build_status(
     cache_gate: &Arc<volucer_http::CacheControlGate>,
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
+    process: &Arc<crate::ProcessMetrics>,
     config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     build_status_with_cache(
@@ -297,6 +299,7 @@ pub(crate) fn build_status(
         pair_gates,
         pools,
         cache_control(pools),
+        process,
         config_dir,
     )
 }
@@ -315,6 +318,7 @@ pub(crate) fn build_status_with_cache(
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
     control: Option<Arc<dyn volucer_http::CacheControl>>,
+    process: &Arc<crate::ProcessMetrics>,
     config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let Some(status) = &config.status else {
@@ -361,6 +365,7 @@ pub(crate) fn build_status_with_cache(
             // described, the family renders with no series, and the page looks like a deployment with
             // caching off.
             pools: Arc::clone(pools),
+            process: Arc::clone(process),
             registry: &METRICS,
             path: metrics.path.clone(),
             prefix: metrics.prefix.clone(),
@@ -689,10 +694,11 @@ pub(crate) fn start_status(
     cache_gate: &Arc<volucer_http::CacheControlGate>,
     pair_gates: &PairGates,
     pools: &Arc<volucer_cache::Pools>,
+    process: &Arc<crate::ProcessMetrics>,
     config_dir: &Path,
 ) -> Result<Option<RunningStatus>, ServerError> {
     let running = build_status(
-        config, dispatcher, reset_gate, cache_gate, pair_gates, pools, config_dir,
+        config, dispatcher, reset_gate, cache_gate, pair_gates, pools, process, config_dir,
     )?;
     if let Some(listener) = &running {
         println!("  status:           {}", listener.local_addr());

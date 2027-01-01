@@ -24,8 +24,11 @@ mod service;
 
 mod commands;
 mod config_path;
+mod process_metrics;
 mod resolution;
 mod runtime;
+
+pub(crate) use process_metrics::ProcessMetrics;
 
 use config_path::{
     apply_override, count_pair, implied_front_controller, invalid_override, resolve_config_path,
@@ -1944,6 +1947,8 @@ struct DispatcherMetrics {
     /// `Dispatcher` knows nothing about caching, and giving it a field for one would be the coupling this
     /// arrangement exists to avoid.
     pools: Arc<volucer_cache::Pools>,
+    /// The listeners, registered as they start, so a scrape reports their counters too.
+    process: Arc<ProcessMetrics>,
     registry: &'static volucer_metrics::Registry,
     path: String,
     prefix: Option<String>,
@@ -1957,6 +1962,7 @@ impl volucer_http::MetricsSource for DispatcherMetrics {
         // series. A deployment that cached nothing and one whose counters were never published rendered the
         // same empty page.
         self.pools.publish_metrics(self.registry);
+        self.process.publish(self.registry);
     }
 
     fn render(&self) -> String {
@@ -1989,6 +1995,7 @@ static METRICS: std::sync::LazyLock<volucer_metrics::Registry> = std::sync::Lazy
     let registry = volucer_metrics::Registry::new();
     volucer_metrics::http::describe(&registry);
     volucer_metrics::backend::describe(&registry);
+    volucer_metrics::listener::describe(&registry);
     registry
 });
 

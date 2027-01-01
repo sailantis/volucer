@@ -149,7 +149,8 @@ pub struct HttpStats {
     /// The names these are exposed under are `volucer_http3_*` rather than `rr_http_*`: the
     /// `rr_` set is an interface with dashboards that already exist and is asserted literally in
     /// `volucer-metrics`, so a new counter cannot join it without breaking that test — and an
-    /// HTTP/3 counter is this project's decision, not RoadRunner's.
+    /// HTTP/3 counter is this project's decision, not RoadRunner's. They are published on a scrape
+    /// by `volucer_metrics::listener::publish_http3`.
     pub h3_connections: AtomicUsize,
     /// Requests served over HTTP/3.
     pub h3_requests: AtomicUsize,

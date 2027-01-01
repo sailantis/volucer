@@ -117,6 +117,7 @@ pub(crate) fn serve(
                 websocket.registry_limits(),
             ))
         });
+    let websocket_configured = connections.is_some();
 
     let dispatcher = Dispatcher::from_config_with_connections(
         &config,
@@ -652,6 +653,12 @@ pub(crate) fn serve(
     // The cache stores are handed over as well, because a scrape is the one place they are read: the front-ends
     // write the counters and nothing else publishes them, so a process that did not pass them here would describe
     // a family of meters that never appears on the page.
+    // The listeners register their counters here as they start: the status listener is up before
+    // them so readiness answers during boot, and a scrape reads whatever has registered so far.
+    let process = Arc::new(crate::ProcessMetrics::default());
+    if let Some(listener) = &fastcgi {
+        process.add_fastcgi_listener(listener.stats());
+    }
     let status = start_status(
         &config,
         &dispatcher,
@@ -659,6 +666,7 @@ pub(crate) fn serve(
         &cache_gate,
         &pair_gates,
         &cache_pools,
+        &process,
         config_dir,
     )?;
 
@@ -719,6 +727,7 @@ pub(crate) fn serve(
                 running.local_addr(),
                 running.alt_svc()
             );
+            process.add_http3_listener("http3", running.stats());
             Some(running)
         }
         None => None,
@@ -768,6 +777,13 @@ pub(crate) fn serve(
             } else {
                 println!("  http:             {}", endpoint(&running));
             }
+            process.add_http_listener(
+                "http",
+                running.stats(),
+                tls_on_http,
+                websocket_configured,
+                config.server.proxy_protocol,
+            );
             Some(running)
         }
         None => {
@@ -803,6 +819,13 @@ pub(crate) fn serve(
                 reason: err.to_string(),
             })?;
             println!("  https:            {} (https)", endpoint(&running));
+            process.add_http_listener(
+                "https",
+                running.stats(),
+                true,
+                websocket_configured,
+                config.server.proxy_protocol,
+            );
             Some(running)
         }
         None => {

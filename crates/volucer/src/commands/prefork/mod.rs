@@ -1620,6 +1620,9 @@ fn sidecar_main(
     let pair_gates = crate::runtime::PairGates::new(config.status.as_ref());
 
     let cache_control = build_sidecar_cache_control(config, &cache_pools);
+    // The sidecar serves the status listener but no request listeners of its own, so there are no
+    // listener counters to publish from this process.
+    let process = Arc::new(crate::ProcessMetrics::default());
     let status = match crate::runtime::build_status_with_cache(
         config,
         &dispatcher,
@@ -1628,6 +1631,7 @@ fn sidecar_main(
         &pair_gates,
         &cache_pools,
         cache_control,
+        &process,
         config_dir,
     ) {
         Ok(status) => status,
