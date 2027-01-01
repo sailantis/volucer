@@ -7,8 +7,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0-rc.1] - 2027-01-01
+
+First release candidate for 0.11.0: embedded workers gain streamed request bodies and responses,
+structured WebSocket events, WebSocket routes on `embedded_prefork` and on `embedded_language` in
+worker mode, named shared interpreter modules and call-plane `services` on `embedded_language`;
+workers answer gRPC calls with server-streaming replies. Proxying gains HTTP/2-only WebSocket
+upstreams, OTLP metrics push export and a cache bypass reason metric. It also carries the fixes
+from a security and lifecycle audit: WebSocket `Origin` checks, right-to-left `X-Forwarded-For`
+resolution, canonical-path checks for static files and cache rules, restricted paths bypassing the
+cache, bounded TLS handshakes, FastCGI retries only for idempotent methods, and serialised reloads.
+
 ### Added
 
+- **Streamed request bodies and responses in the embedded worker ABI.** Two new capabilities,
+  `VM_CAP_STREAM_REQUEST_BODY` and `VM_CAP_STREAM_RESPONSE`, let an embedded worker pull a request
+  body in chunks through `vm_execute_streaming` and reply through streamed response callbacks
+  (`open`/`write`/`finish`) instead of buffering the whole exchange; `body_streamed` and the
+  client-declared content length are trailing fields written only to a module advertising the
+  capability. An older module keeps loading and keeps the buffered path.
 - **Named shared interpreter modules (`[modules.<name>]`).** An embedded module's engine-level
   settings — `path`, `config`/`config_file`, `expect_version`, `expect_module_api` — can be declared
   once and referenced by several backends with `module = "<name>"` (or written inline on one backend
