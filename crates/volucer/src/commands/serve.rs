@@ -682,6 +682,7 @@ pub(crate) fn serve(
     // like a working server.
     let consumers = start_consumers(&config, &dispatcher)?;
     if let Some(consumers) = &consumers {
+        process.add_consumers(Arc::clone(consumers));
         println!(
             "  consumers:        {} consumer(s) on {:?}",
             consumers.len(),

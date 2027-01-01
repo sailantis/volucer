@@ -45,6 +45,7 @@ use std::sync::{Arc, RwLock};
 
 pub mod backend;
 pub mod http;
+pub mod jobs;
 pub mod listener;
 
 /// How many distinct label sets one metric name may have.

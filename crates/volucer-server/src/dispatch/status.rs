@@ -88,6 +88,11 @@ impl Dispatcher {
             backend.publish_metrics(registry);
         }
         self.publish_request_metrics(registry);
+        if let Some(queues) = &self.queues {
+            for (pipeline, depth, in_flight) in queues.depths() {
+                volucer_metrics::jobs::publish_pipeline(registry, pipeline, depth, in_flight);
+            }
+        }
     }
 
     /// Start recording per-backend request statistics for the metrics scrape.

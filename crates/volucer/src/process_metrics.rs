@@ -38,6 +38,9 @@ struct FastCgiListener {
 struct Handles {
     http: Vec<HttpListener>,
     fastcgi: Vec<FastCgiListener>,
+    /// The job consumers, when this process runs any. Started after the status listener, so it
+    /// registers late like the request listeners.
+    consumers: Option<Arc<volucer_server::Consumers>>,
 }
 
 /// The listeners a scrape reports on, filled in as each one starts.
@@ -101,6 +104,14 @@ impl ProcessMetrics {
                 name: "fastcgi",
                 stats,
             });
+    }
+
+    /// Register the job consumers once they have started.
+    pub(crate) fn add_consumers(&self, consumers: Arc<volucer_server::Consumers>) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .consumers = Some(consumers);
     }
 
     /// Publish every registered listener's counters on a scrape.
@@ -178,6 +189,10 @@ impl ProcessMetrics {
                     failed: stats.failed.load(Ordering::Relaxed) as u64,
                 },
             );
+        }
+        if let Some(consumers) = &handles.consumers {
+            let (acked, requeued, rejected) = consumers.counts();
+            volucer_metrics::jobs::publish_processed(registry, acked, requeued, rejected);
         }
     }
 }

@@ -219,6 +219,21 @@ impl JobsPlane {
         self.pipelines.keys().map(String::as_str).collect()
     }
 
+    /// Queue depth and reserved count for every configured pipeline, for a metrics scrape.
+    ///
+    /// A reading the driver could not answer is `None` rather than zero, so an unreachable broker
+    /// does not graph as an empty queue.
+    pub fn depths(&self) -> Vec<(&str, Option<u64>, Option<u64>)> {
+        self.pipelines
+            .iter()
+            .map(|(name, driver)| {
+                let depth = driver.size(name).ok().map(|n| n as u64);
+                let in_flight = driver.in_flight(name).ok().map(|n| n as u64);
+                (name.as_str(), depth, in_flight)
+            })
+            .collect()
+    }
+
     /// One pipeline's driver, whether or not this server consumes it.
     ///
     /// The *producer's* view, and the reason it exists rather than a caller reaching into `consumed()`: a

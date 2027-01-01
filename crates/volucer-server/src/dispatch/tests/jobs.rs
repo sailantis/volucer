@@ -1,3 +1,4 @@
+use super::*;
 #[cfg(feature = "amqp")]
 use std::collections::BTreeMap;
 
@@ -59,5 +60,45 @@ fn a_queue_argument_reaches_the_brokers_type_system_with_its_type_intact() {
         field_table(&too_long).is_err(),
         "an argument name past the 255-octet short-string limit must be an error, not a silently \
              dropped key"
+    );
+}
+
+#[test]
+fn queue_depth_is_published_per_pipeline_on_a_scrape() {
+    use volucer_core::config::{JobsConfig, MemoryPipelineConfig, PipelineConfig};
+
+    let mut config = config_with(&[("app", unreachable_backend())], "app");
+    config.jobs = Some(JobsConfig {
+        consume: Vec::new(),
+        pipelines: [(
+            "emails".to_string(),
+            PipelineConfig::Memory(MemoryPipelineConfig {}),
+        )]
+        .into_iter()
+        .collect(),
+        pool: None,
+    });
+    let dispatcher = Dispatcher::from_config(&config, cgi::Routing::default()).unwrap();
+    let queues = dispatcher.queues().expect("a jobs plane");
+    let drivers = queues.pipelines();
+    let emails = drivers.get("emails").expect("emails");
+    emails
+        .push("emails", volucer_jobs::Pushed::new("SendEmail"))
+        .expect("push");
+    emails
+        .push("emails", volucer_jobs::Pushed::new("SendEmail"))
+        .expect("push");
+
+    let registry = volucer_metrics::Registry::new();
+    volucer_metrics::jobs::describe(&registry);
+    dispatcher.publish_metrics(&registry);
+    let rendered = registry.render();
+    assert!(
+        rendered.contains("volucer_jobs_queue_depth{pipeline=\"emails\"} 2\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("volucer_jobs_in_flight{pipeline=\"emails\"} 0\n"),
+        "{rendered}"
     );
 }
