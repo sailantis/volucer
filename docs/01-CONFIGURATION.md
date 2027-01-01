@@ -2046,6 +2046,16 @@ than accepting an unused setting.
 `collect` may use table headers or an inline table. An inline table cannot be extended later
 in the same file, but `-o status.metrics.collect.<name>.type=…` can add entries after parsing.
 
+`[status.dashboard]` — a self-contained live page over the metrics endpoint. Absent means no page.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `path` | string | `"/"` | The path the page is served at. |
+
+The table requires `[status.metrics]`: the page reads the exposition on the same listener. `path`
+may not be `/health`, `/ready`, `/workers`, `/cache`, `/upstream`, `/external` (or anything under
+those) or `status.metrics.path`. See [Observability](06-OBSERVABILITY.md#the-live-dashboard-page).
+
 `allow` — `GET /workers`, `POST /workers/{index}/reset` and `POST /workers/restart`.
 Absent means none of the three exists.
 

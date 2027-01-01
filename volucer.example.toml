@@ -2108,6 +2108,13 @@ base_port = 19001
 # prefix = "myapp_"
 # collect.example_total = { type = "counter", help = "..." }
 #
+# [status.dashboard]
+# path = "/"                 # a self-contained live page that polls the exposition
+#
+# The dashboard reads the metrics endpoint on this listener, so it requires
+# [status.metrics]; it sits behind [status.basic_auth] like every other route.
+# Keep the listener on loopback or a private interface.
+#
 # [status]
 # listen = "127.0.0.1:2114"
 # allow = ["workers.list"]

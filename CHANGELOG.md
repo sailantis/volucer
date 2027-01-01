@@ -7,6 +7,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Request metrics for every backend.** `volucer_backend_request_total{backend,status}` and
+  `volucer_backend_request_duration_seconds{backend,status}` now cover every backend kind
+  (`worker`, `attach`, `embedded`, `embedded_prefork`, `external`, `spawn_cgi`, `upstream`). The
+  previously declared-but-unrecorded `rr_http_request_total`, `rr_http_request_duration_seconds`,
+  `rr_http_requests_queue`, `rr_http_uptime_seconds` and `rr_http_no_free_workers_total` are now
+  populated from worker pools.
+- **Listener, TLS, HTTP/3 and WebSocket metrics.** `volucer_listener_*`, `volucer_listener_tls_*`,
+  `volucer_http3_*` and `volucer_websocket_*` publish the counters that previously only appeared in
+  the shutdown log, tagged with a closed `listener` label (`http`, `https`, `http3`, `fastcgi`).
+- **Jobs metrics.** `volucer_jobs_queue_depth{pipeline}`, `volucer_jobs_in_flight{pipeline}` and
+  `volucer_jobs_processed_total{outcome}` (acked/requeued/rejected).
+- **KV and lock call metrics.** `volucer_kv_calls_total{storage,operation,outcome}` and
+  `volucer_lock_calls_total{operation,outcome}` with outcomes `ok`, `contended`, `refused`,
+  `unknown_state`; contention is reported separately from success.
+- **Built-in live status page.** `[status.dashboard]` serves a self-contained HTML page on the
+  `[status]` listener (default path `/`) that polls the metrics endpoint, groups families by area
+  and shows counters with a per-second rate. No external assets or dependencies; requires
+  `[status.metrics]` and inherits `[status.basic_auth]`.
+
+### Fixed
+
+- `rr_http_embedded_refused_total` was re-added on every scrape; it is now set to the absolute total.
+
 ## [0.11.0-rc.1] - 2027-01-01
 
 First release candidate for 0.11.0: embedded workers gain streamed request bodies and responses,

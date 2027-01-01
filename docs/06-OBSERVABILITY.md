@@ -472,6 +472,75 @@ series, and rendering a dozen headers about machinery the process does not run w
 on every scrape. A name in `collect` is one the deployment asked for; a name in `rr_http_*` is
 one this server publishes only when it applies.
 
+### The server's own families
+
+Besides `[status.metrics.collect]` names, Volucer publishes the following families. A family appears
+only when the feature it describes is configured (a worker pool, a cache, jobs, KV storages, a TLS
+listener, HTTP/3, WebSocket routes). Every counter is published as an absolute process total, so two
+scrapes without traffic report the same numbers.
+
+**Requests** — recorded for every request that reached a backend, by final response status, for every
+backend kind. `external`, `spawn_cgi` and `upstream` backends have no worker pool; they publish
+`volucer_backend_*` only, while `rr_http_*` is the worker-pool aggregate.
+
+| Name | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `volucer_backend_request_total` | counter | `backend`, `status` | Requests served, by configured backend and response status. |
+| `volucer_backend_request_duration_seconds` | histogram | `backend`, `status` | Time to serve a request, same labels and buckets as `rr_http_request_duration_seconds`. |
+| `rr_http_request_total` | counter | `status` | Worker-pool requests, aggregated across worker pools. |
+| `rr_http_request_duration_seconds` | histogram | `status` | Worker-pool request time. |
+| `rr_http_requests_queue` | gauge | — | Requests waiting for a free worker slot right now. |
+| `rr_http_uptime_seconds` | gauge | — | Seconds since the worker pool started. |
+| `rr_http_no_free_workers_total` | counter | — | Requests that found no worker free and had to wait. |
+
+The pool gauges are `rr_http_total_workers`, `rr_http_workers_ready`, `rr_http_workers_working`,
+`rr_http_workers_invalid`, `rr_http_workers_memory_bytes`, `rr_http_worker_memory_bytes{pid}` and
+`rr_http_worker_state{pid,state}`. Embedded module backends add `rr_http_embedded_lanes{backend}`,
+`rr_http_embedded_lanes_live{backend}`, `rr_http_embedded_refused_total{backend}` and
+`rr_http_embedded_module_api{backend,language,version}`. `volucer_metrics_dropped_total` counts
+worker-emitted samples dropped because the pool's queue was full.
+
+**Listeners** — the `listener` label is one of `http`, `https`, `http3` or `fastcgi`. TLS, HTTP/3,
+WebSocket and PROXY protocol series appear only when that feature is configured.
+
+| Name | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `volucer_listener_connections` | gauge | `listener` | Connections open right now. |
+| `volucer_listener_requests_total` | counter | `listener` | Requests served. |
+| `volucer_listener_rejected_total` | counter | `listener` | Connections refused by `max_connections`. |
+| `volucer_listener_failed_total` | counter | `listener` | Requests the listener could not answer. |
+| `volucer_listener_tls_handshakes_total` | counter | `listener` | Completed TLS handshakes. |
+| `volucer_listener_tls_handshake_failures_total` | counter | `listener` | Failed TLS handshakes. |
+| `volucer_listener_tls_plaintext_total` | counter | `listener` | Cleartext connections accepted on a TLS port. |
+| `volucer_listener_proxy_protocol_failures_total` | counter | `listener` | Connections closed for a missing, malformed or timed-out PROXY protocol header. |
+| `volucer_http3_connections_total` | counter | `listener` | QUIC connections established. |
+| `volucer_http3_requests_total` | counter | `listener` | Requests served over HTTP/3. |
+| `volucer_http3_handshake_failures_total` | counter | `listener` | Failed QUIC handshakes. |
+| `volucer_http3_oversized_headers_total` | counter | `listener` | HTTP/3 requests refused for a header section above `max_field_section_size`. |
+| `volucer_websocket_open` | gauge | `listener` | WebSocket connections open right now. |
+| `volucer_websocket_upgrades_total` | counter | `listener` | Granted protocol switches. |
+| `volucer_websocket_upgrade_failures_total` | counter | `listener` | Protocol switches that failed after the client was promised one. |
+
+**Jobs**
+
+| Name | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `volucer_jobs_queue_depth` | gauge | `pipeline` | Jobs ready to be reserved. A driver that cannot answer omits the series rather than reporting zero. |
+| `volucer_jobs_in_flight` | gauge | `pipeline` | Jobs held by a live reservation. |
+| `volucer_jobs_processed_total` | counter | `outcome` | Jobs finished by the consumer poller: `acked`, `requeued` or `rejected`. |
+
+**KV and locks** — every call to the `kv` and `lock` namespaces, from a worker or the `[rpc]` call plane.
+
+| Name | Type | Labels | What it counts |
+| --- | --- | --- | --- |
+| `volucer_kv_calls_total` | counter | `storage`, `operation`, `outcome` | KV calls by configured storage and verb (`get`, `set`, `setIfAbsent`, `has`, `delete`, `clear`, `ttl`, `getMultiple`, `setMultiple`). |
+| `volucer_lock_calls_total` | counter | `operation`, `outcome` | Lock calls by verb (`acquire`, `try_acquire`, `release`, `release_all`, `exists`, `holders`, `update_ttl`). |
+
+`outcome` is one of `ok`, `contended`, `refused` or `unknown_state`. A lock acquisition that returns
+`acquired: false` is recorded as `contended`, not `ok`. `unknown_state` means the driver could not
+determine whether the call took effect. Only non-zero call series are published, and a KV call naming
+a storage or verb that is not configured is not counted.
+
 ### The cache's families
 
 `volucer_cache_*` appears when a cache is configured, and is omitted entirely otherwise — the
@@ -546,6 +615,36 @@ Two readings worth knowing:
 `volucer_cache_bytes` divided by `volucer_cache_max_bytes` is the ratio that tells an operator whether a
 pool is sized for its working set. A pool that sits at 100% and evicts continuously is thrashing, and a
 cache that thrashes is slower than none.
+
+### The live dashboard page
+
+`[status.dashboard]` serves a small self-contained page on the status listener that polls the
+metrics endpoint every two seconds:
+
+```toml
+[status]
+listen = "127.0.0.1:2114"
+allow = ["workers.list"]
+
+[status.metrics]
+path = "/metrics"
+
+[status.dashboard]
+path = "/"          # the default
+```
+
+The page is embedded in the binary — inline CSS and JavaScript, no external requests, no CDN. It
+parses the exposition in the browser, groups families by area (workers and pools, listeners, cache,
+jobs, KV and locks, application) and shows counters with a per-second rate computed from the previous
+poll. It works with any `metrics.path` and `prefix`; both are injected into the page when it is
+served.
+
+`[status.dashboard]` requires `[status.metrics]`: validation refuses the table without it, and
+refuses a `path` that collides with the listener's own routes (`/health`, `/ready`, `/workers`,
+`/cache`, `/upstream`, `/external` or anything under them) or with `status.metrics.path`. The page
+sits behind `[status.basic_auth]` like every other route on the listener — keep the listener on
+loopback or a private interface, and set a password if it is reachable by others. It answers `GET`
+and `HEAD` only, with `Cache-Control: no-store`.
 
 ## Trace context
 
