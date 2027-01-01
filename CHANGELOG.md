@@ -25,8 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `unknown_state`; contention is reported separately from success.
 - **Built-in live status page.** `[status.dashboard]` serves a self-contained HTML page on the
   `[status]` listener (default path `/`) that polls the metrics endpoint, groups families by area
-  and shows counters with a per-second rate. No external assets or dependencies; requires
-  `[status.metrics]` and inherits `[status.basic_auth]`.
+  and shows counters with a per-second rate and sparklines of the last 60 polls. No external assets
+  or dependencies; requires `[status.metrics]` and inherits `[status.basic_auth]`.
 - **Prefork metrics aggregation.** Under `kind = "embedded_prefork"`, workers record request and
   listener metrics and answer a `metrics` control request; the sidecar's `/metrics` (and dashboard)
   now sums the workers' exposition into its own, including worker-scope `volucer_cache_*` series.

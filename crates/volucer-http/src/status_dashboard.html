@@ -85,6 +85,10 @@
   td.labels { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
   td.value { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; }
   td.rate { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; text-align: right; width: 1%; }
+  td.trend { width: 1%; padding-left: 8px; }
+  .spark { display: block; color: var(--accent); }
+  .spark polyline { fill: none; stroke: currentColor; stroke-width: 1.5; }
+  .spark circle { fill: currentColor; }
 </style>
 </head>
 <body>
@@ -99,6 +103,10 @@
 const METRICS_PATH = __VOLUCER_METRICS_PATH__;
 const METRICS_PREFIX = __VOLUCER_METRICS_PREFIX__;
 const REFRESH_MS = 2000;
+// Client-side only: about two minutes of polls at the default interval.
+const HISTORY_LENGTH = 60;
+// Families with more series than this stay tables; the chart column would be noise.
+const SPARKLINE_LIMIT = 32;
 
 const CATEGORIES = [
   { title: "Workers & pools", match: n => n.startsWith("rr_http_") || n.startsWith("volucer_backend_") || n.startsWith("volucer_metrics_") },
@@ -112,6 +120,7 @@ const app = document.getElementById("app");
 const stateEl = document.getElementById("state");
 const updatedEl = document.getElementById("updated");
 let previous = new Map();
+let histories = new Map();
 
 function bareName(name) {
   return METRICS_PREFIX && name.startsWith(METRICS_PREFIX) ? name.slice(METRICS_PREFIX.length) : name;
@@ -248,8 +257,43 @@ function formatRate(rate) {
   return rate.toFixed(rate >= 10 ? 1 : 2) + "/s";
 }
 
+function sparkline(values) {
+  const numbers = values.filter(v => v !== null);
+  if (numbers.length === 0) return "";
+  const W = 96, H = 20, PAD = 2;
+  const min = Math.min(...numbers);
+  const max = Math.max(...numbers);
+  const span = max - min;
+  const step = (W - 2 * PAD) / (HISTORY_LENGTH - 1);
+  const y = v => span === 0 ? H / 2 : PAD + (H - 2 * PAD) * (1 - (v - min) / span);
+  const segments = [];
+  let segment = [];
+  values.forEach((v, i) => {
+    if (v === null) {
+      if (segment.length) segments.push(segment);
+      segment = [];
+      return;
+    }
+    const x = W - PAD - (values.length - 1 - i) * step;
+    segment.push([x, y(v)]);
+  });
+  if (segment.length) segments.push(segment);
+  let shapes = "";
+  for (const points of segments) {
+    if (points.length === 1) {
+      shapes += '<circle cx="' + points[0][0].toFixed(1) + '" cy="' + points[0][1].toFixed(1) + '" r="1.2"/>';
+    } else {
+      const pointsAttr = points.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+      shapes += '<polyline points="' + pointsAttr + '"/>';
+    }
+  }
+  return '<svg class="spark" viewBox="0 0 ' + W + " " + H + '" width="' + W + '" height="' + H +
+    '" aria-hidden="true">' + shapes + "</svg>";
+}
+
 function render(families, now) {
   const nextPrevious = new Map();
+  const nextHistories = new Map();
   const groups = new Map();
   for (const family of families) {
     const category = categoryOf(family.name);
@@ -266,10 +310,11 @@ function render(families, now) {
     heading.textContent = title;
     app.append(heading);
     for (const family of list) {
-      app.append(renderFamily(family, now, nextPrevious));
+      app.append(renderFamily(family, now, nextPrevious, nextHistories));
     }
   }
   previous = nextPrevious;
+  histories = nextHistories;
   if (families.length === 0) {
     const empty = document.createElement("p");
     empty.className = "muted";
@@ -278,7 +323,7 @@ function render(families, now) {
   }
 }
 
-function renderFamily(family, now, nextPrevious) {
+function renderFamily(family, now, nextPrevious, nextHistories) {
   const box = document.createElement("section");
   box.className = "family";
   const head = document.createElement("div");
@@ -307,10 +352,15 @@ function renderFamily(family, now, nextPrevious) {
     box.append(empty);
     return box;
   }
+  const showTrend = (family.type === "counter" || family.type === "gauge") &&
+    family.samples.length <= SPARKLINE_LIMIT;
   const table = document.createElement("table");
   const thead = document.createElement("thead");
   const headerRow = document.createElement("tr");
-  for (const label of ["Series", "Value", family.type === "counter" ? "Rate" : ""]) {
+  const headers = ["Series", "Value"];
+  if (family.type === "counter") headers.push("Rate");
+  if (showTrend) headers.push("Trend");
+  for (const label of headers) {
     const th = document.createElement("th");
     th.textContent = label;
     headerRow.append(th);
@@ -332,19 +382,30 @@ function renderFamily(family, now, nextPrevious) {
     valueCell.textContent = formatValue(sample.value);
     row.append(valueCell);
 
-    const rateCell = document.createElement("td");
-    rateCell.className = "rate";
+    const key = sample.sampleName + "\u0000" + labelPart;
+    let rate = null;
     if (family.type === "counter") {
-      const key = sample.sampleName + "\u0000" + labelPart;
       const prior = previous.get(key);
-      let rate = null;
       if (prior && now > prior.at && sample.value >= prior.value) {
         rate = ((sample.value - prior.value) * 1000) / (now - prior.at);
       }
-      rateCell.textContent = formatRate(rate);
       nextPrevious.set(key, { value: sample.value, at: now });
+      const rateCell = document.createElement("td");
+      rateCell.className = "rate";
+      rateCell.textContent = formatRate(rate);
+      row.append(rateCell);
     }
-    row.append(rateCell);
+
+    if (showTrend) {
+      const measured = family.type === "counter" ? rate : sample.value;
+      const history = (histories.get(key) || []).slice(-(HISTORY_LENGTH - 1));
+      history.push(Number.isFinite(measured) ? measured : null);
+      nextHistories.set(key, history);
+      const trendCell = document.createElement("td");
+      trendCell.className = "trend";
+      trendCell.innerHTML = sparkline(history);
+      row.append(trendCell);
+    }
     tbody.append(row);
   }
   table.append(tbody);

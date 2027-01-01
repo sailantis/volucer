@@ -636,8 +636,10 @@ path = "/"          # the default
 The page is embedded in the binary — inline CSS and JavaScript, no external requests, no CDN. It
 parses the exposition in the browser, groups families by area (workers and pools, listeners, cache,
 jobs, KV and locks, application) and shows counters with a per-second rate computed from the previous
-poll. It works with any `metrics.path` and `prefix`; both are injected into the page when it is
-served.
+poll. Counter rows chart that rate and gauge rows chart their value as a sparkline over the last 60
+polls (about two minutes); the history lives in the page's memory only, starts when the page opens
+and is lost on reload, and families with more than 32 series stay tables only. It works with any
+`metrics.path` and `prefix`; both are injected into the page when it is served.
 
 `[status.dashboard]` requires `[status.metrics]`: validation refuses the table without it, and
 refuses a `path` that collides with the listener's own routes (`/health`, `/ready`, `/workers`,
