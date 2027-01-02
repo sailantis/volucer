@@ -2085,6 +2085,20 @@ pub(crate) fn check(
             }
         }
     }
+    // Sites that excluded themselves from the OTLP log export. Printed only when a site states
+    // one, like the per-site access log report above.
+    let otlp_log_exclusions: Vec<&str> = config
+        .sites
+        .iter()
+        .filter(|(_, site)| site.otlp_logs == Some(false))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !otlp_log_exclusions.is_empty() {
+        println!(
+            "  site otlp logs: excluded for {} (otlp_logs = false)",
+            otlp_log_exclusions.join(", ")
+        );
+    }
     // Trace propagation, printed from the configured value rather than from a constant, so an
     // operator can confirm the decision without reading the source. `extract` and `propagate` both
     // read an inbound `traceparent` and continue it; `inject` and `propagate` both replace what the
@@ -2137,6 +2151,20 @@ pub(crate) fn check(
                     metrics.interval
                 ),
                 None => println!("    metrics:      not pushed (traces only)"),
+            }
+            match &telemetry.logs {
+                Some(logs) => println!(
+                    "    logs:         exported to /v1/logs — {}, {}",
+                    match logs.sample_ratio {
+                        Some(ratio) => format!("sample_ratio {ratio}"),
+                        None => "all records".to_string(),
+                    },
+                    match logs.status_min {
+                        Some(status) => format!("status_min {status}"),
+                        None => "all statuses".to_string(),
+                    }
+                ),
+                None => println!("    logs:         not exported"),
             }
             if !telemetry.headers.is_empty() {
                 // Names only. A value here is a credential — the same rule the Redis URLs follow —

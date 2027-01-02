@@ -519,6 +519,34 @@ impl Config {
                 }
                 (_, None) => {}
             }
+            // `[telemetry.logs]` bounds, the same rule as the trace sampler: a ratio outside the
+            // representable range is arithmetic error, and a status outside 100–599 is a typo that
+            // would otherwise export everything (`0`) or nothing (`600`) without saying so.
+            if let Some(logs) = &telemetry.logs {
+                if let Some(ratio) = logs.sample_ratio {
+                    if !ratio.is_finite() || ratio < 0.0 || ratio > 1.0 {
+                        return Err(Error::Config(format!(
+                            "telemetry.logs.sample_ratio is {ratio}, which is not a proportion. \
+                             Give a number from 0 to 1, where 0.1 is one record in ten"
+                        )));
+                    }
+                    if ratio > 0.0 && ratio < MIN_SAMPLE_RATIO {
+                        return Err(Error::Config(format!(
+                            "telemetry.logs.sample_ratio is {ratio}, which is below the smallest \
+                             probability a trace id can express (2^-56, about 1.39e-17). Use 0.0 \
+                             for no records, or a larger fraction"
+                        )));
+                    }
+                }
+                if let Some(status) = logs.status_min {
+                    if !(100..=599).contains(&status) {
+                        return Err(Error::Config(format!(
+                            "telemetry.logs.status_min is {status}, which is not an HTTP status \
+                             code. Give a value from 100 to 599, e.g. 500 for server errors only"
+                        )));
+                    }
+                }
+            }
         }
 
         // The KV storages, checked here for the same reason the listeners above are: an empty name or

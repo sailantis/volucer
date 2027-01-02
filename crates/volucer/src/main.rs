@@ -1259,6 +1259,7 @@ fn finish(result: Result<(), ServerError>) -> ExitCode {
 pub struct Telemetry {
     exporter: Option<Arc<volucer_otlp::Exporter>>,
     metrics: Option<Arc<volucer_otlp::MetricsExporter>>,
+    logs: Option<Arc<volucer_otlp::LogsExporter>>,
 }
 
 impl Telemetry {
@@ -1292,6 +1293,18 @@ impl Telemetry {
         self.metrics.as_ref().map(|e| e.counts())
     }
 
+    /// Whether request records are being exported over OTLP.
+    #[must_use]
+    pub fn logs_enabled(&self) -> bool {
+        self.logs.is_some()
+    }
+
+    /// What the log exporter did, at shutdown.
+    #[must_use]
+    pub fn logs_counts(&self) -> Option<volucer_otlp::ExportCounts> {
+        self.logs.as_ref().map(|e| e.counts())
+    }
+
     /// Stop the exporters and flush the last batch.
     ///
     /// Called at shutdown *before* the summary is printed, so the summary can report what the
@@ -1302,6 +1315,9 @@ impl Telemetry {
         }
         if let Some(metrics) = self.metrics.as_ref() {
             metrics.stop();
+        }
+        if let Some(logs) = self.logs.as_ref() {
+            logs.stop();
         }
     }
 }

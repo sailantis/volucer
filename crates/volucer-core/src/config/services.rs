@@ -148,6 +148,42 @@ pub struct TelemetryConfig {
     /// Same endpoint, headers and timeout as the trace exporter; posts to `/v1/metrics`.
     #[serde(default)]
     pub metrics: Option<TelemetryMetricsConfig>,
+
+    /// Export each request record as an OTLP log record, when present.
+    ///
+    /// Enabled by writing `[telemetry.logs]`, so a deployment that wants traces or metrics only
+    /// leaves the table out. An **independent sink**: the request record is exported whether or not
+    /// `[server.access_log]` is configured, and a site set to `access_log = false` still exports
+    /// unless it also sets `otlp_logs = false`. Same endpoint, headers and timeout as the trace
+    /// exporter; posts to `/v1/logs`.
+    #[serde(default)]
+    pub logs: Option<TelemetryLogsConfig>,
+}
+
+/// `[telemetry.logs]`: OTLP export of the per-request access-log record.
+///
+/// Both keys bound volume at the source, which is the difference between an exporter a high-rate
+/// deployment can turn on and one it cannot: every request record at full rate is a firehose, and
+/// filtering at the collector cannot undo the encode-and-post cost this process already paid.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryLogsConfig {
+    /// The fraction of request records exported. Absent (or `1.0`) exports all.
+    ///
+    /// The same bounds as [`TelemetryConfig::sample_ratio`] and the same arithmetic: a deterministic
+    /// decision from the trace id's 56 bits of randomness when the request has a trace, and from a
+    /// hash of the request id otherwise — so an adopted request id gets the same decision at every
+    /// hop, and lowering the fraction only ever removes records.
+    #[serde(default)]
+    pub sample_ratio: Option<f64>,
+
+    /// Export only records whose response status is at least this value. Absent exports all.
+    ///
+    /// The cheap "keep the errors" filter: `status_min = 500` turns the log export into an error
+    /// feed. Must be a valid HTTP status code (100–599); refused otherwise, so a typo cannot
+    /// silently export everything or nothing.
+    #[serde(default)]
+    pub status_min: Option<u16>,
 }
 
 /// `[telemetry.metrics]`: periodic OTLP push of the process's metric registry.
@@ -276,6 +312,9 @@ pub const OTLP_TRACES_PATH: &str = "/v1/traces";
 /// The path the OTLP/HTTP metrics service is fixed at by the specification.
 pub const OTLP_METRICS_PATH: &str = "/v1/metrics";
 
+/// The path the OTLP/HTTP logs service is fixed at by the specification.
+pub const OTLP_LOGS_PATH: &str = "/v1/logs";
+
 /// The smallest `[telemetry].sample_ratio` that is not zero: `2^-56`.
 ///
 /// Not an arbitrary floor but the arithmetic of the scheme. The sampling decision reads 56 bits of
@@ -304,11 +343,12 @@ impl TelemetryConfig {
     #[must_use]
     pub fn base_endpoint(&self) -> &str {
         let trimmed = self.endpoint.trim().trim_end_matches('/');
-        // Either service path is accepted and stripped: a deployment that pasted the collector's
-        // traces or metrics URL should not get `/v1/traces/v1/metrics` from the other exporter.
+        // Any service path is accepted and stripped: a deployment that pasted the collector's
+        // traces, metrics or logs URL should not get `/v1/traces/v1/metrics` from another exporter.
         let base = trimmed
             .strip_suffix(OTLP_TRACES_PATH)
             .or_else(|| trimmed.strip_suffix(OTLP_METRICS_PATH))
+            .or_else(|| trimmed.strip_suffix(OTLP_LOGS_PATH))
             .unwrap_or(trimmed);
         // Trailing slashes again, because `http://host:4318/v1/traces/` is a shape somebody writes.
         base.trim_end_matches('/')

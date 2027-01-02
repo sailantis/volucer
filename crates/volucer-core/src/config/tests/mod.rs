@@ -15,6 +15,7 @@ mod grpc_proto;
 mod headers;
 mod http3;
 mod includes;
+mod logs;
 mod metrics;
 mod modules;
 mod parse;

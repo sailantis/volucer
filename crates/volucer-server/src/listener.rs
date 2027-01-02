@@ -1088,16 +1088,19 @@ fn record_fastcgi(
     let id = context.id.as_str();
     // The access log is separately configured, so it is written only when the selected log — this
     // site's table, or the server's when it has none — is on. A site with `access_log = false` maps
-    // to a disabled log and records nothing.
+    // to a disabled log and records nothing. The OTLP log export is its own sink, independent of
+    // that table and excluded per site only by `otlp_logs = false`.
     let log = observe.access_log_for(Some(site));
-    if log.is_enabled() {
+    let exports_log = observe.exports_logs_for(Some(site));
+    if log.is_enabled() || exports_log {
         // Rendered inside the guard, and from this hop's context rather than from the
         // `HTTP_TRACEPARENT` param: behind nginx that param is *nginx's*, where the span this record
         // describes is this hop's. Reading the param would log a trace this server's span does not
         // belong to whenever the two differ — which is exactly the deployment
         // `trace_context = "propagate"` exists for.
         let trace_id = context.trace.trace_id_hex();
-        log.record(&Record {
+        let span_id = context.trace.span_id_hex();
+        let record = Record {
             id: &id,
             method: param(params, b"REQUEST_METHOD").unwrap_or("-"),
             target: param(params, b"REQUEST_URI").unwrap_or("-"),
@@ -1114,7 +1117,16 @@ fn record_fastcgi(
             origin_seconds: None,
             bytes_sent,
             trace_id: Some(&trace_id),
-        });
+            span_id: Some(&span_id),
+        };
+        if log.is_enabled() {
+            log.record(&record);
+        }
+        if exports_log {
+            if let Some(recorder) = observe.log_recorder() {
+                recorder.record(&record, Some(site));
+            }
+        }
     }
 }
 

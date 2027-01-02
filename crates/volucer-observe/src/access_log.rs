@@ -84,6 +84,13 @@ pub struct Record<'a> {
     /// It is filled from the request's own context, so it is the trace id the span carries — not a
     /// second one minted for the log.
     pub trace_id: Option<&'a str>,
+    /// The server span's id, as lowercase hex, when this request belongs to a trace.
+    ///
+    /// The trace id says *which trace*; the span id says *which hop in it* — the value that lets a
+    /// log line be pinned to this server's span when a trace contains several requests through
+    /// this deployment (a retry, or a backend calling back through the proxy). Same rule as
+    /// [`Record::trace_id`]: `None` renders as `-` or `null`, never an empty string.
+    pub span_id: Option<&'a str>,
 }
 
 impl Record<'_> {
@@ -125,13 +132,14 @@ enum Variable {
     RequestTime,
     OriginResponseTime,
     TraceId,
+    SpanId,
 }
 
 /// The variables a custom template may use, in documentation order.
 ///
 /// Mirrors `volucer_core::config::ACCESS_LOG_TEMPLATE_VARIABLES`; the core crate is a leaf and
 /// cannot depend on this crate, so the list is stated in both and pinned by tests.
-pub const KNOWN_VARIABLES: [&str; 15] = [
+pub const KNOWN_VARIABLES: [&str; 16] = [
     "$remote_addr",
     "$remote_user",
     "$time_local",
@@ -147,6 +155,7 @@ pub const KNOWN_VARIABLES: [&str; 15] = [
     "$request_time",
     "$origin_response_time",
     "$trace_id",
+    "$span_id",
 ];
 
 impl Variable {
@@ -167,6 +176,7 @@ impl Variable {
             "request_time" => Self::RequestTime,
             "origin_response_time" => Self::OriginResponseTime,
             "trace_id" => Self::TraceId,
+            "span_id" => Self::SpanId,
             _ => return None,
         })
     }
@@ -205,6 +215,7 @@ impl Variable {
             }
             Self::OriginResponseTime => out.push_str(&record.origin_seconds()),
             Self::TraceId => value_or_dash(out, record.trace_id),
+            Self::SpanId => value_or_dash(out, record.span_id),
         }
     }
 }
@@ -1043,6 +1054,15 @@ fn json(record: &Record<'_>) -> String {
         }
         None => out.push_str(",\"trace_id\":null"),
     }
+    // The same rule for the span id: only the JSON format carries it, because `combined` keeps
+    // nginx's field positions and appending a fifth field would shift every index-based parser.
+    match record.span_id {
+        Some(span_id) => {
+            out.push_str(",\"span_id\":");
+            escape_json_into(&mut out, span_id);
+        }
+        None => out.push_str(",\"span_id\":null"),
+    }
     out.push_str("}\n");
     out
 }
@@ -1179,6 +1199,7 @@ mod tests {
             origin_seconds: Some(0.004),
             bytes_sent: 1234,
             trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+            span_id: Some("00f067aa0ba902b7"),
         }
     }
 
@@ -1319,6 +1340,7 @@ mod tests {
             "bytes_sent",
             "request_time",
             "trace_id",
+            "span_id",
         ] {
             assert!(
                 line.contains(&format!("\"{name}\":")),
@@ -1427,6 +1449,7 @@ mod tests {
                 "$request_time",
                 "$origin_response_time",
                 "$trace_id",
+                "$span_id",
             ]
         );
         let mut full = record();
@@ -1436,7 +1459,7 @@ mod tests {
         let line = compiled.render(&full);
         assert!(line.ends_with('\n'), "{line:?}");
         let fields: Vec<&str> = line.trim_end().split('|').collect();
-        assert_eq!(fields.len(), 15, "{fields:?}");
+        assert_eq!(fields.len(), 16, "{fields:?}");
         assert_eq!(fields[0], "203.0.113.7");
         assert_eq!(fields[1], "alice");
         assert_eq!(fields[2].len(), 26, "nginx's $time_local: {}", fields[2]);
@@ -1452,6 +1475,7 @@ mod tests {
         assert_eq!(fields[12], "0.012");
         assert_eq!(fields[13], "0.004");
         assert_eq!(fields[14], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(fields[15], "00f067aa0ba902b7", "the server span's id");
     }
 
     #[test]
@@ -1464,13 +1488,14 @@ mod tests {
         bare.user_agent = None;
         bare.origin_seconds = None;
         bare.trace_id = None;
+        bare.span_id = None;
         let compiled = CompiledTemplate::parse(
-            "$remote_addr|$remote_user|$host|$http_referer|$http_user_agent|$origin_response_time|$trace_id",
+            "$remote_addr|$remote_user|$host|$http_referer|$http_user_agent|$origin_response_time|$trace_id|$span_id",
         )
         .expect("parses");
         assert_eq!(
             compiled.render(&bare),
-            "-|-|-|-|-|-|-\n",
+            "-|-|-|-|-|-|-|-\n",
             "absent values are dashes, matching the combined format"
         );
     }

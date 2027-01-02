@@ -60,6 +60,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use volucer_metrics::{MetricFamily, SampleValue};
 use volucer_observe::span::{Attribute, Span};
 
+use crate::logs::LogEvent;
+
 /// The resource attributes every batch carries.
 ///
 /// `service.name` is required by the specification and is the one attribute every backend groups by,
@@ -117,36 +119,7 @@ pub fn encode_traces(resource: &Resource, spans: &[Span]) -> String {
     let mut out = String::with_capacity(512 + spans.len() * 420);
 
     out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
-    push_list(
-        &mut out,
-        [
-            (
-                "service.name",
-                Attribute::String(resource.service_name.clone()),
-            ),
-            (
-                "telemetry.sdk.name",
-                Attribute::String(SCOPE_NAME.to_string()),
-            ),
-            (
-                "telemetry.sdk.version",
-                Attribute::String(env!("CARGO_PKG_VERSION").to_string()),
-            ),
-        ]
-        .into_iter()
-        .chain(
-            resource
-                .service_version
-                .clone()
-                .map(|version| ("service.version", Attribute::String(version))),
-        )
-        .chain(
-            resource
-                .instance_id
-                .clone()
-                .map(|id| ("service.instance.id", Attribute::String(id))),
-        ),
-    );
+    push_resource_attributes(&mut out, resource);
     out.push_str("]},\"scopeSpans\":[{\"scope\":{\"name\":\"");
     out.push_str(SCOPE_NAME);
     out.push_str("\"},\"spans\":[");
@@ -180,8 +153,29 @@ pub fn encode_metrics(
 ) -> String {
     let mut out = String::with_capacity(512 + families.len() * 256);
     out.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[");
+    push_resource_attributes(&mut out, resource);
+    out.push_str("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"");
+    out.push_str(SCOPE_NAME);
+    out.push_str("\"},\"metrics\":[");
+
+    let start = epoch_nanos(start_time);
+    let time = epoch_nanos(now);
+    for (index, family) in families.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        push_metric(&mut out, family, start, time);
+    }
+
+    out.push_str("]}]}]}");
+    out
+}
+
+/// The resource attributes every batch carries: the service identity and the SDK pair, plus the
+/// optional version and instance id.
+fn push_resource_attributes(out: &mut String, resource: &Resource) {
     push_list(
-        &mut out,
+        out,
         [
             (
                 "service.name",
@@ -210,21 +204,136 @@ pub fn encode_metrics(
                 .map(|id| ("service.instance.id", Attribute::String(id))),
         ),
     );
-    out.push_str("]},\"scopeMetrics\":[{\"scope\":{\"name\":\"");
-    out.push_str(SCOPE_NAME);
-    out.push_str("\"},\"metrics\":[");
+}
 
-    let start = epoch_nanos(start_time);
-    let time = epoch_nanos(now);
-    for (index, family) in families.iter().enumerate() {
+/// Encode a batch of request records as an OTLP/JSON `ExportLogsServiceRequest`.
+///
+/// Returns the body of a `POST /v1/logs`. **Cannot fail**, like [`encode_traces`], and the same
+/// protobuf-JSON rules apply: hex ids, 64-bit integers as quoted strings, camelCase field names,
+/// integer enums, absent optional fields omitted.
+///
+/// Each record's fields become log-record attributes named after the access log's fields
+/// (`request_id`, `method`, `target`, `remote_addr`, `status`, `request_time`, … — the JSON
+/// format's `id` is `request_id` here), so a columnar store can map them to columns and a query
+/// uses the same names as the log format. Absent
+/// optional values are omitted rather than written as `-`, because OTLP has no such sentinel.
+#[must_use]
+pub fn encode_logs(resource: &Resource, events: &[LogEvent]) -> String {
+    let mut out = String::with_capacity(512 + events.len() * 480);
+    out.push_str("{\"resourceLogs\":[{\"resource\":{\"attributes\":[");
+    push_resource_attributes(&mut out, resource);
+    out.push_str("]},\"scopeLogs\":[{\"scope\":{\"name\":\"");
+    out.push_str(SCOPE_NAME);
+    out.push_str("\"},\"logRecords\":[");
+    for (index, event) in events.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        push_metric(&mut out, family, start, time);
+        push_log_record(&mut out, event);
     }
-
     out.push_str("]}]}]}");
     out
+}
+
+/// OTLP `SeverityNumberSEV`: 9 is `INFO`, the severity of an ordinary completed request.
+const LOG_SEVERITY_INFO: u8 = 9;
+
+/// One `LogRecord` message.
+fn push_log_record(out: &mut String, event: &LogEvent) {
+    out.push_str("{\"timeUnixNano\":\"");
+    let _ = write!(out, "{}", epoch_nanos(event.time));
+    out.push_str("\",\"severityNumber\":");
+    let _ = write!(out, "{LOG_SEVERITY_INFO}");
+    out.push_str(",\"severityText\":\"INFO\"");
+    if let Some(trace_id) = event.trace_id {
+        out.push_str(",\"traceId\":\"");
+        push_hex(out, &trace_id);
+        out.push('"');
+    }
+    if let Some(span_id) = event.span_id {
+        out.push_str(",\"spanId\":\"");
+        push_hex(out, &span_id);
+        out.push('"');
+    }
+    out.push_str(",\"body\":{\"stringValue\":");
+    let body = format!("{} {} {}", event.method, event.target, event.status);
+    push_json_string(out, &body);
+    out.push('}');
+    out.push_str(",\"attributes\":[");
+    {
+        let mut attributes = AttributeWriter { out, first: true };
+        if let Some(site) = &event.site {
+            attributes.string("site", site);
+        }
+        attributes.string("request_id", &event.request_id);
+        attributes.string("method", &event.method);
+        attributes.string("target", &event.target);
+        attributes.string("protocol", &event.protocol);
+        if let Some(host) = &event.host {
+            attributes.string("host", host);
+        }
+        if let Some(peer) = &event.remote_addr {
+            attributes.string("remote_addr", peer);
+        }
+        if let Some(user) = &event.remote_user {
+            attributes.string("remote_user", user);
+        }
+        if let Some(user_agent) = &event.user_agent {
+            attributes.string("user_agent", user_agent);
+        }
+        if let Some(referer) = &event.referer {
+            attributes.string("referer", referer);
+        }
+        attributes.int("status", i64::from(event.status));
+        attributes.int(
+            "bytes_sent",
+            i64::try_from(event.bytes_sent).unwrap_or(i64::MAX),
+        );
+        attributes.double("request_time", event.request_time);
+        if let Some(origin_time) = event.origin_time {
+            attributes.double("origin_time", origin_time);
+        }
+    }
+    out.push_str("]}");
+}
+
+/// Writes comma-separated `KeyValue` attributes with typed `AnyValue`s straight into the output.
+struct AttributeWriter<'a> {
+    out: &'a mut String,
+    first: bool,
+}
+
+impl AttributeWriter<'_> {
+    fn key(&mut self, key: &str) {
+        if !self.first {
+            self.out.push(',');
+        }
+        self.first = false;
+        self.out.push_str("{\"key\":");
+        push_json_string(self.out, key);
+        self.out.push_str(",\"value\":{");
+    }
+
+    fn string(&mut self, key: &str, value: &str) {
+        self.key(key);
+        self.out.push_str("\"stringValue\":");
+        push_json_string(self.out, value);
+        self.out.push_str("}}");
+    }
+
+    fn int(&mut self, key: &str, value: i64) {
+        self.key(key);
+        self.out.push_str("\"intValue\":\"");
+        let _ = write!(self.out, "{value}");
+        self.out.push_str("\"}}");
+    }
+
+    fn double(&mut self, key: &str, value: f64) {
+        self.key(key);
+        self.out.push_str("\"doubleValue\":");
+        push_double(self.out, value);
+        self.out.push_str("}}");
+    }
 }
 
 /// One `Metric` message.
@@ -912,5 +1021,115 @@ mod tests {
             json["resourceMetrics"][0]["scopeMetrics"][0]["metrics"],
             serde_json::json!([])
         );
+    }
+
+    fn log_event() -> LogEvent {
+        LogEvent {
+            time: UNIX_EPOCH + Duration::from_nanos(1_750_000_000_000_000_000),
+            trace_id: Some([
+                0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e,
+                0x47, 0x36,
+            ]),
+            span_id: Some([0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7]),
+            site: Some("alpha".to_string()),
+            request_id: "00112233445566778899aabbccddeeff".to_string(),
+            method: "GET".to_string(),
+            target: "/about?x=1".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            host: Some("example.test".to_string()),
+            remote_addr: Some("203.0.113.7".to_string()),
+            remote_user: None,
+            user_agent: Some("curl/8.0".to_string()),
+            referer: Some("https://example.test/".to_string()),
+            status: 200,
+            bytes_sent: 1234,
+            request_time: 0.012,
+            origin_time: Some(0.004),
+        }
+    }
+
+    fn encode_logs_one(event: LogEvent) -> Value {
+        let body = encode_logs(
+            &Resource::new("checkout").with_instance_id("4242"),
+            &[event],
+        );
+        serde_json::from_str(&body).expect("the encoder must produce valid JSON")
+    }
+
+    #[test]
+    fn a_log_record_carries_hex_ids_typed_attributes_and_a_body() {
+        let json = encode_logs_one(log_event());
+        let resource = json["resourceLogs"][0]["resource"]["attributes"]
+            .as_array()
+            .expect("resource attributes");
+        let find_resource = |key: &str| {
+            resource
+                .iter()
+                .find(|pair| pair["key"] == key)
+                .unwrap_or_else(|| panic!("{key} must be present"))
+                .clone()
+        };
+        assert_eq!(
+            find_resource("service.name")["value"]["stringValue"],
+            "checkout"
+        );
+        assert_eq!(
+            find_resource("service.instance.id")["value"]["stringValue"],
+            "4242"
+        );
+
+        let record = &json["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+        assert_eq!(record["timeUnixNano"], "1750000000000000000");
+        assert!(record["timeUnixNano"].is_string());
+        assert_eq!(record["severityText"], "INFO");
+        assert_eq!(record["severityNumber"], 9);
+        assert_eq!(record["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(record["spanId"], "00f067aa0ba902b7");
+        assert_eq!(record["body"]["stringValue"], "GET /about?x=1 200");
+
+        let attributes = record["attributes"].as_array().expect("an array");
+        let find = |key: &str| {
+            attributes
+                .iter()
+                .find(|pair| pair["key"] == key)
+                .unwrap_or_else(|| panic!("{key} must be present"))
+                .clone()
+        };
+        assert_eq!(find("site")["value"]["stringValue"], "alpha");
+        assert_eq!(
+            find("request_id")["value"]["stringValue"],
+            "00112233445566778899aabbccddeeff"
+        );
+        assert_eq!(find("method")["value"]["stringValue"], "GET");
+        assert_eq!(find("target")["value"]["stringValue"], "/about?x=1");
+        assert_eq!(find("remote_addr")["value"]["stringValue"], "203.0.113.7");
+        assert_eq!(find("status")["value"]["intValue"], "200");
+        assert_eq!(find("bytes_sent")["value"]["intValue"], "1234");
+        assert_eq!(find("request_time")["value"]["doubleValue"], 0.012);
+        assert_eq!(find("origin_time")["value"]["doubleValue"], 0.004);
+        // Absent optional fields are omitted rather than written as `-` or `null`.
+        assert!(attributes.iter().all(|pair| pair["key"] != "remote_user"));
+    }
+
+    #[test]
+    fn a_log_record_without_ids_or_origin_omits_them_and_a_batch_encodes_every_record() {
+        let mut bare = log_event();
+        bare.trace_id = None;
+        bare.span_id = None;
+        bare.site = None;
+        bare.origin_time = None;
+        let body = encode_logs(&Resource::new("checkout"), &[bare.clone(), bare]);
+        let json: Value = serde_json::from_str(&body).expect("valid JSON");
+        let records = json["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+            .as_array()
+            .expect("an array");
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert!(record.get("traceId").is_none());
+            assert!(record.get("spanId").is_none());
+            let attributes = record["attributes"].as_array().expect("an array");
+            assert!(attributes.iter().all(|pair| pair["key"] != "origin_time"));
+            assert!(attributes.iter().all(|pair| pair["key"] != "site"));
+        }
     }
 }

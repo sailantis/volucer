@@ -45,8 +45,18 @@ pub(crate) fn build_observability_with_exporter(
             None => {}
         }
     }
+    // Sites that excluded themselves from `[telemetry.logs]` with `otlp_logs = false`. Collected
+    // whether or not the export is configured: the key stays valid while the table is removed, so
+    // temporarily disabling the export does not break the configuration.
+    let log_opt_outs: std::collections::BTreeSet<String> = config
+        .sites
+        .iter()
+        .filter(|(_, site)| site.otlp_logs == Some(false))
+        .map(|(name, _)| name.clone())
+        .collect();
     let mut observe = volucer_observe::Observability::new(default_log, id_header)
-        .with_site_logs(site_logs, site_id_headers);
+        .with_site_logs(site_logs, site_id_headers)
+        .with_log_opt_outs(log_opt_outs);
     // Set before the exporter is attached, because they are independent and the *earlier* one is
     // the one a deployment without `[telemetry]` still needs: `propagate` writes the header a
     // backend's spans hang from, and that is a request-path fact whether or not this process
@@ -68,6 +78,7 @@ pub(crate) fn build_observability_with_exporter(
             Telemetry {
                 exporter: None,
                 metrics: None,
+                logs: None,
             },
         ));
     };
@@ -131,6 +142,33 @@ pub(crate) fn build_observability_with_exporter(
         None => None,
     };
 
+    let logs = match &telemetry.logs {
+        Some(logs_config) => match volucer_otlp::LogsExporter::start(telemetry) {
+            Ok(logs) => {
+                let logs = std::sync::Arc::new(logs);
+                tracing::info!(
+                    endpoint = logs.endpoint(),
+                    service = %telemetry.service_name,
+                    sample_ratio = ?logs_config.sample_ratio,
+                    status_min = ?logs_config.status_min,
+                    "log export enabled"
+                );
+                observe = observe.with_logs(logs.recorder());
+                Some(logs)
+            }
+            Err(err) => {
+                tracing::error!(
+                    endpoint = %telemetry.endpoint,
+                    %err,
+                    "log export could not start, so no request records will be exported; the \
+                     server is unaffected"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     Ok((
         observe,
         Telemetry {
@@ -139,6 +177,7 @@ pub(crate) fn build_observability_with_exporter(
             // The `Arc` is also what lets `Telemetry::stop(&self)` reach the thread.
             exporter,
             metrics,
+            logs,
         },
     ))
 }

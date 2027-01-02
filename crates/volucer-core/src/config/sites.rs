@@ -166,6 +166,16 @@ pub struct SiteConfig {
     #[serde(default)]
     pub access_log: Option<AccessLogSetting>,
 
+    /// Whether this site's requests are exported to `[telemetry.logs]`.
+    ///
+    /// Absent inherits (exported when `[telemetry.logs]` is configured); `false` excludes this
+    /// site from `/v1/logs`; `true` is explicit export. **Independent of `access_log`**: a site
+    /// that writes no file log can still export, and `access_log = false` does not opt a site out
+    /// of OTLP. Ignored when `[telemetry.logs]` is absent — disabling the export temporarily must
+    /// not force every site key to be deleted.
+    #[serde(default)]
+    pub otlp_logs: Option<bool>,
+
     /// This site's reload table. Absent inherits `[server.reload]`, key by key.
     ///
     /// Key by key rather than wholesale, because a site naming its own `dirs` must keep the

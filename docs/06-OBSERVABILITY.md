@@ -66,7 +66,10 @@ spent receiving or processing the request.
 
 The trace ID uses the same 32 lowercase hexadecimal characters shown by a trace collector
 (nginx's `$otel_trace_id`), so you can copy it from a log line directly into a trace query.
-It is `-` when the request has no trace, and `null` in JSON format.
+It is `-` when the request has no trace, and `null` in JSON format. JSON format also carries
+`span_id` — the server span's id, the value that pins a line to this hop's span when one trace
+contains several requests through this deployment. The `combined` format keeps nginx's field
+positions and does not include it; a custom template can use `$span_id`.
 
 Origin time is `-` when the request has no origin, such as a static-file response. If an
 origin responds immediately, its measured duration is still recorded. In JSON format, each
@@ -112,6 +115,7 @@ template = '$remote_addr - $remote_user [$time_local] "$request" $status $body_b
 | `$request_time` | Whole request duration in seconds, three decimals. |
 | `$origin_response_time` | Time to the origin's first byte, or `-` when there was no origin. |
 | `$trace_id` | Trace id, or `-` when the request has no trace. |
+| `$span_id` | The server span's id, or `-` when the request has no trace. |
 
 Text values are escaped for the line-based format exactly like `combined`: spaces, quotes,
 backslashes and newlines become `\x20`, `\x22`, `\x5C` and `\n`, so a request-controlled header
@@ -826,6 +830,63 @@ resource carries `service.instance.id` (the process id), so forked workers are d
 Failed exports are logged once per outage and dropped — there is no retry queue — matching the trace
 exporter. A deployment that wants metrics only still needs `[telemetry]` with an `endpoint`;
 `sample_ratio = 0` turns trace export off while leaving the endpoint and headers in place.
+
+## Exporting logs over OTLP
+
+Request records can be pushed as OTLP log records to `/v1/logs` on the same collector, with no
+file access log and no log shipper needed. Add `[telemetry.logs]` beside the endpoint:
+
+```toml
+[telemetry]
+endpoint = "http://127.0.0.1:4318"
+service_name = "myapp"
+
+[telemetry.logs]
+# sample_ratio = 0.01    # deterministic fraction; absent = every record
+# status_min = 500       # only records whose status is at least this; absent = all statuses
+```
+
+This is an **independent sink**: the request record is exported whether or not
+`[server.access_log]` is configured, and a site set to `access_log = false` still exports. To
+exclude a site from the export, set `otlp_logs = false` in that site's table:
+
+```toml
+[sites.health]
+hosts = ["health.internal"]
+document_root = "/srv/health"
+otlp_logs = false
+```
+
+`otlp_logs` is ignored while `[telemetry.logs]` is absent, so removing the export temporarily
+does not require touching site tables. Each record is exported as one OTLP `LogRecord` with:
+
+- `timeUnixNano` at the completion of the request, `severityText = "INFO"` (severity 9);
+- `traceId` and `spanId` when the request has a trace, so a log query and a trace view name the
+  same ids;
+- `body` as `"METHOD target status"`;
+- attributes named after the access log's fields (the JSON `id` is `request_id` here):
+  `site` (when resolved), `request_id`,
+  `method`, `target`, `protocol`, `host`, `remote_addr`, `remote_user`, `user_agent`, `referer`,
+  `status` (int), `bytes_sent` (int), `request_time` (double), and `origin_time` (double, only
+  when the request had an origin). Absent optional fields are omitted, never written as `-`.
+  This shape is meant for a columnar store: a query like "requests per IP or user agent" is a
+  `GROUP BY` over columns there.
+
+Volume is bounded **before** a record is copied or queued:
+
+- `sample_ratio` applies the same W3C consistent-probability arithmetic as `[telemetry].sample`:
+  the 56 rightmost bits of the trace id when the request has a trace, otherwise an FNV-1a hash
+  of the request id (so an adopted request id decides the same way at every hop). Lowering the
+  fraction only ever removes records. `0.0` and `1.0` are exact.
+- `status_min` drops records below the given status before sampling is checked; `status_min = 500`
+  turns the export into an error feed.
+
+Delivery matches the trace exporter: a bounded in-memory queue (drops and counts when full, never
+blocks a request), a background thread that batches and posts with the shared pooled client, the
+same `headers` and `timeout`, one warning per collector outage, and failed batches are dropped
+rather than retried. At shutdown the queue is drained and one final batch is sent; the shutdown
+summary reports exported, lost and dropped record counts. Under prefork every worker has its own
+exporter and carries `service.instance.id` (its pid), so worker records remain distinct.
 
 ## Sampling
 

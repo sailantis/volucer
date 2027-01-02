@@ -424,13 +424,17 @@ async fn handle_over(
         // what is known and the README says which bodies report zero.
         let bytes_sent = response.body().size_hint().exact().unwrap_or(0);
         let log = front_end.observe.access_log_for(site_name.as_deref());
-        if log.is_enabled() {
-            // Rendered inside the guard: the hex form is an allocation, and a deployment with
-            // tracing but no access log must not pay for one it discards.
+        // The OTLP log export is its own sink: independent of whether this site writes a file
+        // log, and excluded per site by `otlp_logs = false` (already folded into this check).
+        let exports_log = front_end.observe.exports_logs_for(site_name.as_deref());
+        if log.is_enabled() || exports_log {
+            // Rendered inside the guard: the hex forms are allocations, and a deployment with
+            // tracing but no access log and no log export must not pay for ones it discards.
             let context = context.as_ref().expect("an access log implies an identity");
             let id = context.id.as_str();
             let trace_id = context.trace.trace_id_hex();
-            log.record(&volucer_observe::access_log::Record {
+            let span_id = context.trace.span_id_hex();
+            let record = volucer_observe::access_log::Record {
                 id: id.as_ref(),
                 method: method.as_deref().unwrap_or_default(),
                 target: target.as_deref().unwrap_or("/"),
@@ -445,7 +449,16 @@ async fn handle_over(
                 origin_seconds: None,
                 bytes_sent,
                 trace_id: Some(&trace_id),
-            });
+                span_id: Some(&span_id),
+            };
+            if log.is_enabled() {
+                log.record(&record);
+            }
+            if exports_log {
+                if let Some(recorder) = front_end.observe.log_recorder() {
+                    recorder.record(&record, site_name.as_deref());
+                }
+            }
         }
     }
     // **`Date`, when the answer does not already carry one.** `hyper` would have added it — it is

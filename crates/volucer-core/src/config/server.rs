@@ -936,7 +936,7 @@ pub enum AccessLogFormat {
 }
 
 /// The variables a custom access-log template may name, in documentation order.
-pub const ACCESS_LOG_TEMPLATE_VARIABLES: [&str; 15] = [
+pub const ACCESS_LOG_TEMPLATE_VARIABLES: [&str; 16] = [
     "$remote_addr",
     "$remote_user",
     "$time_local",
@@ -952,6 +952,7 @@ pub const ACCESS_LOG_TEMPLATE_VARIABLES: [&str; 15] = [
     "$request_time",
     "$origin_response_time",
     "$trace_id",
+    "$span_id",
 ];
 
 /// Validate an access-log table, wherever it was written.

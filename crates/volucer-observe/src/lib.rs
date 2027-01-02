@@ -42,7 +42,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -52,6 +52,16 @@ pub mod access_log;
 pub mod span;
 
 use std::time::Instant;
+
+/// Where a finished request record goes besides the access log — the OTLP log exporter.
+///
+/// A trait here rather than a dependency on `volucer-otlp`, because the observe crate owns the
+/// record and the exporter crate owns the wire; the exporter implements this and the front-ends
+/// call it through an `Arc<dyn LogRecorder>`. The same pattern as [`span::SpanRecorder`].
+pub trait LogRecorder: Send + Sync {
+    /// Take one finished request record, with the resolved site it belonged to.
+    fn record(&self, record: &access_log::Record<'_>, site: Option<&str>);
+}
 
 /// Everything a front-end needs to identify and log a request, in one value.
 ///
@@ -81,6 +91,11 @@ pub struct Observability {
     /// on the request path, and a `None` check is one predictable branch while a trait object call
     /// is not.
     spans: Option<Arc<dyn span::SpanRecorder>>,
+    /// Where finished request records go when `[telemetry.logs]` is configured, or `None`.
+    logs: Option<Arc<dyn LogRecorder>>,
+    /// Sites that set `otlp_logs = false`: excluded from the OTLP log export while every other
+    /// site still exports. Independent of `access_log = false`.
+    log_opt_outs: BTreeSet<String>,
     /// Which traces are exported, out of the ones this server sees.
     sampling: Sampler,
 }
@@ -312,7 +327,22 @@ fn ratio_keeps(trace_id: [u8; 16], ratio: f64) -> bool {
     // specification describes rather than on a shifted one.
     let mut randomness = [0u8; 8];
     randomness[1..].copy_from_slice(&trace_id[9..16]);
-    let randomness = u64::from_be_bytes(randomness);
+    ratio_keeps_56(u64::from_be_bytes(randomness), ratio)
+}
+
+/// Whether 56 bits of randomness keep a record at this ratio, by the same threshold rule as
+/// [`ratio_keeps`].
+///
+/// Public because the OTLP log exporter applies the identical fraction to request records: a
+/// request with a trace uses the trace id's bytes, and an untraced request hashes its request id
+/// into 56 bits. One threshold function, so the trace sampler, the log sampler and
+/// `volucer check` cannot disagree.
+///
+/// `randomness` is read as a 56-bit value — only the low 56 bits are compared, and a caller
+/// passing a full `u64` has its top byte ignored by masking below.
+#[must_use]
+pub fn ratio_keeps_56(randomness: u64, ratio: f64) -> bool {
+    let randomness = randomness & ((1u64 << 56) - 1);
     let threshold = (1.0 - ratio) * (1u64 << 56) as f64;
     // Saturating rather than unchecked: a ratio of `0.0` produces exactly `2^56`, which is a
     // representable `u64`, and one of `1.0` produces `0.0`, which truncates to `0`. Neither can
@@ -336,6 +366,8 @@ impl Observability {
             id_header,
             propagation: TracePropagation::default(),
             spans: None,
+            logs: None,
+            log_opt_outs: BTreeSet::new(),
             sampling: Sampler::default(),
         }
     }
@@ -365,6 +397,25 @@ impl Observability {
     #[must_use]
     pub fn with_spans(mut self, recorder: Arc<dyn span::SpanRecorder>) -> Self {
         self.spans = Some(recorder);
+        self
+    }
+
+    /// Also export request records to `recorder` (the OTLP log exporter).
+    ///
+    /// Independent of the access logs, exactly as [`Observability::with_spans`] is: a deployment
+    /// can export logs over OTLP with no file access log at all, or keep the file and export too.
+    #[must_use]
+    pub fn with_logs(mut self, recorder: Arc<dyn LogRecorder>) -> Self {
+        self.logs = Some(recorder);
+        self
+    }
+
+    /// Exclude the named sites from the OTLP log export (`otlp_logs = false`).
+    ///
+    /// Independent of `access_log = false`: a site opts out of the export with this key only.
+    #[must_use]
+    pub fn with_log_opt_outs(mut self, sites: BTreeSet<String>) -> Self {
+        self.log_opt_outs = sites;
         self
     }
 
@@ -431,6 +482,8 @@ impl Observability {
             // decision, so it is never a side effect of building the handle.
             propagation: TracePropagation::default(),
             spans: None,
+            logs: None,
+            log_opt_outs: BTreeSet::new(),
             sampling: Sampler::default(),
         }
     }
@@ -464,6 +517,22 @@ impl Observability {
     #[must_use]
     pub fn has_access_log_for(&self, site: Option<&str>) -> bool {
         self.access_log_for(site).is_enabled()
+    }
+
+    /// Whether `site`'s requests are exported by the OTLP log exporter.
+    ///
+    /// True when `[telemetry.logs]` was configured and the site did not set `otlp_logs = false`.
+    /// A `None` site (unresolved, or the default site) exports; the opt-out is keyed by the
+    /// resolved site name.
+    #[must_use]
+    pub fn exports_logs_for(&self, site: Option<&str>) -> bool {
+        self.logs.is_some() && !site.is_some_and(|name| self.log_opt_outs.contains(name))
+    }
+
+    /// The OTLP log recorder, when one is configured.
+    #[must_use]
+    pub fn log_recorder(&self) -> Option<&Arc<dyn LogRecorder>> {
+        self.logs.as_ref()
     }
 
     /// The header name to adopt and echo for `site`, if any.
@@ -544,7 +613,7 @@ impl Observability {
     /// which is the ordinary way to try tracing first.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.has_access_log() || self.spans.is_some()
+        self.has_access_log() || self.spans.is_some() || self.logs.is_some()
     }
 
     /// Whether a front-end must resolve a request's identity at all.
@@ -779,6 +848,8 @@ impl std::fmt::Debug for Observability {
             .field("id_header", &self.id_header)
             .field("site_id_headers", &self.site_id_headers)
             .field("spans", &self.spans.is_some())
+            .field("logs", &self.logs.is_some())
+            .field("log_opt_outs", &self.log_opt_outs)
             .finish()
     }
 }
@@ -2119,5 +2190,36 @@ mod tests {
         assert!(server_path.exists(), "the server log was reopened");
         assert!(site_path.exists(), "the site log was reopened");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct NoopLogs;
+
+    impl LogRecorder for NoopLogs {
+        fn record(&self, _record: &access_log::Record<'_>, _site: Option<&str>) {}
+    }
+
+    #[test]
+    fn otlp_logs_export_every_site_except_the_ones_that_opted_out() {
+        let observe = Observability::disabled();
+        assert!(
+            !observe.exports_logs_for(None),
+            "no exporter configured, nothing exports"
+        );
+        assert!(!observe.is_active(), "a disabled handle is not active");
+
+        let observe = Observability::disabled()
+            .with_logs(Arc::new(NoopLogs))
+            .with_log_opt_outs(BTreeSet::from(["quiet".to_string()]));
+        assert!(observe.exports_logs_for(None), "an unresolved site exports");
+        assert!(observe.exports_logs_for(Some("alpha")));
+        assert!(
+            !observe.exports_logs_for(Some("quiet")),
+            "the opted-out site is excluded"
+        );
+        assert!(
+            observe.is_active(),
+            "a log exporter alone makes the handle active, so the request path builds the record"
+        );
+        assert!(observe.log_recorder().is_some());
     }
 }

@@ -822,6 +822,9 @@ fastcgi = "127.0.0.1:9080"
 # without a table inherits [server.access_log]. SIGHUP reopens every log. All log paths,
 # formats, templates and request_id_header values are restart-only.
 #
+# `otlp_logs = false` on a site excludes it from [telemetry.logs] without affecting its file
+# log; the two sinks are independent. Absent inherits (exported when the table is configured).
+#
 # Spaces, quotes, backslashes and newlines inside a header are escaped as
 # \x20, \x22, \x5C and \n, because the format is space-separated and line-based:
 # an unescaped space in a User-Agent would otherwise let a client write fields of
@@ -2276,6 +2279,16 @@ base_port = 19001
 # timeout = "10s"          # per export request, not a total budget
 # batch_size = 512
 # interval = "5s"          # send a partly-filled batch after this long
+#
+# [telemetry.logs] exports each request record as an OTLP log record to /v1/logs.
+# It is independent of [server.access_log]: no file log is needed, and a site with
+# `access_log = false` still exports unless it sets `otlp_logs = false`. Both keys
+# bound volume at the source before anything is queued:
+#   sample_ratio = 0.01    # deterministic fraction from the trace id (or request id)
+#   status_min = 500       # only records whose status is at least this
+# [telemetry.logs]
+# sample_ratio = 0.01
+# status_min = 500
 #
 # Headers are sent with every export, for a hosted collector that wants a key.
 # The values are redacted by `volucer check` and `config.describe`.

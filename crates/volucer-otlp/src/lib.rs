@@ -48,14 +48,18 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http_body_util::Full;
-use volucer_core::config::{TelemetryConfig, OTLP_METRICS_PATH, OTLP_TRACES_PATH};
+use volucer_core::config::{TelemetryConfig, OTLP_LOGS_PATH, OTLP_METRICS_PATH, OTLP_TRACES_PATH};
 use volucer_metrics::MetricFamily;
+use volucer_observe::access_log;
 use volucer_observe::span::{Span, SpanRecorder};
+use volucer_observe::LogRecorder;
 use volucer_upstream::{Origin, UpstreamRequest};
 
 pub mod encode;
+pub mod logs;
 
-use encode::{encode_metrics, encode_traces, Resource};
+use encode::{encode_logs, encode_metrics, encode_traces, Resource};
+use logs::LogEvent;
 
 /// How many spans may be queued before `record` starts dropping them.
 ///
@@ -161,7 +165,22 @@ impl Exporter {
             let endpoint = config.endpoint.clone();
             std::thread::Builder::new()
                 .name("volucer-otlp".to_string())
-                .spawn(move || run(settings, receiver, &stopping, &exported, &failed, &endpoint))?
+                .spawn(move || {
+                    run_batches(
+                        settings,
+                        receiver,
+                        &BatchKind {
+                            name: "trace",
+                            items: "spans",
+                            path: OTLP_TRACES_PATH,
+                            encode: encode_traces,
+                        },
+                        &stopping,
+                        &exported,
+                        &failed,
+                        &endpoint,
+                    )
+                })?
         };
 
         Ok(Self {
@@ -260,6 +279,190 @@ impl std::fmt::Debug for Exporter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Exporter")
+            .field("endpoint", &self.endpoint)
+            .field("counts", &self.counts())
+            .finish()
+    }
+}
+
+/// The OTLP log exporter: a batch queue, a thread, and a `POST /v1/logs` per batch.
+///
+/// The same shape and the same decisions as [`Exporter`] — bounded queue, non-blocking `record`,
+/// drop-and-count when full, drop a failed batch rather than retry, final flush at shutdown —
+/// because the request path must never wait on a collector for logs any more than for spans.
+///
+/// Volume is bounded on the request path *before* a record is queued: a `status_min` filter and a
+/// deterministic `sample_ratio`, both from `[telemetry.logs]`.
+pub struct LogsExporter {
+    sender: SyncSender<LogEvent>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    stopping: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+    exported: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    endpoint: String,
+    /// The fraction of records exported, or `None` for all of them.
+    sample_ratio: Option<f64>,
+    /// The smallest response status exported, or `None` for every status.
+    status_min: Option<u16>,
+}
+
+impl LogsExporter {
+    /// Build a log exporter from configuration and start its thread.
+    pub fn start(config: &TelemetryConfig) -> Result<Self, ExportError> {
+        let origin = build_origin(config)?;
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let exported = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+
+        let settings = Settings {
+            origin,
+            // `service.instance.id` like the metrics exporter: under prefork every worker is its
+            // own process with its own exporter, and the id is what tells their records apart.
+            resource: Resource::new(config.service_name.clone())
+                .with_instance_id(std::process::id().to_string()),
+            headers: config.headers.clone(),
+            timeout: config.timeout.as_duration(),
+            batch_size: config.batch_size,
+            interval: config.interval.as_duration(),
+        };
+        let thread = {
+            let stopping = Arc::clone(&stopping);
+            let exported = Arc::clone(&exported);
+            let failed = Arc::clone(&failed);
+            let endpoint = config.endpoint.clone();
+            std::thread::Builder::new()
+                .name("volucer-otlp-logs".to_string())
+                .spawn(move || {
+                    run_batches(
+                        settings,
+                        receiver,
+                        &BatchKind {
+                            name: "log",
+                            items: "log records",
+                            path: OTLP_LOGS_PATH,
+                            encode: encode_logs,
+                        },
+                        &stopping,
+                        &exported,
+                        &failed,
+                        &endpoint,
+                    )
+                })?
+        };
+
+        let logs = config.logs.as_ref();
+        // Normalised through the trace sampler's own validation: configuration validation has
+        // already refused out-of-range ratios, and a caller that bypassed it gets "no ratio"
+        // rather than a negative threshold that would silently keep everything. `0.0` is a real
+        // ratio (export nothing) and is preserved.
+        let sample_ratio = logs.and_then(|logs| logs.sample_ratio).and_then(|ratio| {
+            match volucer_observe::Sampler::ratio(ratio) {
+                Some(volucer_observe::Sampler::Ratio(accepted)) => Some(accepted),
+                _ => None,
+            }
+        });
+        Ok(Self {
+            sender,
+            thread: Mutex::new(Some(thread)),
+            stopping,
+            dropped,
+            exported,
+            failed,
+            endpoint: config.endpoint.clone(),
+            sample_ratio,
+            status_min: logs.and_then(|logs| logs.status_min),
+        })
+    }
+
+    /// What this exporter has done so far.
+    #[must_use]
+    pub fn counts(&self) -> ExportCounts {
+        ExportCounts {
+            exported: self.exported.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The endpoint as configured, for a log line and the shutdown summary.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// The recorder half, for [`volucer_observe::Observability::with_logs`].
+    #[must_use]
+    pub fn recorder(self: &Arc<Self>) -> Arc<dyn LogRecorder> {
+        Arc::clone(self) as Arc<dyn LogRecorder>
+    }
+
+    /// Stop the thread and flush what is queued. Idempotent, and called by `Drop` too.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl LogRecorder for LogsExporter {
+    fn record(&self, record: &access_log::Record<'_>, site: Option<&str>) {
+        // Volume is bounded before the record is copied or queued: the cheapest record to drop is
+        // the one that is never built.
+        if let Some(min) = self.status_min {
+            if record.status < min {
+                return;
+            }
+        }
+        if let Some(ratio) = self.sample_ratio {
+            if !volucer_observe::ratio_keeps_56(logs::log_randomness(record), ratio) {
+                return;
+            }
+        }
+        let event = LogEvent::from_record(record, site);
+        // Full queue drops and counts, never blocks — the same rule `Exporter::record` follows.
+        if self.sender.try_send(event).is_err() {
+            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if total == 1 {
+                tracing::warn!(
+                    capacity = QUEUE_CAPACITY,
+                    "the log exporter's queue is full, so log records are being dropped. The \
+                     collector is unreachable or slower than this deployment's traffic; this is \
+                     reported once. Requests are not"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for LogsExporter {
+    fn drop(&mut self) {
+        self.stop();
+        let counts = self.counts();
+        if counts.exported > 0 || counts.failed > 0 || counts.dropped > 0 {
+            tracing::debug!(
+                endpoint = %self.endpoint,
+                exported = counts.exported,
+                failed = counts.failed,
+                dropped = counts.dropped,
+                "log exporter stopped"
+            );
+        }
+    }
+}
+
+impl std::fmt::Debug for LogsExporter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LogsExporter")
             .field("endpoint", &self.endpoint)
             .field("counts", &self.counts())
             .finish()
@@ -517,15 +720,26 @@ fn build_origin(config: &TelemetryConfig) -> Result<Origin, ExportError> {
     })
 }
 
-/// The path an export is posted to.
-const fn trace_path() -> &'static str {
-    OTLP_TRACES_PATH
+/// What a batch thread is exporting: the encoder, its path and the words its messages use.
+///
+/// One batch loop serves both the trace and log exporters, because the queue, batch timing,
+/// drop-on-failure and final-flush decisions are the same for both and two copies would drift.
+struct BatchKind<T> {
+    /// `"trace"` or `"log"`, for the runtime-failure message.
+    name: &'static str,
+    /// `"spans"` or `"log records"`, for the batch messages.
+    items: &'static str,
+    /// The OTLP service path the batch is posted to.
+    path: &'static str,
+    /// Encodes one batch into the request body.
+    encode: fn(&Resource, &[T]) -> String,
 }
 
-/// The exporter thread.
-fn run(
+/// The exporter thread: drain a bounded queue into batches, encode, POST, repeat.
+fn run_batches<T>(
     settings: Settings,
-    receiver: Receiver<Span>,
+    receiver: Receiver<T>,
+    kind: &BatchKind<T>,
     stopping: &AtomicBool,
     exported: &AtomicU64,
     failed: &AtomicU64,
@@ -540,34 +754,36 @@ fn run(
         Ok(runtime) => runtime,
         Err(source) => {
             // Reported and returned rather than panicking: a thread that cannot get a runtime is a
-            // deployment with no traces, not a deployment that must stop serving.
+            // deployment with no traces or logs, not a deployment that must stop serving.
             tracing::error!(
                 %source,
-                "the trace exporter could not start a runtime; no spans will be exported"
+                "the {} exporter could not start a runtime; no {} will be exported",
+                kind.name,
+                kind.items
             );
             return;
         }
     };
 
-    let mut batch: Vec<Span> = Vec::with_capacity(settings.batch_size);
+    let mut batch: Vec<T> = Vec::with_capacity(settings.batch_size);
     // Reported once per outage, and cleared by the first success, so a long outage is one warning
     // and its end is one more line.
     let mut reported_failure = false;
 
     while !stopping.load(Ordering::Relaxed) {
-        // Blocks until a span arrives or the interval expires, which is what makes a partly-filled
+        // Blocks until an item arrives or the interval expires, which is what makes a partly-filled
         // batch go out on time: a service handling one request a minute would otherwise export
         // nothing until a batch filled, which on a quiet service is the difference between a trace
         // and no trace.
         match receiver.recv_timeout(settings.interval) {
-            Ok(span) => {
-                batch.push(span);
+            Ok(item) => {
+                batch.push(item);
                 // Then take everything already queued, up to the batch size, without blocking. The
                 // `recv_timeout` above is what makes an idle exporter cheap; this `try_recv` loop is
-                // what makes a busy one send full batches rather than one span per interval.
+                // what makes a busy one send full batches rather than one item per interval.
                 while batch.len() < settings.batch_size {
                     match receiver.try_recv() {
-                        Ok(span) => batch.push(span),
+                        Ok(item) => batch.push(item),
                         Err(_) => break,
                     }
                 }
@@ -581,12 +797,16 @@ fn run(
         }
         let taken = std::mem::take(&mut batch);
         let count = taken.len() as u64;
-        match export(&runtime, &settings, &taken) {
+        match export_batch(&runtime, &settings, &taken, kind) {
             Ok(()) => {
                 exported.fetch_add(count, Ordering::Relaxed);
                 if reported_failure {
                     reported_failure = false;
-                    tracing::info!(endpoint, "the trace exporter reached its collector again");
+                    tracing::info!(
+                        endpoint,
+                        "the {} exporter reached its collector again",
+                        kind.name
+                    );
                 }
             }
             Err(err) => {
@@ -595,10 +815,11 @@ fn run(
                     reported_failure = true;
                     tracing::warn!(
                         endpoint,
-                        spans = count,
+                        count,
                         %err,
-                        "a batch of spans was dropped. The collector is unreachable or refusing; \
-                         this is reported once per outage. Requests are unaffected"
+                        "a batch of {} was dropped. The collector is unreachable or refusing; \
+                         this is reported once per outage. Requests are unaffected",
+                        kind.items
                     );
                 }
             }
@@ -609,14 +830,14 @@ fn run(
     }
 
     // The final flush: what was queued when the stop was asked for goes out, which is what makes the
-    // last seconds of a deployment's traffic present in its traces.
+    // last seconds of a deployment's traffic present in its traces and logs.
     let mut remaining = Vec::new();
-    while let Ok(span) = receiver.try_recv() {
-        remaining.push(span);
+    while let Ok(item) = receiver.try_recv() {
+        remaining.push(item);
     }
     if !remaining.is_empty() {
         let count = remaining.len() as u64;
-        if export(&runtime, &settings, &remaining).is_ok() {
+        if export_batch(&runtime, &settings, &remaining, kind).is_ok() {
             exported.fetch_add(count, Ordering::Relaxed);
         } else {
             failed.fetch_add(count, Ordering::Relaxed);
@@ -625,13 +846,14 @@ fn run(
 }
 
 /// Encode and POST one batch.
-fn export(
+fn export_batch<T>(
     runtime: &tokio::runtime::Runtime,
     settings: &Settings,
-    spans: &[Span],
+    items: &[T],
+    kind: &BatchKind<T>,
 ) -> Result<(), ExportError> {
-    let body = encode_traces(&settings.resource, spans);
-    runtime.block_on(send(&settings.origin, settings, trace_path(), body))
+    let body = (kind.encode)(&settings.resource, items);
+    runtime.block_on(send(&settings.origin, settings, kind.path, body))
 }
 
 /// The request itself, so the blocking `block_on` above is one line and this is testable directly.
@@ -741,6 +963,7 @@ mod tests {
             sample: volucer_core::config::SampleMode::ParentBased,
             sample_ratio: None,
             metrics: None,
+            logs: None,
         }
     }
 
@@ -768,7 +991,7 @@ mod tests {
         let origin = build_origin(&config("http://127.0.0.1:4318/v1/traces")).expect("an origin");
         assert_eq!(origin.host_port().as_deref(), Some("127.0.0.1:4318"));
         assert_eq!(origin.scheme(), Some("http"));
-        assert_eq!(trace_path(), "/v1/traces");
+        assert_eq!(OTLP_TRACES_PATH, "/v1/traces");
     }
 
     #[test]

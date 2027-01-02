@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use volucer_core::config::TelemetryConfig;
-use volucer_observe::Observability;
-use volucer_otlp::Exporter;
+use volucer_observe::{LogRecorder, Observability};
+use volucer_otlp::{Exporter, LogsExporter};
 
 /// One request a collector received.
 struct Received {
@@ -133,6 +133,7 @@ fn config(endpoint: &str) -> TelemetryConfig {
         sample: volucer_core::config::SampleMode::Always,
         sample_ratio: None,
         metrics: None,
+        logs: None,
     }
 }
 
@@ -469,4 +470,160 @@ fn the_metrics_exporter_posts_a_snapshot_to_v1_metrics() {
 
     exporter.stop();
     assert!(exporter.counts().exported >= 1);
+}
+
+/// The log exporter's whole path: a request record, the batcher thread, the client, and
+/// `POST /v1/logs` to a raw-TCP collector.
+#[test]
+fn a_request_record_reaches_a_collector_on_the_logs_path_with_its_ids() {
+    let (endpoint, received) = collector();
+    let mut settings = config(&endpoint);
+    settings.logs = Some(volucer_core::config::TelemetryLogsConfig::default());
+    let exporter = Arc::new(LogsExporter::start(&settings).expect("a log exporter"));
+    let observe = Observability::disabled().with_logs(exporter.recorder());
+
+    let context = observe.begin(
+        || Some("abc-123"),
+        || Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+    );
+    let trace_id = context.trace.trace_id_hex();
+    let span_id = context.trace.span_id_hex();
+    let record = volucer_observe::access_log::Record {
+        id: "abc-123",
+        method: "GET",
+        target: "/logs?x=1",
+        status: 200,
+        protocol: "HTTP/1.1",
+        peer: Some("203.0.113.7".parse().expect("an address")),
+        remote_user: None,
+        host: Some("shop.example"),
+        user_agent: Some("curl/8.0"),
+        referer: None,
+        total_seconds: 0.012,
+        origin_seconds: Some(0.004),
+        bytes_sent: 1234,
+        trace_id: Some(&trace_id),
+        span_id: Some(&span_id),
+    };
+    assert!(observe.exports_logs_for(Some("alpha")));
+    let recorder = observe.log_recorder().expect("configured");
+    recorder.record(&record, Some("alpha"));
+
+    let request = received
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the log batch must be posted");
+    assert_eq!(request.request_line, "POST /v1/logs HTTP/1.1");
+    assert!(
+        request
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{}",
+        request.headers
+    );
+    let json: Value = serde_json::from_str(&request.body).expect("valid JSON");
+    let log = &json["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+    assert_eq!(log["traceId"], trace_id);
+    assert_eq!(log["spanId"], span_id);
+    assert_eq!(log["severityText"], "INFO");
+    let attributes = log["attributes"].as_array().expect("an array").clone();
+    let find = |key: &str| {
+        attributes
+            .iter()
+            .find(|pair| pair["key"] == key)
+            .unwrap_or_else(|| panic!("{key} must be present"))
+            .clone()
+    };
+    assert_eq!(find("site")["value"]["stringValue"], "alpha");
+    assert_eq!(find("request_id")["value"]["stringValue"], "abc-123");
+    assert_eq!(find("remote_addr")["value"]["stringValue"], "203.0.113.7");
+    assert_eq!(find("user_agent")["value"]["stringValue"], "curl/8.0");
+    assert_eq!(find("status")["value"]["intValue"], "200");
+
+    let resource = json["resourceLogs"][0]["resource"]["attributes"]
+        .as_array()
+        .expect("an array")
+        .clone();
+    assert!(resource
+        .iter()
+        .any(|pair| pair["key"] == "service.name" && pair["value"]["stringValue"] == "checkout"));
+    assert!(
+        resource
+            .iter()
+            .any(|pair| pair["key"] == "service.instance.id"),
+        "the pid distinguishes prefork workers' exports"
+    );
+
+    exporter.stop();
+    assert!(exporter.counts().exported >= 1);
+}
+
+fn log_record(status: u16) -> volucer_observe::access_log::Record<'static> {
+    volucer_observe::access_log::Record {
+        id: "00112233445566778899aabbccddeeff",
+        method: "GET",
+        target: "/",
+        status,
+        protocol: "HTTP/1.1",
+        peer: None,
+        remote_user: None,
+        host: None,
+        user_agent: None,
+        referer: None,
+        total_seconds: 0.001,
+        origin_seconds: None,
+        bytes_sent: 0,
+        trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+        span_id: Some("00f067aa0ba902b7"),
+    }
+}
+
+/// `status_min` and `sample_ratio` filter at the source, before a record is queued.
+#[test]
+fn the_logs_export_honours_status_min_and_sample_ratio_at_the_source() {
+    let (endpoint, received) = collector();
+    let mut settings = config(&endpoint);
+    settings.logs = Some(volucer_core::config::TelemetryLogsConfig {
+        sample_ratio: Some(1.0),
+        status_min: Some(500),
+    });
+    let exporter = Arc::new(LogsExporter::start(&settings).expect("a log exporter"));
+    // The 200 is below `status_min` and must not be posted; the 500 is kept and is the sentinel
+    // that proves the batch went out at all.
+    exporter.record(&log_record(200), Some("alpha"));
+    exporter.record(&log_record(500), Some("alpha"));
+
+    let request = received
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the kept record must be posted");
+    let json: Value = serde_json::from_str(&request.body).expect("valid JSON");
+    let records = json["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+        .as_array()
+        .expect("an array");
+    assert_eq!(
+        records.len(),
+        1,
+        "only the status >= 500 record is exported"
+    );
+    let attributes = records[0]["attributes"].as_array().expect("an array");
+    assert!(attributes
+        .iter()
+        .any(|pair| pair["key"] == "status" && pair["value"]["intValue"] == "500"));
+    exporter.stop();
+
+    // A ratio of zero drops everything: nothing is ever posted, so the collector's queue stays
+    // empty even after the batch interval elapses.
+    let (endpoint, received) = collector();
+    let mut settings = config(&endpoint);
+    settings.logs = Some(volucer_core::config::TelemetryLogsConfig {
+        sample_ratio: Some(0.0),
+        status_min: None,
+    });
+    let exporter = Arc::new(LogsExporter::start(&settings).expect("a log exporter"));
+    exporter.record(&log_record(200), Some("alpha"));
+    exporter.stop();
+    assert!(
+        received.recv_timeout(Duration::from_millis(300)).is_err(),
+        "sample_ratio = 0.0 must export nothing"
+    );
 }
