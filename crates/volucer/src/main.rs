@@ -2026,14 +2026,17 @@ impl volucer_http::MetricsSource for DispatcherMetrics {
         let rendered = self.registry.render();
         match &self.workers {
             Some(workers) => {
+                // The lock is held across the scrape too: two overlapping scrapes must not merge
+                // out of order, or a stale reading would look like a counter reset and be added
+                // to the running total a second time.
+                let mut merger = workers
+                    .merger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let parts = workers.source.scrape();
                 if parts.is_empty() {
                     rendered
                 } else {
-                    let mut merger = workers
-                        .merger
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     merger.merge(&rendered, &parts)
                 }
             }

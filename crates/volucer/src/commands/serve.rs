@@ -1128,7 +1128,10 @@ pub(crate) fn serve(
     //
     // Access logs are drained here too: a batched log holds records in memory until its writer
     // thread flushes, and shutdown is the last chance to write them.
-    observe.flush_access_logs();
+    let dropped_logs = observe.flush_access_logs();
+    if dropped_logs > 0 {
+        println!("access log: {dropped_logs} record(s) dropped because the queue was full");
+    }
     telemetry.stop();
     if let Some(counts) = telemetry.counts() {
         println!(

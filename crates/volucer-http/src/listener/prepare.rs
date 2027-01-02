@@ -1153,10 +1153,7 @@ async fn dispatch_awaited(
         // move. The `clone()` this replaces was measured at 40 allocations and 1,225 ns on a
         // twenty-entry request, the largest single stage of host work around the interpreter.
         Ok((selected, cgi_request)) => {
-            // Set before the exchange so a backend failure is counted against the backend that
-            // failed, not dropped as an uncounted request.
-            *selected_backend = Some(selected.clone());
-            front_end
+            let outcome = front_end
                 .dispatcher
                 .dispatch_to_relayed_async(
                     &selected,
@@ -1164,8 +1161,12 @@ async fn dispatch_awaited(
                     stream_threshold,
                     volucer_fcgi::Relay::for_threshold(stream_threshold),
                 )
-                .await
-                .map_err(BackendFailure::Backend)
+                .await;
+            // Set after the exchange so a backend failure is still counted against the backend
+            // that failed, and by move rather than a clone: a deployment with no metrics consumer
+            // pays nothing here.
+            *selected_backend = Some(selected);
+            outcome.map_err(BackendFailure::Backend)
         }
         Err(failure) => Err(failure),
     };

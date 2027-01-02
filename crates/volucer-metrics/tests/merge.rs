@@ -1,8 +1,21 @@
 //! What merging several processes' expositions produces, for `embedded_prefork`.
 
-use volucer_metrics::{
-    merge_expositions, ExpositionMerger, ExpositionPart, HistogramSnapshot, Kind, Registry,
-};
+use volucer_metrics::{ExpositionMerger, ExpositionPart, HistogramSnapshot, Kind, Registry};
+
+/// Merge `base` with one exposition per remote process, with no state carried between calls:
+/// every part is the first sighting of a fresh worker, so counters are summed directly.
+fn merge_expositions(base: &str, parts: &[String]) -> String {
+    let indexed: Vec<ExpositionPart> = parts
+        .iter()
+        .enumerate()
+        .map(|(worker, text)| ExpositionPart {
+            worker,
+            instance: format!("part-{worker}"),
+            text: text.clone(),
+        })
+        .collect();
+    ExpositionMerger::new().merge(base, &indexed)
+}
 
 fn part(build: impl FnOnce(&Registry)) -> String {
     let registry = Registry::new();

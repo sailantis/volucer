@@ -2361,9 +2361,16 @@ const DASHBOARD_TEMPLATE: &str = include_str!("status_dashboard.html");
 ///
 /// JSON-encoded rather than interpolated raw: validation only requires the path to start with `/`,
 /// so a configured path could contain a quote or backslash that would otherwise break the script.
+/// `<` is escaped too, because JSON leaves it alone and a `</script>` in the value would end the
+/// script block early.
 fn dashboard_html(metrics_path: &str, prefix: Option<&str>) -> String {
-    let path = serde_json::to_string(metrics_path).unwrap_or_else(|_| "\"/metrics\"".to_string());
-    let prefix = serde_json::to_string(prefix.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
+    let literal = |value: &str| {
+        serde_json::to_string(value)
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace('<', "\\u003c")
+    };
+    let path = literal(metrics_path);
+    let prefix = literal(prefix.unwrap_or(""));
     DASHBOARD_TEMPLATE
         .replace("__VOLUCER_METRICS_PATH__", &path)
         .replace("__VOLUCER_METRICS_PREFIX__", &prefix)

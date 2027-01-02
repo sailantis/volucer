@@ -373,7 +373,7 @@ fn round_trip(path: &Path, request: &str, timeout: Duration) -> Result<String, S
 /// The sidecar's scrape over the workers' control sockets.
 ///
 /// Each worker answers with its own rendered exposition; the sidecar merges the texts into its
-/// own (`volucer_metrics::merge_expositions`). Best-effort like the cache fan-out: a worker that
+/// own through an `ExpositionMerger`. Best-effort like the cache fan-out: a worker that
 /// cannot be reached is skipped with a warning, so one dead process costs the scrape that
 /// worker's share rather than the whole page.
 pub(crate) struct FanOutMetrics {

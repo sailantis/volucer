@@ -50,7 +50,7 @@ pub mod jobs;
 pub mod listener;
 pub mod merge;
 
-pub use merge::{merge_expositions, ExpositionMerger, ExpositionPart};
+pub use merge::{ExpositionMerger, ExpositionPart};
 
 /// How many distinct label sets one metric name may have.
 ///

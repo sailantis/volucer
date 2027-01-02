@@ -216,25 +216,6 @@ impl ExpositionMerger {
     }
 }
 
-/// Merge `base` with one exposition per remote process, with no state carried between calls.
-///
-/// A convenience for tests and one-shot merges: every part is treated as the first sighting of a
-/// fresh worker, so counters are summed directly. The status listener uses [`ExpositionMerger`]
-/// so counters stay monotonic across worker restarts.
-pub fn merge_expositions(base: &str, parts: &[String]) -> String {
-    let mut merger = ExpositionMerger::new();
-    let indexed: Vec<ExpositionPart> = parts
-        .iter()
-        .enumerate()
-        .map(|(worker, text)| ExpositionPart {
-            worker,
-            instance: format!("part-{worker}"),
-            text: text.clone(),
-        })
-        .collect();
-    merger.merge(base, &indexed)
-}
-
 /// The gauge families that are per-process identity or clock values (or a configured bound) that
 /// every process reports the same: summing them would multiply a version, an uptime or a byte
 /// limit by the worker count, so they keep the larger reading.

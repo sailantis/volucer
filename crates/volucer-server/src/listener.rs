@@ -2111,22 +2111,26 @@ fn serve_connection(
                 // contradicts, and the write is the part that can fail. The status is the one the
                 // backend actually sent — the same `parse` this front-end relies on, so the log
                 // cannot disagree with what the client was told.
-                let elapsed = started.elapsed();
-                let (status, _, body) = response.parse();
-                if observe.is_active() {
-                    record_fastcgi(
-                        &observe,
-                        &site.site.name,
-                        &context,
-                        &request,
-                        resolved_peer,
-                        status,
-                        body.len() as u64,
-                        elapsed,
-                    );
-                }
-                if dispatcher.request_metrics_enabled() {
-                    dispatcher.record_request(&selected, status, elapsed.as_secs_f64());
+                let active = observe.is_active();
+                let counted = dispatcher.request_metrics_enabled();
+                if active || counted {
+                    let elapsed = started.elapsed();
+                    let (status, _, body) = response.parse();
+                    if active {
+                        record_fastcgi(
+                            &observe,
+                            &site.site.name,
+                            &context,
+                            &request,
+                            resolved_peer,
+                            status,
+                            body.len() as u64,
+                            elapsed,
+                        );
+                    }
+                    if counted {
+                        dispatcher.record_request(&selected, status, elapsed.as_secs_f64());
+                    }
                 }
             }
             Ok(crate::pool::Delivery::Relayed(mut relayed)) => {
@@ -2150,21 +2154,25 @@ fn serve_connection(
                 let (relayed_status, relayed_len) =
                     fastcgi::write_relayed(stream.get_mut(), request_id, &mut relayed)?;
                 debug_assert_eq!(relayed_status, status);
-                let elapsed = started.elapsed();
-                if observe.is_active() {
-                    record_fastcgi(
-                        &observe,
-                        &site.site.name,
-                        &context,
-                        &request,
-                        resolved_peer,
-                        status,
-                        relayed_len,
-                        elapsed,
-                    );
-                }
-                if dispatcher.request_metrics_enabled() {
-                    dispatcher.record_request(&selected, status, elapsed.as_secs_f64());
+                let active = observe.is_active();
+                let counted = dispatcher.request_metrics_enabled();
+                if active || counted {
+                    let elapsed = started.elapsed();
+                    if active {
+                        record_fastcgi(
+                            &observe,
+                            &site.site.name,
+                            &context,
+                            &request,
+                            resolved_peer,
+                            status,
+                            relayed_len,
+                            elapsed,
+                        );
+                    }
+                    if counted {
+                        dispatcher.record_request(&selected, status, elapsed.as_secs_f64());
+                    }
                 }
             }
             Err(err) => {
@@ -2173,22 +2181,26 @@ fn serve_connection(
                 // A failed request is logged too, and with the status the *client* will see. An
                 // access log that only records successes is the one an operator needs least: the
                 // 502s are why they are reading it.
-                let elapsed = started.elapsed();
                 let status = server_error_status(&err);
-                if observe.is_active() {
-                    record_fastcgi(
-                        &observe,
-                        &site.site.name,
-                        &context,
-                        &request,
-                        resolved_peer,
-                        status,
-                        0,
-                        elapsed,
-                    );
-                }
-                if dispatcher.request_metrics_enabled() {
-                    dispatcher.record_request(&selected, status, elapsed.as_secs_f64());
+                let active = observe.is_active();
+                let counted = dispatcher.request_metrics_enabled();
+                if active || counted {
+                    let elapsed = started.elapsed();
+                    if active {
+                        record_fastcgi(
+                            &observe,
+                            &site.site.name,
+                            &context,
+                            &request,
+                            resolved_peer,
+                            status,
+                            0,
+                            elapsed,
+                        );
+                    }
+                    if counted {
+                        dispatcher.record_request(&selected, status, elapsed.as_secs_f64());
+                    }
                 }
                 fastcgi::write_error_page(
                     stream.get_mut(),

@@ -219,6 +219,33 @@ fn the_dashboard_injects_a_configured_prefix_and_answers_head_without_a_body() {
 }
 
 #[test]
+fn the_dashboard_escapes_a_script_tag_in_the_metrics_path() {
+    let source = FixedSource::at("/m</script><script>alert(1)</script>");
+    let services = StatusServices {
+        metrics: Some(Arc::new(source)),
+        dashboard: Some(volucer_core::config::StatusDashboard {
+            path: "/dash".to_string(),
+        }),
+        ..StatusServices::default()
+    };
+    let running = RunningStatus::start("127.0.0.1:0", services).expect("start");
+    let (head, body) = get(running.local_addr(), "/dash");
+
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(
+        body.contains(
+            r#"const METRICS_PATH = "/m\u003c/script>\u003cscript>alert(1)\u003c/script>";"#
+        ),
+        "`<` is escaped so the value cannot close the script block: {body}"
+    );
+    assert!(
+        !body.contains(r#""/m</script>"#),
+        "the raw closing tag never appears inside the script: {body}"
+    );
+    running.stop();
+}
+
+#[test]
 fn the_dashboard_is_absent_when_unconfigured_or_without_metrics() {
     let running = RunningStatus::start(
         "127.0.0.1:0",

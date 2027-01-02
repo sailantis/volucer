@@ -83,8 +83,7 @@ impl RequestStats {
     pub fn series(&self) -> Vec<RequestSeries> {
         let mut out = Vec::new();
         for index in 0..STATUS_SPAN {
-            let count = self.counts[index].load(Ordering::Relaxed);
-            if count == 0 {
+            if self.counts[index].load(Ordering::Relaxed) == 0 {
                 continue;
             }
             let base = index * DURATION_BUCKET_COUNT;
@@ -95,11 +94,16 @@ impl RequestStats {
             {
                 buckets[offset] = slot.load(Ordering::Relaxed);
             }
+            let sum = f64::from_bits(self.sums[index].load(Ordering::Relaxed));
+            // Re-read after the buckets, because `record` increments `count` before them: a count
+            // read after them can never be smaller than the last bucket, which `histogram_set`
+            // requires of the snapshot.
+            let count = self.counts[index].load(Ordering::Relaxed);
             out.push(RequestSeries {
                 status: STATUS_MIN + index as u16,
                 count,
                 buckets,
-                sum: f64::from_bits(self.sums[index].load(Ordering::Relaxed)),
+                sum,
             });
         }
         out

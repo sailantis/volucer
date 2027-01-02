@@ -564,16 +564,22 @@ impl Observability {
         any
     }
 
-    /// Flush every access log's buffered records, for shutdown.
+    /// Flush every access log's buffered records, for shutdown, and report how many records the
+    /// batched writer dropped because its queue was full.
     ///
-    /// Synchronous logs write and flush per record, so this matters only for a log with a queue:
-    /// it drains the queue and waits for the writer thread's flush before the process exits, so
-    /// the records accepted just before shutdown are written rather than lost.
-    pub fn flush_access_logs(&self) {
+    /// Synchronous logs write and flush per record, so the flush matters only for a log with a
+    /// queue: it drains the queue and waits for the writer thread's flush before the process exits,
+    /// so the records accepted just before shutdown are written rather than lost. The dropped total
+    /// is returned so the shutdown summary can report what the queue lost over the run.
+    #[must_use]
+    pub fn flush_access_logs(&self) -> u64 {
         self.access_log.flush();
+        let mut dropped = self.access_log.dropped();
         for log in self.site_access_logs.values() {
             log.flush();
+            dropped = dropped.saturating_add(log.dropped());
         }
+        dropped
     }
 
     /// The `traceparent` a backend should receive, or `None` when this server is not injecting.

@@ -1611,6 +1611,11 @@ fn sidecar_main(
     };
     #[cfg(not(target_os = "linux"))]
     let cache_pools = Arc::new(volucer_cache::Pools::default());
+    // The shared pools are this process's to publish, so the metric families must be registered
+    // here too — a scrape or push against an undeclared name is refused by the registry.
+    if !cache_pools.is_empty() {
+        volucer_cache::metrics::describe(crate::metrics_registry());
+    }
 
     let reset_gate = Arc::new(match &config.status {
         Some(status) => volucer_http::WorkerResetGate::open(worker_grant(status)),
@@ -1706,6 +1711,8 @@ fn sidecar_main(
             consumers.len(),
             consumers.pipelines()
         );
+        // So `volucer_jobs_processed_total` is published by the sidecar, which owns the consumers.
+        process.add_consumers(Arc::clone(consumers));
     }
     let poller = consumers.as_ref().map(|consumers| {
         let running = Arc::clone(consumers);
@@ -2704,7 +2711,10 @@ fn worker_main(
 
     // Drain batched access logs before the exporter stops: their queue lives in memory until the
     // writer thread flushes, and shutdown is the last chance to write it.
-    observe.flush_access_logs();
+    let dropped_logs = observe.flush_access_logs();
+    if dropped_logs > 0 {
+        println!("access log: {dropped_logs} record(s) dropped because the queue was full");
+    }
     telemetry.stop();
     Ok(())
 }
