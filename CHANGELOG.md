@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0-rc.2] - 2027-01-02
+
+Second release candidate for 0.11.0: request, listener, jobs, KV and lock metrics cover every
+backend and the prefork workers merge into the status scrape, the status listener gains a live
+dashboard, and access logs can be batched on a bounded queue and exported over OTLP. Per-request
+timeout timers are moved off the embedded and body-drain hot paths to recover 0.10.0-rc.8
+throughput on the embedded arms.
+
 ### Added
 
 - **Request metrics for every backend.** `volucer_backend_request_total{backend,status}` and
@@ -40,6 +48,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **OTLP metric push reads live state.** `[telemetry.metrics]` refreshes the registry before each
   snapshot, and the prefork sidecar and workers each push their own series with their own
   `service.instance.id`.
+- **OTLP log export.** `[telemetry.logs]` exports request records as OTLP/JSON to `/v1/logs` with
+  `sample_ratio` and `status_min` filters, a per-site `otlp_logs = false` opt-out, and `span_id`
+  on the access-log record (JSON and `$span_id`), independent of the file access log.
+- **Batched access log writes.** `[server.access_log] queue_capacity` (and the per-site form)
+  moves record writes off the request path onto a background thread that coalesces lines into one
+  write per batch; unset keeps the synchronous flush-per-record default, a full queue drops and
+  counts, and flush, `SIGHUP` reopen and shutdown drain the queue first.
 
 ### Fixed
 
@@ -47,6 +62,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rr_http_embedded_*` (`lanes`, `lanes_live`, `refused_total`, `module_api`) are now declared in
   the registry, so an embedded backend's series actually render on a scrape instead of being
   refused as undeclared.
+- The prefork sidecar now registers the cache metric families and job consumers, and holds the
+  exposition merger lock across a worker scrape so out-of-order scrapes cannot double-count merged
+  counters; histogram snapshots load buckets before the count, and the dashboard escapes `<` in
+  the injected metrics path and prefix.
+- Embedded pool timeouts no longer allocate a per-request timer: a pool watchdog fails a waiter
+  that no lane answered within `request_timeout`, and the request-body drain creates its timeout
+  only when the body is actually pending.
 
 ## [0.11.0-rc.1] - 2027-01-01
 
