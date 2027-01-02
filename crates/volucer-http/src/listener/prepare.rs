@@ -588,17 +588,20 @@ pub(super) async fn prepare(
     // **Only for a plain path.** A path with another spelling (`%` escapes, `..`, `\`, trailing
     // dots) is resolved on disk so the script-dispatch guard can see which script the OS picked
     // and refuse one another route owns in a spelling the filesystem resolves.
-    let skips_stat = volucer_core::path::is_plain(parts.uri.path())
-        && (route.is_some_and(|route| {
-            // A route with no backend cannot reach one, so `interprets_path` has nothing to
-            // answer about: `true` here means "does not interpret", which would skip the stat that
-            // is the only thing resolving a files-only subtree.
-            let interprets = route
-                .backend
-                .as_deref()
-                .is_some_and(|name| front_end.dispatcher.interprets_path(name));
-            volucer_core::config::skip_stat(route, interprets, &site.script_extensions)
-        }) || names_the_front_controller(parts.uri.path(), routing));
+    // `names_the_front_controller` checks that the path is plain itself, so the route branch is the
+    // only one that needs the check: it is not paid twice on a route-less deployment.
+    let route_skips_stat = route.is_some_and(|route| {
+        // A route with no backend cannot reach one, so `interprets_path` has nothing to
+        // answer about: `true` here means "does not interpret", which would skip the stat that
+        // is the only thing resolving a files-only subtree.
+        let interprets = route
+            .backend
+            .as_deref()
+            .is_some_and(|name| front_end.dispatcher.interprets_path(name));
+        volucer_core::config::skip_stat(route, interprets, &site.script_extensions)
+    });
+    let skips_stat = (route_skips_stat && volucer_core::path::is_plain(parts.uri.path()))
+        || names_the_front_controller(parts.uri.path(), routing);
 
     // **How large a response this deployment is willing to buffer**, read once here rather than
     // inside the blocking task: it is a property of the configuration generation the request is

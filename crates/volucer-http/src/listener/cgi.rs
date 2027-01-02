@@ -218,8 +218,8 @@ pub(crate) fn routes_without_a_stat(
     if cgi::climbs_out(path) {
         return false;
     }
-    let decoded = cgi::percent_decode_cow(path);
-    let relative = decoded.trim_start_matches('/');
+    // Plain means no `%` escapes, so the decoded path is the path itself.
+    let relative = path.trim_start_matches('/');
 
     // A segment is a prefix boundary for `split_at_script` and the last one is what `route` tests
     // first, so this is the same set of candidates the router will walk.
@@ -254,11 +254,11 @@ pub(crate) fn names_the_front_controller(path: &str, routing: &Routing) -> bool 
         return false;
     }
     let path = path.split(['?', '#']).next().unwrap_or(path);
-    let decoded = cgi::percent_decode_cow(path);
+    // Plain means no `%` escapes, so the decoded path is the path itself.
     // Equality with the configured controller is itself proof the path cannot climb out: the
     // controller is validated as a relative path with no `..` or backslash component, so a
     // decoded path that equals it has neither.
-    decoded.trim_start_matches('/') == front.trim_start_matches('/')
+    path.trim_start_matches('/') == front.trim_start_matches('/')
 }
 
 /// Build the CGI request for a **streamed** body, whose length is the client's own declaration.

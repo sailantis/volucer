@@ -1315,6 +1315,9 @@ pub fn select_route_indexed<'a>(
     host: Option<&str>,
     path: &str,
 ) -> Option<(&'a RouteConfig, usize)> {
+    if routes.is_empty() {
+        return None;
+    }
     // **The canonical path, not the raw text.** A route decides which backend answers and which
     // policy applies, while the script resolver percent-decodes the path and the filesystem
     // resolves `..`, trailing dots and separators. Matching the raw text let `/%75ploads/shell.php`

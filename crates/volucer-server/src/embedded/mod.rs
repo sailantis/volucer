@@ -253,6 +253,34 @@ impl Completion {
     }
 }
 
+impl CompletionInner {
+    /// Check a watchdog deadline for this request.
+    ///
+    /// Returns `true` while the waiter is still pending and within its deadline, so the caller keeps
+    /// it for the next check. An answered, abandoned or expired waiter returns `false`; the error is
+    /// only built when the deadline has actually passed.
+    fn check_deadline(&self, expired: bool, error: impl FnOnce() -> ServerError) -> bool {
+        let (waker, parked) = {
+            let mut state = lock(&self.state);
+            if state.value.is_some() || state.abandoned {
+                return false;
+            }
+            if !expired {
+                return true;
+            }
+            state.value = Some(Err(error()));
+            (state.waker.take(), self.parked.load(Ordering::Relaxed))
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if parked {
+            self.arrived.notify_all();
+        }
+        false
+    }
+}
+
 impl Drop for Completion {
     fn drop(&mut self) {
         // No answer was sent. That is the closed-pool case, and a waiter must not be left waiting for
@@ -440,12 +468,136 @@ pub(crate) struct Shared {
     /// its `Arc<LoadedModule>` when its closure returns, before its thread-local destructors run, and
     /// the last release must not unload the module while a sibling lane is still exiting through it.
     lane_threads: Mutex<LaneThreads>,
+    /// The pool's request deadline, used by the timeout watchdog.
+    timeout: Duration,
+    /// Watchdog ticks since the pool started; each submission takes its deadline against this.
+    tick: std::sync::atomic::AtomicU64,
+    /// Ticks a request may wait before the watchdog fails it.
+    expiry_ticks: u64,
+    /// Accepted requests whose waiter the watchdog fails once the deadline tick is reached.
+    ///
+    /// Sharded by submitting thread so registration takes an uncontended lock: a single list was
+    /// measured as expensive as the timer it replaced once several runtime threads pushed to it.
+    /// The watchdog swaps each shard's list out on one shared tick and drops entries whose waiter
+    /// is already gone.
+    pending: Box<[Mutex<Vec<PendingTimeout>>]>,
+}
+
+/// One accepted request the watchdog holds a deadline for.
+struct PendingTimeout {
+    deadline_tick: u64,
+    waiter: std::sync::Weak<CompletionInner>,
+}
+
+/// How many shards the pending-timeout registry is split into.
+const PENDING_SHARDS: usize = 16;
+
+static NEXT_PENDING_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// The shard this thread registers its submissions in; assigned once per thread.
+    static PENDING_SHARD: usize =
+        NEXT_PENDING_SHARD.fetch_add(1, Ordering::Relaxed) % PENDING_SHARDS;
+}
+
+fn pending_shard() -> usize {
+    PENDING_SHARD.with(|shard| *shard)
+}
+
+fn pending_shards(per_shard: usize) -> Box<[Mutex<Vec<PendingTimeout>>]> {
+    (0..PENDING_SHARDS)
+        .map(|_| Mutex::new(Vec::with_capacity(per_shard)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 }
 
 /// The lane threads a pool owns: joined on shutdown, never spawned again once closed.
 struct LaneThreads {
     closed: bool,
     handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// The request-timeout failure a slow or wedged interpreter produces.
+fn timeout_error(name: &str, timeout: Duration) -> ServerError {
+    ServerError::Worker {
+        backend: name.to_string(),
+        source: volucer_fcgi::FcgiError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "the interpreter did not answer within {} ms (request_timeout)",
+                timeout.as_millis()
+            ),
+        )),
+    }
+}
+
+/// How often the watchdog checks pending requests and how many ticks make one request timeout.
+///
+/// Ten checks per request timeout, clamped to 1–50 ms: a 30 s timeout is checked every 50 ms while a
+/// short one still fires promptly. Deadlines are tick counts, so the request path costs one relaxed
+/// atomic load and no clock read or timer.
+fn watchdog_schedule(timeout: Duration) -> (Duration, u64) {
+    let tick = (timeout / 10).clamp(Duration::from_millis(1), Duration::from_millis(50));
+    let tick_nanos = tick.as_nanos().max(1);
+    let expiry_ticks = timeout.as_nanos().div_ceil(tick_nanos).max(1);
+    let expiry_ticks = u64::try_from(expiry_ticks).unwrap_or(u64::MAX);
+    (tick, expiry_ticks)
+}
+
+/// Start the thread that fails a waiter no lane has answered within `request_timeout`.
+fn spawn_watchdog(shared: &Arc<Shared>) {
+    let weak = Arc::downgrade(shared);
+    let (tick, _) = watchdog_schedule(shared.timeout);
+    let name = shared.name.clone();
+    let _ = std::thread::Builder::new()
+        .name(format!("{name}-watchdog"))
+        .spawn(move || {
+            // One reusable buffer per shard: each tick swaps the filled list out for the empty
+            // buffer left by the previous tick, so both keep their capacity without an allocation.
+            let mut buffers: Vec<Vec<PendingTimeout>> =
+                (0..PENDING_SHARDS).map(|_| Vec::new()).collect();
+            loop {
+                std::thread::sleep(tick);
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
+                if shared.queue.is_closed() {
+                    break;
+                }
+                let now_tick = shared.tick.fetch_add(1, Ordering::Relaxed) + 1;
+                watchdog_check(&shared, now_tick, &mut buffers);
+            }
+        });
+}
+
+/// Fail the waiters whose deadline has passed and keep the rest for the next check.
+fn watchdog_check(shared: &Shared, now_tick: u64, buffers: &mut [Vec<PendingTimeout>]) {
+    for (index, slot) in shared.pending.iter().enumerate() {
+        let mut work = std::mem::take(&mut buffers[index]);
+        {
+            let mut pending = lock(slot);
+            std::mem::swap(&mut *pending, &mut work);
+        }
+        if work.is_empty() {
+            buffers[index] = work;
+            continue;
+        }
+        let mut keep = Vec::new();
+        for entry in work.drain(..) {
+            let Some(inner) = entry.waiter.upgrade() else {
+                continue;
+            };
+            let expired = now_tick >= entry.deadline_tick;
+            if inner.check_deadline(expired, || timeout_error(&shared.name, shared.timeout)) {
+                keep.push(entry);
+            }
+        }
+        if !keep.is_empty() {
+            let mut pending = lock(slot);
+            pending.append(&mut keep);
+        }
+        buffers[index] = work;
+    }
 }
 
 /// The HTTP runtime a forked prefork worker drives from inside PHP's `take_request`.
@@ -819,6 +971,8 @@ impl EmbeddedPool {
 
         let lanes = config.lane_count();
         let timeout = config.request_timeout();
+        let queue_capacity = (lanes * QUEUE_PER_LANE).next_power_of_two().max(256);
+        let (_, expiry_ticks) = watchdog_schedule(timeout);
         let shared = Arc::new(Shared {
             name: name.to_string(),
             // Sized to hold an in-flight request per connection the pool can be handed at once, with
@@ -826,7 +980,7 @@ impl EmbeddedPool {
             // make lanes contend with producers for positions, which is precisely the coupling the
             // lock-free queue removes. Bounded on purpose — memory becomes a function of configuration
             // rather than of load — and a full ring is backpressure at `submit`, not a dropped request.
-            queue: ring::Ring::with_capacity((lanes * QUEUE_PER_LANE).next_power_of_two().max(256)),
+            queue: ring::Ring::with_capacity(queue_capacity),
             ready: tokio::sync::Notify::new(),
             waiter: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
@@ -844,7 +998,16 @@ impl EmbeddedPool {
                 closed: false,
                 handles: Vec::new(),
             }),
+            timeout,
+            tick: std::sync::atomic::AtomicU64::new(0),
+            expiry_ticks,
+            pending: pending_shards(
+                (queue_capacity + lanes + 16)
+                    .div_ceil(PENDING_SHARDS)
+                    .max(16),
+            ),
         });
+        spawn_watchdog(&shared);
 
         // A worker lane runs a fixed entrypoint, resolved once against the configuration's directory
         // rather than per request, because a worker's script is chosen by the operator and does not
@@ -950,9 +1113,11 @@ impl EmbeddedPool {
         let engine = Arc::new(Engine::from_inherited(Arc::new(module)));
         let owner_module = Arc::clone(engine.module());
         let timeout = config.request_timeout();
+        let queue_capacity = QUEUE_PER_LANE.next_power_of_two().max(256);
+        let (_, expiry_ticks) = watchdog_schedule(timeout);
         let shared = Arc::new(Shared {
             name: name.to_string(),
-            queue: ring::Ring::with_capacity(QUEUE_PER_LANE.next_power_of_two().max(256)),
+            queue: ring::Ring::with_capacity(queue_capacity),
             ready: tokio::sync::Notify::new(),
             waiter: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
@@ -966,7 +1131,12 @@ impl EmbeddedPool {
                 closed: false,
                 handles: Vec::new(),
             }),
+            timeout,
+            tick: std::sync::atomic::AtomicU64::new(0),
+            expiry_ticks,
+            pending: pending_shards((queue_capacity + 17).div_ceil(PENDING_SHARDS).max(16)),
         });
+        spawn_watchdog(&shared);
         let entrypoint = match config.mode {
             volucer_core::config::EmbeddedMode::Worker => {
                 let raw = config.entrypoint.as_deref().unwrap_or_default();
@@ -1217,16 +1387,7 @@ impl EmbeddedPool {
 
     /// The request-timeout failure a slow or wedged interpreter produces.
     fn timeout_error(&self) -> ServerError {
-        ServerError::Worker {
-            backend: self.shared.name.clone(),
-            source: volucer_fcgi::FcgiError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "the interpreter did not answer within {} ms (request_timeout)",
-                    self.timeout.as_millis()
-                ),
-            )),
-        }
+        timeout_error(&self.shared.name, self.timeout)
     }
 
     /// Whether this pool runs `per_request` on the calling thread with no lane.
@@ -1426,7 +1587,6 @@ impl EmbeddedPool {
         if self.is_inline_per_request() {
             return self.execute_inline(&request, None);
         }
-        let deadline = tokio::time::Instant::now() + self.timeout;
         let waiter = submit(
             &self.shared,
             self.timeout,
@@ -1434,10 +1594,9 @@ impl EmbeddedPool {
             None,
             volucer_fcgi::Relay::never(),
         )?;
-        match tokio::time::timeout_at(deadline, waiter).await {
-            Ok(Some(value)) => value.and_then(Answer::into_response),
-            Ok(None) => Err(self.stopped_error()),
-            Err(_) => Err(self.timeout_error()),
+        match waiter.await {
+            Some(value) => value.and_then(Answer::into_response),
+            None => Err(self.stopped_error()),
         }
     }
 
@@ -1452,12 +1611,10 @@ impl EmbeddedPool {
                 .execute_inline(&request, None)
                 .map(crate::pool::Delivery::Buffered);
         }
-        let deadline = tokio::time::Instant::now() + self.timeout;
         let waiter = submit(&self.shared, self.timeout, request, None, relay)?;
-        match tokio::time::timeout_at(deadline, waiter).await {
-            Ok(Some(value)) => value.map(Answer::into_delivery),
-            Ok(None) => Err(self.stopped_error()),
-            Err(_) => Err(self.timeout_error()),
+        match waiter.await {
+            Some(value) => value.map(Answer::into_delivery),
+            None => Err(self.stopped_error()),
         }
     }
 
@@ -1763,6 +1920,10 @@ fn submit(
         }
     }
     shared.in_flight.fetch_add(1, Ordering::Relaxed);
+    lock(&shared.pending[pending_shard()]).push(PendingTimeout {
+        deadline_tick: shared.tick.load(Ordering::Relaxed) + shared.expiry_ticks,
+        waiter: Arc::downgrade(&waiter.inner),
+    });
     wake(shared);
     Ok(waiter)
 }
@@ -2138,6 +2299,11 @@ mod tests {
     /// one engine for the process's life — one engine per process is the module's own rule — so they never
     /// call `shutdown`, and a pool that hung in `close` or lost a wakeup would pass every one of them.
     fn shared(capacity: usize) -> Arc<Shared> {
+        shared_with_timeout(capacity, Duration::from_secs(30))
+    }
+
+    fn shared_with_timeout(capacity: usize, timeout: Duration) -> Arc<Shared> {
+        let (_, expiry_ticks) = watchdog_schedule(timeout);
         Arc::new(Shared {
             name: "test".to_string(),
             queue: ring::Ring::with_capacity(capacity),
@@ -2154,6 +2320,10 @@ mod tests {
                 closed: false,
                 handles: Vec::new(),
             }),
+            timeout,
+            tick: std::sync::atomic::AtomicU64::new(0),
+            expiry_ticks,
+            pending: pending_shards((capacity + 16).div_ceil(PENDING_SHARDS).max(16)),
         })
     }
 
@@ -2322,6 +2492,26 @@ mod tests {
     /// A full ring is backpressure, not an error: `submit` waits and the job still crosses. Before this
     /// change the queue was unbounded, so this is the behaviour the bound introduced — an overloaded
     /// pool must slow its callers down rather than refuse or drop their requests.
+    #[test]
+    fn the_watchdog_fails_a_waiter_no_lane_answers() {
+        let shared = shared_with_timeout(8, Duration::from_millis(20));
+        spawn_watchdog(&shared);
+        let waiter =
+            submit_buffered(&shared, Duration::from_millis(20), request("/stuck")).unwrap();
+        // The job is never popped, so no lane can answer it: the watchdog must fail the waiter with
+        // the request-timeout error instead of leaving it pending for ever.
+        match futures::executor::block_on(waiter) {
+            Some(Err(err)) => {
+                assert!(
+                    err.to_string().contains("did not answer within"),
+                    "the watchdog must report the request timeout, got: {err}"
+                );
+            }
+            _ => panic!("the watchdog must fail an unanswered waiter"),
+        }
+        shared.queue.close();
+    }
+
     #[test]
     fn a_full_ring_slows_the_submitter_instead_of_failing_it() {
         // Two slots, so the third submission is what has to wait.

@@ -331,11 +331,17 @@ async fn handle_over(
         }
     };
     let sites = state.sites();
-    let site = sites
-        .named()
-        .get(site)
-        .unwrap_or_else(|| sites.default_site());
-    apply_response_headers(response.headers_mut(), &site.headers);
+    let site_cfg = if site == volucer_watch::DEFAULT_SITE_KEY || sites.named().is_empty() {
+        sites.default_site()
+    } else {
+        sites
+            .named()
+            .get(site)
+            .unwrap_or_else(|| sites.default_site())
+    };
+    if !site_cfg.headers.is_empty() {
+        apply_response_headers(response.headers_mut(), &site_cfg.headers);
+    }
 
     if admission.restricted {
         keep_private(response.headers_mut());
