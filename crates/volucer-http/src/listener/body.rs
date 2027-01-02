@@ -339,7 +339,6 @@ where
                 std::task::Poll::Ready(Ok::<_, ()>(frame))
             }
             std::task::Poll::Pending => {
-                let timeout = timeout;
                 let wait = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
                 match std::future::Future::poll(wait.as_mut(), cx) {
                     std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(())),
