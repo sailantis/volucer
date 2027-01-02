@@ -1687,6 +1687,211 @@ fn a_prefork_deployment_pushes_its_metrics_over_otlp() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A `scope = "shared"` cache under prefork lives in the sidecar, so the sidecar's scrape must
+/// publish `volucer_cache_*` for it rather than refuse the names as undeclared.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prefork_scrape_publishes_a_shared_caches_metrics() {
+    require_binary!(binary);
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+
+    let root = scratch("shared-cache-metrics");
+    let config_path = root.join("volucer.toml");
+    let Some(status_port) = free_port_run(1) else {
+        skip_or_fail!("no free port for the status listener");
+    };
+    let status_address = format!("127.0.0.1:{status_port}");
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [server.cache]\n\
+         enabled = true\n\
+         scope = \"shared\"\n\
+         diagnostic = true\n\
+         max_bytes = \"16MiB\"\n\
+         default_ttl = \"30s\"\n\
+         \n\
+         [status]\n\
+         listen = {status_address}\n\
+         \n\
+         [status.metrics]\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+        status_address = toml_string(&status_address),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with a shared cache and status metrics did not start");
+    };
+    let address = server
+        .http_address
+        .clone()
+        .expect("the banner names the inherited http listener");
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(&status_address).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // One request stores an entry in the shared pool, so the scrape reports a live count.
+    let stored = http_get(&address, "/shared-cache-metrics-path");
+    assert_eq!(stored.status, 200, "the worker serves the request");
+
+    let scraped = http_get(&status_address, "/metrics");
+    assert_eq!(scraped.status, 200, "GET /metrics: {}", scraped.text());
+    let metrics = scraped.text();
+    let series_value = |prefix: &str| -> Option<f64> {
+        metrics.lines().find_map(|line| {
+            let (key, value) = line.rsplit_once(' ')?;
+            (key.starts_with(prefix))
+                .then(|| value.parse::<f64>().ok())
+                .flatten()
+        })
+    };
+    let entries = series_value("volucer_cache_entries{")
+        .unwrap_or_else(|| panic!("the sidecar publishes the shared pool's entries:\n{metrics}"));
+    assert!(
+        entries >= 1.0,
+        "the stored entry is visible through the sidecar ({entries} entries):\n{metrics}"
+    );
+    assert_eq!(
+        series_value("volucer_cache_max_bytes{"),
+        Some(16.0 * 1024.0 * 1024.0),
+        "the shared pool's byte bound is published once:\n{metrics}"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The sidecar owns the `[jobs]` consumers, so its scrape must publish
+/// `volucer_jobs_processed_total` for them — even at zero, before the first job.
+#[test]
+fn a_prefork_scrape_publishes_the_job_consumers_processed_totals() {
+    require_binary!(binary);
+    require_php!(_php);
+    require_sdk!();
+    let Some(fixture) = fixture_module() else {
+        skip_or_fail!(
+            "the fixture module is not built (run `cargo build -p volucer-module-fixture`)"
+        );
+    };
+    let consumer = sdk_dir().join("example").join("consumer.php");
+    assert!(
+        consumer.is_file(),
+        "the PHP SDK's example consumer is missing at {}",
+        consumer.display()
+    );
+
+    let root = scratch("jobs-consumer-metrics");
+    let config_path = root.join("volucer.toml");
+    let Some(status_port) = free_port_run(1) else {
+        skip_or_fail!("no free port for the status listener");
+    };
+    let status_address = format!("127.0.0.1:{status_port}");
+    let command = toml_string(&format!("php \"{}\"", consumer.display()));
+    let config = format!(
+        "[server]\n\
+         http = \"127.0.0.1:0\"\n\
+         document_root = {root}\n\
+         \n\
+         [status]\n\
+         listen = {status_address}\n\
+         \n\
+         [status.metrics]\n\
+         \n\
+         [jobs]\n\
+         consume = [\"emails\"]\n\
+         \n\
+         [jobs.pipelines.emails]\n\
+         driver = \"memory\"\n\
+         \n\
+         [jobs.pool]\n\
+         command = {command}\n\
+         workers = 1\n\
+         \n\
+         [backends.app]\n\
+         kind = \"embedded_prefork\"\n\
+         module = {module}\n\
+         processes = 2\n\
+         request_timeout = \"30s\"\n\
+         mode = \"per_request\"\n",
+        root = toml_string(&root.display().to_string()),
+        module = toml_string(&fixture.display().to_string()),
+        status_address = toml_string(&status_address),
+    );
+    std::fs::write(&config_path, config).expect("write the config");
+    let args = [
+        std::ffi::OsStr::new("serve"),
+        std::ffi::OsStr::new("--config"),
+        config_path.as_os_str(),
+    ];
+    let Some(mut server) =
+        Server::spawn_args_with_env(&binary, &args, None, &[("VOLUCER_FIXTURE_UNSAFE", "1")])
+    else {
+        panic!("the prefork server with a jobs consumer and status metrics did not start");
+    };
+    wait_for_tree(&config_path, 2).expect("supervisor, manager and two workers");
+
+    // The status listener binds before the consumers start, so poll until the consumer's series
+    // appears rather than assuming the first scrape already sees it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let metrics = loop {
+        let scraped = http_get(&status_address, "/metrics");
+        assert_eq!(scraped.status, 200, "GET /metrics: {}", scraped.text());
+        let body = scraped.text();
+        if body.contains("volucer_jobs_processed_total{") {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the sidecar never published the job consumers' processed totals:\n{body}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for outcome in ["acked", "requeued", "rejected"] {
+        let series = format!("volucer_jobs_processed_total{{outcome=\"{outcome}\"}}");
+        assert!(
+            metrics.lines().any(|line| line == format!("{series} 0")),
+            "the consumer's {outcome} total is published at zero before any job ({series}):\n{metrics}"
+        );
+    }
+    assert!(
+        metrics
+            .lines()
+            .any(|line| line.starts_with("volucer_jobs_queue_depth{pipeline=\"emails\"}")),
+        "the consumed pipeline's queue depth is published:\n{metrics}"
+    );
+
+    let (status, _) = server.stop_gracefully(Duration::from_secs(15));
+    assert!(status.success(), "a drained stop must exit 0");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `http_request` with a body, for the `POST /cache/*` routes.
 fn http_request_with_body(address: &str, method: &str, path: &str, body: &str) -> HttpResponse {
     use std::io::{Read, Write};
