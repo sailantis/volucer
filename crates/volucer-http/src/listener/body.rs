@@ -328,15 +328,29 @@ where
 {
     let mut body = body;
     let mut out: Vec<u8> = Vec::new();
+    // Arm the gap timer only while the body is actually pending: an already-complete body
+    // (the common GET/HEAD case) resolves on the first poll without a timer per request.
+    let mut sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
-        let next = tokio::time::timeout(timeout, body.frame())
-            .await
-            .map_err(|_elapsed| {
-                HttpError::RequestTimeout(format!(
-                    "the request body made no progress for {timeout:?}"
-                ))
-            })?;
+        let next = std::future::poll_fn(|cx| match std::pin::Pin::new(&mut body).poll_frame(cx) {
+            std::task::Poll::Ready(frame) => {
+                sleep = None;
+                std::task::Poll::Ready(Ok::<_, ()>(frame))
+            }
+            std::task::Poll::Pending => {
+                let timeout = timeout;
+                let wait = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                match std::future::Future::poll(wait.as_mut(), cx) {
+                    std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(())),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            }
+        })
+        .await
+        .map_err(|()| {
+            HttpError::RequestTimeout(format!("the request body made no progress for {timeout:?}"))
+        })?;
         let Some(frame) = next else {
             break;
         };

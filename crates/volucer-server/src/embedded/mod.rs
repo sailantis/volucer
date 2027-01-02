@@ -1710,7 +1710,9 @@ fn submit(
     body: Option<BodySource>,
     relay: volucer_fcgi::Relay,
 ) -> Result<Waiter> {
-    let deadline = std::time::Instant::now() + timeout;
+    // Computed only when the queue is actually full: the clock read is not free on a
+    // paravirtual clock, and the common case accepts the job on the first push.
+    let mut deadline: Option<std::time::Instant> = None;
     let (completion, waiter) = Completion::new();
     let mut pending = Job {
         request,
@@ -1741,6 +1743,8 @@ fn submit(
                 } else {
                     yield_once();
                     spins = 0;
+                    let deadline =
+                        *deadline.get_or_insert_with(|| std::time::Instant::now() + timeout);
                     if std::time::Instant::now() >= deadline {
                         return Err(ServerError::Worker {
                             backend: shared.name.clone(),
